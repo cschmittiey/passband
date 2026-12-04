@@ -1,4 +1,4 @@
 # Temporary fixture to verify Renovate can open a PR end to end.
 # Deliberately references an old image tag so Renovate produces a real branch.
 # Removed once the check passes; Renovate then auto-closes the PR.
-FROM alpine:3.18
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
