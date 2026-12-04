@@ -3,13 +3,13 @@
 #   docker compose up -d postgres
 #   DATABASE_URL=postgres://passband:passband@localhost:5432/passband_dev cargo test -p passband-hub
 #
-# PostgreSQL only: passband-hub targets PostgreSQL 16+ (CNPG-ready) and must never
-# fall back to a server-side SQLite backend. SQLite + FTS5 lives inside passband-core.
+# PostgreSQL only: passband-hub targets PostgreSQL 19 (18+ supported, CNPG-ready) and
+# must never fall back to a server-side SQLite backend. SQLite + FTS5 lives inside passband-core.
 name: passband
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     container_name: passband_dev
     restart: unless-stopped
     environment:
@@ -21,7 +21,10 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - passband_pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18+ official images keep versioned PGDATA under
+      # /var/lib/postgresql/<major>/docker, so the volume must be mounted at
+      # /var/lib/postgresql — NOT /var/lib/postgresql/data as with PG <= 17.
+      - passband_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U passband -d passband_dev"]
       interval: 5s

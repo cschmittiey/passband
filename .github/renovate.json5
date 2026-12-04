@@ -1,0 +1,140 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+
+  extends: [
+    'config:recommended',
+    'docker:enableMajor',
+    'helpers:pinGitHubActionDigests',
+    ':semanticCommits',
+    ':dependencyDashboard',
+  ],
+
+  dependencyDashboard: true,
+  // Plain title on purpose: no emoji anywhere in this repo's automation surface.
+  dependencyDashboardTitle: 'Renovate Dashboard',
+  suppressNotifications: ['prEditedNotification', 'prIgnoreNotification'],
+  // Only rebase when a PR actually conflicts; rebasing every push burns CI minutes
+  // on a workspace that already runs five jobs per commit.
+  rebaseWhen: 'conflicted',
+  timezone: 'America/Los_Angeles',
+
+  // Pin Docker image references and GitHub Actions to immutable digests/SHAs.
+  // Renovate keeps the `# vX.Y.Z` comment in sync, so humans still see the
+  // human-readable version next to the pinned reference.
+  pinDigests: false,
+
+  // Passband is Rust-first today, with native client apps landing next. Enable every
+  // manager the target tree will use so a new `apps/web/package.json` or
+  // `apps/android/build.gradle.kts` is picked up on the next run with no config change.
+  enabledManagers: [
+    'cargo',
+    'docker-compose',
+    'dockerfile',
+    'github-actions',
+    'nix',
+    'swift',
+    'gradle',
+    'npm',
+  ],
+
+  // flake.lock is a real dependency graph: let Renovate bump nixpkgs and flake-utils.
+  nix: {
+    enabled: true,
+  },
+
+  // Keep Cargo.lock and flake.lock aligned with their manifests even when no direct
+  // dependency changed (transitive drift, yanked crate replacements, lockfile churn).
+  lockFileMaintenance: {
+    enabled: true,
+    automerge: true,
+    schedule: ['before 6am on monday'],
+  },
+
+  commitMessageTopic: '{{depName}}',
+  commitMessageExtra: 'to {{newVersion}}',
+
+  packageRules: [
+    // ---- Automerge policy -------------------------------------------------------
+    // Everything that is not a major flows through CI and merges itself once green.
+    // `automergeType: 'pr'` + `platformAutomerge: false` means Renovate waits for
+    // the `ci` workflow, then merges the PR itself — GitHub's native auto-merge is
+    // deliberately unused so a merge can never land before the checks start.
+    {
+      description: ['Automerge non-major updates once CI is green'],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin'],
+      automerge: true,
+      automergeType: 'pr',
+      platformAutomerge: false,
+    },
+    {
+      description: ['Majors need a human reading the release notes'],
+      matchUpdateTypes: ['major'],
+      automerge: false,
+      labels: ['type/major'],
+    },
+
+    // ---- Update-type labels -----------------------------------------------------
+    {
+      description: ['Label minor updates'],
+      matchUpdateTypes: ['minor'],
+      labels: ['type/minor'],
+    },
+    {
+      description: ['Label patch updates'],
+      matchUpdateTypes: ['patch'],
+      labels: ['type/patch'],
+    },
+
+    // ---- Area labels ------------------------------------------------------------
+    {
+      description: ['Cargo / Rust workspace crates'],
+      matchManagers: ['cargo'],
+      addLabels: ['renovate/cargo', 'dependencies'],
+      semanticCommitScope: 'cargo',
+      semanticCommitType: 'chore',
+    },
+    {
+      description: ['Docker images (compose + Dockerfiles)'],
+      matchManagers: ['docker-compose', 'dockerfile'],
+      addLabels: ['renovate/docker', 'dependencies'],
+      semanticCommitScope: 'container',
+      semanticCommitType: 'chore',
+      // Digest-pin every image; the `docker:enableMajor` preset keeps tag bumps flowing.
+      pinDigests: true,
+    },
+    {
+      description: ['GitHub Actions'],
+      matchManagers: ['github-actions'],
+      addLabels: ['renovate/github-actions', 'dependencies'],
+      semanticCommitScope: 'ci',
+      semanticCommitType: 'chore',
+      // SHA-pin actions with a `# vX.Y.Z` comment; Renovate updates both together.
+      pinDigests: true,
+    },
+    {
+      description: ['Nix flake inputs'],
+      matchManagers: ['nix'],
+      addLabels: ['renovate/nix', 'dependencies'],
+      semanticCommitScope: 'nix',
+      semanticCommitType: 'chore',
+    },
+    {
+      description: ['Native client toolchains (Swift, Gradle) and web (npm)'],
+      matchManagers: ['swift', 'gradle', 'npm'],
+      addLabels: ['dependencies'],
+    },
+
+    // ---- Group Rust crate churn ------------------------------------------------
+    // A single workspace-wide bump PR beats forty one-line PRs against the same
+    // `Cargo.toml`s, and the `ci` matrix is the same cost either way.
+    {
+      description: ['Group non-major Rust workspace dependency updates'],
+      matchManagers: ['cargo'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Rust workspace crates',
+      group: {
+        commitMessageTopic: '{{{groupName}}}',
+      },
+    },
+  ],
+}

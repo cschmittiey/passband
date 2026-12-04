@@ -23,7 +23,7 @@ jobs:
     name: cargo fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -33,7 +33,7 @@ jobs:
     name: license boundary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Apache-2.0 OR MIT vs AGPL-3.0-only boundary
         run: bash scripts/check-licenses.sh
 
@@ -41,11 +41,11 @@ jobs:
     name: cargo clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -54,7 +54,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        # PostgreSQL 19. Pin the multi-arch index digest so local Compose and CI run
+        # identical bits. PG 18+ relocated PGDATA to a versioned path (see compose.yaml).
+        image: postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
         env:
           POSTGRES_DB: passband_dev
           POSTGRES_USER: passband
@@ -69,9 +71,9 @@ jobs:
     env:
       DATABASE_URL: postgres://passband:passband@localhost:5432/passband_dev
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: cargo test --workspace
 
@@ -79,9 +81,9 @@ jobs:
     name: conformance sweep
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       # Depth 5 on PR/push CI, depth 6 for the nightly schedule (RFC 007 §2, §4).
       - name: DAG naming invariant sweep

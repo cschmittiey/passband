@@ -24,10 +24,10 @@
           pkgs.openssl
         ];
 
-        # Client-side SQLite (with FTS5) and Hub-side PostgreSQL 16.
+        # Client-side SQLite (with FTS5) and Hub-side PostgreSQL 19.
         databaseTools = [
           pkgs.sqlite
-          pkgs.postgresql_16
+          pkgs.postgresql_19
         ];
 
         forgeTools = [

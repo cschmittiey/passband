@@ -1,0 +1,60 @@
+name: renovate
+
+# Self-hosted Renovate for Passband.
+#
+# Two supported modes, both handled by this one workflow:
+#
+#   1. **No GitHub App (default).** The job authenticates with `github.token` (or a
+#      `RENOVATE_TOKEN` secret when one exists) and opens update PRs itself. For a
+#      private repo this requires "Allow GitHub Actions to create and approve pull
+#      requests" to be ON in Settings → Actions → General → Workflow permissions.
+#   2. **Mend Renovate GitHub App installed.** The App already schedules and opens
+#      PRs; this workflow then only needs to be disabled (or left manual-dispatch
+#      only) so updates are not proposed twice.
+#
+# Notes on tokens:
+#   - `github.token` PRs are authored by `github-actions[bot]`, and GitHub does not
+#     start new workflow runs from its own commits. `ci` therefore will NOT gate
+#     those PRs automatically — set a `RENOVATE_TOKEN` PAT (repo scope) so Renovate
+#     PRs are authored by a user and the normal `pull_request` CI runs apply.
+#   - With `RENOVATE_TOKEN` set, automerge in `.github/renovate.json5` only fires
+#     after `ci` reports success.
+
+on:
+  schedule:
+    # Daily at 06:00 UTC (23:00 America/Los_Angeles) — ahead of the nightly
+    # conformance sweep so a broken bump is visible before the sweep runs.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: renovate-${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  renovate:
+    name: renovate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Renovate reads its config from the working tree; no history needed.
+          persist-credentials: false
+
+      - name: Self-hosted Renovate
+        uses: renovatebot/github-action@6ade2f452bcca36cb9f578a9ca21cb1f16894fa5 # v48.0.1
+        with:
+          configurationFile: .github/renovate.json5
+          token: ${{ secrets.RENOVATE_TOKEN || github.token }}
+        env:
+          # Scope the run to this repository only — never scan every repo the
+          # token can see.
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          LOG_LEVEL: info

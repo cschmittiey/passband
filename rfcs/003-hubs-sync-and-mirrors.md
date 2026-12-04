@@ -39,7 +39,7 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 
 ## 3. PostgreSQL Storage Schema (CNPG-Ready)
 
-`passband-hub` targets **PostgreSQL 16+** exclusively (designed for CloudNativePG in Kubernetes and simple Docker Compose for self-hosters; zero server-side SQLite duality).
+`passband-hub` targets **PostgreSQL 19** (18+ supported, CNPG-ready) exclusively (designed for CloudNativePG in Kubernetes and simple Docker Compose for self-hosters; zero server-side SQLite duality).
 
 ### 3.1 Core Tables
 - `spaces`: `(space_id BYTEA PK, kind SMALLINT, steward_threshold SMALLINT, active_hub_url TEXT, governance_head BYTEA, current_epoch BIGINT, current_seq BIGINT, created_at TIMESTAMPTZ)`

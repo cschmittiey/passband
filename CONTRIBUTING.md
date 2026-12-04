@@ -33,4 +33,4 @@ Before requesting review, confirm:
 ## Local Environment
 
 - **Nix users:** Run `nix develop` for the pinned Rust toolchain, clippy, rustfmt, PostgreSQL client tools, and helper utilities.
-- **Non-Nix users:** Install Rust (stable 1.85+), PostgreSQL 16+ (or Docker Compose with `compose.yaml`), and Xcode 16+ (for `apps/macos` / `apps/ios`).
+- **Non-Nix users:** Install Rust (stable 1.85+), PostgreSQL 19 (18+ supported, or Docker Compose with `compose.yaml`), and Xcode 16+ (for `apps/macos` / `apps/ios`).
