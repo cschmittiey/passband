@@ -9,9 +9,11 @@
     ':dependencyDashboard',
   ],
 
-  dependencyDashboard: true,
   // Plain title on purpose: no emoji anywhere in this repo's automation surface.
-  dependencyDashboardTitle: 'Renovate Dashboard',
+  dependencyDashboard: {
+    enabled: true,
+    title: 'Renovate Dashboard',
+  },
   suppressNotifications: ['prEditedNotification', 'prIgnoreNotification'],
   // Only rebase when a PR actually conflicts; rebasing every push burns CI minutes
   // on a workspace that already runs five jobs per commit.
@@ -103,13 +105,26 @@
       pinDigests: true,
     },
     {
-      description: ['GitHub Actions'],
+      description: ['GitHub Actions (SHA-pinned, version comment kept in sync)'],
       matchManagers: ['github-actions'],
+      // Exclude dtolnay/rust-toolchain: it is referenced as `@stable`, a rolling
+      // rustup channel branch, and must never be pinned to a commit SHA.
+      matchPackageNames: ['!dtolnay/rust-toolchain'],
       addLabels: ['renovate/github-actions', 'dependencies'],
       semanticCommitScope: 'ci',
       semanticCommitType: 'chore',
-      // SHA-pin actions with a `# vX.Y.Z` comment; Renovate updates both together.
       pinDigests: true,
+      // `pinDigests` alone only adds a digest to an existing version ref; `pin` is
+      // what turns `@v7.0.1` into `@<sha> # v7.0.1`.
+      rangeStrategy: 'pin',
+    },
+    {
+      description: ['dtolnay/rust-toolchain tracks the rolling stable channel by design'],
+      matchManagers: ['github-actions'],
+      matchPackageNames: ['dtolnay/rust-toolchain'],
+      pinDigests: false,
+      rangeStrategy: 'replace',
+      addLabels: ['renovate/github-actions', 'dependencies'],
     },
     {
       description: ['Nix flake inputs'],
