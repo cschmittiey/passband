@@ -14,7 +14,7 @@ Read `rfcs/000-overview.md` and the specific RFC(s) referenced by your issue bef
 5. **Dependencies via parameters/state.** Avoid module-level mutable globals; pass storage pools, clocks, and cryptographic providers through structs/traits so every subsystem is deterministically testable.
 6. **Keep `passband-hub` lean.** Do not embed LLM provider SDKs or a custom WebRTC SFU inside `passband-hub`. Agents integrate via the standard protocol / MCP bridge; voice/video integrates via LiveKit SFU.
 7. **License boundaries are strict.**
-   - `rfcs/`, `crates/passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*` are `Apache-2.0 OR MIT`. Do NOT introduce AGPL/GPL dependencies into these crates.
+   - `rfcs/`, `crates/passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*`, `passband-mcp`, `passband-agent-bridge` (every crate except `passband-hub`; RFC 000 §5) are `Apache-2.0 OR MIT`. Do NOT introduce AGPL/GPL dependencies into these crates.
    - `crates/passband-hub` and `apps/*` are `AGPL-3.0-only`.
 
 ## Development & Git Conventions

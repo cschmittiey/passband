@@ -15,7 +15,7 @@ body:
     attributes:
       label: RFC Anchor
       description: Exact RFC sections and requirement IDs this job satisfies.
-      placeholder: "rfcs/002-dag.md §3.2 — REQ-DAG-01, REQ-DAG-04"
+      placeholder: "rfcs/001-dag-and-naming.md §3.2 — REQ-DAG-01, REQ-DAG-04"
     validations:
       required: true
 
@@ -55,7 +55,7 @@ body:
       render: rust
       placeholder: |
         pub fn resolve(ops: &[DagOp]) -> Ownership;
-        // REQ-DAG-02: single source of truth for topic ownership
+        // RFC 001 §3.2 / AGENTS.md rule 2: single source of truth for topic ownership
     validations:
       required: true
 
