@@ -26,6 +26,12 @@ on:
     # conformance sweep so a broken bump is visible before the sweep runs.
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      log_level:
+        description: 'Renovate log level (debug for troubleshooting)'
+        type: choice
+        options: [info, debug]
+        default: info
 
 concurrency:
   group: renovate-${{ github.workflow }}
@@ -57,4 +63,4 @@ jobs:
           # Scope the run to this repository only — never scan every repo the
           # token can see.
           RENOVATE_REPOSITORIES: ${{ github.repository }}
-          LOG_LEVEL: info
+          LOG_LEVEL: ${{ inputs.log_level || 'info' }}
