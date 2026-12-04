@@ -41,6 +41,12 @@ permissions:
   contents: write
   issues: write
   pull-requests: write
+  # Automerge has to read the commit status/checks of a Renovate PR before it can
+  # merge. Listing any permission sets every unlisted one to `none`, so these two
+  # are required — without them Renovate fails with `integration-unauthorized`
+  # in getBranchStatus() after opening the PR.
+  checks: read
+  statuses: read
 
 jobs:
   renovate:
