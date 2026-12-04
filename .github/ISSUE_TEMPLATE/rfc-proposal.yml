@@ -1,0 +1,93 @@
+name: RFC Proposal
+description: Propose a protocol, wire-contract, or architecture change before implementation.
+title: "[rfc] "
+labels: ["rfc", "needs-discussion"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Protocol and architecture changes start here, not in a code PR (CONTRIBUTING.md "Where Should
+        Custom Ideas Go?"). Align on the contract first, then split implementation into `agent-job` tickets.
+
+        Scope check: a **custom layout, view, or theme** belongs in a Lens — not an RFC.
+        A **site-specific unfurler** belongs in a Link Handler. A **moderation rule** belongs in a Labeler.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Proposal Kind
+      options:
+        - New RFC
+        - Amendment to an existing RFC
+        - Wire-format / storage-contract change
+        - Architecture / crate-boundary change
+        - Licensing / governance change
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: Target RFC(s)
+      description: Which document this creates or amends, and which section.
+      placeholder: "rfcs/002-dag.md §3.2, or new rfcs/008-media-pipeline.md"
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What is broken, underspecified, or contradictory today? Cite RFC lines where possible.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Change
+      description: The concrete contract — types, frames, refusal codes, invariants, migrations.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: What else was on the table, and why it was rejected.
+    validations:
+      required: false
+
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: Affected crates/apps, migration path for existing DAG history, and license boundary consequences.
+      placeholder: |
+        Crates: passband-proto, passband-dag
+        Wire compat: additive only, old clients ignore unknown frame tag
+        Licensing: no change (stays Apache-2.0 OR MIT)
+    validations:
+      required: true
+
+  - type: textarea
+    id: conformance
+    attributes:
+      label: Conformance / Verification Plan
+      description: How will `passband-conformance` prove this? New `REQ-*` IDs to introduce.
+      render: shell
+      placeholder: |
+        New REQ-DAG-08: ...
+        cargo test -p passband-conformance
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: acknowledgements
+    attributes:
+      label: Acknowledgements
+      options:
+        - label: I have read `rfcs/000-overview.md` and `AGENTS.md`, and this does not contradict existing non-negotiable rules without flagging the conflict explicitly.
+          required: true
+        - label: I understand implementation lands as separate `agent-job` issues after this proposal is accepted.
+          required: true

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/passband-proto",
+    "crates/passband-dag",
+    "crates/passband-crypto",
+    "crates/passband-core",
+    "crates/passband-hub",
+    "crates/passband-conformance",
+    "crates/passband-sdk-lens",
+    "crates/passband-sdk-handler",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Passband contributors"]
+publish = false
+
+[workspace.dependencies]
+passband-proto = { path = "crates/passband-proto" }
+passband-dag = { path = "crates/passband-dag" }
+passband-crypto = { path = "crates/passband-crypto" }
+passband-core = { path = "crates/passband-core" }
+passband-conformance = { path = "crates/passband-conformance" }
+passband-sdk-lens = { path = "crates/passband-sdk-lens" }
+passband-sdk-handler = { path = "crates/passband-sdk-handler" }
+
+# The initial skeleton is deliberately std-only: every crate in this workspace
+# builds and tests offline with zero external dependencies. Crates that need
+# third-party libraries get them in their own Milestone 1 issue.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

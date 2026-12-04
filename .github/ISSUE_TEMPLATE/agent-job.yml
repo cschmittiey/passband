@@ -1,0 +1,93 @@
+name: Agent Job
+description: A bounded, agent-claimable work ticket (RFC 007 §2). Claim with a `/claim` comment.
+title: "[job] "
+labels: ["agent-ready"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Spec-First, Harness-Gated.** This ticket must be claimable by a coding agent with no
+        guesswork: exact RFC anchors, an exact directory scope, and runnable acceptance commands.
+        Read `AGENTS.md` and the anchored RFC before writing code.
+
+  - type: input
+    id: rfc-anchor
+    attributes:
+      label: RFC Anchor
+      description: Exact RFC sections and requirement IDs this job satisfies.
+      placeholder: "rfcs/002-dag.md §3.2 — REQ-DAG-01, REQ-DAG-04"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What must be true when this job is done, in two or three sentences.
+    validations:
+      required: true
+
+  - type: input
+    id: scope
+    attributes:
+      label: Crate / App Scope
+      description: The exact directory boundary this PR may touch. Nothing outside it.
+      placeholder: "crates/passband-dag/"
+    validations:
+      required: true
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Prerequisite issue numbers that must already be merged. Write "None" if unblocked.
+      placeholder: |
+        - Blocked by #12 (wire framing)
+        - Related to #31
+    validations:
+      required: true
+
+  - type: textarea
+    id: contract
+    attributes:
+      label: Contract / Interface
+      description: Exact public types, traits, functions, wire frames, or storage tables expected.
+      render: rust
+      placeholder: |
+        pub fn resolve(ops: &[DagOp]) -> Ownership;
+        // REQ-DAG-02: single source of truth for topic ownership
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria Commands
+      description: Concrete, runnable commands that must pass. One per line.
+      render: shell
+      placeholder: |
+        cargo test -p passband-dag
+        PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance
+        cargo clippy --workspace --all-targets -- -D warnings
+    validations:
+      required: true
+
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of Scope
+      description: Explicit list of files, crates, or behaviors this PR must NOT touch.
+      placeholder: |
+        - No changes to crates/passband-hub/
+        - No new dependencies
+        - No wire format changes
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: honesty
+    attributes:
+      label: Contributor Agreement
+      options:
+        - label: I will not stub security checks, add unjustified `#[allow(...)]`, skip invariants, or fabricate test output (RFC 007 §3).
+          required: true

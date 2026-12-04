@@ -1,0 +1,12 @@
+[package]
+name = "passband-proto"
+description = "Wire frames, canonical CBOR codecs, typed IDs and refusal codes (RFC 001)"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

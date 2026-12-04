@@ -1,0 +1,69 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+
+# Repo-local worktrees (see AGENTS.md)
+/.worktrees/
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Local toolchain / editor state
+.rustc_info.json
+/*.code-workspace
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+
+# Xcode / Swift (apps/macos, apps/ios)
+DerivedData/
+build/
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM/
+timeline.xctimeline
+playground.xcworkspace/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+*.resolved
+
+# Android / Gradle / Kotlin (apps/android)
+.gradle/
+apps/android/local.properties
+apps/android/.cxx/
+*.apk
+*.aab
+*.jks
+*.keystore
+captures/
+
+# Web / WASM toolchain output (apps/web)
+node_modules/
+apps/web/dist/
+apps/web/pkg/
+*.wasm.map
+
+# Local data stores and generated artifacts
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+/tmp/

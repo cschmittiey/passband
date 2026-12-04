@@ -1,0 +1,30 @@
+# Agent & Contributor Ground Rules (`AGENTS.md`)
+
+Read `rfcs/000-overview.md` and the specific RFC(s) referenced by your issue before modifying any code.
+
+## Non-Negotiable Architecture Rules
+
+1. **RFCs are the contract.** Never invent wire fields, refusal codes, or security behavior that contradict `rfcs/000`–`007`. If an RFC has a gap or contradiction, update the RFC in a dedicated section of your PR (or open an issue) and call it out explicitly.
+2. **Single source of truth for DAG ownership.** Topic ownership (`passband_dag::ownership::resolve`) must exist in exactly one pure function called by reads, previews, carves, and startup invariant checks. Never duplicate partition logic in the hub or clients.
+3. **Honest cryptography & zero plaintext leaks.**
+   - Never weaken TLS (< 1.3), drop hybrid PQC negotiation, or bypass signature verification.
+   - Never store plaintext message bodies, search vectors, media bytes, or shared URLs server-side for E2EE spaces.
+   - Never run Hub-side Link Handlers on URLs from E2EE rooms.
+4. **PostgreSQL only on the Hub.** `passband-hub` targets PostgreSQL 16+ (CNPG-ready). Do not add a server-side SQLite backend. SQLite + FTS5 belongs strictly inside client `passband-core`.
+5. **Dependencies via parameters/state.** Avoid module-level mutable globals; pass storage pools, clocks, and cryptographic providers through structs/traits so every subsystem is deterministically testable.
+6. **Keep `passband-hub` lean.** Do not embed LLM provider SDKs or a custom WebRTC SFU inside `passband-hub`. Agents integrate via the standard protocol / MCP bridge; voice/video integrates via LiveKit SFU.
+7. **License boundaries are strict.**
+   - `rfcs/`, `crates/passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*` are `Apache-2.0 OR MIT`. Do NOT introduce AGPL/GPL dependencies into these crates.
+   - `crates/passband-hub` and `apps/*` are `AGPL-3.0-only`.
+
+## Development & Git Conventions
+
+- **Worktrees:** If using Git worktrees, place them inside the repo-local ignored `.worktrees/` directory — never create sibling folders next to the repo.
+- **Shell scripts:** Always write portable Bash (`#!/usr/bin/env bash`, `set -euo pipefail`). Never use zsh-only syntax.
+- **Verification before PR:** Every PR must pass:
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test --workspace`
+  - Relevant `passband-conformance` checks for the touched crate(s).
+- **Honesty:** Never fabricate passing test logs, benchmarks, or runtime results. Never silence warnings or skip failing invariant tests to get a green build.
+- **Commit trailers:** Preserve attribution cleanly; when Jade contributes, include `Co-Authored-By: jade <jade@ellie.mx>`.

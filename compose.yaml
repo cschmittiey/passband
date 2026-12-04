@@ -1,0 +1,35 @@
+# Local development services for Passband.
+#
+#   docker compose up -d postgres
+#   DATABASE_URL=postgres://passband:passband@localhost:5432/passband_dev cargo test -p passband-hub
+#
+# PostgreSQL only: passband-hub targets PostgreSQL 16+ (CNPG-ready) and must never
+# fall back to a server-side SQLite backend. SQLite + FTS5 lives inside passband-core.
+name: passband
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: passband_dev
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: passband_dev
+      POSTGRES_USER: passband
+      POSTGRES_PASSWORD: passband
+      # Deterministic collation so ordering-sensitive tests are reproducible.
+      POSTGRES_INITDB_ARGS: "--locale=C --encoding=UTF8"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - passband_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U passband -d passband_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    shm_size: 256mb
+
+volumes:
+  passband_pgdata:
+    name: passband_pgdata

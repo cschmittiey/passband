@@ -1,0 +1,15 @@
+[package]
+name = "passband-crypto"
+description = "Portable identities, author signatures and steward threshold governance (RFC 002)"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+passband-proto.workspace = true
+
+[lints]
+workspace = true
