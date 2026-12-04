@@ -10,7 +10,7 @@ Read `rfcs/000-overview.md` and the specific RFC(s) referenced by your issue bef
    - Never weaken TLS (< 1.3), drop hybrid PQC negotiation, or bypass signature verification.
    - Never store plaintext message bodies, search vectors, media bytes, or shared URLs server-side for E2EE spaces.
    - Never run Hub-side Link Handlers on URLs from E2EE rooms.
-4. **PostgreSQL only on the Hub.** `passband-hub` targets PostgreSQL 16+ (CNPG-ready). Do not add a server-side SQLite backend. SQLite + FTS5 belongs strictly inside client `passband-core`.
+4. **PostgreSQL only on the Hub.** `passband-hub` targets PostgreSQL 19 (18+ supported, CNPG-ready). Do not add a server-side SQLite backend. SQLite + FTS5 belongs strictly inside client `passband-core`.
 5. **Dependencies via parameters/state.** Avoid module-level mutable globals; pass storage pools, clocks, and cryptographic providers through structs/traits so every subsystem is deterministically testable.
 6. **Keep `passband-hub` lean.** Do not embed LLM provider SDKs or a custom WebRTC SFU inside `passband-hub`. Agents integrate via the standard protocol / MCP bridge; voice/video integrates via LiveKit SFU.
 7. **License boundaries are strict.**
