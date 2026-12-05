@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Read side of the Space stream for delta sync and frontier diff
+//! (RFC 003 §2.3). Every read here resolves the stored event index back into
+//! the signed objects a client verifies; nothing is re-signed or synthesized.
+
+use std::collections::BTreeSet;
+
+use passband_proto::{
+    Frame, NodeId, SignedNamingOp, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_decode,
+    decode_node,
+};
+
+use super::{EventKind, HubStore, StoreError, cursor_from_row, id_from_row, read_seq};
+use crate::StreamCursor;
+
+/// `(seq, event_kind, event payload, node envelope, node payload)`.
+type EventRow = (i64, i16, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+/// `(space_id, envelope, payload)`.
+type NodeWithSpace = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+
+const NAMING_LOG: &str =
+    "SELECT payload_cbor FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
+
+/// Nodes of a Space outside the ancestor closure of the given leaves, in
+/// stream order.
+const OUTSIDE_CLOSURE: &str = "WITH RECURSIVE known(node_id) AS (
+         SELECT node_id FROM dag_nodes WHERE space_id = $1 AND node_id = ANY($2::bytea[])
+         UNION
+         SELECT e.parent_id FROM dag_edges e JOIN known k ON e.child_id = k.node_id
+     )
+     SELECT n.node_id FROM dag_nodes n
+     WHERE n.space_id = $1 AND NOT EXISTS (SELECT 1 FROM known k WHERE k.node_id = n.node_id)
+     ORDER BY n.seq";
+
+/// One consistent read for a frontier diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierSnapshot {
+    pub cursor: StreamCursor,
+    /// The requested leaves this Space has stored.
+    pub known: BTreeSet<NodeId>,
+    pub outside_closure: Vec<NodeId>,
+    pub naming_log: Vec<SignedNamingOp>,
+}
+
+/// One topic row of a board index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardTopic {
+    pub topic_id: TopicId,
+    pub slug: String,
+    pub leaves: BTreeSet<NodeId>,
+}
+
+impl HubStore {
+    /// Visibility tier fixed at Space registration.
+    pub async fn space_visibility(&self, space: SpaceId) -> Result<SpaceVisibility, StoreError> {
+        let kind: i16 = sqlx::query_scalar("SELECT kind FROM spaces WHERE space_id = $1")
+            .bind(space.0.as_slice())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::UnknownSpace(space))?;
+        u8::try_from(kind)
+            .ok()
+            .and_then(SpaceVisibility::from_discriminant)
+            .ok_or(StoreError::InvalidRow("space visibility"))
+    }
+
+    /// Returns the signed frames for events `after_seq < seq <= to_seq`, in
+    /// sequence order. Node events resolve to the stored envelope bytes and
+    /// current payload (a purged payload is sent header-only); naming events
+    /// are the original `SignedNamingOp` bytes. MLS rows are not delivered by
+    /// this path (M1-08 owns the ciphertext stream), so it refuses E2EE Spaces
+    /// instead of silently skipping their events.
+    pub async fn frames_between(
+        &self,
+        space: SpaceId,
+        after_seq: u64,
+        to_seq: u64,
+    ) -> Result<Vec<(u64, Frame)>, StoreError> {
+        if self.space_visibility(space).await? == SpaceVisibility::E2eePrivate {
+            return Err(StoreError::WrongVisibility);
+        }
+        let (Ok(after), Ok(to)) = (i64::try_from(after_seq), i64::try_from(to_seq)) else {
+            return Ok(Vec::new());
+        };
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT e.seq, e.event_kind, e.payload_cbor, n.envelope_cbor, n.payload_cbor
+             FROM space_events e
+             LEFT JOIN dag_nodes n ON e.event_kind = 0 AND n.space_id = e.space_id AND n.seq = e.seq
+             WHERE e.space_id = $1 AND e.seq > $2 AND e.seq <= $3
+             ORDER BY e.seq",
+        )
+        .bind(space.0.as_slice())
+        .bind(after)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut frames = Vec::with_capacity(rows.len());
+        for (seq, kind, event, envelope, payload) in rows {
+            let frame = if kind == EventKind::Node as i16 {
+                let envelope = envelope.ok_or(StoreError::InvalidRow("node event without node"))?;
+                let node_id: NodeId = canonical_decode(&event)?;
+                let node = decode_node(&envelope)?;
+                if passband_proto::node_id(&node) != node_id {
+                    return Err(StoreError::InvalidRow("node event points at another node"));
+                }
+                Frame::Node(WireNode {
+                    envelope: node,
+                    payload,
+                })
+            } else if kind == EventKind::Naming as i16 {
+                Frame::NamingOp(canonical_decode::<SignedNamingOp>(&event)?)
+            } else {
+                return Err(StoreError::InvalidRow("MLS event in a signed Space"));
+            };
+            frames.push((read_seq(seq)?, frame));
+        }
+        Ok(frames)
+    }
+
+    /// Every signed naming op of the Space in stream order: the Layer 2 suffix
+    /// a frontier diff delivers (RFC 003 §2.3).
+    pub async fn naming_log(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, StoreError> {
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG)
+            .bind(space.0.as_slice())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
+            .collect()
+    }
+
+    /// Node IDs of `candidates` that this Space has stored.
+    pub async fn known_nodes(
+        &self,
+        space: SpaceId,
+        candidates: &[NodeId],
+    ) -> Result<BTreeSet<NodeId>, StoreError> {
+        let ids: Vec<Vec<u8>> = candidates.iter().map(|id| id.0.to_vec()).collect();
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT node_id FROM dag_nodes WHERE space_id = $1 AND node_id = ANY($2::bytea[])",
+        )
+        .bind(space.0.as_slice())
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(id_from_row).collect()
+    }
+
+    /// Everything a frontier diff needs, read from one `REPEATABLE READ`
+    /// snapshot so the cursor, node sets and naming log agree with each other
+    /// even while writers commit. `outside_closure` is what the client is
+    /// missing: a client that holds a leaf holds every ancestor of it, because
+    /// it cannot have verified the leaf's parent chain otherwise.
+    pub async fn frontier_snapshot(
+        &self,
+        space: SpaceId,
+        leaves: &[NodeId],
+    ) -> Result<FrontierSnapshot, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let (epoch, seq): (i64, i64) =
+            sqlx::query_as("SELECT current_epoch, current_seq FROM spaces WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::UnknownSpace(space))?;
+        let ids: Vec<Vec<u8>> = leaves.iter().map(|id| id.0.to_vec()).collect();
+        let known: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT node_id FROM dag_nodes WHERE space_id = $1 AND node_id = ANY($2::bytea[])",
+        )
+        .bind(space.0.as_slice())
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let outside: Vec<Vec<u8>> = sqlx::query_scalar(OUTSIDE_CLOSURE)
+            .bind(space.0.as_slice())
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        let naming: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG)
+            .bind(space.0.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(FrontierSnapshot {
+            cursor: cursor_from_row(epoch, seq)?,
+            known: known
+                .into_iter()
+                .map(id_from_row)
+                .collect::<Result<_, _>>()?,
+            outside_closure: outside
+                .into_iter()
+                .map(id_from_row)
+                .collect::<Result<_, _>>()?,
+            naming_log: naming
+                .iter()
+                .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The stored wire form of one node, plus its Space, for content-addressed
+    /// reads. A purged payload comes back as `None`.
+    pub async fn wire_node(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Option<(SpaceId, WireNode)>, StoreError> {
+        let row: Option<NodeWithSpace> = sqlx::query_as(
+            "SELECT space_id, envelope_cbor, payload_cbor FROM dag_nodes WHERE node_id = $1",
+        )
+        .bind(node_id.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((space, envelope, payload)) = row else {
+            return Ok(None);
+        };
+        let space = SpaceId(
+            space
+                .try_into()
+                .map_err(|_| StoreError::InvalidRow("space ID"))?,
+        );
+        Ok(Some((
+            space,
+            WireNode {
+                envelope: decode_node(&envelope)?,
+                payload,
+            },
+        )))
+    }
+
+    /// Board index for a Space (or one topic): topics with their slugs and
+    /// persisted leaves, plus the cursor the read was taken at.
+    pub async fn board(
+        &self,
+        space: SpaceId,
+        topic: Option<TopicId>,
+    ) -> Result<(StreamCursor, Vec<BoardTopic>), StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let (epoch, seq): (i64, i64) =
+            sqlx::query_as("SELECT current_epoch, current_seq FROM spaces WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(StoreError::UnknownSpace(space))?;
+        let rows: Vec<(sqlx::types::Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT t.topic_id, t.slug, l.node_id FROM topics t
+             LEFT JOIN topic_leaves l USING (topic_id)
+             WHERE t.space_id = $1 AND ($2::uuid IS NULL OR t.topic_id = $2)
+             ORDER BY t.topic_id, l.node_id",
+        )
+        .bind(space.0.as_slice())
+        .bind(topic.map(|t| sqlx::types::Uuid::from_bytes(*t.as_bytes())))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut topics: Vec<BoardTopic> = Vec::new();
+        for (id, slug, leaf) in rows {
+            let topic_id = TopicId::from_bytes(*id.as_bytes());
+            if topics.last().is_none_or(|t| t.topic_id != topic_id) {
+                topics.push(BoardTopic {
+                    topic_id,
+                    slug,
+                    leaves: BTreeSet::new(),
+                });
+            }
+            if let Some(leaf) = leaf {
+                topics
+                    .last_mut()
+                    .expect("pushed above")
+                    .leaves
+                    .insert(id_from_row(leaf)?);
+            }
+        }
+        if let Some(topic) = topic {
+            if topics.is_empty() {
+                return Err(StoreError::UnknownTopic(topic));
+            }
+        }
+        Ok((cursor_from_row(epoch, seq)?, topics))
+    }
+
+    /// Mints a new stream epoch (Hub stream reset or failover promotion).
+    /// Sequence numbers keep counting; clients on the old epoch must take the
+    /// frontier-diff path regardless of how small their gap is.
+    pub async fn reset_epoch(&self, space: SpaceId, epoch: u64) -> Result<(), StoreError> {
+        let mut write = self.write_space(space).await?;
+        sqlx::query("UPDATE spaces SET current_epoch = $2 WHERE space_id = $1")
+            .bind(space.0.as_slice())
+            .bind(i64::from_ne_bytes(epoch.to_ne_bytes()))
+            .execute(&mut *write.tx)
+            .await?;
+        write.tx.commit().await?;
+        Ok(())
+    }
+}
