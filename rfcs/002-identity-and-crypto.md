@@ -41,6 +41,28 @@ Agents use the exact same `PrincipalId` and `DeviceCert` machinery with `Princip
 
 Anyone can name any `operator`. Clients MUST NOT display or trust an operator claim unless the operator countersigned it: an `OperatorAttestation { agent: PrincipalId, metadata_digest, issued_at_ms }` signed by the operator's key. Without it, an attacker could pin their bot on someone else's name or borrow their reputation (`REQ-AGT-06`).
 
+### 2.3.1 Scoped Delegation Certificates (`DelegationCert`)
+A principal (human or agent) may authorize another principal (agent or human) to act on their behalf for specific scoped operations — most notably submitting `Proposal`s (RFC 005 §4.2) — without sharing private keys or spoofing `Node.author`.
+
+```rust
+pub struct DelegationCert {
+    pub cert_id: DelegationId,                 // 32-byte BLAKE3 of canonical CBOR without delegator_signature
+    pub delegator: PrincipalId,                // Principal being represented
+    pub delegate: PrincipalId,                 // Principal actually signing delegated nodes
+    pub space_scope: Option<SpaceId>,          // None = any space; Some(id) = pinned to one space
+    pub allowed_actions: Vec<DelegatedAction>, // Explicit allow-list (e.g. Propose(NameTopic), Propose(CrystallizeToBoard))
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,                    // Mandatory expiry (no eternal delegations)
+    pub delegator_signature: Signature,        // Signed under `passband:v1:delegation-cert` context (§2.4)
+}
+```
+
+Rules:
+- **No impersonation:** A delegated action is still signed by `delegate` (`Node.author == delegate`), preserving exact cryptographic attribution and non-repudiation.
+- **No silent escalation:** Effective authority for a delegated action is the intersection of `delegator`'s current capabilities in the space and `cert.allowed_actions` (minus any revocations). A delegate can never exceed what the delegator holds or what the certificate explicitly permits.
+- **No transitive re-delegation:** A `delegate` MUST NOT mint a sub-`DelegationCert` on behalf of `delegator` (depth = 1).
+- **Revocation:** `delegator` can revoke any `DelegationCert` at any time by publishing a signed `DelegationRevoke { cert_id, revoked_at_ms }` (signed under `passband:v1:delegation-revoke`) without rotating `RootKey`. Hubs and clients MUST reject any delegated node whose `cert_id` is revoked or whose `authored_at_ms > cert.expires_at_ms` (`REQ-CRY-10`).
+
 ### 2.4 Hybrid Post-Quantum Readiness
 - **Transport:** Hubs MUST support and prefer the `X25519MLKEM768` hybrid group (RFC 10024) on all QUIC/TLS 1.3 listeners (`rustls` + `aws-lc-rs` / `libcrux`), and official clients MUST offer it. Accepting classical-only peers (third-party clients, older browsers for `apps/web`) is operator policy; a Hub MAY require the hybrid group. QUIC is TLS 1.3-only by construction (RFC 9001), so rejecting TLS < 1.3 matters for the TCP fallback (RFC 003 §2.1).
 - **E2EE KEM:** OpenMLS ciphersuite using **X-Wing** (`ML-KEM-768` + `X25519`, `draft-connolly-cfrg-xwing-kem`) + `ChaCha20Poly1305` + `SHA-256`: `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`, code point `0x004D`. That code point is not IANA-registered, so in practice only OpenMLS-based stacks (and ts-mls) implement it. If either ML-KEM-768 or X25519 remains unbroken, harvest-now-decrypt-later attacks fail.
@@ -48,7 +70,7 @@ Anyone can name any `operator`. Clients MUST NOT display or trust an operator cl
   - MLS authentication stays classical (Ed25519 leaf signatures). That is fine against harvest-now-decrypt-later, but a cryptographically relevant quantum computer could impersonate members of live groups until a suite with PQ signatures is adopted.
 - **Signatures:** `Ed25519` signed immediately in v0.1 with `Signature` enum supporting hybrid `Ed25519 + ML-DSA-65` upgrade without changing `Node` framing. See OQ-CRY-2 for what per-node ML-DSA signatures cost on a 1 Mbps link.
   - **Validation rule:** Hubs, Mirrors, and clients MUST verify Ed25519 with one pinned rule, the ZIP 215 rules (as implemented by `ed25519-consensus`), not whatever the platform library does. Libraries disagree on edge cases (non-canonical encodings, small-order points, cofactored versus cofactorless equations). In a replicated signed DAG, a signature that is valid on one Mirror and invalid on another splits the partition (`REQ-SYN-04`). `REQ-CRY-07` adds the edge-case vectors.
-  - **Domain separation:** Every signed object type has its own context string: `passband:v1:node`, `passband:v1:device-cert`, `passband:v1:label`, `passband:v1:history-request`, `passband:v1:governance`, `passband:v1:operator-attestation`. It is passed as the ML-DSA context (FIPS 204) and prefixed to the signed digest for Ed25519, so a signature over one type can never verify as another (`REQ-CRY-08`).
+  - **Domain separation:** Every signed object type has its own context string: `passband:v1:node`, `passband:v1:device-cert`, `passband:v1:label`, `passband:v1:history-request`, `passband:v1:governance`, `passband:v1:operator-attestation`, `passband:v1:delegation-cert`, `passband:v1:delegation-revoke`. It is passed as the ML-DSA context (FIPS 204) and prefixed to the signed digest for Ed25519, so a signature over one type can never verify as another (`REQ-CRY-08`).
 
 ## 3. E2EE Rooms (DMs, Private Groups, Saved Vault)
 
@@ -115,6 +137,9 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
 
 > r[req-cry-09]
 > - **`REQ-CRY-09` Handle verification:** A handle whose DNS / well-known record and signed identity document disagree is never displayed as verified.
+
+> r[req-cry-10]
+> - **`REQ-CRY-10` Delegation certificate enforcement:** A `DelegationCert` with an invalid `delegator_signature`, expired `expires_at_ms`, mismatched `space_scope`, action outside `allowed_actions`, transitive re-delegation attempt, or revoked `cert_id` MUST be rejected by Hubs and clients.
 
 ## 6. Open Questions
 
