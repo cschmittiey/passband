@@ -1,0 +1,76 @@
+name: auto-unblock
+
+# Flips `blocked` -> `agent-ready` the moment every native GitHub `blocked_by`
+# dependency of an issue is closed. Native dependencies (the "blocked by" section
+# in the issue sidebar) are the single source of truth here — a free-text
+# "Depends on #12" in the body is not queryable and is deliberately ignored.
+#
+# Guard: an issue is only unblocked when `total_blocked_by > 0`. An issue that a
+# human labelled `blocked` by hand, with no tracked dependencies, stays blocked;
+# otherwise this workflow would "helpfully" open work nobody meant to expose.
+
+on:
+  issues:
+    types: [closed]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency:
+  group: auto-unblock
+  cancel-in-progress: false
+
+jobs:
+  unblock:
+    name: Unblock issues whose dependencies all closed
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sweep open `blocked` issues
+        env:
+          # Only `github.repository` is interpolated, and it is a trusted
+          # owner/name pair, never issue-authored text. Issue numbers come from
+          # the API and are used as quoted arguments, never in `run:` strings.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t candidates < <(
+            gh issue list --repo "$REPO" --state open --label blocked \
+              --limit 200 --json number --jq '.[].number'
+          )
+
+          if [ "${#candidates[@]}" -eq 0 ]; then
+            echo "No open issues labelled 'blocked'."
+            exit 0
+          fi
+
+          unblocked=0
+          for number in "${candidates[@]}"; do
+            # `blocked_by` counts still-open blocking issues; `total_blocked_by`
+            # counts all tracked ones. Both are 0 for a hand-labelled issue, which
+            # is exactly why the second test matters.
+            summary="$(gh api "repos/$REPO/issues/$number" \
+              --jq '.issue_dependencies_summary // {} | [(.blocked_by // 0), (.total_blocked_by // 0)] | @tsv')"
+            open_blockers="${summary%%$'\t'*}"
+            tracked="${summary##*$'\t'}"
+
+            if [ "$open_blockers" != "0" ] || [ "$tracked" = "0" ]; then
+              printf '#%s: %s open of %s tracked blocker(s) — leaving blocked\n' \
+                "$number" "$open_blockers" "$tracked"
+              continue
+            fi
+
+            printf '#%s: all %s tracked blocker(s) closed — unblocking\n' "$number" "$tracked"
+
+            gh issue edit "$number" --repo "$REPO" \
+              --remove-label blocked --add-label agent-ready
+
+            gh issue comment "$number" --repo "$REPO" --body \
+              "All tracked \`blocked_by\` dependencies are closed, so this job is now claimable. The \`blocked\` label was removed automatically and \`agent-ready\` added — comment \`/claim\` (or assign yourself) when you start."
+
+            unblocked=$((unblocked + 1))
+          done
+
+          printf 'Unblocked %s issue(s).\n' "$unblocked"

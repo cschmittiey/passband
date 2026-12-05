@@ -16,9 +16,29 @@ Closes #
 | --- | --- |
 | REQ-  |  |
 
+<!-- Every row should exist in the spec as `r[req-...]` with an `r[impl ...]` in the implementing code
+     and an `r[verify ...]` in the test. If a row is only partly implemented, say so here and use
+     `r[related ...]` in the code instead of `r[impl ...]`. -->
+
+## Spec traceability
+
+<!-- Paste the real output. Both must be clean before review. -->
+
+```shell
+tracey query validate   # zero errors: no broken, stale, or duplicate references
+tracey query status
+```
+
+- [ ] New/changed `REQ-*` bullets carry an `r[req-...]` marker above the human-readable line.
+- [ ] Changed requirement text came with a version bump (`tracey bump`), and every stale reference was re-read.
+
 ## Commands actually run
 
 <!-- Paste the exact commands you ran and their real result. Never fabricate or paste old output. -->
+
+```shell
+./scripts/check-all.sh
+```
 
 ```shell
 cargo fmt --all -- --check

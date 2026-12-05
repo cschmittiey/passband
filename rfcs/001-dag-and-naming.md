@@ -155,15 +155,33 @@ A client that ignores all naming, graph geometry, and custom lenses and reads a 
 ## 5. Conformance Requirements
 
 Implementations MUST pass all checks in `crates/passband-conformance`:
-- **`REQ-DAG-01` Single-home partition:** Every reachable node has exactly one home; no node is owned by zero or >1 topics.
-- **`REQ-DAG-02` Connectivity:** Every non-origin node owned by `T` has at least one parent owned by `T`.
-- **`REQ-DAG-03` Frontier exactness:** `T.leaves` equals the exact set of nodes owned by `T` with zero children owned by `T`.
-- **`REQ-DAG-04` Merge-home stability:** Every multi-parent node whose parents lie in >1 topic has a valid `merge_homes` entry pointing to one of its actual parents.
-- **`REQ-DAG-05` Exhaustive op-sequence sweep:** Bounded BFS/DFS op-sequence fuzzer over `{Post, Name, Move, Rename, Unname}` verifies `REQ-DAG-01..04` after every single step, and `REQ-DAG-06..08` at every step where they apply, to depth 5 on every PR and depth 6 nightly (RFC 007 §4; matches `.github/workflows/ci.yml`).
-- **`REQ-DAG-06` Reversibility:** `Name` followed immediately by `Unname`, and `Move` followed by reverse `Move`, restore identical ownership partitions and leave zero stale ledger entries.
-- **`REQ-DAG-07` Preview parity:** `Preview(tops)` MUST agree 100% with the carved node set and refusal code produced by `Name(tops)` on the same graph state.
-- **`REQ-DAG-08` Refusal atomicity:** Every refused operation leaves Layer 1 and Layer 2 state byte-identical (already an acceptance criterion of M1-03).
-- **`REQ-DAG-09` Admission rules:** Each violation of §2.5 is refused with its typed code, and a node is never stored before its parents.
+
+> r[req-dag-01]
+> - **`REQ-DAG-01` Single-home partition:** Every reachable node has exactly one home; no node is owned by zero or >1 topics.
+
+> r[req-dag-02]
+> - **`REQ-DAG-02` Connectivity:** Every non-origin node owned by `T` has at least one parent owned by `T`.
+
+> r[req-dag-03]
+> - **`REQ-DAG-03` Frontier exactness:** `T.leaves` equals the exact set of nodes owned by `T` with zero children owned by `T`.
+
+> r[req-dag-04]
+> - **`REQ-DAG-04` Merge-home stability:** Every multi-parent node whose parents lie in >1 topic has a valid `merge_homes` entry pointing to one of its actual parents.
+
+> r[req-dag-05]
+> - **`REQ-DAG-05` Exhaustive op-sequence sweep:** Bounded BFS/DFS op-sequence fuzzer over `{Post, Name, Move, Rename, Unname}` verifies `REQ-DAG-01..04` after every single step, and `REQ-DAG-06..08` at every step where they apply, to depth 5 on every PR and depth 6 nightly (RFC 007 §4; matches `.github/workflows/ci.yml`).
+
+> r[req-dag-06]
+> - **`REQ-DAG-06` Reversibility:** `Name` followed immediately by `Unname`, and `Move` followed by reverse `Move`, restore identical ownership partitions and leave zero stale ledger entries.
+
+> r[req-dag-07]
+> - **`REQ-DAG-07` Preview parity:** `Preview(tops)` MUST agree 100% with the carved node set and refusal code produced by `Name(tops)` on the same graph state.
+
+> r[req-dag-08]
+> - **`REQ-DAG-08` Refusal atomicity:** Every refused operation leaves Layer 1 and Layer 2 state byte-identical (already an acceptance criterion of M1-03).
+
+> r[req-dag-09]
+> - **`REQ-DAG-09` Admission rules:** Each violation of §2.5 is refused with its typed code, and a node is never stored before its parents.
 
 ## 6. Open Questions
 

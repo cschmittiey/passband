@@ -86,7 +86,11 @@ impl Outbox {
     /// Queues a write. Re-queueing the same `(space, author, nonce)` is a no-op,
     /// which makes retries after a dropped connection safe.
     ///
+    /// Client-side half of REQ-SYN-01: the Hub-side dedupe that makes ten
+    /// submissions resolve to one `Node` lands with M1-06.
+    ///
     /// Returns `true` when the write was newly queued.
+    // r[related req-syn-01]
     pub fn enqueue(&mut self, write: PendingWrite) -> bool {
         if self.entries.contains_key(&write.key()) {
             return false;

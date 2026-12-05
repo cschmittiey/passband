@@ -105,12 +105,23 @@ pub struct UnfurlCard {
 
 ## 5. Conformance Requirements
 
-- **`REQ-EXT-01` Lens sandbox isolation:** A malicious WASM Lens attempting filesystem access, network sockets, unbounded memory (> 32 MiB), or infinite loops MUST be terminated safely by the host without crashing or stalling the client. Loops are bounded two ways: a per-render *fuel* budget (an instruction count, calibrated per execution tier) and a 16 ms wall-clock deadline enforced by epoch interruption. Fuel is not a unit of time, so the two limits are configured separately.
-- **`REQ-EXT-02` Label signature verification:** Clients MUST reject any `SignedLabel` whose signature does not verify against `labeler` or whose `expires_at_ms` has passed, and MUST apply only the newest label per `(labeler, target, code)` (§3.1).
-- **`REQ-EXT-03` SSRF defense in Hub Link Handlers:** Hub-side unfurlers MUST refuse every destination that the IANA IPv4 and IPv6 Special-Purpose Address Registries mark as not globally reachable (including loopback, RFC 1918, link-local, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`, multicast, and ULA `fc00::/7`) plus cloud metadata endpoints. IPv6 forms that embed an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`) pass only if the embedded address passes the IPv4 rules. Checks run on the address actually connected (resisting DNS rebinding) and on every redirect hop, with strict response-size and redirect caps.
-- **`REQ-EXT-04` E2EE link privacy:** Posting a URL in an E2EE room MUST trigger zero outbound HTTP requests from the Hub.
-- **`REQ-EXT-05` Host-enforced moderation:** A Lens never receives a node labeled `Hide`, and a `Blur` or `Collapse` node is wrapped in host chrome whatever the Lens outputs.
-- **`REQ-EXT-06` Hub handler sandbox:** A Hub-side Link Handler that opens a direct socket, exceeds its memory or fuel budget, or requests a guarded-out address is terminated or refused without affecting the Hub.
+> r[req-ext-01]
+> - **`REQ-EXT-01` Lens sandbox isolation:** A malicious WASM Lens attempting filesystem access, network sockets, unbounded memory (> 32 MiB), or infinite loops MUST be terminated safely by the host without crashing or stalling the client. Loops are bounded two ways: a per-render *fuel* budget (an instruction count, calibrated per execution tier) and a 16 ms wall-clock deadline enforced by epoch interruption. Fuel is not a unit of time, so the two limits are configured separately.
+
+> r[req-ext-02]
+> - **`REQ-EXT-02` Label signature verification:** Clients MUST reject any `SignedLabel` whose signature does not verify against `labeler` or whose `expires_at_ms` has passed, and MUST apply only the newest label per `(labeler, target, code)` (§3.1).
+
+> r[req-ext-03]
+> - **`REQ-EXT-03` SSRF defense in Hub Link Handlers:** Hub-side unfurlers MUST refuse every destination that the IANA IPv4 and IPv6 Special-Purpose Address Registries mark as not globally reachable (including loopback, RFC 1918, link-local, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`, multicast, and ULA `fc00::/7`) plus cloud metadata endpoints. IPv6 forms that embed an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`) pass only if the embedded address passes the IPv4 rules. Checks run on the address actually connected (resisting DNS rebinding) and on every redirect hop, with strict response-size and redirect caps.
+
+> r[req-ext-04]
+> - **`REQ-EXT-04` E2EE link privacy:** Posting a URL in an E2EE room MUST trigger zero outbound HTTP requests from the Hub.
+
+> r[req-ext-05]
+> - **`REQ-EXT-05` Host-enforced moderation:** A Lens never receives a node labeled `Hide`, and a `Blur` or `Collapse` node is wrapped in host chrome whatever the Lens outputs.
+
+> r[req-ext-06]
+> - **`REQ-EXT-06` Hub handler sandbox:** A Hub-side Link Handler that opens a direct socket, exceeds its memory or fuel budget, or requests a guarded-out address is terminated or refused without affecting the Hub.
 
 ## 6. Open Questions
 

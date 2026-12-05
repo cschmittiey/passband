@@ -39,6 +39,24 @@
     'npm',
   ],
 
+  // scripts/install-tracey.sh pins a release tarball and its SHA-256. The
+  // `# renovate:` comment in that script makes the version visible to this
+  // custom manager, which opens a PR when bearcove/tracey tags a release.
+  // The checksum cannot be derived by Renovate, so those PRs never automerge:
+  // CI's checksum verification fails until a human pastes the new digest in.
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^scripts/install-tracey[.]sh$/'],
+      matchStrings: [
+        // The `\n` is a JSON5 escape that reaches the regex as a real newline,
+        // which is what separates the `# renovate:` comment from the version
+        // assignment two lines below it.
+        '# renovate: datasource=(?<datasource>[^ ]+) depName=(?<depName>[^ ]+)\nTRACEY_VERSION="(?<currentValue>v[0-9][^"]*)"',
+      ],
+    },
+  ],
+
   // flake.lock is a real dependency graph: let Renovate bump nixpkgs and flake-utils.
   nix: {
     enabled: true,
@@ -73,6 +91,15 @@
       matchUpdateTypes: ['major'],
       automerge: false,
       labels: ['type/major'],
+    },
+    {
+      // The tracey bump PR changes a version string only. The checksum in
+      // scripts/install-tracey.sh has to be pasted by a human, so automerging
+      // would land a red `spec-coverage` job on main.
+      description: ['tracey release bumps need the new SHA-256 pasted in'],
+      matchDepNames: ['bearcove/tracey'],
+      automerge: false,
+      labels: ['dependencies', 'renovate/github-actions'],
     },
 
     // ---- Update-type labels -----------------------------------------------------

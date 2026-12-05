@@ -92,17 +92,38 @@ Following `mux`, `passband-hub` supports embedding a bare Git mirror of its exac
 
 ## 6. Conformance Requirements
 
-- **`REQ-SYN-01` Idempotent retry:** Submitting the same `(space_id, author, client_nonce)` 10 times across simulated disconnects MUST produce exactly one `Node` and one `seq` entry, returning the same `NodeId` on every ack.
-- **`REQ-SYN-02` Delta exactness:** A client disconnecting at `seq = N` and reconnecting at `seq = N + 500` MUST reconstruct byte-identical local DAG and topic state to a client that stayed online continuously. The same MUST hold when the gap exceeds `DELTA_WINDOW` or crosses an epoch change (the frontier-diff path).
-- **`REQ-SYN-03` 1 Mbps link budget:** In `passband-conformance`'s throttled link harness (1 Mbps down / 512 kbps up / 150ms RTT / 2% packet loss), cold sync of 1,000 text messages MUST complete in under 2.5 seconds and optimistic send-to-local-render MUST complete in under 50ms. The harness MUST record which congestion controller it ran (see the budget note below).
-- **`REQ-SYN-04` Mirror replication parity:** A Mirror Hub replicating a Space via DAG Packs MUST verify all signatures and reach an identical single-home partition and `leaves` set to the Active Hub.
-- **`REQ-SYN-05` Clean failover:** Promoting a Mirror Hub via an M-of-N signed `HubFailover` governance node MUST allow an existing client to resume posting with zero history loss.
-- **`REQ-SYN-06` No writes in 0-RTT:** A `Post`, naming operation, Proposal approval, or MLS `Commit` sent as 0-RTT early data is rejected and has no effect.
-- **`REQ-SYN-07` Nonce reuse:** Submitting a different node under an already-used `(space_id, author, client_nonce)` returns `NonceReuse { existing }` and stores nothing.
-- **`REQ-SYN-08` Possession proof:** A `Hello` that presents a valid `DeviceCert` without a fresh proof of possession of its key is refused.
-- **`REQ-SYN-09` Fencing:** After a `HubFailover`, a client never accepts a write acknowledgement from the deposed Hub, and the deposed Hub refuses writes once it has seen the newer governance head.
-- **`REQ-WIRE-01` Golden vectors:** Encoding each committed fixture reproduces its canonical CBOR hex byte-for-byte, and decoding the hex reproduces the fixture, in every implementation (Rust, Swift, Kotlin, WASM). Fixtures cover every `NodeKind`, every frame, and every `RefusalCode`.
-- **`REQ-WIRE-02` Non-canonical rejection:** Non-canonical encodings (unsorted or duplicate map keys, non-shortest integers or lengths, indefinite-length items) are rejected with a typed error and never normalized (RFC 001 §2.1).
+> r[req-syn-01]
+> - **`REQ-SYN-01` Idempotent retry:** Submitting the same `(space_id, author, client_nonce)` 10 times across simulated disconnects MUST produce exactly one `Node` and one `seq` entry, returning the same `NodeId` on every ack.
+
+> r[req-syn-02]
+> - **`REQ-SYN-02` Delta exactness:** A client disconnecting at `seq = N` and reconnecting at `seq = N + 500` MUST reconstruct byte-identical local DAG and topic state to a client that stayed online continuously. The same MUST hold when the gap exceeds `DELTA_WINDOW` or crosses an epoch change (the frontier-diff path).
+
+> r[req-syn-03]
+> - **`REQ-SYN-03` 1 Mbps link budget:** In `passband-conformance`'s throttled link harness (1 Mbps down / 512 kbps up / 150ms RTT / 2% packet loss), cold sync of 1,000 text messages MUST complete in under 2.5 seconds and optimistic send-to-local-render MUST complete in under 50ms. The harness MUST record which congestion controller it ran (see the budget note below).
+
+> r[req-syn-04]
+> - **`REQ-SYN-04` Mirror replication parity:** A Mirror Hub replicating a Space via DAG Packs MUST verify all signatures and reach an identical single-home partition and `leaves` set to the Active Hub.
+
+> r[req-syn-05]
+> - **`REQ-SYN-05` Clean failover:** Promoting a Mirror Hub via an M-of-N signed `HubFailover` governance node MUST allow an existing client to resume posting with zero history loss.
+
+> r[req-syn-06]
+> - **`REQ-SYN-06` No writes in 0-RTT:** A `Post`, naming operation, Proposal approval, or MLS `Commit` sent as 0-RTT early data is rejected and has no effect.
+
+> r[req-syn-07]
+> - **`REQ-SYN-07` Nonce reuse:** Submitting a different node under an already-used `(space_id, author, client_nonce)` returns `NonceReuse { existing }` and stores nothing.
+
+> r[req-syn-08]
+> - **`REQ-SYN-08` Possession proof:** A `Hello` that presents a valid `DeviceCert` without a fresh proof of possession of its key is refused.
+
+> r[req-syn-09]
+> - **`REQ-SYN-09` Fencing:** After a `HubFailover`, a client never accepts a write acknowledgement from the deposed Hub, and the deposed Hub refuses writes once it has seen the newer governance head.
+
+> r[req-wire-01]
+> - **`REQ-WIRE-01` Golden vectors:** Encoding each committed fixture reproduces its canonical CBOR hex byte-for-byte, and decoding the hex reproduces the fixture, in every implementation (Rust, Swift, Kotlin, WASM). Fixtures cover every `NodeKind`, every frame, and every `RefusalCode`.
+
+> r[req-wire-02]
+> - **`REQ-WIRE-02` Non-canonical rejection:** Non-canonical encodings (unsorted or duplicate map keys, non-shortest integers or lengths, indefinite-length items) are rejected with a typed error and never normalized (RFC 001 §2.1).
 
 **Budget note for `REQ-SYN-03` (back-of-envelope, not normative).** A short text reply carries about 112 incompressible bytes (one 32-byte parent, the 16-byte nonce, a 64-byte Ed25519 signature) plus roughly 60 bytes of compressed body and framing: ~172 bytes per node, or ~172 KB for 1,000 nodes. At the full 1 Mbps (125 KB/s), including two round trips of setup, that takes ~1.7 s. With 2% random loss on a 150 ms path, a loss-based controller (Reno/CUBIC) sustains only about 69 KB/s (Mathis et al.), which stretches the same sync to ~2.8 s, over budget. The 2.5 s target therefore implies at most ~150 bytes per node under loss-based congestion control, or ~275 at line rate. Text map keys (RFC 001 OQ-DAG-5) and per-node ML-DSA signatures (RFC 002 OQ-CRY-2) do not fit inside it.
 
