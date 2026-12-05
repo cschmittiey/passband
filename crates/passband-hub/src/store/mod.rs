@@ -21,6 +21,7 @@
 mod naming;
 mod private;
 mod public;
+mod sync;
 
 use chrono::{DateTime, Utc};
 use passband_proto::{
@@ -34,6 +35,7 @@ use crate::StreamCursor;
 pub use naming::{NamingPlan, PostPlan, RefChanges, VerifiedNamingOp};
 pub use private::{EncryptedBlob, MlsAppendAck, MlsCommit, MlsEnvelope};
 pub use public::{AppendAck, PurgeReason, StoredNode, VerifiedNode};
+pub use sync::{BoardTopic, FrontierSnapshot};
 
 /// PostgreSQL-backed Hub store.
 #[derive(Clone)]

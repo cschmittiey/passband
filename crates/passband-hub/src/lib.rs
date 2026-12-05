@@ -7,10 +7,20 @@
 //! Mirror Hubs. This crate is `AGPL-3.0-only` and must never be linked into the
 //! `Apache-2.0 OR MIT` crates (see AGENTS.md §7).
 //!
-//! This crate supplies the PostgreSQL store and stream recovery policy. Network
-//! transport and MLS delivery endpoints build on these in later milestones.
+//! This crate supplies the PostgreSQL store, delta sync and frontier diff,
+//! live fan-out with the ephemeral lane, guest admission, the Tier 1 HTTP
+//! read path, the AGPL source endpoints, and the TLS 1.3 listener. The
+//! QUIC/WebTransport listener, the WS frame session and MLS delivery build on
+//! these later.
 
+pub mod fanout;
+pub mod http;
+pub mod server;
+pub mod source_git;
 pub mod store;
+pub mod sync;
+pub mod tls;
+pub mod version;
 
 use std::fmt;
 
@@ -58,12 +68,9 @@ pub enum SyncPlan {
 }
 
 /// Chooses the recovery strategy for a client cursor against the Hub cursor.
-///
-/// This picks the branch REQ-SYN-02 describes (delta versus frontier diff);
-/// the reconstruction that proves byte-identical state lands with M1-08.
-// r[related req-syn-02]
+/// [`sync::plan_sync`] materializes the chosen branch from the store.
 #[must_use]
-pub fn plan_sync(client: StreamCursor, hub: StreamCursor, delta_window: u64) -> SyncPlan {
+pub fn choose_plan(client: StreamCursor, hub: StreamCursor, delta_window: u64) -> SyncPlan {
     if client.epoch != hub.epoch {
         return SyncPlan::FrontierDiff;
     }
@@ -115,7 +122,7 @@ mod tests {
         let hub = StreamCursor::new(7, 150);
 
         assert_eq!(
-            plan_sync(client, hub, DEFAULT_DELTA_WINDOW),
+            choose_plan(client, hub, DEFAULT_DELTA_WINDOW),
             SyncPlan::Delta {
                 from_exclusive: 100,
                 to_inclusive: 150
@@ -129,11 +136,11 @@ mod tests {
         let hub = StreamCursor::new(7, DEFAULT_DELTA_WINDOW + 1);
 
         assert_eq!(
-            plan_sync(client, hub, DEFAULT_DELTA_WINDOW),
+            choose_plan(client, hub, DEFAULT_DELTA_WINDOW),
             SyncPlan::FrontierDiff
         );
         assert_eq!(
-            plan_sync(StreamCursor::new(7, 0), StreamCursor::new(7, 1), 1),
+            choose_plan(StreamCursor::new(7, 0), StreamCursor::new(7, 1), 1),
             SyncPlan::Delta {
                 from_exclusive: 0,
                 to_inclusive: 1
@@ -147,7 +154,7 @@ mod tests {
         let hub = StreamCursor::new(8, 901);
 
         assert_eq!(
-            plan_sync(client, hub, DEFAULT_DELTA_WINDOW),
+            choose_plan(client, hub, DEFAULT_DELTA_WINDOW),
             SyncPlan::FrontierDiff
         );
     }
@@ -155,7 +162,7 @@ mod tests {
     #[test]
     fn caught_up_and_ahead_clients_are_up_to_date() {
         assert_eq!(
-            plan_sync(
+            choose_plan(
                 StreamCursor::new(3, 42),
                 StreamCursor::new(3, 42),
                 DEFAULT_DELTA_WINDOW
@@ -163,7 +170,7 @@ mod tests {
             SyncPlan::UpToDate
         );
         assert_eq!(
-            plan_sync(
+            choose_plan(
                 StreamCursor::new(3, 43),
                 StreamCursor::new(3, 42),
                 DEFAULT_DELTA_WINDOW
