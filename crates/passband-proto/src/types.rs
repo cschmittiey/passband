@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use minicbor::bytes::ByteArray;
 use minicbor::{Decode, Decoder, Encode, Encoder};
@@ -386,8 +386,8 @@ array_struct!(Topic {
     topic_id: TopicId,
     slug: String,
     default_lens: LensKind,
-    origins: BTreeSet<NodeId>,
-    leaves: BTreeSet<NodeId>,
+    origins: SortedSet<NodeId>,
+    leaves: SortedSet<NodeId>,
     original_origin: NodeId
 });
 array_struct!(MoveEntry {

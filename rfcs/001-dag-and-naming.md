@@ -27,6 +27,8 @@ Changing any byte of a node (parents, body, author, timestamp, attachments, meta
 
 **Strict decoding.** Implementations MUST reject non-canonical encodings (unsorted or duplicate map keys, non-shortest integers or lengths, indefinite-length items) with a typed decode error rather than normalizing them. They MUST store and relay the exact bytes they received and MUST NOT re-encode a decoded node: re-encoding would silently drop fields a newer protocol version added and change the `NodeId`. `REQ-WIRE-01` and `REQ-WIRE-02` (RFC 003 §6) pin this with golden vectors.
 
+**Sets.** A set-typed field (written `BTreeSet<T>` in these RFCs, such as `Topic.origins` and `Topic.leaves` in §3.1, or `CapabilityGrant.capabilities` in RFC 002 §2.5) encodes as a definite-length array whose elements are strictly ascending in `T`'s order, with no duplicates. Deterministic CBOR alone does not constrain array order, so this is a schema rule: an out-of-order or repeated element is a typed decode error (unsorted set, duplicate set element), never a set to re-sort or de-duplicate. Map-typed fields (`BTreeMap<K, V>`) need no extra rule, because the unsorted- and duplicate-key checks above already cover their keys.
+
 ### 2.2 Node Structure & Integer CBOR Map Keys (Resolves OQ-DAG-3, OQ-DAG-4, OQ-DAG-5)
 
 To fit within the 1 Mbps link budget (RFC 003 §6) and allow legal payload purging (DMCA, CSAM, GDPR erasure) without invalidating `NodeId`s or downstream Merkle proofs, every Layer 1 `Node` is split into a signed **envelope** (`Node`) and a detached **payload** (`WireNode { envelope, payload: Option<Bytes> }`).

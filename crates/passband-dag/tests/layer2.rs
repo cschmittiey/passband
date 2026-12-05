@@ -13,7 +13,7 @@ use passband_dag::carve::preview;
 use passband_dag::ops::{move_run, name, rename, unname};
 use passband_dag::ownership::resolve;
 use passband_dag::{NodeHeader, PostTarget, SpaceState, post, rhythm};
-use passband_proto::{LensKind, NodeKind, RefusalCode, TopicId};
+use passband_proto::{LensKind, NodeKind, RefusalCode, SortedSet, TopicId};
 
 /// Builds `general` with a root plus a two-branch thread:
 /// `1 <- 2 <- 3`, `2 <- 4`.
@@ -82,7 +82,7 @@ fn ownership_is_idempotent_and_independent_of_insertion_order() {
     // inserted in reverse, leaves/origins set by hand.
     let mut rebuilt = SpaceState::new();
     let mut topic = space.topics[&general].clone();
-    topic.leaves = BTreeSet::new();
+    topic.leaves = SortedSet::new();
     rebuilt.topics.insert(general, topic);
     for id in [4, 3, 2, 1] {
         rebuilt.nodes.insert(nid(id), space.nodes[&nid(id)].clone());
@@ -126,11 +126,11 @@ fn descendant_closure_refuses_a_run_that_tunnels_through_another_topic() {
 
     let mut general_topic =
         passband_dag::new_topic(general, "general".to_owned(), LensKind::Stream, nid(1));
-    general_topic.origins = BTreeSet::from([nid(1), nid(3)]);
+    general_topic.origins = SortedSet::from([nid(1), nid(3)]);
     space.topics.insert(general, general_topic);
     let mut other_topic =
         passband_dag::new_topic(other, "other".to_owned(), LensKind::Stream, nid(2));
-    other_topic.origins = BTreeSet::from([nid(2)]);
+    other_topic.origins = SortedSet::from([nid(2)]);
     space.topics.insert(other, other_topic);
 
     assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));

@@ -6,10 +6,10 @@
 //! as [`NodeHeader`]s: parent edges, kind, and annotation target are all the
 //! partition needs, so bodies never enter this crate.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use passband_proto::{
-    Layer2State, LensKind, MoveEntry, NodeId, NodeKind, PrincipalId, Topic, TopicId,
+    Layer2State, LensKind, MoveEntry, NodeId, NodeKind, PrincipalId, SortedSet, Topic, TopicId,
 };
 
 /// The subset of an authored node the partition depends on (RFC 001 §2.2).
@@ -193,8 +193,8 @@ pub fn new_topic(
         topic_id,
         slug,
         default_lens,
-        origins: BTreeSet::new(),
-        leaves: BTreeSet::new(),
+        origins: SortedSet::new(),
+        leaves: SortedSet::new(),
         original_origin,
     }
 }
