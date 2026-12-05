@@ -48,9 +48,15 @@ Derived from `mux`'s invariant *"views propose; authoring records"*, Passband el
 pub struct ProposalPayload {
     pub proposal_id: ProposalId,
     pub target_space: SpaceId,
-    pub summary: String,                 // Human-readable explanation of why
-    pub action: ProposedAction,          // Typed, dry-run-verifiable protocol op
+    pub summary: String,                     // Human-readable explanation of why
+    pub action: ProposedAction,              // Typed, dry-run-verifiable protocol op
+    pub on_behalf_of: Option<DelegationRef>, // Optional verified delegation (RFC 002 §2.3.1)
     pub expires_at_ms: Option<i64>,
+}
+
+pub struct DelegationRef {
+    pub cert_id: DelegationId,               // References a verified, non-revoked DelegationCert
+    pub delegator: PrincipalId,              // Principal being represented (must match cert.delegator)
 }
 
 pub enum ProposedAction {
@@ -74,7 +80,7 @@ pub enum ProposedAction {
 - **Identity:** a Proposal is a Layer 1 node, so its `NodeId` already identifies it. `ProposalId := NodeId` of the Proposal node, and `target_space` MUST equal the node's `space_id` (or is dropped); otherwise the two can disagree.
 - **Decisions are signed nodes:** approving or dismissing is itself a signed node, `ProposalDecision { proposal: NodeId, decision: Approve | Dismiss, plan_digest }`, by a principal holding the matching capability. The Hub executes the action atomically with recording the decision and logs both `proposer` and `approver` (`REQ-AGT-04`).
 - **Staleness:** a proposal is *graph-stale* when re-running `Preview` (RFC 001 §3.3) at approval time yields a plan whose digest differs from the `plan_digest` the approver was shown.
-- **No self-approval:** the author of a Proposal can never approve it (`REQ-AGT-05`). Otherwise, an agent holding both `Propose` and approval rights would have no human in the loop.
+- **No self-approval:** neither the author (`Node.author`) nor the represented `delegator` (when `on_behalf_of` is set) of a Proposal may approve it (`REQ-AGT-05`). Otherwise, an agent holding both `Propose` and approval rights — or a principal delegating to an agent and then approving their own delegated proposal — would bypass two-party review.
 - `ModerationOp` is not defined yet (OQ-AGT-2).
 
 ### 4.1 Why Proposals Are a Superpower
@@ -84,6 +90,18 @@ pub enum ProposedAction {
   - `ProposeOnQuiet` — when a substantive carved tangent settles, an agent emits a `CrystallizeToBoard` proposal with full commit citations; any participant or admin approves with one click.
   - `AutoCrystallize` — trusted curator agent publishes directly (still reversible and linked back to the raw immutable DAG!).
 - **Human-to-Admin Proposals:** Regular users can propose carving a messy tangent, promoting an amazing reply into a board guide, or flagging spam without needing full mod permissions.
+
+### 4.2 Delegated Proposals ("On Behalf Of")
+A user's agent may submit a `Proposal` on that user's behalf, **and vice versa** (a human operator or teammate may submit a `Proposal` on an agent's behalf, e.g., when manually intervening for an agent's workflow or curating an agent-owned board):
+
+1. **Cryptographic Attribution Stays Honest:** The enclosing DAG `Node.author` and `Node.signature` ALWAYS belong to the actual submitter (`delegate`). `ProposalPayload.on_behalf_of` attaches a `DelegationRef` referencing a valid, unexpired, non-revoked `DelegationCert` (RFC 002 §2.3.1) signed by `delegator` that explicitly covers the `ProposedAction` variant and `target_space`.
+2. **Permission & Policy Evaluation:**
+   - The Hub verifies `Node.signature` against `Node.author == cert.delegate`, verifies `cert.delegator_signature` against `cert.delegator == on_behalf_of.delegator`, and verifies `cert` is unexpired, unrevoked, and scoped to `target_space` and `action`.
+   - Capability checks require that `delegator` holds `Capability::Propose` (and any action-specific proposal capability) in `target_space`, AND that the space policy permits delegated proposals (default: enabled for members; spaces may disable or restrict via `SpacePolicy::delegated_proposals`).
+   - Submitting a delegated proposal NEVER grants automatic approval — approval still requires a signed `ProposalDecision` from an independent principal holding the matching capability (`REQ-AGT-05`).
+3. **Client UX & Provenance:**
+   - Clients MUST render both principals transparently (e.g., `jade (on behalf of @ellie)` or `@ellie (on behalf of curator-agent)`) with a verified delegation indicator — never hiding who actually signed the proposal.
+   - Revoking `cert_id` immediately blocks future delegated proposals from `delegate` without invalidating already-committed historical provenance in Layer 1.
 
 ## 5. Thin Agent Integration Surface (Reuse, Don't Reinvent!)
 
@@ -107,14 +125,17 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 > r[req-agt-03]
 > - **`REQ-AGT-03` Prompt-injection boundary:** `passband-mcp` and the wire context API MUST return untrusted message content as structured data records separate from governance/space prompt layers — never concatenating raw user text into unescaped system prompt strings.
 
-> r[req-agt-04]
-> - **`REQ-AGT-04` Transparent provenance:** Every executed action resulting from a `Proposal` MUST record both `proposer: PrincipalId` and `approver: PrincipalId` in the space event log / modlog.
+> r[req-agt-04+2]
+> - **`REQ-AGT-04` Transparent provenance:** Every executed action resulting from a `Proposal` MUST record `signer: PrincipalId` (`Node.author`), `on_behalf_of: Option<PrincipalId>` (when delegated, plus `cert_id`), and `approver: PrincipalId` in the space event log / modlog.
 
-> r[req-agt-05]
-> - **`REQ-AGT-05` No self-approval:** A Proposal's author approving it receives `SelfApproval`, and nothing executes.
+> r[req-agt-05+2]
+> - **`REQ-AGT-05` No self-approval:** A Proposal's author (`Node.author`) or represented `delegator` (when `on_behalf_of` is set) attempting to approve it receives `SelfApproval`, and nothing executes.
 
 > r[req-agt-06]
 > - **`REQ-AGT-06` Operator attestation:** An agent identity whose `operator` lacks a valid `OperatorAttestation` (RFC 002 §2.3) is displayed with no operator.
+
+> r[req-agt-07]
+> - **`REQ-AGT-07` Bidirectional delegated proposals:** Both human-delegating-to-agent and agent-delegating-to-human `Proposal` submissions MUST succeed when backed by a valid `DelegationCert` (RFC 002 §2.3.1), and MUST be rejected with a typed refusal when the cert is missing, expired, revoked, out-of-scope, or exceeds `delegator`'s capabilities.
 
 ## 7. Open Questions
 
