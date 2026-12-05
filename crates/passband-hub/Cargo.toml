@@ -10,6 +10,17 @@ publish.workspace = true
 
 [dependencies]
 passband-proto.workspace = true
+chrono = { version = "0.4", default-features = false }
+minicbor = "2"
+thiserror = "2"
+sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "chrono", "uuid"] }
+
+[dev-dependencies]
+blake3 = "1"
+chacha20poly1305 = "0.10"
+ed25519-consensus = "2.1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "sync"] }
 
 [lints]
 workspace = true
