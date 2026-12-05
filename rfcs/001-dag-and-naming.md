@@ -41,7 +41,7 @@ All canonical CBOR maps in the wire format use **small unsigned integer keys** (
 | `3` | `author` | `PrincipalId` (`bstr(32)`) | Human or Agent cryptographic identity |
 | `4` | `device_seq` | `u32` | Per-principal monotonic device index from the author's `DeviceCert` (RFC 002 §2.1) |
 | `5` | `authored_at_ms` | `i64` | Client-asserted UTC unix millis |
-| `6` | `kind` | `u16` (`NodeKind`) | `0=Message`, `1=Post`, `2=Edit`, `3=Redact`, `4=Reaction`, `5=Proposal`, `6=Governance`, `7=Crystallize`, `8=ProposalDecision`, `9=Vote` |
+| `6` | `kind` | `u16` (`NodeKind`) | `0=Message`, `1=Post`, `2=Edit`, `3=Redact`, `4=Reaction`, `5=Proposal`, `6=Governance`, `7=Crystallize`, `8=ProposalDecision`, `9=Vote`, `10=SystemEvent` |
 | `7` | `target` | `Option<NodeId>` | Required and non-empty ONLY for annotation kinds (`Edit`, `Redact`, `Reaction`, `Vote`); absent otherwise |
 | `8` | `payload_digest` | `[u8; 32]` | `BLAKE3("passband:v1:payload" \|\| canonical_cbor(payload))` |
 | `9` | `payload_len` | `u32` | Exact byte length of `canonical_cbor(payload)` |
@@ -80,6 +80,7 @@ Both fast chat messages and rich board posts are Layer 1 `Node`s:
 - `NodeKind::Post`: everything in `Message`, plus `title: String`, `tags: Vec<String>`, optional `summary: Option<String>`, and optional `source_commits: Vec<NodeId>` (when crystallized from a chat tangent).
 - `NodeKind::Crystallize`: links a carved topic or set of `NodeId`s to a newly published `Post` node (or updated living doc) with verifiable provenance citations back into the DAG.
 - `NodeKind::Proposal` and `NodeKind::ProposalDecision` are defined in RFC 005 §4, and `NodeKind::Governance` in RFC 002 §4.
+- `NodeKind::SystemEvent` (`10`): First-class replyable room lifecycle events — member `Joined` / `Left`, `Kicked` / `Banned` / `Muted`, `CapabilityChanged`, `ModRemoved` (message removed by a mod or labeler with reason), `HistoryRequested` (in E2EE spaces), `VoiceStarted` / `VoiceEnded`, and `TopicEvent` (carved/moved/renamed/crystallized notices). Because every `SystemEvent` is a normal Layer 1 `Node` with a `NodeId` and `parents` (never an out-of-band inert banner!), users can reply to it, quote it, react to it, and include it in carves just like any chat message (`REQ-DAG-14`). Authored by the initiating principal (e.g. joining member, moderator, host starting voice, or Hub identity where applicable).
 - **Detached annotations (`Edit`, `Redact`, `Reaction`, `Vote`):** Annotation kinds MUST have `parents = []` and MUST set `target = Some(target_node_id)` referencing an existing non-annotation node in the same Space (or fork ancestor). Annotations MUST NOT appear in `topic.origins`, `topic.leaves`, or `merge_homes`, and MUST NOT block or be stranded by carves. Instead, every annotation automatically rides with its `target`'s home topic and moves whenever `target` moves (`REQ-DAG-11`):
   - `Edit`: carries superseding `Message`/`Post` payload fields. Only the original `target.author` may submit a valid `Edit`; views render the latest valid `Edit` ordered by Hub `seq` (tie-break: `authored_at_ms`, then `NodeId`).
   - `Redact`: marks `target` as retracted with an optional `reason`. Valid when signed by `target.author` OR a principal holding `Capability::Moderate` in `target`'s topic/space; Hubs SHOULD purge `target`'s detached payload bytes on valid redaction in public spaces.
@@ -260,6 +261,9 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 
 > r[req-dag-13]
 > - **`REQ-DAG-13` Verifiable Layer 2 replay:** Every mutating Layer 2 naming operation (`CreateTopic`, `Name`, `Move`, `Rename`, `Unname`) MUST be carried as an actor-signed `SignedNamingOp` (`passband:v1:naming-op`); Mirrors and clients MUST reject unsigned or unauthorized naming ops and MUST derive an identical single-home partition and `leaves` set by replaying the verified op log through `passband-dag`.
+
+> r[req-dag-14]
+> - **`REQ-DAG-14` Replyable system events:** `NodeKind::SystemEvent` (`10`) nodes MUST participate in the DAG identically to `Message` nodes (valid `parents`, valid `NodeId`, single-home topic ownership, eligible as reply parents, reaction/annotation targets, and carve members).
 
 ## 6. Open Questions
 
