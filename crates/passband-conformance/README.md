@@ -123,6 +123,15 @@ compile plus the sweep with well over two orders of magnitude of headroom, while
 still failing a runaway depth-5 or depth-6 run long before the runner's default
 six-hour limit.
 
+> **Revisit when the sweep lands:** depth 6 is not a small increment over depth 5 —
+> the same branching factor applied one level deeper can be several times the work.
+> The 10-minute budget was chosen against a *cold build of an empty test list*, so
+> it is a bound on the build, not a measured bound on depth 6. Once
+> `tests/dag_sweep.rs` exists, time both depths and re-tune this number (and split
+> the nightly into its own job with a larger budget if depth 6 outstrips it). Until
+> then the timeout is deliberately generous rather than tight — it still catches a
+> hang, which is the failure mode that matters.
+
 ## Scope
 
 The sweep writes only test-local state; it never touches PostgreSQL and never
