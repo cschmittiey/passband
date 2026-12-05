@@ -26,30 +26,38 @@
 //!
 //! ## Engine findings
 //!
-//! This sweep is **not** green on `origin/main`, and it has not been made green
-//! by weakening a check. Running it surfaced two genuine `REQ-DAG-06`
-//! reversibility defects in `passband-dag`; both are filed upstream and both are
-//! reproduced by `#[ignore]`d tests below that name their issue:
+//! Running this sweep surfaced `REQ-DAG-06` reversibility defects in
+//! `passband-dag` rather than reporting a comfortable green. Every one it found
+//! is filed upstream, and each is reproduced by a test below that names its
+//! issue:
 //!
 //! - **[#44]**, `Name` over an already-split merge then `Unname` returns the node
-//!   to a different topic than it started in — reproduced by
-//!   [`name_over_a_split_merge_then_unname_restores_the_partition`].
-//! - **[#46]**, `Name` can seat a *parentless* root as a new topic's
-//!   `original_origin`; RFC 001 §3.1 then calls that topic top-level, so
-//!   `Unname` refuses it forever and the topic plus its slug leak — reproduced
-//!   by [`name_over_a_moved_root_then_unname_restores_the_partition`].
+//!   to a different topic than it started in — **fixed**; reproduced by
+//!   [`name_over_a_split_merge_then_unname_restores_the_partition`], which now
+//!   passes and guards the fix.
+//! - **[#46]**, `Name` could seat a *parentless* root as a new topic's
+//!   `original_origin`; RFC 001 §3.1 then called that topic top-level, so
+//!   `Unname` refused it forever and the topic plus its slug leaked — **fixed by
+//!   refusing the carve**; reproduced by
+//!   [`name_over_a_moved_root_then_unname_restores_the_partition`], which now
+//!   asserts the refusal instead of the old accept-then-undissolvable shape.
+//! - **[#52]**, `Name` then `Unname` returns a `Move`d carve root to its
+//!   parent's topic — still open, tracked by `t_667b205e`, and the only reason
+//!   [`every_step_upholds_the_invariants`] is not yet the gate it is meant to be.
 //!
 //! [`every_step_upholds_the_invariants`] therefore asserts every requirement the
-//! sweep checks *other than* the two filed shapes, and fails loudly if any
-//! violation appears that is not one of them. That is a separation of known,
-//! filed defects from new ones — not a weakened assertion: the predicate that
-//! decides "filed" is exact, and any new `REQ-DAG-01..04`/`07`/`08` failure, or
-//! any new `REQ-DAG-06` shape, still turns the suite red.
+//! sweep checks *other than* the one remaining filed shape, and fails loudly if
+//! any violation appears that is not it. That is a separation of known, filed
+//! defects from new ones — not a weakened assertion: the predicate that decides
+//! "filed" is exact, and any new `REQ-DAG-01..04`/`07`/`08` failure, or any new
+//! `REQ-DAG-06` shape, still turns the suite red.
 //!
 //! [#44]: https://github.com/cschmittiey/passband/issues/44
 //! [#46]: https://github.com/cschmittiey/passband/issues/46
+//! [#52]: https://github.com/cschmittiey/passband/issues/52
 
 use passband_conformance::{Op, RawPost, SweepReport, stale_ledger_rows, sweep, sweep_with};
+use passband_dag::carve;
 use passband_dag::ownership;
 use passband_dag::state::SpaceState;
 use passband_proto::NodeId;
@@ -294,14 +302,15 @@ fn a_broken_resolver_fails_the_sweep() {
 
 // r[verify req-dag-05]
 #[test]
-#[ignore = "expected to fail while passband-dag #44 and #46 are open: it exists to force the gate back on once they are fixed"]
+#[ignore = "expected to fail while passband-dag #52 is open: it exists to force the gate back on once it is fixed"]
 fn the_gate_must_be_reenabled_when_the_engine_defects_are_fixed() {
     // Deliberately inverted: this test passes only while the sweep is still red
-    // *for the filed reasons*. When the engine fixes land, the sweep goes green
-    // and this test fails, which is the signal to drop the `#[ignore]`s, remove
-    // the comment about filed defects, and let `dag_sweep` gate the repo for
-    // real. Without this, a silent green sweep would hide the fact that nobody
-    // turned the gate back on.
+    // *for the filed reasons*. #44 and #46 are now fixed, so the only shape that
+    // may still appear is #52 (a `Move`d carve root dissolving to its parent's
+    // topic). When that lands the sweep goes green and this test fails, which is
+    // the signal to drop the last `#[ignore]` and let `dag_sweep` gate the repo
+    // for real. Without this, a silent green sweep would hide the fact that
+    // nobody turned the gate back on.
     let depth = sweep_depth();
     let mut saw_defect = false;
     for seed in seeds() {
@@ -318,7 +327,7 @@ fn the_gate_must_be_reenabled_when_the_engine_defects_are_fixed() {
     }
     assert!(
         saw_defect,
-        "the sweep is green: passband-dag #44 and #46 look fixed, so remove the `#[ignore]`s \
+        "the sweep is green: passband-dag #52 looks fixed, so remove the last `#[ignore]` \
          and make `every_step_upholds_the_invariants` the gate it was meant to be"
     );
 }
@@ -383,16 +392,22 @@ fn name_over_a_split_merge_then_unname_restores_the_partition() {
 }
 
 // r[related req-dag-06]
+// r[verify req-dag-07]
 #[test]
-#[ignore = "upstream passband-dag #46: Name can seat a parentless root as a new topic origin, which makes the topic permanently undissolvable"]
 fn name_over_a_moved_root_then_unname_restores_the_partition() {
-    // A parentless root moved out of its top-level topic is still a legal carve
-    // target. Seating it as a new topic's `original_origin` makes §3.1 call that
-    // topic top-level, so `Unname` refuses it for the rest of the space's life
-    // and the slug can never be released.
-    use passband_dag::ops::{move_run, name, new_topic_id, post, unname};
+    // #46, resolved by refusing the carve rather than by making the topic
+    // dissolvable: a parentless root is exactly what §3.1 uses to recognise a
+    // top-level topic, and §2.4 reserves creating one to a root post into
+    // `NewTopic`. Seating it as a new topic's `original_origin` therefore made a
+    // topic `Unname` refuses forever, leaking the row and the slug.
+    //
+    // The original version of this test asserted the pre-fix behaviour (`Name`
+    // accepted, then `REQ-DAG-06` restoration). Now the operation is refused, so
+    // what has to hold is the refusal itself, `Preview` agreeing on it
+    // (`REQ-DAG-07`), and the state being untouched (`REQ-DAG-08`).
+    use passband_dag::ops::{move_run, name, new_topic_id, post};
     use passband_dag::{NodeHeader, OpContext, PostTarget};
-    use passband_proto::{LensKind, NodeKind, PrincipalId};
+    use passband_proto::{LensKind, NodeKind, PrincipalId, RefusalCode};
 
     let a = NodeId::from_bytes([1; 32]);
     let b = NodeId::from_bytes([2; 32]);
@@ -416,14 +431,28 @@ fn name_over_a_moved_root_then_unname_restores_the_partition() {
     }
     move_run(&mut space, &[a], other, ctx).expect("move the parentless root");
     let before = ownership::resolve(&space);
+    let untouched = space.clone();
 
-    name(&mut space, &[a], "thread", LensKind::Stream, ctx, thread).expect("name the root");
-    unname(&mut space, thread).expect("a Name'd topic must be dissolvable");
-
+    // §2.4/§3.3: naming a parentless run root is not a meaningful operation.
+    let expected = RefusalCode::ParentlessRoot { node_id: a };
+    assert_eq!(
+        carve::preview(&space, &[a]),
+        Err(expected.clone()),
+        "REQ-DAG-07: Preview must agree with Name"
+    );
+    assert_eq!(
+        name(&mut space, &[a], "thread", LensKind::Stream, ctx, thread),
+        Err(expected)
+    );
+    assert_eq!(space, untouched, "REQ-DAG-08: a refusal must not mutate");
+    assert!(
+        !space.topics.contains_key(&thread),
+        "no topic row, and therefore no slug, may be leaked"
+    );
     assert_eq!(
         ownership::resolve(&space),
         before,
-        "REQ-DAG-06: Name then Unname must restore the partition"
+        "the partition is untouched by the refused carve"
     );
 }
 
