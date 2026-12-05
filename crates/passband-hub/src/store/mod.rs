@@ -18,6 +18,7 @@
 //! Integration tests use `DATABASE_URL` with an isolated development role
 //! allowed to create test databases (the Compose role works).
 
+mod modlog;
 mod naming;
 mod private;
 mod public;

@@ -41,7 +41,7 @@
 //! "signed by a device that principal's replayed key log certified, still
 //! unexpired and unrevoked at the certificate's own `issued_at_ms`". That is the
 //! same rule [`crate::NodeVerifier`] applies to node authors
-//! (the crate-private device rule), reached through one function so
+//! ([`crate::authorize_device_at`]), reached through one function so
 //! the two can never drift.
 
 use passband_proto::{

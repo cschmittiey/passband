@@ -314,7 +314,7 @@ impl<'a> NodeVerifier<'a> {
 /// [`CryptoError::UnknownDevice`], [`CryptoError::WrongPrincipal`],
 /// [`CryptoError::DeviceExpired`], [`CryptoError::DeviceRevoked`], or
 /// [`CryptoError::RevocationNeedsAdmissionEvidence`].
-pub(crate) fn authorize_device_at(
+pub fn authorize_device_at(
     devices: &dyn DeviceResolver,
     admission: &dyn AdmissionView,
     principal: PrincipalId,

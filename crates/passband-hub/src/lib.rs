@@ -13,8 +13,12 @@
 //! QUIC/WebTransport listener, the WS frame session and MLS delivery build on
 //! these later.
 
+pub mod agents;
 pub mod fanout;
 pub mod http;
+pub mod modlog;
+pub mod prompts;
+pub mod proposals;
 pub mod server;
 pub mod source_git;
 pub mod store;

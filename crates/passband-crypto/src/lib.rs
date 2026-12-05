@@ -152,7 +152,7 @@ pub use signatures::{
 };
 pub use verifier::{
     AdmissionView, DeviceRecord, DeviceResolver, NoAdmissionEvidence, NodeBytesError, NodeVerifier,
-    RuleOneOnly, Signer, Verifier,
+    RuleOneOnly, Signer, Verifier, authorize_device_at,
 };
 
 /// Error raised when a steward keyset is itself ill-formed.

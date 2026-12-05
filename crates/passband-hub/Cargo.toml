@@ -11,6 +11,10 @@ publish.workspace = true
 
 [dependencies]
 passband-proto.workspace = true
+# Pure Layer 2 engine: `dry_run`/staleness re-run the exact carve solver (RFC 001 §3.3).
+passband-dag.workspace = true
+# Delegation, operator-attestation and signed-record verification (RFC 002, REQ-CRY-10).
+passband-crypto.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "query", "tokio"] }
 blake3 = "1"
 chrono = { version = "0.4", default-features = false }
@@ -28,6 +32,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "r
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"
+# Agent fixtures replay real hybrid-signed key logs (RFC 002 §2.5.3).
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 ed25519-consensus = "2.1"
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
