@@ -76,7 +76,7 @@ twice when it was written out):
 
 | test | what it pins |
 | --- | --- |
-| `governance_policy::*` (18 tests) | distinctness on `steward`, author must be seated, rotated-out stewards, duplicate ballots counted once, including one steward approving from two devices (different bytes, one vote); a non-counting approval is set aside with its reason, so junk relayed beside a node cannot veto it |
+| `governance_policy::*` (19 tests) | distinctness on `steward`, author must be seated, rotated-out stewards, duplicate ballots counted once, including one steward approving from two devices (different bytes, one vote); a non-counting approval is set aside with its reason, so junk relayed beside a node cannot veto it; "cannot check" only when the uncheckable approvals could change the verdict |
 | `lib::quorum_counts_only_distinct_seated_stewards` | non-stewards cannot inflate quorum |
 | `lib::malformed_keysets_are_refused` | zero threshold, threshold > N, duplicate seats |
 | `end_to_end::steward_quorum_and_agent_attestation_hold_alongside_the_delegation_walk` | 2-of-3 accepts, 1 ballot does not |

@@ -755,6 +755,65 @@ fn a_steward_with_no_replayed_log_fails_closed() {
     );
 }
 
+/// "Cannot check" is only reported when the uncheckable approvals could have made
+/// the difference. If quorum is out of reach even counting them as valid, the
+/// node is rejected outright, so attaching an approval for a steward nobody holds
+/// a log for cannot turn a definitive rejection into a retryable one.
+// r[verify req-cry-05]
+#[test]
+fn cannot_check_is_only_reported_when_it_could_change_the_verdict() {
+    let alice = Principal::human(1);
+    let bob = Principal::human(2);
+    let carol = Principal::human(3);
+    let mallory = Principal::human(7);
+
+    let payload = governance_payload(3, &[&alice, &bob, &carol], space());
+    let node = node_by(&alice, &payload);
+    // No replayed log for carol.
+    let directory = Directory::new(&[&alice, &bob, &mallory]);
+
+    let mut forged_bob = GovernanceApproval {
+        governance_node: NodeId::from_bytes(node.signing_digest()),
+        steward: bob.id,
+        device_seq: bob.device_seq,
+        signature: passband_crypto::Signature::Ed25519([0; 64]),
+    };
+    forged_bob.signature = mallory.sign_object(&forged_bob);
+
+    // alice counts, bob's ballot is forged, carol's cannot be checked: 1 + 1 < 3,
+    // so even a valid carol could not make it quorate. Definitive rejection.
+    assert_err(
+        verify_governance(
+            &node,
+            &[ballot(&node, &alice), forged_bob, ballot(&node, &carol)],
+            PriorKeyset::of(&payload),
+            &directory,
+            &NoAdmissionEvidence,
+        ),
+        CryptoError::StewardThresholdNotMet {
+            required: 3,
+            distinct: 1,
+        },
+    );
+
+    // With bob's real ballot, carol's unknown one is exactly the difference:
+    // 2 + 1 = 3, so the honest answer is "cannot check".
+    assert_err(
+        verify_governance(
+            &node,
+            &[
+                ballot(&node, &alice),
+                ballot(&node, &bob),
+                ballot(&node, &carol),
+            ],
+            PriorKeyset::of(&payload),
+            &directory,
+            &NoAdmissionEvidence,
+        ),
+        CryptoError::StewardIdentityUnavailable { steward: carol.id },
+    );
+}
+
 // r[verify req-cry-05]
 #[test]
 fn the_superseding_keyset_must_be_well_formed_too() {

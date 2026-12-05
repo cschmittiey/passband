@@ -299,25 +299,41 @@ pub fn verify_governance(
     if tally.counted.len() >= usize::from(keyset.threshold()) {
         return Ok(tally);
     }
-    // Short of quorum. If an approval could not even be checked, say so: the
-    // honest answer is "could not decide", not "rejected".
-    if let Some(cannot_check) = tally
+    // Short of quorum. "Could not decide" is only the honest answer when the
+    // approvals that could not be checked might have made the difference: the
+    // counted stewards plus the distinct, not-yet-counted stewards behind
+    // uncheckable approvals must be able to reach the threshold. Otherwise the
+    // node is rejected outright, so a relay cannot turn a definitive rejection
+    // into a retryable one by attaching an approval for an unknown steward.
+    let uncheckable: BTreeSet<PrincipalId> = tally
         .ignored
         .iter()
-        .map(|ignored| ignored.reason)
-        .find(|reason| {
-            matches!(
-                reason,
-                CryptoError::StewardIdentityUnavailable { .. } | CryptoError::MlDsaUnsupported
-            )
-        })
-    {
-        return Err(cannot_check);
+        .filter(|ignored| is_cannot_check(ignored.reason))
+        .map(|ignored| ignored.steward)
+        .filter(|steward| !tally.counted.contains(steward))
+        .collect();
+    if tally.counted.len() + uncheckable.len() >= usize::from(keyset.threshold()) {
+        if let Some(cannot_check) = tally
+            .ignored
+            .iter()
+            .map(|ignored| ignored.reason)
+            .find(|reason| is_cannot_check(*reason))
+        {
+            return Err(cannot_check);
+        }
     }
     Err(CryptoError::StewardThresholdNotMet {
         required: keyset.threshold(),
         distinct: tally.counted.len(),
     })
+}
+
+/// An approval the verifier could not check, as opposed to one that failed.
+const fn is_cannot_check(reason: CryptoError) -> bool {
+    matches!(
+        reason,
+        CryptoError::StewardIdentityUnavailable { .. } | CryptoError::MlDsaUnsupported
+    )
 }
 
 /// Whether one approval counts (RFC 002 §4 "Counting"). `Err` is the reason it

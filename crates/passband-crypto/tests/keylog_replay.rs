@@ -675,10 +675,21 @@ fn each_half_of_the_hybrid_signature_is_checked() {
         panic!("key-log entries are hybrid");
     };
 
+    // A *well-formed* ML-DSA-65 signature over the same digest and context, by
+    // the wrong key. Filler bytes would fail decoding instead, which would pass
+    // even if replay parsed the PQ half without verifying it.
+    let Signature::Hybrid {
+        ml_dsa_65: wrong_key_ml_dsa,
+        ..
+    } = sign_with(2, &g)
+    else {
+        panic!("hybrid");
+    };
+    assert_ne!(wrong_key_ml_dsa, ml_dsa_65);
     let mut pq_forged = g.clone();
     pq_forged.signature = Signature::Hybrid {
         ed25519,
-        ml_dsa_65: vec![0x33; ml_dsa_65.len()],
+        ml_dsa_65: wrong_key_ml_dsa,
     };
     assert_eq!(
         replay_key_log_entries(&[pq_forged]),
