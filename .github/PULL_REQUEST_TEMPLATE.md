@@ -1,6 +1,10 @@
-## What this does
+## Why this matters to humans
 
-<!-- Two or three sentences. Link the job ticket. -->
+<!-- Required at the top of every PR (especially agent-filed PRs!). Write 2-4 plain-English sentences for a human browsing the repo who hasn't memorized the RFCs: what problem does this solve, and what changes for someone using or running Passband? Avoid leading with struct names or REQ-* codes here. -->
+
+## Technical summary
+
+<!-- Concise engineering summary and link to the job ticket. -->
 
 Closes #
 

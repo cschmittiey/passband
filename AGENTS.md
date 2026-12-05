@@ -21,6 +21,7 @@ Read `rfcs/000-overview.md` and the specific RFC(s) referenced by your issue bef
 
 - **Worktrees:** If using Git worktrees, place them inside the repo-local ignored `.worktrees/` directory — never create sibling folders next to the repo.
 - **Shell scripts:** Always write portable Bash (`#!/usr/bin/env bash`, `set -euo pipefail`). Never use zsh-only syntax.
+- **Human-first PR descriptions:** Every PR (especially agent-filed PRs) MUST start with a plain-English **Why this matters to humans** section at the top before any technical summary, struct names, or `REQ-*` IDs, so someone browsing the repo can immediately tell what the change does and why it exists.
 - **Verification before PR:** Every PR must pass:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`

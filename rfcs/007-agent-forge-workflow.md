@@ -28,8 +28,9 @@ Every claimable issue uses `.github/ISSUE_TEMPLATE/agent-job.yml` and MUST inclu
 
 1. **Claiming:** Comment `/claim` (or assign via issue workflow) with a short plan if any edge case is ambiguous; if an RFC ambiguity exists, open a discussion / question BEFORE writing code.
 2. **Isolation:** Use a fresh Git branch (or repo-local ignored `.worktrees/`). Keep diffs tightly scoped to the issue's declared crate(s).
-3. **Verification:** PRs MUST include real test coverage written against the `REQ-*` contract and pass every CI gate cleanly. PR descriptions must state which exact `REQ-*` IDs are verified and what commands ran.
-4. **Honesty Rule:** Never stub out a security check, silence a compiler/clippy warning with `#[allow(...)]` without justification, bypass a conformance invariant, or fabricate benchmark/test output.
+3. **Human-Readable Framing:** Every PR (and RFC PR) MUST open with a plain-English **Why this matters to humans** section at the top — 2–4 sentences explaining what user/operator/contributor problem this solves without leading with struct names or `REQ-*` jargon — so humans browsing the repository can immediately understand what a PR does and why it exists.
+4. **Verification:** PRs MUST include real test coverage written against the `REQ-*` contract and pass every CI gate cleanly. PR descriptions must state which exact `REQ-*` IDs are verified and what commands ran.
+5. **Honesty Rule:** Never stub out a security check, silence a compiler/clippy warning with `#[allow(...)]` without justification, bypass a conformance invariant, or fabricate benchmark/test output.
 
 ## 4. `passband-conformance` Suite
 

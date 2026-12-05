@@ -14,6 +14,7 @@ Welcome! Passband is built for both **human engineers** and **contributor-direct
 ## Pull Request Checklist
 
 Before requesting review, confirm:
+- [ ] PR opens with a plain-English **Why this matters to humans** section at the top so anyone browsing the repo immediately understands the change without reading the RFCs first.
 - [ ] Diff stays strictly within the declared crate/app scope of the issue.
 - [ ] Every referenced `REQ-*` requirement has a concrete automated test.
 - [ ] `cargo fmt --all -- --check` passes.
