@@ -542,3 +542,144 @@ fn signed_message(hub: &Running, nonce: u32) -> WireNode {
     let _ = hub;
     wire
 }
+
+/// The whole member path a real client walks: fetch a nonce over the
+/// connection, sign it, then `Hello` on a WebSocket.
+///
+/// This is the flow `REQ-SYN-08` describes, and it is the one the earlier tests
+/// skipped by calling `hub.issue_nonce` in-process. If the nonce endpoint were
+/// missing, a deployed client could never establish a member session at all,
+/// however correct the verifier was.
+// r[verify req-syn-08]
+#[sqlx::test(migrations = false)]
+async fn a_client_fetches_its_nonce_over_the_connection_and_signs_it(pool: PgPool) {
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let hub = running(&pool, false).await;
+    let mut tls = connect(&hub, b"http/1.1", true).await;
+    let exporter = exporter(&tls);
+
+    // 1. The nonce, over this exact connection.
+    tls.write_all(
+        b"GET /v1/hello-nonce HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+    )
+    .await
+    .expect("the request");
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let hex = loop {
+        let n = tls.read(&mut chunk).await.expect("a response");
+        assert!(n > 0, "the Hub answered");
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("cache-control: no-store"),
+                "a single-use nonce must not be cached: {head}"
+            );
+            break String::from_utf8_lossy(&buffer[end + 4..])
+                .trim()
+                .to_string();
+        }
+    };
+    assert_eq!(hex.len(), 64, "32 bytes of hex, got {hex:?}");
+    let nonce: [u8; 32] = passband_proto::decode_hex_into::<32>(&hex).expect("hex");
+
+    // 2. The possession proof over that nonce and this connection's exporter.
+    // 3. `Hello` on a WebSocket over the same connection (`client_async` reuses
+    //    the TLS stream, so the exporter is the one the nonce was issued for).
+    let (mut socket, response) = tokio_tungstenite::client_async(
+        format!("wss://localhost:{}/v1/frames", hub.addr.port()),
+        tls,
+    )
+    .await
+    .expect("the upgrade");
+    assert_eq!(response.status(), 101);
+    socket
+        .send(Message::Binary(
+            batch(Frame::Hello(hello(nonce, &exporter))).into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_binary(&mut socket).await;
+    assert!(
+        matches!(
+            passband_hub::session::decode_batch(&ack).expect("a batch")[0],
+            Frame::HelloAck(_)
+        ),
+        "the member is admitted with only what the HTTP flow gave it"
+    );
+}
+
+/// The nonce endpoint refuses where a bound proof is impossible, instead of
+/// handing out a nonce that could only produce a refused `Hello`.
+#[tokio::test]
+async fn the_nonce_endpoint_refuses_without_an_exporter() {
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let hub = running_without_db(false).await;
+    let app = passband_hub::ws::router(hub.hub.clone()).layer(axum::Extension(
+        passband_hub::ws::ConnectionMeta {
+            peer: "127.0.0.1:5555".parse().unwrap(),
+            exporter: None,
+        },
+    ));
+    let response = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/hello-nonce")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("the route answers");
+    assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("exporter"),
+        "the reason names the missing binding: {:?}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// And it hands out a fresh nonce each time: two requests are two nonces.
+#[tokio::test]
+async fn the_nonce_endpoint_issues_a_fresh_nonce_per_request() {
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let hub = running_without_db(false).await;
+    let fetch = || {
+        let app = passband_hub::ws::router(hub.hub.clone()).layer(axum::Extension(
+            passband_hub::ws::ConnectionMeta {
+                peer: "127.0.0.1:5556".parse().unwrap(),
+                exporter: Some(b"one connection's exporter".to_vec()),
+            },
+        ));
+        async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/hello-nonce")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .expect("the route answers");
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8_lossy(&body).to_string()
+        }
+    };
+    let first = fetch().await;
+    let second = fetch().await;
+    assert_eq!(first.len(), 64);
+    assert_ne!(first, second, "a reused nonce would be a replayable one");
+}

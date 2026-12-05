@@ -72,6 +72,13 @@ impl Drop for CapacityPermit {
 /// transport, or router and the WS and WebTransport listeners cannot drift
 /// apart.
 pub trait FrameService: Clone + Send + Sync + 'static {
+    /// Issues the nonce a `Hello::Authenticated` must sign, bound to this
+    /// connection's TLS exporter (`REQ-SYN-08`).
+    ///
+    /// On the surface rather than the session, because the client has to fetch
+    /// it before it can send a `Hello` at all.
+    fn issue_nonce(&self, exporter: &[u8]) -> [u8; 32];
+
     /// Admits a `Hello` and plans its Spaces.
     fn hello(
         &self,

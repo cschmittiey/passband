@@ -2450,6 +2450,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "minicbor",
+ "ml-dsa",
  "passband-crypto",
  "passband-dag",
  "passband-proto",

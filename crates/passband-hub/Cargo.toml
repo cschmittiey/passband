@@ -20,10 +20,6 @@ passband-dag.workspace = true
 # Dual-licensed (Apache-2.0 OR MIT), which AGPL-3.0-only may link; the boundary
 # rule only forbids the reverse direction.
 passband-crypto.workspace = true
-# The pure Layer 2 engine. A live Post's topic placement is derived, not stored
-# per node, so admission has to run the same `post` the replay uses
-# (RFC 001 §3.3, `REQ-DAG-13`). Dual-licensed (Apache-2.0 OR MIT).
-passband-dag.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "query", "tokio", "ws"] }
 blake3 = "1"
 chrono = { version = "0.4", default-features = false }

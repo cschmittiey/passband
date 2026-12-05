@@ -321,6 +321,10 @@ impl SessionHost for LiveHub {
 }
 
 impl FrameService for LiveHub {
+    fn issue_nonce(&self, exporter: &[u8]) -> [u8; 32] {
+        LiveHub::issue_nonce(self, exporter)
+    }
+
     async fn hello(
         &self,
         peer: IpAddr,

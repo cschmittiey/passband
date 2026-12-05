@@ -24,8 +24,9 @@ use std::net::SocketAddr;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::response::Response;
-use axum::routing::any;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
 use axum::{Extension, Router};
 
 use crate::pump::{self, FrameService, FrameSocket, SessionEnd, SocketError};
@@ -56,7 +57,50 @@ pub struct ConnectionMeta {
 pub fn router<H: FrameService>(hub: H) -> Router {
     Router::new()
         .route("/v1/frames", any(upgrade::<H>))
+        .route("/v1/hello-nonce", get(nonce::<H>))
         .with_state(hub)
+}
+
+/// Issues the nonce a `Hello::Authenticated` has to sign (`REQ-SYN-08`).
+///
+/// `REQ-SYN-08` requires a signature over a **Hub-issued** nonce bound to the
+/// connection, and `Frame` has no "here is your nonce" variant (#69), so the
+/// issue has to happen out of band. This is the HTTP call that does it: the
+/// client fetches a nonce here, computes the possession digest over it and this
+/// connection's TLS exporter, and sends that in its `Hello`. Both ends derive
+/// the exporter from the same handshake, so a nonce is good on exactly one
+/// connection and a captured `Hello` cannot be replayed onto another.
+///
+/// The response is `text/plain` hex, `no-store`: it is single-use and bound to
+/// this connection, so caching it anywhere would be a bug.
+async fn nonce<H: FrameService>(
+    State(hub): State<H>,
+    meta: Option<Extension<ConnectionMeta>>,
+) -> Response {
+    let Some(Extension(meta)) = meta else {
+        // No connection metadata means the listener did not run the handshake —
+        // a configuration this route cannot serve honestly.
+        return (StatusCode::SERVICE_UNAVAILABLE, "no connection metadata").into_response();
+    };
+    let Some(exporter) = meta.exporter else {
+        // Without an exporter the nonce would bind to nothing, and `REQ-SYN-08`
+        // refuses an unbound proof anyway: say so now rather than after the
+        // client has signed something unusable.
+        return (
+            StatusCode::CONFLICT,
+            "this transport exposes no TLS exporter; a possession proof cannot be bound",
+        )
+            .into_response();
+    };
+    let nonce = hub.issue_nonce(&exporter);
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        passband_proto::encode_hex(&nonce),
+    )
+        .into_response()
 }
 
 /// The upgrade handler. Both HTTP/1.1 `Upgrade: websocket` and HTTP/2 `CONNECT`
