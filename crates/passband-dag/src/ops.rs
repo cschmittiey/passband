@@ -1,0 +1,558 @@
+//! The six naming and authoring operations (RFC 001 §3.3): `Post`, `Preview`,
+//! `Name`, `Move`, `Rename`, `Unname`.
+//!
+//! Every operation is a pure function over `(&mut SpaceState, ...)`: no I/O, no
+//! globals, no clock reads. `Post` appends one Layer 1 header; the rest mutate
+//! references only and are fully reversible (`REQ-DAG-06`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use passband_proto::{LensKind, MAX_PARENTS, MoveEntry, NodeId, NodeKind, RefusalCode, TopicId};
+
+use crate::carve::{self, CarvePlan};
+use crate::ownership::{self, Ownership, resolve};
+use crate::state::{NodeHeader, OpContext, SpaceState, new_topic};
+
+/// Where a `Post` attaches: an existing topic, or a brand-new top-level one
+/// (RFC 001 §2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostTarget {
+    /// Append into an existing topic (a reply, or a fresh root after a move).
+    Topic(TopicId),
+    /// Open a new top-level topic with this root (the only way to create one).
+    NewTopic {
+        /// Actor-chosen UUIDv7, never minted here.
+        topic_id: TopicId,
+        /// Human-readable slug; must not collide.
+        slug: String,
+        /// Presentation lens the new topic opens with.
+        default_lens: LensKind,
+    },
+}
+
+/// Appends one authored node into Layer 1 and seats it in exactly one topic
+/// (RFC 001 §2.4–§2.5, §3.3).
+///
+/// A reply attaches to the home its parents share; a merge reply records
+/// `merge_homes` as the first parent in `parents` order that the target topic
+/// owns. A root opens a new top-level topic or refills an emptied one
+/// (`EmptyParentsOnNonEmptyTopic`).
+///
+/// Detached annotations (`Edit`/`Redact`/`Reaction`/`Vote`) are accepted with
+/// empty parents and a valid target, and are never seated in `origins`,
+/// `leaves`, or `merge_homes` (`REQ-DAG-11`). A `Vote` must target a
+/// `Proposal`.
+///
+/// # Errors
+/// `UnknownNode`, `UnknownTopic`, `EmptyParentsOnNonEmptyTopic`,
+/// `UnattachedReply`, `DuplicateSlug`, or `NonceReuse`.
+// r[impl req-dag-11+2]
+// r[impl req-dag-14]
+pub fn post(
+    space: &mut SpaceState,
+    node: NodeHeader,
+    target: PostTarget,
+) -> Result<NodeId, RefusalCode> {
+    if let Some(existing) = space.nodes.get(&node.node_id) {
+        // Content addressing makes a second insert of the same id a replay of
+        // work already recorded (RFC 003 §2.3 nonce rule).
+        return Err(RefusalCode::NonceReuse {
+            existing: existing.node_id,
+        });
+    }
+
+    if node.is_annotation() {
+        post_annotation(space, node)
+    } else {
+        post_topology(space, node, target)
+    }
+}
+
+/// Places a detached annotation by its target's home (RFC 001 §2.3).
+fn post_annotation(space: &mut SpaceState, node: NodeHeader) -> Result<NodeId, RefusalCode> {
+    let Some(target) = node.target else {
+        return Err(RefusalCode::UnknownNode {
+            node_id: node.node_id,
+        });
+    };
+    if !node.parents.is_empty() {
+        // Detached annotations never join the run topology.
+        return Err(RefusalCode::DisconnectedRun);
+    }
+    let Some(target_header) = space.nodes.get(&target) else {
+        return Err(RefusalCode::UnknownNode { node_id: target });
+    };
+    if target_header.is_annotation() {
+        return Err(RefusalCode::UnknownNode { node_id: target });
+    }
+    if node.kind == NodeKind::Vote && target_header.kind != NodeKind::Proposal {
+        // Hundreds of ballots must never enter the carve topology.
+        return Err(RefusalCode::UnknownNode { node_id: target });
+    }
+    let ownership = resolve(space);
+    if ownership.home_of(&target).is_none() {
+        return Err(RefusalCode::UnknownNode { node_id: target });
+    }
+    let node_id = node.node_id;
+    space.nodes.insert(node_id, node);
+    Ok(node_id)
+}
+
+/// Places an ordinary node: root, reply, or merge (RFC 001 §2.4).
+fn post_topology(
+    space: &mut SpaceState,
+    node: NodeHeader,
+    target: PostTarget,
+) -> Result<NodeId, RefusalCode> {
+    if node.target.is_some() {
+        // A non-annotation kind with a target is a decoder error, re-checked.
+        return Err(RefusalCode::DisconnectedRun);
+    }
+    if node.parents.len() > MAX_PARENTS {
+        return Err(RefusalCode::DisconnectedRun);
+    }
+    let unique: BTreeSet<NodeId> = node.parents.iter().copied().collect();
+    if unique.len() != node.parents.len() {
+        return Err(RefusalCode::DisconnectedRun);
+    }
+    for parent in &node.parents {
+        if !space.is_topology(parent) {
+            return Err(RefusalCode::UnknownNode { node_id: *parent });
+        }
+    }
+
+    let node_id = node.node_id;
+    let mut merge_parent: Option<NodeId> = None;
+
+    if node.parents.is_empty() {
+        // A root needs a topic with no active frontier (§2.4).
+        let topic_id = match &target {
+            PostTarget::NewTopic { topic_id, slug, .. } => {
+                if space.topics.contains_key(topic_id) {
+                    return Err(RefusalCode::DuplicateSlug { slug: slug.clone() });
+                }
+                ensure_slug_free(space, None, slug)?;
+                let lens = match &target {
+                    PostTarget::NewTopic { default_lens, .. } => *default_lens,
+                    PostTarget::Topic(_) => LensKind::Stream,
+                };
+                let mut topic = new_topic(*topic_id, slug.clone(), lens, node_id);
+                topic.origins.insert(node_id);
+                space.topics.insert(*topic_id, topic);
+                *topic_id
+            },
+            PostTarget::Topic(topic_id) => {
+                let Some(topic) = space.topics.get(topic_id) else {
+                    return Err(RefusalCode::UnknownTopic {
+                        topic_id: *topic_id,
+                    });
+                };
+                if !topic.leaves.is_empty() {
+                    return Err(RefusalCode::EmptyParentsOnNonEmptyTopic {
+                        topic_id: *topic_id,
+                    });
+                }
+                *topic_id
+            },
+        };
+        space.nodes.insert(node_id, node);
+        if let Some(topic) = space.topics.get_mut(&topic_id) {
+            topic.origins.insert(node_id);
+        }
+        ownership::rebalance(space);
+        return Ok(node_id);
+    }
+
+    let ownership = resolve(space);
+    let parent_homes: BTreeSet<TopicId> = node
+        .parents
+        .iter()
+        .filter_map(|parent| ownership.home.get(parent).copied())
+        .collect();
+    for parent in &node.parents {
+        if !ownership.home.contains_key(parent) {
+            return Err(RefusalCode::UnknownNode { node_id: *parent });
+        }
+    }
+
+    let target_topic = match &target {
+        PostTarget::Topic(topic_id) => {
+            if !space.topics.contains_key(topic_id) {
+                return Err(RefusalCode::UnknownTopic {
+                    topic_id: *topic_id,
+                });
+            }
+            Some(*topic_id)
+        },
+        // An existing topic cannot be opened by a reply; only roots do that.
+        PostTarget::NewTopic { .. } => {
+            return Err(RefusalCode::UnattachedReply {
+                suggested_topic: None,
+            });
+        },
+    };
+
+    if let Some(topic_id) = target_topic {
+        if parent_homes.len() == 1 && !parent_homes.contains(&topic_id) {
+            return Err(RefusalCode::UnattachedReply {
+                suggested_topic: parent_homes.iter().next().copied(),
+            });
+        }
+        if parent_homes.len() > 1 {
+            let owned: Vec<NodeId> = node
+                .parents
+                .iter()
+                .copied()
+                .filter(|parent| ownership.home.get(parent) == Some(&topic_id))
+                .collect();
+            let Some(first) = owned.first() else {
+                return Err(RefusalCode::UnattachedReply {
+                    suggested_topic: None,
+                });
+            };
+            merge_parent = Some(*first);
+        }
+    }
+
+    space.nodes.insert(node_id, node);
+    if let Some(parent) = merge_parent {
+        space.merge_homes.insert(node_id, parent);
+    }
+    ownership::rebalance(space);
+    Ok(node_id)
+}
+
+/// Carves `tops` into a brand-new topic (RFC 001 §3.3, `REQ-DAG-06`/`07`).
+///
+/// Refuses a carve that would take an entire topic (`WholeTopic`); transfers
+/// the carved frontier, records a move-ledger row, and atomically records
+/// every split parent the carve created (`REQ-DAG-10`).
+///
+/// # Errors
+/// Every carve refusal plus `WholeTopic` and `DuplicateSlug`.
+// r[impl req-dag-06]
+// r[impl req-dag-10]
+pub fn name(
+    space: &mut SpaceState,
+    tops: &[NodeId],
+    slug: &str,
+    lens: LensKind,
+    ctx: OpContext,
+    topic_id: TopicId,
+) -> Result<TopicId, RefusalCode> {
+    let plan = carve::solve(space, tops)?;
+    let before = resolve(space);
+    ensure_slug_free(space, None, slug)?;
+    if plan.nodes == before.members(plan.home) {
+        return Err(RefusalCode::WholeTopic {
+            topic_id: plan.home,
+        });
+    }
+    if space.topics.contains_key(&topic_id) {
+        return Err(RefusalCode::DuplicateSlug {
+            slug: slug.to_owned(),
+        });
+    }
+
+    let mut topic = new_topic(topic_id, slug.to_owned(), lens, plan.run_root);
+    topic.origins.insert(plan.run_root);
+    space.topics.insert(topic_id, topic);
+
+    finish_carve(space, &plan, &before, topic_id, ctx, true);
+    Ok(topic_id)
+}
+
+/// Relocates a carved run into an existing topic (RFC 001 §3.3).
+///
+/// Adds `run_root` as an origin only when it does not already continue through
+/// a parent the destination owns, which keeps `Move` + reverse-`Move`
+/// lossless. Moving a carved source topic's last run deletes that topic; an
+/// emptied top-level topic always survives.
+///
+/// # Errors
+/// Every carve refusal plus `UnknownTopic`.
+// r[impl req-dag-06]
+// r[impl req-dag-10]
+pub fn move_run(
+    space: &mut SpaceState,
+    tops: &[NodeId],
+    dest: TopicId,
+    ctx: OpContext,
+) -> Result<(), RefusalCode> {
+    if !space.topics.contains_key(&dest) {
+        return Err(RefusalCode::UnknownTopic { topic_id: dest });
+    }
+    let plan = carve::solve(space, tops)?;
+    if dest == plan.home {
+        // Already home: nothing to move, nothing to record.
+        return Ok(());
+    }
+    let before = resolve(space);
+    finish_carve(space, &plan, &before, dest, ctx, false);
+
+    // A carved source that lost its last node is consumed; a top-level one
+    // keeps its identity, slug, and subscriptions (RFC 001 §3.3).
+    let emptied = resolve(space).members(plan.home).is_empty();
+    if emptied && !ownership::is_top_level(space, plan.home) {
+        space.topics.remove(&plan.home);
+        space
+            .move_ledger
+            .retain(|entry| entry.from_topic != plan.home && entry.to_topic != plan.home);
+        prune_merge_homes(space);
+        ownership::rebalance(space);
+    }
+    Ok(())
+}
+
+/// Updates a topic's slug. Structurally unable to alter extent.
+///
+/// # Errors
+/// `UnknownTopic`, `DuplicateSlug`.
+pub fn rename(space: &mut SpaceState, topic: TopicId, slug: &str) -> Result<(), RefusalCode> {
+    if !space.topics.contains_key(&topic) {
+        return Err(RefusalCode::UnknownTopic { topic_id: topic });
+    }
+    ensure_slug_free(space, Some(topic), slug)?;
+    if let Some(row) = space.topics.get_mut(&topic) {
+        row.slug = slug.to_owned();
+    }
+    Ok(())
+}
+
+/// Dissolves a carved topic back into the homes its origins' parents belong to
+/// (RFC 001 §3.3, `REQ-DAG-06`).
+///
+/// Refuses a topic whose `original_origin` is a parentless root
+/// (`TopLevelTopic`): a top-level topic is never dissolved by a ref op.
+///
+/// # Errors
+/// `UnknownTopic`, `TopLevelTopic`.
+// r[impl req-dag-06]
+pub fn unname(space: &mut SpaceState, topic: TopicId) -> Result<(), RefusalCode> {
+    let Some(row) = space.topics.get(&topic).cloned() else {
+        return Err(RefusalCode::UnknownTopic { topic_id: topic });
+    };
+    if ownership::is_top_level(space, topic) {
+        return Err(RefusalCode::TopLevelTopic { topic_id: topic });
+    }
+    let before = resolve(space);
+
+    // One destination per run: the home of the parent this run continues.
+    // Validating that every origin has one is the whole check; the partition
+    // change itself is just dropping the topic row and rebalancing.
+    let mut run_destination: BTreeMap<NodeId, TopicId> = BTreeMap::new();
+    for origin in &row.origins {
+        let Some(header) = space.nodes.get(origin) else {
+            return Err(RefusalCode::UnknownNode { node_id: *origin });
+        };
+        let preferred = space
+            .merge_homes
+            .get(origin)
+            .copied()
+            .filter(|parent| header.parents.contains(parent))
+            .or_else(|| header.parents.first().copied());
+        match preferred.and_then(|parent| before.home.get(&parent).copied()) {
+            Some(dest) if dest != topic => {
+                run_destination.insert(*origin, dest);
+            },
+            // A run with no parent home can only come from a top-level root,
+            // which the check above already refused.
+            _ => return Err(RefusalCode::TopLevelTopic { topic_id: topic }),
+        }
+    }
+
+    // Every member follows the origin of its run, so a dissolve that fans out
+    // to several homes still leaves each node with exactly one.
+    let ownership = resolve(space);
+    let members = ownership.members(topic);
+    let mut moving: BTreeMap<NodeId, TopicId> = BTreeMap::new();
+    for member in &members {
+        if let Some(dest) = run_destination.get(member) {
+            moving.insert(*member, *dest);
+        }
+    }
+    for member in members.iter().filter(|node| !row.origins.contains(node)) {
+        let mut cursor = *member;
+        let mut steps = 0;
+        while !row.origins.contains(&cursor) && steps <= members.len() {
+            steps += 1;
+            let Some(next) = space.nodes.get(&cursor).and_then(|header| {
+                header
+                    .parents
+                    .iter()
+                    .copied()
+                    .find(|parent| members.contains(parent))
+            }) else {
+                break;
+            };
+            cursor = next;
+        }
+        if let Some(dest) = run_destination.get(&cursor).copied() {
+            moving.insert(*member, dest);
+        }
+    }
+
+    space.topics.remove(&topic);
+    space
+        .move_ledger
+        .retain(|entry| entry.to_topic != topic && entry.from_topic != topic);
+    carve::record_split_parents(space, &moving, &before);
+    ownership::rebalance(space);
+    Ok(())
+}
+
+/// Applies a carve to the partition: moves the origins, records split parents,
+/// writes the ledger row, and rebalances frontiers.
+///
+/// This is the single mutation point for every carve, and it is only reachable
+/// after the operation's checks have all passed — which is what makes every
+/// refusal leave Layers 1 and 2 byte-identical (`REQ-DAG-08`).
+// r[impl req-dag-08]
+fn finish_carve(
+    space: &mut SpaceState,
+    plan: &CarvePlan,
+    before: &Ownership,
+    destination: TopicId,
+    ctx: OpContext,
+    fresh_topic: bool,
+) {
+    // The run leaves the source: drop any origin it held there.
+    if let Some(source) = space.topics.get_mut(&plan.home) {
+        for node in &plan.nodes {
+            source.origins.remove(node);
+        }
+    }
+
+    // The destination claims the run only where it does not already inherit it.
+    let seat = space.nodes.get(&plan.run_root).and_then(|header| {
+        header
+            .parents
+            .iter()
+            .copied()
+            .find(|parent| before.home.get(parent) == Some(&destination))
+    });
+    if seat.is_none() {
+        if let Some(topic) = space.topics.get_mut(&destination) {
+            topic.origins.insert(plan.run_root);
+        }
+    }
+    ownership::rebalance(space);
+    let moving: BTreeMap<NodeId, TopicId> =
+        plan.nodes.iter().map(|node| (*node, destination)).collect();
+    carve::record_split_parents(space, &moving, before);
+    ownership::rebalance(space);
+
+    let from_seat = space.nodes.get(&plan.run_root).and_then(|header| {
+        header
+            .parents
+            .iter()
+            .copied()
+            .find(|parent| before.home.get(parent) == Some(&plan.home))
+    });
+    let node_ids: Vec<NodeId> = plan.nodes.iter().copied().collect();
+
+    // A reverse move restores the original partition: it must not leave the
+    // forward row behind as a stale ledger entry (`REQ-DAG-06`).
+    let reversing = space.move_ledger.iter().any(|entry| {
+        entry.run_root == plan.run_root
+            && entry.from_topic == destination
+            && entry.to_topic == plan.home
+    });
+    if reversing {
+        space.drop_ledger_entry(&plan.run_root);
+        return;
+    }
+    if !fresh_topic && seat.is_some() {
+        // Rejoining by inheritance is not a move away: keep any existing row
+        // that explains where this run came from.
+        if let Some(previous) = space.ledger_entry(&plan.run_root).cloned() {
+            if previous.to_topic == plan.home {
+                space.record_ledger_entry(MoveEntry {
+                    run_root: plan.run_root,
+                    from_topic: previous.from_topic,
+                    to_topic: destination,
+                    from_seat: previous.from_seat,
+                    to_seat: seat,
+                    node_ids,
+                    actor: ctx.actor,
+                    moved_at_ms: ctx.at_ms,
+                });
+                return;
+            }
+        }
+    }
+    space.record_ledger_entry(MoveEntry {
+        run_root: plan.run_root,
+        from_topic: plan.home,
+        to_topic: destination,
+        from_seat,
+        to_seat: seat,
+        node_ids,
+        actor: ctx.actor,
+        moved_at_ms: ctx.at_ms,
+    });
+}
+
+/// Drops split-parent records the partition no longer needs, and repairs any
+/// whose target parent has left the node's home (`REQ-DAG-04`).
+///
+/// This is the write side of the invariant: a record exists exactly while a
+/// multi-parent node's parents are split, and always names a parent the node
+/// actually continues.
+// r[impl req-dag-04]
+pub(crate) fn prune_merge_homes(space: &mut SpaceState) {
+    let ownership = resolve(space);
+    space.merge_homes.retain(|node, parent| {
+        let Some(header) = space.nodes.get(node) else {
+            return false;
+        };
+        let homes: BTreeSet<TopicId> = header
+            .parents
+            .iter()
+            .filter_map(|other| ownership.home.get(other).copied())
+            .collect();
+        if homes.len() < 2 {
+            return false;
+        }
+        header.parents.contains(parent) && ownership.home.get(parent) == ownership.home.get(node)
+    });
+}
+
+/// Refuses a slug another topic already holds (byte-exact comparison, RFC 001
+/// OQ-DAG-6 stays open).
+fn ensure_slug_free(
+    space: &SpaceState,
+    except: Option<TopicId>,
+    slug: &str,
+) -> Result<(), RefusalCode> {
+    if space
+        .topics
+        .values()
+        .any(|topic| topic.slug == slug && Some(topic.topic_id) != except)
+    {
+        return Err(RefusalCode::DuplicateSlug {
+            slug: slug.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Builds a UUIDv7 topic id from a millisecond timestamp plus caller-supplied
+/// entropy, so the wire crate's v7 rule holds without this crate reading a
+/// clock or a random source.
+#[must_use]
+pub fn new_topic_id(now_ms: i64, entropy: [u8; 10]) -> TopicId {
+    let mut bytes = [0u8; 16];
+    let millis = u64::try_from(now_ms).unwrap_or(0);
+    bytes[0] = (millis >> 40) as u8;
+    bytes[1] = (millis >> 32) as u8;
+    bytes[2] = (millis >> 24) as u8;
+    bytes[3] = (millis >> 16) as u8;
+    bytes[4] = (millis >> 8) as u8;
+    bytes[5] = millis as u8;
+    bytes[6] = 0x70 | (entropy[0] & 0x0f);
+    bytes[7] = entropy[1];
+    bytes[8] = 0x80 | (entropy[2] & 0x3f);
+    bytes[9..].copy_from_slice(&entropy[3..10]);
+    TopicId::from_bytes(bytes)
+}
