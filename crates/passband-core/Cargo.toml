@@ -9,7 +9,15 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+passband-dag.workspace = true
 passband-proto.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+thiserror = "2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+minicbor = "2"
+passband-dag.workspace = true
+tempfile = "3.27.0"
