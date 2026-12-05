@@ -173,13 +173,9 @@ fn every_step_of_a_random_sequence_keeps_the_partition_sound() {
                             refusal, other,
                             "seed {seed} step {step}: preview and name refused differently"
                         ),
-                        (Ok(plan), Err(err)) => {
-                            assert!(
-                                matches!(err, passband_proto::RefusalCode::WholeTopic { .. }),
-                                "seed {seed} step {step}: only WholeTopic may follow a successful preview, got {err:?} (plan {plan:?})"
-                            );
-                            assert_eq!(space, before, "a refusal must not mutate");
-                        },
+                        (Ok(plan), Err(err)) => panic!(
+                            "seed {seed} step {step}: preview returned {plan:?} but name refused with {err:?}"
+                        ),
                         (Err(err), Ok(_)) => panic!(
                             "seed {seed} step {step}: preview refused with {err:?} but name succeeded"
                         ),
