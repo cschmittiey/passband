@@ -65,7 +65,7 @@ esac
 # Checksums of the pinned release assets, copied from the release digest.
 case "$target" in
   aarch64-apple-darwin) expected="a0e69bf48a02ac6923c8e06713fc757f8c74ec45a6884fbd454767fb152e0192" ;;
-  x86_64-unknown-linux-gnu) expected="41d1360015f670b5d7b8a74ab6f58ee4e20159a501026a4f91b07efe850a84aa" ;;
+  x86_64-unknown-linux-gnu) expected="41d1360015f670b5d985b296aa7e727e3dcdb7ca04fc7834eb35d969a82ca9e5" ;;
   aarch64-unknown-linux-gnu) expected="c0cebdcd76c1255b0251075c6828755bb142e41012d0d7d868b32237a027a8dd" ;;
   *)
     printf 'install-tracey: no checksum pinned for %s\n' "$target" >&2
