@@ -252,7 +252,7 @@ pub(crate) fn rebalance(space: &mut SpaceState) {
     for topic_id in ids {
         let leaves = leaves_for(&ownership, topic_id, space);
         if let Some(topic) = space.topics.get_mut(&topic_id) {
-            topic.leaves = leaves;
+            topic.leaves = leaves.into();
         }
     }
 }

@@ -192,6 +192,52 @@ fn strict_negative_corpus_covers_every_rejection_class() {
         let error = canonical_decode::<u8>(bytes).expect_err(name);
         assert!(check(&error), "{name}: got {error:?}");
     }
+
+    // An array is only a set once the schema says so, so set order is checked
+    // by `SortedSet`'s decode rather than the byte validator. A bare
+    // `BTreeSet` would accept both of these and normalize them to `[1, 2]`.
+    let set_cases: &[(&[u8], &str, Check)] = &[
+        (&[0x82, 0x02, 0x01], "unsorted set", |e| {
+            matches!(e, DecodeError::UnsortedSet { offset: 2 })
+        }),
+        (&[0x82, 0x01, 0x01], "duplicate set element", |e| {
+            matches!(e, DecodeError::DuplicateSetElement { offset: 2 })
+        }),
+    ];
+    for (bytes, name, check) in set_cases {
+        let error = canonical_decode::<SortedSet<u8>>(bytes).expect_err(name);
+        assert!(check(&error), "{name}: got {error:?}");
+    }
+    let sorted: SortedSet<u8> = canonical_decode(&[0x82, 0x01, 0x02]).expect("sorted set");
+    assert_eq!(canonical_cbor(&sorted), [0x82, 0x01, 0x02]);
+}
+
+/// Replaces the single occurrence of `needle` in `haystack` with `with`.
+fn splice(haystack: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
+    let at = haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .expect("needle present");
+    assert!(
+        haystack[at + 1..]
+            .windows(needle.len())
+            .all(|window| window != needle),
+        "needle must be unique"
+    );
+    let mut out = haystack[..at].to_vec();
+    out.extend_from_slice(with);
+    out.extend_from_slice(&haystack[at + needle.len()..]);
+    out
+}
+
+/// A definite array header followed by already-encoded items.
+fn raw_array(items: &[&[u8]]) -> Vec<u8> {
+    let mut out = canonical_cbor(&(items.len() as u64));
+    out[0] |= 0x80;
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
 }
 
 /// `(start, end)` byte ranges of each `key, value` entry in a Node map.
@@ -249,6 +295,113 @@ fn noncanonical_signed_envelopes_are_rejected_not_normalized() {
     for bytes in [&swapped, &duplicated, &widened] {
         assert!(node_id_from_signed_bytes(bytes).is_err());
     }
+
+    // A signed grant whose capability set is reordered or repeated is refused
+    // with the set class, never re-sorted into a "valid" grant.
+    let grant = common::grant();
+    let signed = canonical_cbor(&grant);
+    assert_eq!(
+        canonical_decode::<CapabilityGrant>(&signed).expect("grant"),
+        grant
+    );
+    let set = canonical_cbor(&grant.capabilities);
+    let caps: Vec<Vec<u8>> = grant.capabilities.iter().map(canonical_cbor).collect();
+    let reordered = splice(&signed, &set, &raw_array(&[&caps[1], &caps[0], &caps[2]]));
+    assert!(matches!(
+        canonical_decode::<CapabilityGrant>(&reordered),
+        Err(DecodeError::UnsortedSet { .. })
+    ));
+    let repeated = splice(&signed, &set, &raw_array(&[&caps[0], &caps[0], &caps[1]]));
+    assert!(matches!(
+        canonical_decode::<CapabilityGrant>(&repeated),
+        Err(DecodeError::DuplicateSetElement { .. })
+    ));
+}
+
+// r[verify req-wire-02]
+#[test]
+fn set_typed_wire_fields_reject_unsorted_and_duplicate_elements() {
+    let (first, second) = (common::node_id(1), common::node_id(2));
+    let mut topic = Topic {
+        topic_id: common::topic(1),
+        slug: "general".to_owned(),
+        default_lens: LensKind::Stream,
+        origins: SortedSet::from([first, second]),
+        leaves: SortedSet::from([first, second]),
+        original_origin: first,
+    };
+    let state = Layer2State {
+        topics: [(topic.topic_id, topic.clone())].into(),
+        merge_homes: [(first, second), (second, first)].into(),
+        move_ledger: Vec::new(),
+    };
+    let topic_bytes = canonical_cbor(&topic);
+    let state_bytes = canonical_cbor(&state);
+
+    // Already-sorted sets round-trip byte-identically through both types.
+    assert_eq!(
+        canonical_decode::<Topic>(&topic_bytes).expect("topic"),
+        topic
+    );
+    assert_eq!(
+        canonical_cbor(&canonical_decode::<Layer2State>(&state_bytes).expect("state")),
+        state_bytes
+    );
+
+    // `origins` and `leaves` encode identically here, so give `leaves` a
+    // distinct value before splicing to keep each needle unique.
+    topic.leaves = SortedSet::from([second]);
+    let topic_bytes = canonical_cbor(&topic);
+    let state_bytes = canonical_cbor(&Layer2State {
+        topics: [(topic.topic_id, topic.clone())].into(),
+        ..state.clone()
+    });
+    let (a, b) = (canonical_cbor(&first), canonical_cbor(&second));
+    let origins = canonical_cbor(&topic.origins);
+    let leaves = canonical_cbor(&topic.leaves);
+    let cases = [
+        ("origins reversed", &origins, raw_array(&[&b, &a]), true),
+        ("origins repeated", &origins, raw_array(&[&a, &a]), false),
+        ("leaves repeated", &leaves, raw_array(&[&b, &b]), false),
+    ];
+    for (name, needle, replacement, unsorted) in cases {
+        let check = |error: DecodeError| {
+            if unsorted {
+                assert!(
+                    matches!(error, DecodeError::UnsortedSet { .. }),
+                    "{name}: {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, DecodeError::DuplicateSetElement { .. }),
+                    "{name}: {error:?}"
+                );
+            }
+        };
+        check(
+            canonical_decode::<Topic>(&splice(&topic_bytes, needle, &replacement)).expect_err(name),
+        );
+        // Nested inside `Layer2State` the typed class survives, not a
+        // generic schema mismatch.
+        check(
+            canonical_decode::<Layer2State>(&splice(&state_bytes, needle, &replacement))
+                .expect_err(name),
+        );
+    }
+
+    // Map-typed fields are covered by the byte validator: swapped or repeated
+    // `merge_homes` keys never reach the `BTreeMap` decode.
+    let homes = canonical_cbor(&state.merge_homes);
+    let swapped = [&[0xa2][..], &b, &a, &a, &b].concat();
+    assert!(matches!(
+        canonical_decode::<Layer2State>(&splice(&state_bytes, &homes, &swapped)),
+        Err(DecodeError::UnsortedMapKeys { .. })
+    ));
+    let repeated = [&[0xa2][..], &a, &b, &a, &a].concat();
+    assert!(matches!(
+        canonical_decode::<Layer2State>(&splice(&state_bytes, &homes, &repeated)),
+        Err(DecodeError::DuplicateMapKey { .. })
+    ));
 }
 
 /// Byte offset of the `11: signature` entry in a signed envelope. Keys are

@@ -5,7 +5,7 @@
 //! here, so no implementation re-derives a preimage on its own.
 
 use std::collections::BTreeSet;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 use minicbor::bytes::ByteArray;
 use minicbor::{Decode, Decoder, Encode, Encoder};
@@ -142,6 +142,12 @@ impl SignedObject for crate::SignedNamingOp {
 }
 
 /// A canonical set: decoded only from a strictly ascending, duplicate-free array.
+///
+/// Every set-typed wire field uses this instead of a bare `BTreeSet`, whose
+/// generic decode would accept an out-of-order or repeated array and silently
+/// normalize it, so re-encoding would yield different bytes (RFC 001 §2.1,
+/// `REQ-WIRE-02`). An out-of-order element is `DecodeError::UnsortedSet`; a
+/// repeated one is `DecodeError::DuplicateSetElement`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SortedSet<T: Ord>(pub BTreeSet<T>);
 
@@ -149,6 +155,40 @@ impl<T: Ord> Deref for SortedSet<T> {
     type Target = BTreeSet<T>;
     fn deref(&self) -> &BTreeSet<T> {
         &self.0
+    }
+}
+
+impl<T: Ord> DerefMut for SortedSet<T> {
+    fn deref_mut(&mut self) -> &mut BTreeSet<T> {
+        &mut self.0
+    }
+}
+
+impl<T: Ord> SortedSet<T> {
+    /// An empty set.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(BTreeSet::new())
+    }
+}
+
+impl<T: Ord> PartialEq<BTreeSet<T>> for SortedSet<T> {
+    fn eq(&self, other: &BTreeSet<T>) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<T: Ord> FromIterator<T> for SortedSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'a, T: Ord> IntoIterator for &'a SortedSet<T> {
+    type Item = &'a T;
+    type IntoIter = std::collections::btree_set::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
     }
 }
 
@@ -184,15 +224,18 @@ impl<'b, C, T: Ord + Decode<'b, ()>> Decode<'b, C> for SortedSet<T> {
         let len = d
             .array()?
             .ok_or_else(|| minicbor::decode::Error::message("indefinite set").at(p))?;
-        let mut set = BTreeSet::new();
+        let mut set: BTreeSet<T> = BTreeSet::new();
         for _ in 0..len {
             let at = d.position();
             let item: T = d.decode()?;
-            if set.last().is_some_and(|last| last >= &item) {
-                return Err(minicbor::decode::Error::message(
-                    "set must be strictly ascending without duplicates",
-                )
-                .at(at));
+            match set.last().map(|last: &T| last.cmp(&item)) {
+                Some(std::cmp::Ordering::Greater) => {
+                    return Err(DecodeError::UnsortedSet { offset: at }.into_minicbor());
+                },
+                Some(std::cmp::Ordering::Equal) => {
+                    return Err(DecodeError::DuplicateSetElement { offset: at }.into_minicbor());
+                },
+                Some(std::cmp::Ordering::Less) | None => {},
             }
             set.insert(item);
         }

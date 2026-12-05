@@ -18,6 +18,14 @@ pub enum DecodeError {
     DuplicateMapKey {
         offset: usize,
     },
+    /// A set-typed array whose elements are not strictly ascending.
+    UnsortedSet {
+        offset: usize,
+    },
+    /// A set-typed array that repeats an element.
+    DuplicateSetElement {
+        offset: usize,
+    },
     Unsupported {
         offset: usize,
         description: &'static str,
@@ -57,6 +65,13 @@ impl fmt::Display for DecodeError {
             Self::Indefinite { offset } => write!(f, "indefinite CBOR at byte {offset}"),
             Self::UnsortedMapKeys { offset } => write!(f, "unsorted map keys at byte {offset}"),
             Self::DuplicateMapKey { offset } => write!(f, "duplicate map key at byte {offset}"),
+            Self::UnsortedSet { offset } => {
+                write!(f, "set not strictly ascending at byte {offset}")
+            },
+            Self::DuplicateSetElement { offset } => write!(
+                f,
+                "duplicate set element at byte {offset} (sets are strictly ascending)"
+            ),
             Self::Unsupported {
                 offset,
                 description,
@@ -102,6 +117,12 @@ impl std::error::Error for DecodeError {}
 
 impl DecodeError {
     pub(crate) fn into_minicbor(self) -> minicbor::decode::Error {
+        // Set-order classes are raised inside a typed decode, not by the byte
+        // validator, so they ride through minicbor as a custom error and
+        // `From<minicbor::decode::Error>` recovers the exact variant.
+        if let Self::UnsortedSet { offset } | Self::DuplicateSetElement { offset } = self {
+            return minicbor::decode::Error::custom(self).at(offset);
+        }
         let (offset, message) = match self {
             Self::NonShortest { offset } => (offset, "non-shortest CBOR".to_owned()),
             Self::Indefinite { offset } => (offset, "indefinite CBOR".to_owned()),
@@ -121,6 +142,11 @@ impl DecodeError {
 
 impl From<minicbor::decode::Error> for DecodeError {
     fn from(error: minicbor::decode::Error) -> Self {
+        if let Some(inner) =
+            std::error::Error::source(&error).and_then(|source| source.downcast_ref::<Self>())
+        {
+            return inner.clone();
+        }
         Self::Type {
             offset: error.position().unwrap_or(0),
             message: error.to_string(),
