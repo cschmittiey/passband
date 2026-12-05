@@ -21,8 +21,9 @@
 //!
 //! Measured on an M3 Pro, debug build, four gate seeds: depth 5 inspects 1 804
 //! operations in **~85 ms** of test time, so the depth-5 PR gate is far inside
-//! the ~60 s budget. Deeper soaks are cheap too — see the depth table in the
-//! PR description for the current numbers.
+//! the ~60 s budget. Depth 6 — what the nightly runs — inspects a few thousand
+//! operations per seed in well under a second, so [`the_depth_six_gate_seeds_are_clean`]
+//! costs ~0.4 s and the deeper soak stays cheap.
 //!
 //! ## Engine findings
 //!
@@ -46,22 +47,20 @@
 //!   `ops::unname` now resolves the seat from the `move_ledger` row that put the
 //!   run there, reproduced at gate depth by seeds 7, 12, 15 and 20, all of which
 //!   are clean here and in the seed sweep.
+//! - **[#56]**, a *harness* bug rather than an engine one: [`stale_ledger_rows`]
+//!   read `move_ledger[].node_ids` as a durable claim, so a later legal subset
+//!   `Move` made an earlier, still-correct row look stale. It only fired at depth
+//!   6 — the nightly depth — so the nightly would have gone red for the oracle
+//!   instead of for the engine. **Fixed** by checking immutable run membership
+//!   rather than current homes; reproduced by
+//!   [`a_subset_move_does_not_make_an_earlier_row_stale`] and
+//!   [`a_run_root_carried_away_by_another_run_is_not_stale`], and the nightly
+//!   depth is now pinned by [`the_depth_six_gate_seeds_are_clean`].
 //!
 //! Every filed shape is therefore closed, and [`every_step_upholds_the_invariants`]
 //! is the plain gate: [`SweepReport::is_clean`] over every seed, with no filter,
 //! no allowlist, and no `#[ignore]`. A violation of any requirement at any step
 //! turns the suite red.
-//!
-//! ## Known limitation at depth 6 (harness, not engine)
-//!
-//! The depth-5 PR gate is clean. A depth-6 soak still reports one `REQ-DAG-06`
-//! `Move`-reversal violation, and it is a bug in **this harness**, not in
-//! `passband-dag`: [`stale_ledger_rows`] treats `move_ledger[].node_ids` as a
-//! durable claim, but it is a time-scoped snapshot of one operation, so a later
-//! legal subset `Move` makes an earlier correct row look stale. Filed as [#56],
-//! tracked by card `t_d693d648`, which is gated behind this one because it edits
-//! the same function. The depth-6 nightly will stay red until that lands; do not
-//! read it as an engine regression.
 //!
 //! [#44]: https://github.com/cschmittiey/passband/issues/44
 //! [#46]: https://github.com/cschmittiey/passband/issues/46
@@ -245,6 +244,290 @@ fn the_stale_ledger_predicate_sees_a_contradicted_row() {
         !stale_ledger_rows(&orphaned, &ownership).is_empty(),
         "a row pointing at a deleted topic was not reported as stale"
     );
+
+    // So is a row whose *source* is gone: the engine drops a deleted topic's
+    // rows (`Move`/`Unname` both retain on `from_topic` and `to_topic`), so a
+    // survivor naming one is corruption, not history.
+    let mut orphaned_source = space.clone();
+    orphaned_source.move_ledger[0].from_topic = new_topic_id(8, [8; 10]);
+    assert!(
+        !stale_ledger_rows(&orphaned_source, &ownership).is_empty(),
+        "a row naming a deleted source topic was not reported as stale"
+    );
+
+    // A row claiming nodes that are not part of its run at all — no operation
+    // ever carried them with it — is stale. This is the `node_ids` clause `#56`
+    // replaced: the old "not owned by the destination" wording went red for
+    // correct ledgers, so it now checks immutable run membership instead, and a
+    // fabricated member still fires.
+    let mut fabricated = space.clone();
+    let never_moved = NodeId::from_bytes([77; 32]);
+    post(
+        &mut fabricated,
+        NodeHeader::topology(never_moved, vec![root], NodeKind::Message, 4),
+        PostTarget::Topic(from),
+    )
+    .expect("a node that stayed in `from`");
+    fabricated.move_ledger[0].node_ids.push(never_moved);
+    let fabricated_ownership = ownership::resolve(&fabricated);
+    let stale = stale_ledger_rows(&fabricated, &fabricated_ownership);
+    assert!(
+        stale.iter().any(|row| row.contains("not part of that run")),
+        "a row whose node_ids include a node outside its run must be stale, got {stale:?}"
+    );
+
+    // Two rows in sequence — `A -> B` then a subset `B -> C` — are both true,
+    // which is the whole of #56. Neither may be reported, and the first row must
+    // not be "rescued" merely because a second row exists for another run.
+    let third = new_topic_id(3, [3; 10]);
+    post(
+        &mut space,
+        NodeHeader::topology(NodeId::from_bytes([4; 32]), vec![], NodeKind::Message, 4),
+        PostTarget::NewTopic {
+            topic_id: third,
+            slug: "third".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("third root");
+    move_run(&mut space, &[child], third, ctx).expect("subset move onwards");
+    let ownership = ownership::resolve(&space);
+    assert!(
+        stale_ledger_rows(&space, &ownership).is_empty(),
+        "a row superseded by a later, recorded move is still correct: {:?}",
+        stale_ledger_rows(&space, &ownership)
+    );
+}
+
+// r[verify req-dag-06]
+#[test]
+fn a_subset_move_does_not_make_an_earlier_row_stale() {
+    // #56, reproduced on the engine alone — no sweep, no RNG.
+    //
+    // `move_ledger[].node_ids` is a time-scoped snapshot of *what one operation
+    // moved*, not a durable claim for the life of the row. Naming `{2,3}` out
+    // of `general` records `2: general -> gamma node_ids={2,3}`; a later legal
+    // subset `Move` of `3` into `other` records its own row and leaves the
+    // first row's snapshot correct-but-historical. The partition is sound, so
+    // the predicate must not call the first row stale.
+    use passband_dag::ops::{move_run, name, new_topic_id, post};
+    use passband_dag::{NodeHeader, OpContext, PostTarget};
+    use passband_proto::{LensKind, NodeKind, PrincipalId};
+
+    let root = NodeId::from_bytes([1; 32]);
+    let reply = NodeId::from_bytes([2; 32]);
+    let deeper = NodeId::from_bytes([3; 32]);
+    let other_root = NodeId::from_bytes([50; 32]);
+    let general = new_topic_id(1, [1; 10]);
+    let other = new_topic_id(2, [2; 10]);
+    let gamma = new_topic_id(3, [3; 10]);
+    let ctx = OpContext::new(PrincipalId([9; 32]), 100);
+    let mut space = SpaceState::new();
+
+    post(
+        &mut space,
+        NodeHeader::topology(root, vec![], NodeKind::Message, 1),
+        PostTarget::NewTopic {
+            topic_id: general,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("root");
+    for (node, parent, at) in [(reply, root, 2), (deeper, reply, 3)] {
+        post(
+            &mut space,
+            NodeHeader::topology(node, vec![parent], NodeKind::Message, at),
+            PostTarget::Topic(general),
+        )
+        .expect("reply");
+    }
+    name(
+        &mut space,
+        &[reply, deeper],
+        "gamma",
+        LensKind::Stream,
+        ctx,
+        gamma,
+    )
+    .expect("name the reply chain");
+    post(
+        &mut space,
+        NodeHeader::topology(other_root, vec![], NodeKind::Message, 4),
+        PostTarget::NewTopic {
+            topic_id: other,
+            slug: "other".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("other root");
+    move_run(&mut space, &[deeper], other, ctx).expect("legal subset move");
+
+    let ownership = ownership::resolve(&space);
+    assert_eq!(ownership.home_of(&reply), Some(gamma));
+    assert_eq!(ownership.home_of(&deeper), Some(other));
+    assert_eq!(
+        space.move_ledger.len(),
+        2,
+        "the subset move adds its own row instead of rewriting the carve's"
+    );
+    let stale = stale_ledger_rows(&space, &ownership);
+    assert!(
+        stale.is_empty(),
+        "#56: a legal subset Move must not make the earlier, still-correct row stale: {stale:?}"
+    );
+}
+
+// r[verify req-dag-06]
+#[test]
+fn a_run_root_carried_away_by_another_run_is_not_stale() {
+    // The run-root (rather than `node_ids`) half of #56, and the reason the
+    // supersession test guards that clause too.
+    //
+    // A multi-parent merge is a run root. Moving that merge into `b` records
+    // `merge: a -> b`; the same merge then travels back to `a` as part of `b`'s
+    // own run when `b_root` moves there, and that second row lists it in
+    // `node_ids`. The first row's destination is now correct-and-historical, so
+    // it must not read as "the run is back in from_topic" — the second row is
+    // exactly the record of it arriving. `Move` keeps the ledger for a run that
+    // rejoins by inheritance (RFC 001 §3.1 at most one row per run root), which
+    // is what makes the earlier row the only explanation available.
+    use passband_dag::ops::{move_run, new_topic_id, post};
+    use passband_dag::{NodeHeader, OpContext, PostTarget};
+    use passband_proto::{LensKind, NodeKind, PrincipalId};
+
+    let a_root = NodeId::from_bytes([1; 32]);
+    let b_root = NodeId::from_bytes([50; 32]);
+    let merge = NodeId::from_bytes([9; 32]);
+    let a = new_topic_id(1, [1; 10]);
+    let b = new_topic_id(2, [2; 10]);
+    let ctx = OpContext::new(PrincipalId([9; 32]), 100);
+    let mut space = SpaceState::new();
+
+    for (node, topic, slug, at) in [(a_root, a, "a", 1), (b_root, b, "b", 2)] {
+        post(
+            &mut space,
+            NodeHeader::topology(node, vec![], NodeKind::Message, at),
+            PostTarget::NewTopic {
+                topic_id: topic,
+                slug: slug.to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("root");
+    }
+    post(
+        &mut space,
+        NodeHeader::topology(merge, vec![a_root, b_root], NodeKind::Message, 3),
+        PostTarget::Topic(a),
+    )
+    .expect("merge into a");
+
+    move_run(&mut space, &[merge], b, ctx).expect("move the merge alone");
+    move_run(&mut space, &[b_root], a, ctx).expect("move b's run back into a");
+
+    let ownership = ownership::resolve(&space);
+    assert_eq!(ownership.home_of(&merge), Some(a));
+    assert_eq!(ownership.home_of(&b_root), Some(a));
+    assert!(
+        space
+            .move_ledger
+            .iter()
+            .any(|row| { row.run_root == merge && row.from_topic == a && row.to_topic == b }),
+        "the earlier row for the merge is still on the ledger"
+    );
+    let stale = stale_ledger_rows(&space, &ownership);
+    assert!(
+        stale.is_empty(),
+        "#56: a run root carried along by a later recorded move must not look stale: {stale:?}"
+    );
+}
+
+// r[verify req-dag-06]
+#[test]
+fn a_row_whose_successor_was_consumed_is_not_stale() {
+    // The case that rules out "require a live successor row" as the fix, and
+    // which seed 24 of the depth-6 soak actually hits.
+    //
+    // `Name({2,3})` records `2: beta -> gamma node_ids={2,3}`. `Move(3)` back to
+    // beta records its own row, and `Name(3) -> delta` then `Unname(delta)`
+    // dissolves it again — at which point `move_ledger` retains on both
+    // `from_topic` and `to_topic`, so the `3: gamma -> beta` row is dropped
+    // (RFC 001 §3.1 keeps at most one row per run root). The first row's
+    // `node_ids` still lists `3`, correctly: it *did* move with that carve.
+    // Nothing explains `3`'s absence but the immutable parent graph, so run
+    // membership — not a live successor row — is what keeps the check sound.
+    use passband_dag::ops::{move_run, name, new_topic_id, post, unname};
+    use passband_dag::{NodeHeader, OpContext, PostTarget};
+    use passband_proto::{LensKind, NodeKind, PrincipalId};
+
+    let root = NodeId::from_bytes([1; 32]);
+    let reply = NodeId::from_bytes([2; 32]);
+    let deeper = NodeId::from_bytes([3; 32]);
+    let beta = new_topic_id(1, [1; 10]);
+    let gamma = new_topic_id(2, [2; 10]);
+    let delta = new_topic_id(3, [3; 10]);
+    let ctx = OpContext::new(PrincipalId([9; 32]), 100);
+    let mut space = SpaceState::new();
+
+    post(
+        &mut space,
+        NodeHeader::topology(root, vec![], NodeKind::Message, 1),
+        PostTarget::NewTopic {
+            topic_id: beta,
+            slug: "beta".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("root");
+    for (node, parent, at) in [(reply, root, 2), (deeper, reply, 3)] {
+        post(
+            &mut space,
+            NodeHeader::topology(node, vec![parent], NodeKind::Message, at),
+            PostTarget::Topic(beta),
+        )
+        .expect("reply");
+    }
+    name(
+        &mut space,
+        &[reply, deeper],
+        "gamma",
+        LensKind::Stream,
+        ctx,
+        gamma,
+    )
+    .expect("name");
+    move_run(&mut space, &[deeper], beta, ctx).expect("subset move back to beta");
+    name(&mut space, &[deeper], "delta", LensKind::Stream, ctx, delta).expect("name again");
+    unname(&mut space, delta).expect("unname delta");
+
+    let ownership = ownership::resolve(&space);
+    assert_eq!(ownership.home_of(&reply), Some(gamma));
+    assert_eq!(ownership.home_of(&deeper), Some(beta));
+    assert!(
+        space.move_ledger.iter().all(|row| row.run_root != deeper),
+        "the engine consumed the row for `deeper`, so its move is no longer recorded"
+    );
+    let stale = stale_ledger_rows(&space, &ownership);
+    assert!(
+        stale.is_empty(),
+        "#56: a row whose successor was legitimately consumed is still correct: {stale:?}"
+    );
+}
+
+// r[verify req-dag-06]
+#[test]
+fn the_depth_six_gate_seeds_are_clean() {
+    // The nightly sweeps depth 6 (RFC 007 §4, `.github/workflows/ci.yml`), and
+    // #56 was a harness false positive that only fired there — so the four gate
+    // seeds are pinned at the depth CI actually runs them, independently of
+    // `PASSBAND_SWEEP_DEPTH`. Seeds 2 and 3 are the ones #56 tripped; all four
+    // are asserted so a future predicate regression cannot hide behind one
+    // lucky stream. ~0.4 s at depth 6, so this stays cheap next to the gate.
+    for seed in SEEDS {
+        let report = sweep(6, seed);
+        assert_clean(&report, 6, seed);
+    }
 }
 
 // r[verify req-dag-05]

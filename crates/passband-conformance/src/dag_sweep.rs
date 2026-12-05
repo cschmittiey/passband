@@ -1100,10 +1100,32 @@ impl Sweeper {
 /// entry is one still describing a move that is no longer true, so this check is
 /// on the post-reversal ledger alone, not a diff against the pre-reversal one:
 ///
-/// - a row whose `to_topic` no longer exists, or
-/// - a row whose run root is no longer owned by `to_topic` while it is still
-///   owned by `from_topic` (the move was undone, the row survived), or
-/// - a row whose `node_ids` are not all owned by `to_topic`.
+/// - a row whose `to_topic` no longer exists (the engine drops the rows of a
+///   topic it deletes, so a survivor is corruption), or
+/// - a row whose `from_topic` no longer exists, for the same reason, or
+/// - a row whose run root is no longer owned by `to_topic` (a run root keeps at
+///   most one row, and recording a new move replaces it, so the row present for
+///   a root is by construction the latest word on where that run went), or
+/// - a row whose `node_ids` contain a node **outside the run** — one that is not
+///   `run_root` or a descendant of it in the immutable parent graph.
+///
+/// The last clause is deliberately *structural* rather than a home comparison
+/// (`#56`). `node_ids` is a time-scoped snapshot of what one operation moved,
+/// not a durable claim for the life of the row, so a node leaving `to_topic`
+/// later is normal — and not always recorded: a later `Move` of a subset records
+/// its own row, but a dissolve or a re-inheritance may legitimately drop that
+/// row, because `move_ledger` keeps at most one row per run root by design
+/// (RFC 001 §3.1). Requiring a live successor row per moved node would make the
+/// predicate red for correct ledgers, which is exactly the harness bug in #56.
+/// Parent edges, by contrast, are immutable (RFC 001 §2.2), so run membership
+/// never goes stale: a node that was ever carried with `run_root` still is, and
+/// one that was not still is not. That keeps the check able to catch a
+/// mis-recorded run without reading history into a snapshot.
+///
+/// Two clauses are qualified by *supersession*, which is the one departure a
+/// row cannot see on its own: another row whose `from_topic` is this row's
+/// `to_topic` and which lists the node in `node_ids` is the record of that node
+/// leaving — a run root carried along by a different run, for instance.
 ///
 /// A *missing* row is deliberately not a stale row: `move_ledger` keeps at most
 /// one row per run root by design (RFC 001 §3.1), so re-recording a row for the
@@ -1113,45 +1135,82 @@ impl Sweeper {
 pub fn stale_ledger_rows(space: &SpaceState, ownership: &Ownership) -> Vec<String> {
     let mut stale = Vec::new();
     for row in &space.move_ledger {
-        let to_exists = space.topics.contains_key(&row.to_topic);
-        let run_home = ownership.home.get(&row.run_root).copied();
-        let nodes_misplaced: Vec<NodeId> = row
-            .node_ids
-            .iter()
-            .copied()
-            .filter(|node| ownership.home.get(node).copied() != Some(row.to_topic))
-            .collect();
-        if !to_exists {
+        // `true` when some other row records `node` leaving this row's
+        // destination, i.e. the claim this row made has since been superseded.
+        let superseded = |node: &NodeId| {
+            space.move_ledger.iter().any(|later| {
+                later.run_root != row.run_root
+                    && later.from_topic == row.to_topic
+                    && later.node_ids.contains(node)
+            })
+        };
+        if !space.topics.contains_key(&row.to_topic) {
             stale.push(format!(
                 "{}: {} -> {} but the destination no longer exists",
                 row.run_root, row.from_topic, row.to_topic
             ));
-        } else if run_home == Some(row.from_topic) {
+            continue;
+        }
+        if !space.topics.contains_key(&row.from_topic) {
             stale.push(format!(
-                "{}: claims {} -> {} but the run is back in {}",
-                row.run_root, row.from_topic, row.to_topic, row.from_topic
+                "{}: {} -> {} but the source no longer exists",
+                row.run_root, row.from_topic, row.to_topic
             ));
-        } else if !nodes_misplaced.is_empty() {
+            continue;
+        }
+        let run_home = ownership.home.get(&row.run_root).copied();
+        if run_home != Some(row.to_topic) && !superseded(&row.run_root) {
             stale.push(format!(
-                "{}: claims {} -> {} but {} {} {} not owned by the destination",
+                "{}: claims {} -> {} but the run is now in {}",
                 row.run_root,
                 row.from_topic,
                 row.to_topic,
-                nodes_misplaced.len(),
-                if nodes_misplaced.len() == 1 {
-                    "node"
-                } else {
-                    "nodes"
-                },
-                if nodes_misplaced.len() == 1 {
-                    "is"
-                } else {
-                    "are"
-                }
+                run_home.map_or_else(|| "no topic".to_owned(), |topic| topic.to_string())
+            ));
+            continue;
+        }
+        // Run membership is a property of the immutable parent graph, so this
+        // clause can never fire for a row the engine wrote — not even after the
+        // nodes have moved on.
+        let run = run_members(space, row.run_root);
+        let outside: Vec<NodeId> = row
+            .node_ids
+            .iter()
+            .copied()
+            .filter(|node| !run.contains(node))
+            .collect();
+        if !outside.is_empty() {
+            stale.push(format!(
+                "{}: claims {} -> {} but {} node(s) in node_ids are not part of that run: [{}]",
+                row.run_root,
+                row.from_topic,
+                row.to_topic,
+                outside.len(),
+                join_ids(&outside)
             ));
         }
     }
     stale
+}
+
+/// `root` plus every node reachable from it along parent edges, in stable order.
+fn run_members(space: &SpaceState, root: NodeId) -> BTreeSet<NodeId> {
+    let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (node, header) in &space.nodes {
+        for parent in &header.parents {
+            children.entry(*parent).or_default().push(*node);
+        }
+    }
+    let mut members = BTreeSet::from([root]);
+    let mut frontier = vec![root];
+    while let Some(node) = frontier.pop() {
+        for child in children.get(&node).map_or(&[][..], Vec::as_slice) {
+            if members.insert(*child) {
+                frontier.push(*child);
+            }
+        }
+    }
+    members
 }
 
 /// Whether `Preview` and `Name` returned the same refusal code.
