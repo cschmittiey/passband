@@ -1,13 +1,23 @@
 //! Typed refusals raised while deciding whether to trust an identity record.
 //!
-//! Every variant is a refuse-don't-guess outcome: a log that trips one of these
-//! is rejected whole rather than partially trusted, and the variant names are
-//! part of the public contract so callers branch on the exact failure instead
-//! of parsing prose.
+//! Every variant is a refuse-don't-guess outcome: a record that trips one of
+//! these is rejected rather than partially trusted, and the variant names are
+//! part of the public contract so callers branch on the exact failure instead of
+//! parsing prose.
+//!
+//! Two families share one type because callers handle both in the same pass over
+//! a record: [`CryptoError::EmptyLog`] and friends say a key log cannot be
+//! replayed (RFC 002 §2.5.3), while [`CryptoError::InvalidEd25519Signature`] and
+//! friends say a signature, or the device authorization behind it, is not
+//! acceptable (RFC 002 §2.4, §2.5.2, §2.5.4). Splitting them would make every
+//! caller write a two-arm error wrapper to answer one question.
 
 use std::fmt;
 
-/// Why a principal key log cannot be replayed (RFC 002 §2.5.3).
+use passband_proto::{PrincipalId, SignatureContext};
+
+/// Why a key log cannot be replayed, or why a signature is not acceptable
+/// (RFC 002 §2.4, §2.5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
     /// The log carries no entries, so there is no genesis entry to anchor it.
@@ -87,6 +97,85 @@ pub enum CryptoError {
         /// The twice-revoked device.
         device_seq: u32,
     },
+
+    /// The Ed25519 public key bytes do not decode to a point on the twisted
+    /// Edwards curve (ZIP 215 rule 1). Non-canonical encodings are *not* this
+    /// error: ZIP 215 accepts them.
+    InvalidEd25519PublicKey,
+    /// The 64 signature bytes fail the pinned ZIP 215 rule: `R` does not decode,
+    /// `s` is not less than the group order `L`, or the cofactored group
+    /// equation does not hold.
+    InvalidEd25519Signature,
+    /// The record carries `Signature::Hybrid` but the resolved signer has no
+    /// ML-DSA-65 public key, so the post-quantum half cannot be checked
+    /// (RFC 002 §2.5.1: a hybrid signature from a signer without one is
+    /// rejected, never accepted on the strength of the Ed25519 half).
+    MissingMlDsa65Key,
+    /// The ML-DSA-65 public key bytes are not 1,952 bytes, or do not decode.
+    InvalidMlDsa65Key,
+    /// The ML-DSA-65 signature bytes are not 3,309 bytes, or do not decode.
+    InvalidMlDsa65Signature,
+    /// Either half of a hybrid signature failed to verify. Both components sign
+    /// the same digest under the same context, so one clear verdict is enough.
+    InvalidHybridSignature,
+    /// This build has no ML-DSA-65 verifier compiled in, so it cannot check the
+    /// post-quantum half of a hybrid signature. Returned instead of silently
+    /// skipping the check (RFC 002 §2.5.1).
+    MlDsaUnsupported,
+    /// `passband:v1:device-cert` is reserved: no v1 record is signed under it,
+    /// so a signature presented there is always refused (RFC 002 §2.5.1).
+    ReservedContext {
+        /// The reserved context that was used.
+        context: SignatureContext,
+    },
+    /// No device certificate with this `device_seq` exists in the signer's key
+    /// log, so there is no key to check the signature against (RFC 002 §2.5.2).
+    UnknownDevice {
+        /// The principal named by the record.
+        principal: PrincipalId,
+        /// The `device_seq` the record claims.
+        device_seq: u32,
+    },
+    /// The device certificate exists but had already expired at the record's own
+    /// timestamp (RFC 002 §2.5.2: `timestamp <= expires_at_ms`).
+    DeviceExpired {
+        /// The expired device.
+        device_seq: u32,
+        /// The certificate's `expires_at_ms`.
+        expires_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// The device is revoked under RFC 002 §2.5.4 rule 1: the record's timestamp
+    /// is at or after `revoked_at_ms`, so it is rejected unconditionally.
+    DeviceRevoked {
+        /// The revoked device.
+        device_seq: u32,
+        /// The `revoked_at_ms` cutoff.
+        revoked_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// The resolver returned a certificate for a different principal than the
+    /// record's author. A device key never authorizes another principal's nodes.
+    WrongPrincipal {
+        /// The principal the record names.
+        expected: PrincipalId,
+        /// The principal the resolved certificate belongs to.
+        found: PrincipalId,
+    },
+    /// The device was revoked *after* the record's timestamp, but the caller
+    /// supplied no prior-admission evidence (RFC 002 §2.5.4 rule 2). A holder of
+    /// a stolen device key chooses its own timestamps, so `x < t` alone is never
+    /// enough to accept a record: this refusal is the safe default.
+    RevocationNeedsAdmissionEvidence {
+        /// The revoked device.
+        device_seq: u32,
+        /// The `revoked_at_ms` cutoff.
+        revoked_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
 }
 
 impl fmt::Display for CryptoError {
@@ -139,6 +228,68 @@ impl fmt::Display for CryptoError {
             Self::DeviceAlreadyRevoked { device_seq } => {
                 write!(f, "device {device_seq} is already revoked")
             },
+
+            Self::InvalidEd25519PublicKey => {
+                f.write_str("Ed25519 public key is not a point on the curve")
+            },
+            Self::InvalidEd25519Signature => {
+                f.write_str("Ed25519 signature fails the ZIP 215 validation rule")
+            },
+            Self::MissingMlDsa65Key => {
+                f.write_str("hybrid signature requires an ML-DSA-65 public key for the signer")
+            },
+            Self::InvalidMlDsa65Key => f.write_str("invalid ML-DSA-65 public key"),
+            Self::InvalidMlDsa65Signature => f.write_str("invalid ML-DSA-65 signature"),
+            Self::InvalidHybridSignature => {
+                f.write_str("hybrid signature failed Ed25519 or ML-DSA-65 verification")
+            },
+            Self::MlDsaUnsupported => f.write_str(
+                "this build has no ML-DSA-65 verifier; hybrid signatures cannot be checked",
+            ),
+            Self::ReservedContext { context } => {
+                write!(
+                    f,
+                    "no v1 record is signed under the reserved context {context}"
+                )
+            },
+            Self::UnknownDevice {
+                principal,
+                device_seq,
+            } => write!(
+                f,
+                "principal {principal} has no certified device {device_seq}"
+            ),
+            Self::DeviceExpired {
+                device_seq,
+                expires_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "device {device_seq} expired at {expires_at_ms}, record claims {at_ms}"
+            ),
+            Self::DeviceRevoked {
+                device_seq,
+                revoked_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "device {device_seq} was revoked at {revoked_at_ms}, record claims {at_ms}"
+            ),
+            Self::WrongPrincipal { expected, found } => {
+                write!(
+                    f,
+                    "device certificate belongs to {found}, record names {expected}"
+                )
+            },
+            Self::RevocationNeedsAdmissionEvidence {
+                device_seq,
+                revoked_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "device {device_seq} was revoked at {revoked_at_ms} and the record claiming {at_ms} \
+                 has no prior-admission evidence"
+            ),
         }
     }
 }
