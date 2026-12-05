@@ -185,6 +185,8 @@ dependencies = [
 name = "passband-crypto"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "minicbor",
  "passband-proto",
 ]
 
