@@ -54,10 +54,15 @@ pub enum SignatureContext {
     DelegationRevoke,
     CapabilityGrant,
     HandleClaim,
+    /// The `Hello` possession proof: a device key signing a Hub-issued nonce
+    /// bound to the connection (RFC 003 §2.3 step 1, `REQ-SYN-08`). Not a
+    /// signed *record*; the context exists so the proof can never verify as a
+    /// node, naming op, or any other signed object (`REQ-CRY-08`).
+    HelloPossession,
 }
 
 impl SignatureContext {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Node,
         Self::NamingOp,
         Self::KeyLog,
@@ -70,6 +75,7 @@ impl SignatureContext {
         Self::DelegationRevoke,
         Self::CapabilityGrant,
         Self::HandleClaim,
+        Self::HelloPossession,
     ];
 
     /// The ASCII wire string: the ML-DSA context and the Ed25519 prefix.
@@ -88,6 +94,7 @@ impl SignatureContext {
             Self::DelegationRevoke => "passband:v1:delegation-revoke",
             Self::CapabilityGrant => "passband:v1:capability-grant",
             Self::HandleClaim => "passband:v1:handle-claim",
+            Self::HelloPossession => "passband:v1:hello-possession",
         }
     }
 

@@ -470,7 +470,7 @@ fn contexts_fixture_matches_the_pinned_wire_table() {
         );
         seen.push(message);
     }
-    assert_eq!(seen.len(), 12);
+    assert_eq!(seen.len(), SignatureContext::ALL.len());
 }
 
 // r[verify req-cry-08]

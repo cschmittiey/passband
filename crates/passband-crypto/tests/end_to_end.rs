@@ -715,5 +715,11 @@ fn steward_quorum_and_agent_attestation_hold_alongside_the_delegation_walk() {
 }
 
 /// The pinned register length, asserted so a new context cannot be added without
-/// touching the conformance fixtures.
-const SIGNING_CONTEXTS_LEN: usize = 12;
+/// a deliberate fixture review.
+///
+/// `passband:v1:hello-possession` (RFC 003 §2.3 step 1) is the one context with
+/// no `.vec` under `passband-proto/testdata/identity/`: it signs a
+/// Hub-issued nonce bound to a connection, not a stored record, so there is no
+/// `SignedObject` to produce vectors for. Its vectors are the sabotage runs in
+/// `passband-hub` instead. Bumping this counter is how a reader notices.
+const SIGNING_CONTEXTS_LEN: usize = 13;

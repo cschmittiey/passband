@@ -95,6 +95,8 @@ impl HubStore {
         }
         let mut write = self.write_space(space).await?;
         write.require_visibility(false)?;
+        // r[impl req-syn-09]
+        write.require_active().await?;
         if let Some(seq) = write.naming_seq(&plan.op_id).await? {
             write.tx.commit().await?;
             return read_seq(seq);

@@ -229,12 +229,12 @@ fn every_context_pair_over_one_digest_verifies_only_on_the_diagonal() {
     }
     assert_eq!(
         checked,
-        11 * 12,
+        12 * 13,
         "every usable context against every context"
     );
 }
 
-/// Every context's wire string round-trips through `from_wire`, and the twelve
+/// Every context's wire string round-trips through `from_wire`, and the thirteen
 /// strings are distinct (the `REQ-CRY-08` acceptance criterion's second half).
 // r[verify req-cry-08]
 #[test]
@@ -248,6 +248,6 @@ fn every_context_round_trips_its_wire_string() {
             "{context} repeats a wire string"
         );
     }
-    assert_eq!(seen.len(), 12);
+    assert_eq!(seen.len(), 13);
     assert_eq!(SignatureContext::from_wire("passband:v1:nope"), None);
 }

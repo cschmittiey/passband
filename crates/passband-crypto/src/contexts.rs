@@ -53,11 +53,14 @@ pub const CAPABILITY_GRANT: &str = "passband:v1:capability-grant";
 /// Context for a signed handle claim (RFC 002 §2.5.6).
 pub const HANDLE_CLAIM: &str = "passband:v1:handle-claim";
 
+/// Context for a `Hello` possession proof (RFC 003 §2.3 step 1, `REQ-SYN-08`).
+pub const HELLO_POSSESSION: &str = "passband:v1:hello-possession";
+
 /// Every pinned context, in [`SignatureContext::ALL`] order.
 ///
 /// A table rather than a list of individual lookups so a test can prove the
 /// register is complete and that no two contexts collide.
-pub const ALL: [(SignatureContext, &str); 12] = [
+pub const ALL: [(SignatureContext, &str); 13] = [
     (SignatureContext::Node, NODE),
     (SignatureContext::NamingOp, NAMING_OP),
     (SignatureContext::KeyLog, KEY_LOG),
@@ -70,6 +73,7 @@ pub const ALL: [(SignatureContext, &str); 12] = [
     (SignatureContext::DelegationRevoke, DELEGATION_REVOKE),
     (SignatureContext::CapabilityGrant, CAPABILITY_GRANT),
     (SignatureContext::HandleClaim, HANDLE_CLAIM),
+    (SignatureContext::HelloPossession, HELLO_POSSESSION),
 ];
 
 #[cfg(test)]

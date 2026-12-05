@@ -1376,7 +1376,13 @@ pub const CONTEXT_HANDLE_CLAIM: &str = "7061737362616e643a76313a68616e646c652d63
 ///
 /// The Ed25519 message is `ctx || digest`; ML-DSA-65 uses the same string as
 /// its FIPS 204 context. No string is a prefix of another.
-pub const SIGNATURE_CONTEXTS: [(&str, &str); 12] = [
+pub const SIGNATURE_CONTEXTS: [(&str, &str); 13] = [
+    (
+        // RFC 003 §2.3 step 1: the `Hello` possession proof. Not a signed
+        // record, so it has no `.vec`, but it is a pinned context all the same.
+        "passband:v1:hello-possession",
+        "7061737362616e643a76313a68656c6c6f2d706f7373657373696f6e",
+    ),
     (
         "passband:v1:capability-grant",
         "7061737362616e643a76313a6361706162696c6974792d6772616e74",

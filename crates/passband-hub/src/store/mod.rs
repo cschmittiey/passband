@@ -18,6 +18,7 @@
 //! Integration tests use `DATABASE_URL` with an isolated development role
 //! allowed to create test databases (the Compose role works).
 
+mod governance;
 mod modlog;
 mod naming;
 mod private;
@@ -29,6 +30,7 @@ use passband_proto::{
     DecodeError, NodeId, PrincipalId, Signature, SpaceId, SpaceVisibility, TopicId,
 };
 use sqlx::{PgPool, Postgres, Transaction};
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::StreamCursor;
@@ -42,6 +44,10 @@ pub use sync::{BoardTopic, FrontierSnapshot};
 #[derive(Clone)]
 pub struct HubStore {
     pool: PgPool,
+    /// This Hub's own public URL, as a governance head names it. `None` on a
+    /// local or single-Hub deployment, where the Hub cannot decide it has been
+    /// deposed (RFC 003 §1.3, `REQ-SYN-09`).
+    self_url: Option<Arc<str>>,
 }
 
 /// Resolves the certified device key for the exact principal/sequence and
@@ -103,13 +109,38 @@ pub enum StoreError {
     TimestampRange,
     #[error("invalid persisted {0}")]
     InvalidRow(&'static str),
+    /// A newer governance head exists and does not name this Hub, so this Hub
+    /// is deposed for the Space (RFC 003 §1.3, `REQ-SYN-09`).
+    #[error("deposed: the current governance head {head} does not name this Hub")]
+    Deposed { head: NodeId },
 }
 
 impl HubStore {
-    /// Uses the caller's connection pool.
+    /// Uses the caller's connection pool. The Hub has no governance identity,
+    /// so it never refuses a write for being deposed (`REQ-SYN-09` stays
+    /// report-only).
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            self_url: None,
+        }
+    }
+
+    /// Same store, with this Hub's own public URL so a governance head can be
+    /// checked against it (`REQ-SYN-09`).
+    #[must_use]
+    pub fn with_url(pool: PgPool, self_url: impl Into<Arc<str>>) -> Self {
+        Self {
+            pool,
+            self_url: Some(self_url.into()),
+        }
+    }
+
+    /// The URL this Hub publishes as, if configured.
+    #[must_use]
+    pub fn self_url(&self) -> Option<&str> {
+        self.self_url.as_deref()
     }
 
     /// Installs pending schema versions. Use a direct connection pool for
@@ -152,8 +183,8 @@ impl HubStore {
 
     async fn write_space(&self, id: SpaceId) -> Result<SpaceWrite, StoreError> {
         let mut tx = lock_space(&self.pool, id).await?;
-        let (kind, epoch, seq) = sqlx::query_as(
-            "SELECT kind, current_epoch, current_seq FROM spaces WHERE space_id = $1",
+        let (kind, epoch, seq, governance_head): (i16, i64, i64, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT kind, current_epoch, current_seq, governance_head FROM spaces WHERE space_id = $1",
         )
         .bind(id.0.as_slice())
         .fetch_optional(&mut *tx)
@@ -164,6 +195,8 @@ impl HubStore {
             id,
             kind,
             cursor: cursor_from_row(epoch, seq)?,
+            governance_head: governance_head.map(id_from_row).transpose()?,
+            self_url: self.self_url.clone(),
         })
     }
 }
@@ -189,6 +222,11 @@ struct SpaceWrite {
     id: SpaceId,
     kind: i16,
     cursor: StreamCursor,
+    /// The governance head read under this transaction's lock, so the fence
+    /// cannot be raced by a head that arrived after the session opened.
+    governance_head: Option<NodeId>,
+    /// This Hub's own URL, copied from the store.
+    self_url: Option<Arc<str>>,
 }
 
 #[repr(i16)]
