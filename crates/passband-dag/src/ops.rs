@@ -240,14 +240,11 @@ pub fn name(
     ctx: OpContext,
     topic_id: TopicId,
 ) -> Result<TopicId, RefusalCode> {
-    let plan = carve::solve(space, tops)?;
+    // Preview first: graph-derived refusals (including `WholeTopic`) must win
+    // over slug/topic-id ones so `Preview` and `Name` agree (`REQ-DAG-07`).
+    let plan = carve::preview(space, tops)?;
     let before = resolve(space);
     ensure_slug_free(space, None, slug)?;
-    if plan.nodes == before.members(plan.home) {
-        return Err(RefusalCode::WholeTopic {
-            topic_id: plan.home,
-        });
-    }
     if space.topics.contains_key(&topic_id) {
         return Err(RefusalCode::DuplicateSlug {
             slug: slug.to_owned(),

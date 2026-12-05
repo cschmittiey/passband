@@ -123,14 +123,25 @@ pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCo
     })
 }
 
-/// `Preview`: runs the carve solver and returns the plan it would apply
+/// `Preview`: runs the carve solver and returns the plan `Name` would apply
 /// (RFC 001 §3.3, `REQ-DAG-07`).
 ///
+/// `Name` calls this before any slug or topic-id check, so the graph-derived
+/// outcome of the two can never diverge. `Move` uses [`solve`] directly
+/// because relocating a whole topic is legal there.
+///
 /// # Errors
-/// Exactly the refusals [`solve`] produces.
+/// Every refusal [`solve`] produces, plus `WholeTopic` when the carve would take
+/// every node its home topic owns.
 // r[impl req-dag-07]
 pub fn preview(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCode> {
-    solve(space, tops)
+    let plan = solve(space, tops)?;
+    if plan.nodes == ownership::resolve(space).members(plan.home) {
+        return Err(RefusalCode::WholeTopic {
+            topic_id: plan.home,
+        });
+    }
+    Ok(plan)
 }
 
 /// Children of every topology node, in stable id order.

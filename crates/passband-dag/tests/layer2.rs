@@ -214,6 +214,81 @@ fn preview_agrees_with_the_carve_name_applies() {
     assert!(compared >= 3, "the parity check must actually run");
 }
 
+/// Regression for issue #32: selecting a topic's root previewed as carvable
+/// while `Name` refused it as `WholeTopic`.
+// r[verify req-dag-07]
+// r[verify req-dag-08]
+#[test]
+fn preview_refuses_a_whole_topic_carve_exactly_like_name() {
+    let room = tid(1);
+    let mut space = SpaceState::new();
+    post(
+        &mut space,
+        NodeHeader::topology(nid(1), vec![], NodeKind::Message, 1_000),
+        PostTarget::NewTopic {
+            topic_id: room,
+            slug: "room".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("root");
+    post(
+        &mut space,
+        NodeHeader::topology(nid(2), vec![nid(1)], NodeKind::Message, 1_100),
+        PostTarget::Topic(room),
+    )
+    .expect("reply");
+    assert_invariants(&space);
+
+    // Positive control: the reply alone is carvable, and both agree on it.
+    let plan = preview(&space, &[nid(2)]).expect("the reply alone is carvable");
+    let mut carved = space.clone();
+    let target = name(
+        &mut carved,
+        &[nid(2)],
+        "reply-only",
+        LensKind::Stream,
+        ctx(2_000),
+        tid(2),
+    )
+    .expect("name applies the previewed carve");
+    assert_eq!(resolve(&carved).members(target), plan.nodes);
+
+    // The whole topic: both refuse with exactly the same code. The slug and
+    // topic id are fresh, so nothing but the whole-topic rule can refuse.
+    let expected = RefusalCode::WholeTopic { topic_id: room };
+    assert_eq!(preview(&space, &[nid(1)]), Err(expected.clone()));
+    let mut named = space.clone();
+    assert_eq!(
+        name(
+            &mut named,
+            &[nid(1)],
+            "fresh-slug",
+            LensKind::Stream,
+            ctx(2_000),
+            tid(3),
+        ),
+        Err(expected.clone())
+    );
+    assert_eq!(named, space, "REQ-DAG-08: refused Name mutated state");
+
+    // A slug collision does not change the refusal: the graph-derived refusal
+    // wins, because `Preview` has no slug to check.
+    let mut colliding = space.clone();
+    assert_eq!(
+        name(
+            &mut colliding,
+            &[nid(1)],
+            "room",
+            LensKind::Stream,
+            ctx(2_000),
+            tid(3),
+        ),
+        Err(expected.clone())
+    );
+    assert_eq!(colliding, space, "REQ-DAG-08: refused Name mutated state");
+}
+
 // r[verify req-dag-06]
 #[test]
 fn name_then_unname_restores_the_partition_and_clears_the_ledger() {
