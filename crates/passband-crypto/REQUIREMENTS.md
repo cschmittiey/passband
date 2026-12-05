@@ -12,6 +12,7 @@ cargo test -p passband-crypto --test conformance       # pinned cross-implementa
 cargo test -p passband-crypto --test properties        # proptest + mutation sweeps
 cargo test -p passband-crypto --test end_to_end        # the full genesis → revocation walk
 cargo test -p passband-crypto --no-default-features    # the PQ-off path
+cargo test -p passband-crypto --test requirements_map    # this file, checked against the tree
 ```
 
 Three conventions the table relies on:
@@ -25,13 +26,20 @@ Three conventions the table relies on:
   refusal as a pass, so "cannot check" can never look like "forged".
 - **No test reads the clock, the network, or unseeded randomness.** Every key comes
   from a fixed seed byte, every timestamp is a literal, and the fixture generator
-  signs with the deterministic FIPS 204 variant.
+  signs with the deterministic FIPS 204 variant. `tests/determinism.rs` enforces
+  this structurally over every file under `tests/`, and the proptest block pins an
+  explicit `RngSeed::Fixed` rather than accepting proptest's default `Random` seed.
+- **`(N tests)` means every `#[test]` in that file**, not just the ones carrying an
+  `r[verify]` marker. Marker counts are a different number and belong to
+  `tracey query rule req-cry-NN`, which owns them. `tests/requirements_map.rs`
+  asserts both halves mechanically: every `mod::*` count equals the file's
+  `#[test]` tally, and every `mod::test_name` cited below resolves to a real `fn`.
 
 ## REQ-CRY-01 — invalid or mismatched node signatures are rejected
 
 | test | what it pins |
 | --- | --- |
-| `node_verification::*` (9 tests) | device rules, expiry, wrong principal, wrong device_seq |
+| `node_verification::*` (13 tests) | device rules, expiry, wrong principal, wrong device_seq |
 | `node_bytes::*` (4 tests) | verification over exact received bytes, not a re-encode |
 | `verifier_with_keylog::a_replayed_key_log_resolves_devices_and_revocation_ends_verification` | a replayed log plus the verifier compose |
 | `end_to_end::genesis_through_delegation_to_revocation_walks_the_whole_public_api` | the same node verifies, then stops verifying after revocation |
@@ -73,7 +81,7 @@ Three conventions the table relies on:
 
 | test | what it pins |
 | --- | --- |
-| `handle_verification::*` (17 tests) | forward record vs signed claim, UTS #46, UTS #39 homographs, equivocation |
+| `handle_verification::*` (16 tests) | forward record vs signed claim, UTS #46, UTS #39 homographs, equivocation |
 | `fixture_consistency::handle_claim_fixture_signs_its_unsigned_form` | the pinned claim and its digest |
 | `end_to_end::steward_quorum_and_agent_attestation_hold_alongside_the_delegation_walk` | `current_handle_claim` under the active root |
 
@@ -133,6 +141,14 @@ by either `impl` annotation here, so it does not count as covered.
   crate consumes those preimages and never re-derives them. `fixture_consistency`
   re-checks them from the raw bytes as an independent implementation would, but the
   requirement itself is proto's.
+
+  One nuance so the file does not contradict itself: the crate carries **no**
+  `r[impl req-cry-13]`, but `properties::every_signed_type_round_trips_through_canonical_cbor`
+  does carry an `r[verify req-cry-13]`. That is deliberate. A `verify` reference is
+  a test that *proves* the rule; a downstream consumer re-encoding proto's bytes
+  byte-identically is real evidence for the vectors even though the vectors
+  themselves are proto's to define. `tracey query validate` stays clean because the
+  `impl` side lives in proto. It does not move the coverage number for this crate.
 
 ## What the pinned fixtures cover
 

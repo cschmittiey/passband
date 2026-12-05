@@ -56,6 +56,12 @@
 //! - `tests/end_to_end.rs` — one life of a space through the public API only:
 //!   genesis → `DeviceCertIssue` → `RootRotate` → delegation → node author
 //!   verification → revoke → the node stops verifying.
+//! - `tests/determinism.rs` — the "no clock, no network, no unseeded randomness"
+//!   criterion, proved by scanning every file under `tests/`; the file list is
+//!   checked against the directory so a new file cannot be silently skipped.
+//! - `tests/requirements_map.rs` — the map itself, checked against the tree: every
+//!   grouped count equals that file's `#[test]` tally and every cited test name
+//!   resolves to a real function.
 
 mod agent;
 mod contexts;

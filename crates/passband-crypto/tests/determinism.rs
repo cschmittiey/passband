@@ -15,7 +15,12 @@
 //! the suite. Everything under `tests/` is.
 
 /// Every test source file in this crate, as `(path, contents)`.
-const TEST_SOURCES: [(&str, &str); 21] = [
+///
+/// `include_str!` rather than a runtime read, so the scanned bytes are exactly the
+/// bytes the compiler compiled. The list has to be exhaustive — see
+/// `every_test_source_is_listed_here`, which checks it against the directory
+/// listing rather than against a hand-maintained count.
+const TEST_SOURCES: [(&str, &str); 24] = [
     ("tests/agent_policy.rs", include_str!("agent_policy.rs")),
     (
         "tests/common/fixtures.rs",
@@ -34,6 +39,7 @@ const TEST_SOURCES: [(&str, &str); 21] = [
         "tests/fixture_consistency.rs",
         include_str!("fixture_consistency.rs"),
     ),
+    ("tests/golden_keylog.rs", include_str!("golden_keylog.rs")),
     (
         "tests/governance_policy.rs",
         include_str!("governance_policy.rs"),
@@ -52,7 +58,12 @@ const TEST_SOURCES: [(&str, &str); 21] = [
     ),
     ("tests/policy/mod.rs", include_str!("policy/mod.rs")),
     ("tests/properties.rs", include_str!("properties.rs")),
+    (
+        "tests/requirements_map.rs",
+        include_str!("requirements_map.rs"),
+    ),
     ("tests/space_id.rs", include_str!("space_id.rs")),
+    ("tests/support/mod.rs", include_str!("support/mod.rs")),
     (
         "tests/verifier_with_keylog.rs",
         include_str!("verifier_with_keylog.rs"),
@@ -148,17 +159,77 @@ fn no_test_uses_a_test_only_back_door() {
 #[test]
 fn every_test_source_is_listed_here() {
     // If a file is added under `tests/` and not registered above, the two checks
-    // silently stop covering it. This list is the enumeration, so it has to be
-    // complete — which is why the array is spelled out rather than globbed.
-    const EXPECTED: usize = 21;
-    assert_eq!(
-        TEST_SOURCES.len(),
-        EXPECTED,
-        "add the new test file to TEST_SOURCES, or the determinism check skips it"
+    // silently stop covering it. The list is the enumeration, so it has to be
+    // complete — and the only way to notice an omission is to compare it against
+    // the directory the compiler actually compiled from. A hand-maintained count
+    // (the previous version of this test) is its own oracle and can never fail:
+    // it drifted from 21 to 23 files without a peep.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tests_dir = manifest.join("tests");
+    let mut on_disk = Vec::new();
+    collect_rust_sources(&tests_dir, manifest, &mut on_disk);
+    on_disk.sort_unstable();
+
+    let mut listed: Vec<String> = TEST_SOURCES
+        .iter()
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    listed.sort_unstable();
+
+    let missing: Vec<&String> = on_disk.iter().filter(|p| !listed.contains(p)).collect();
+    let stale: Vec<&String> = listed.iter().filter(|p| !on_disk.contains(p)).collect();
+    assert!(
+        missing.is_empty(),
+        "these test files are on disk but missing from TEST_SOURCES, so the \
+         determinism and back-door checks skip them:\n{}",
+        missing
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
-    let mut paths: Vec<&str> = TEST_SOURCES.iter().map(|(path, _)| *path).collect();
-    paths.sort_unstable();
-    for pair in paths.windows(2) {
+    assert!(
+        stale.is_empty(),
+        "TEST_SOURCES lists files that no longer exist (typo, or a rename):\n{}",
+        stale
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    for pair in listed.windows(2) {
         assert_ne!(pair[0], pair[1], "{} is listed twice", pair[0]);
+    }
+}
+
+/// Recursively collect `*.rs` files under `dir`, as slash-separated paths
+/// relative to `root` (so `tests/policy/mod.rs`).
+fn collect_rust_sources(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|err| {
+        panic!("cannot read {}: {err}", dir.display());
+    });
+    for entry in entries {
+        let entry = entry.expect("directory entry");
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rust_sources(&path, root, out);
+            continue;
+        }
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs") {
+            continue;
+        }
+        let relative = path.strip_prefix(root).expect("path is under the manifest");
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            parts.push(
+                component
+                    .as_os_str()
+                    .to_str()
+                    .expect("utf-8 source path")
+                    .to_owned(),
+            );
+        }
+        out.push(parts.join("/"));
     }
 }

@@ -28,6 +28,7 @@ mod common;
 mod support;
 
 use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
 use support::*;
 
 use passband_crypto::{
@@ -114,7 +115,19 @@ fn every_signed_type_round_trips_through_canonical_cbor() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+    // The generated cases must be the same set on every run: the acceptance
+    // criterion for this card is "no test depends on randomness that is not
+    // seeded/controlled", and `ProptestConfig::default()` carries
+    // `rng_seed: RngSeed::Random` (proptest 1.11, `test_runner/config.rs:183`),
+    // which reseeds per run unless `PROPTEST_RNG_SEED` happens to be set in the
+    // ambient environment — i.e. unless the guarantee is outside our control.
+    // Pinning the seed makes a failure here reproducible by anyone, which is the
+    // whole point of a regression suite; this is not a fuzzer.
+    #![proptest_config(ProptestConfig {
+        cases: 24,
+        rng_seed: RngSeed::Fixed(0x0bad_c0de_1717_2026),
+        ..ProptestConfig::default()
+    })]
 
     /// A node built from arbitrary free fields is byte-stable. Only the fields
     /// that a `Message` may legally vary are generated, so every case is a valid
