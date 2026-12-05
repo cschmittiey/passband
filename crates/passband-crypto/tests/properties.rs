@@ -399,8 +399,48 @@ fn mutating_any_signed_node_field_fails_verification() {
             field: "client_nonce",
             apply: |n| n.client_nonce[0] ^= 1,
         },
+        // `target` is `Option<NodeId>`, and the encoder emits key 7 *only* when it
+        // is present, so the map length itself changes across the two states. A
+        // sweep that only ever starts from `None` never encodes key 7 at all, so a
+        // bug in the optional-key path would pass it. Both directions are swept:
+        // absent -> present here, present -> different and present -> absent on the
+        // annotation record underneath.
+        Mutation::<Node> {
+            field: "target (absent -> present)",
+            apply: |n| n.target = Some(node_id(0x55)),
+        },
     ];
     sweep("Node", &keys, &node, &node.signature, &mutations);
+
+    // Only an annotation kind may legally carry `target` (`Node::validate` refuses
+    // it on every other kind), so the present-value sweep starts from a node the
+    // wire contract would accept rather than from a record that only exists to be
+    // re-encoded.
+    let mut annotation = base_node();
+    annotation.kind = NodeKind::Edit;
+    annotation.parents.clear();
+    annotation.target = Some(node_id(0x56));
+    annotation.signature = keys.sign_ed25519(&annotation);
+    let target_mutations = [
+        Mutation::<Node> {
+            field: "target (present -> different)",
+            apply: |n| n.target = Some(node_id(0x57)),
+        },
+        // Clearing the field makes this record an invalid annotation, which is why
+        // it is a mutation and not a fixture: `signing_digest` still has to move,
+        // because the key disappears from the preimage entirely.
+        Mutation::<Node> {
+            field: "target (present -> absent)",
+            apply: |n| n.target = None,
+        },
+    ];
+    sweep(
+        "Node(annotation)",
+        &keys,
+        &annotation,
+        &annotation.signature,
+        &target_mutations,
+    );
 }
 
 /// A key-log entry and a handle claim *must* carry a real hybrid signature
@@ -697,6 +737,21 @@ fn mutating_any_signed_attestation_or_ballot_field_fails_verification() {
                 };
             },
         },
+        // `proposal_ref` is `Option<NodeId>` and is encoded as the seventh element of
+        // `UnsignedNamingOp` (`passband-proto` `types.rs`), so it is signed content,
+        // not attribution: dropping it would let a node be re-labelled as
+        // unproposal'd without moving `op_id`. The fixture starts at `None`, so the
+        // present path is swept on a second record underneath — an optional field
+        // only tested from one side is a field whose other encoding is untested.
+        //
+        // Mutating this (or `op`, above) leaves the stored `op_id` stale, which
+        // `validate()` would refuse on decode. That is deliberate: verification here
+        // is over the digest the signature covers, and the point of the sweep is that
+        // the *signature* moves, not that the record is still decodable.
+        Mutation::<SignedNamingOp> {
+            field: "proposal_ref (absent -> present)",
+            apply: |o| o.proposal_ref = Some(node_id(0x58)),
+        },
     ];
     sweep(
         "SignedNamingOp",
@@ -704,6 +759,30 @@ fn mutating_any_signed_attestation_or_ballot_field_fails_verification() {
         &naming,
         &naming.signature,
         &naming_mutations,
+    );
+
+    // The same record with a proposal reference already set, so the `present`
+    // encoding is the pristine case rather than an unreachable branch.
+    let mut proposed = naming.clone();
+    proposed.proposal_ref = Some(node_id(0x59));
+    proposed.op_id = minicbor::bytes::ByteArray::from(proposed.compute_op_id());
+    proposed.signature = keys.sign_ed25519(&proposed);
+    let proposed_mutations = [
+        Mutation::<SignedNamingOp> {
+            field: "proposal_ref (present -> different)",
+            apply: |o| o.proposal_ref = Some(node_id(0x5a)),
+        },
+        Mutation::<SignedNamingOp> {
+            field: "proposal_ref (present -> absent)",
+            apply: |o| o.proposal_ref = None,
+        },
+    ];
+    sweep(
+        "SignedNamingOp(proposed)",
+        &keys,
+        &proposed,
+        &proposed.signature,
+        &proposed_mutations,
     );
 }
 

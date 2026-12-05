@@ -15,7 +15,8 @@ cargo test -p passband-crypto --no-default-features    # the PQ-off path
 cargo test -p passband-crypto --test requirements_map    # this file, checked against the tree
 ```
 
-Four conventions the table relies on:
+The conventions the table relies on (deliberately unnumbered: the count drifted
+twice when it was written out):
 
 - **Fixtures are literals, never generated.** `tests/common/fixtures.rs` holds every
   pinned hex value. `examples/gen_fixtures.rs` regenerates it and is *never* called
@@ -27,13 +28,30 @@ Four conventions the table relies on:
 - **No test reads the clock, the network, or unseeded randomness.** Every key comes
   from a fixed seed byte, every timestamp is a literal, and the fixture generator
   signs with the deterministic FIPS 204 variant. `tests/determinism.rs` enforces
-  this structurally over every file under `tests/`, and the proptest block pins an
-  explicit `RngSeed::Fixed` rather than accepting proptest's default `Random` seed.
+  this structurally over every file under `tests/` **and** over the `#[cfg(test)]`
+  modules inside `src/` (`src/lib.rs`, `src/contexts.rs`) — `cargo test` runs those
+  unit tests too, so leaving them unscanned would prove less than the criterion
+  claims. Both halves of the source list are checked against the directory rather
+  than against a hand-maintained count, so a new file cannot slip past the scan.
+  The proptest block pins an explicit `RngSeed::Fixed` rather than accepting
+  proptest's default `Random` seed.
+- **An `Option` field is swept in both directions.** A sweep whose fixture starts at
+  `None` never exercises the encoding where the key is present, and the map length
+  changes with it. Every optional signed field (`Node::target`,
+  `SignedNamingOp::proposal_ref`) therefore has an absent → present mutation and a
+  second pristine record, with the field present, carrying present → different and
+  present → absent mutations.
 - **`(N tests)` means every `#[test]` in that file**, not just the ones carrying an
   `r[verify]` marker. Marker counts are a different number and belong to
   `tracey query rule req-cry-NN`, which owns them. `tests/requirements_map.rs`
   asserts both halves mechanically: every `mod::*` count equals the file's
   `#[test]` tally, and every `mod::test_name` cited below resolves to a real `fn`.
+- **Two sweeps are gated on `ml-dsa`.** `mutating_any_signed_keylog_field_*` and
+  `mutating_any_signed_handle_claim_*` need a real hybrid signature to start from: a
+  key-log entry and a handle claim are hybrid-signed by the wire contract, so with
+  the feature off their pristine signature would be structural filler and "it
+  verifies" would be a lie. Those two types' mutation sweeps therefore do not run
+  in `--no-default-features`; the signature-free types cover the feature-off path.
 
 ## REQ-CRY-01 — invalid or mismatched node signatures are rejected
 
@@ -43,7 +61,7 @@ Four conventions the table relies on:
 | `node_bytes::*` (4 tests) | verification over exact received bytes, not a re-encode |
 | `verifier_with_keylog::a_replayed_key_log_resolves_devices_and_revocation_ends_verification` | a replayed log plus the verifier compose |
 | `end_to_end::genesis_through_delegation_to_revocation_walks_the_whole_public_api` | the same node verifies, then stops verifying after revocation |
-| `properties::mutating_any_signed_node_field_fails_verification` | every signed node field is covered |
+| `properties::mutating_any_signed_node_field_fails_verification` | every signed node field, plus `target` in both `Option` directions |
 
 ## REQ-CRY-05 — steward threshold enforcement
 
@@ -53,7 +71,7 @@ Four conventions the table relies on:
 | `lib::quorum_counts_only_distinct_seated_stewards` | non-stewards cannot inflate quorum |
 | `lib::malformed_keysets_are_refused` | zero threshold, threshold > N, duplicate seats |
 | `end_to_end::steward_quorum_and_agent_attestation_hold_alongside_the_delegation_walk` | 2-of-3 accepts, 1 ballot does not |
-| `properties::mutating_any_signed_attestation_or_ballot_field_fails_verification` | the ballot signs the governance node's `NodeId` |
+| `properties::mutating_any_signed_attestation_or_ballot_field_fails_verification` | the ballot signs only the governance node's `NodeId`; the same sweep also covers attestation, revoke, grant, and naming fields (incl. `proposal_ref` both ways) |
 
 ## REQ-CRY-07 — Ed25519 validation agreement (ZIP 215)
 

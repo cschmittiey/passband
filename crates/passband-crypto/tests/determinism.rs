@@ -13,6 +13,11 @@
 //! `examples/gen_fixtures.rs` is deliberately **not** in the list: it is the
 //! fixture generator, it is never invoked by a test, and it is not compiled into
 //! the suite. Everything under `tests/` is.
+//!
+//! `src/` is scanned too, but only from each file's `#[cfg(test)]` marker onward:
+//! `cargo test` runs those unit-test modules, so a clock or an unseeded RNG in one
+//! of them breaks the same criterion. Production code is out of scope — a clock in
+//! production is a design question, not a flaky test.
 
 /// Every test source file in this crate, as `(path, contents)`.
 ///
@@ -77,6 +82,38 @@ const TEST_SOURCES: [(&str, &str); 24] = [
 /// trivially. Nothing in this file runs a test, so excluding it loses no coverage.
 const SELF: &str = "tests/determinism.rs";
 
+/// Sources **inside `src/`** that carry `#[cfg(test)]` unit tests, as
+/// `(path, contents)`.
+///
+/// `cargo test -p passband-crypto` runs those unit tests too, so they are part of
+/// "no test depends on the clock, the network, or unseeded randomness". Scanning
+/// only `tests/` proves less than the criterion claims — the same blind spot as
+/// the earlier "unlisted integration file" hole, one directory up, so it is closed
+/// the same way: `every_unit_test_source_is_listed_here` walks `src/`, finds every
+/// file that compiles a test module, and requires it to appear here.
+const UNIT_TEST_SOURCES: [(&str, &str); 2] = [
+    ("src/contexts.rs", include_str!("../src/contexts.rs")),
+    ("src/lib.rs", include_str!("../src/lib.rs")),
+];
+
+/// Everything a `cargo test` run compiles, in one place.
+///
+/// `tests/` files are scanned whole. `src/` files are scanned from their
+/// `#[cfg(test)]` marker onward only: production code may legitimately want a
+/// clock later, and a rule that forbids it would be a rule about the crate rather
+/// than about its tests.
+fn scanned_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    TEST_SOURCES
+        .iter()
+        .filter(|(path, _)| *path != SELF)
+        .map(|&(path, contents)| (path, contents))
+        .chain(UNIT_TEST_SOURCES.iter().filter_map(|&(path, contents)| {
+            contents
+                .find("#[cfg(test)]")
+                .map(|start| (path, &contents[start..]))
+        }))
+}
+
 /// Code lines only: doc comments talk about clocks, telemetry, and the network,
 /// and a comment cannot make a test flaky.
 fn code_lines(contents: &str) -> impl Iterator<Item = &str> {
@@ -111,10 +148,7 @@ const FORBIDDEN: [&str; 9] = [
 #[test]
 fn no_test_reads_the_clock_or_the_network_or_unseeded_randomness() {
     let mut offenders = Vec::new();
-    for (path, contents) in TEST_SOURCES {
-        if path == SELF {
-            continue;
-        }
+    for (path, contents) in scanned_sources() {
         for line in code_lines(contents) {
             for needle in FORBIDDEN {
                 if line.contains(needle) {
@@ -137,10 +171,7 @@ fn no_test_uses_a_test_only_back_door() {
     // grew a path production code never takes, and the integration test would stop
     // proving anything about production.
     let mut offenders = Vec::new();
-    for (path, contents) in TEST_SOURCES {
-        if path == SELF {
-            continue;
-        }
+    for (path, contents) in scanned_sources() {
         for line in code_lines(contents) {
             for needle in ["for_test", "doc(hidden)", "test_support", "__private"] {
                 if line.contains(needle) {
@@ -154,6 +185,65 @@ fn no_test_uses_a_test_only_back_door() {
         "the suite must not reach through a test-only path, but found:\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn every_unit_test_source_is_listed_here() {
+    // `cargo test -p passband-crypto` runs the `#[cfg(test)]` modules inside `src/`
+    // as well as the integration tests, so a clock or an unseeded RNG planted in
+    // one of those would break the same acceptance criterion while the scan above
+    // looked the other way. Compare the list against the directory, exactly as the
+    // integration-file check does, instead of against a count that cannot fail.
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = manifest.join("src");
+    let mut on_disk = Vec::new();
+    collect_rust_sources(&src_dir, manifest, &mut on_disk);
+    on_disk.sort_unstable();
+
+    // Only files that actually compile a test module are in scope: a module with no
+    // `#[cfg(test)]` contributes no test code.
+    let mut expected: Vec<String> = Vec::new();
+    for path in &on_disk {
+        let absolute = manifest.join(path);
+        let contents = std::fs::read_to_string(&absolute)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", absolute.display()));
+        if contents.contains("#[cfg(test)]") {
+            expected.push(path.clone());
+        }
+    }
+
+    let mut listed: Vec<String> = UNIT_TEST_SOURCES
+        .iter()
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    listed.sort_unstable();
+
+    let missing: Vec<&String> = expected.iter().filter(|p| !listed.contains(p)).collect();
+    let stale: Vec<&String> = listed.iter().filter(|p| !expected.contains(p)).collect();
+    assert!(
+        missing.is_empty(),
+        "these `src/` files compile unit tests but are missing from \
+         UNIT_TEST_SOURCES, so the determinism and back-door checks skip them:\n{}",
+        missing
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        stale.is_empty(),
+        "UNIT_TEST_SOURCES lists files that no longer compile a `#[cfg(test)]` \
+         module (moved, or the tests were deleted):\n{}",
+        stale
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    for pair in listed.windows(2) {
+        assert_ne!(pair[0], pair[1], "{} is listed twice", pair[0]);
+    }
 }
 
 #[test]
