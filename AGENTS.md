@@ -22,6 +22,8 @@ Read `rfcs/000-overview.md` and the specific RFC(s) referenced by your issue bef
 - **Worktrees:** If using Git worktrees, place them inside the repo-local ignored `.worktrees/` directory — never create sibling folders next to the repo.
 - **Shell scripts:** Always write portable Bash (`#!/usr/bin/env bash`, `set -euo pipefail`). Never use zsh-only syntax.
 - **Human-first PR descriptions:** Every PR (especially agent-filed PRs) MUST start with a plain-English **Why this matters to humans** section at the top before any technical summary, struct names, or `REQ-*` IDs, so someone browsing the repo can immediately tell what the change does and why it exists.
+- **Spec traceability:** Every normative `REQ-*` bullet in `rfcs/001`–`006` carries a `> r[req-...]` marker above it (id = the `REQ-*` code lowercased). Code cites `r[impl req-...]` where it implements, `r[verify req-...]` where a test proves it, and `r[related req-...]` where the link is real but the rule is **not** met — never put `impl` on a stub. `./scripts/check-all.sh` runs `tracey query validate` when `tracey` is on `PATH` (`eval "$(scripts/install-tracey.sh --export)"`); CI's `spec-coverage` job enforces it. Changing requirement text requires `tracey bump`, then re-reviewing everything in `tracey query stale`.
+- **Issue dependencies:** Record prerequisites with GitHub's native **blocked by** dependencies, never prose-only "Depends on #N". `.github/workflows/auto-unblock.yml` swaps `blocked` -> `agent-ready` when every tracked blocker closes, and deliberately leaves manually-labeled `blocked` issues (zero tracked deps) alone.
 - **Verification before PR:** Every PR must pass:
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
