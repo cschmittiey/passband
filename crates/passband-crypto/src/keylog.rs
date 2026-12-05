@@ -141,14 +141,24 @@ impl IdentityState {
 
 /// Replays a validated log, deriving its [`IdentityState`] (RFC 002 §2.5.3).
 ///
+/// # Scope of `REQ-CRY-11` here
+///
+/// The requirement has two clauses. This function implements the first and
+/// supplies the evidence for the second:
+///
+/// 1. Rejected here: a `RootRotate` whose `new_root_pubkeys` do not hash to the
+///    previous entry's committed `next_rotation_digest`. That pre-rotation proof
+///    is what lets an owner rotate away a *stolen* active root key, not merely a
+///    lost one.
+/// 2. Not decided here: refusing a *node* signed by a revoked `device_seq`.
+///    Replay keeps the revocation mark and answers "was this device revoked at
+///    instant `t`?" via [`DeviceState::is_revoked_at`]; applying that question to
+///    an author signature needs the node verifier that consumes this state.
+///
 /// # Errors
 ///
 /// Every [`CryptoError`] variant this returns is a structural refusal; the
 /// calling decision is "reject the log whole", never "trust the prefix".
-///
-/// Notably it rejects a `RootRotate` whose keys do not hash to the previous
-/// entry's committed `next_rotation_digest`, which is the property that lets an
-/// owner rotate away a *stolen* active root key (`REQ-CRY-11`).
 ///
 /// This does not verify signatures: a log that replays cleanly is only
 /// internally consistent. Authenticating it needs real signature
