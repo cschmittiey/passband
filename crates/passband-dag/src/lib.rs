@@ -63,6 +63,10 @@ impl Dag {
     ///
     /// Returns [`DagError::DuplicateNode`] when `id` already exists and
     /// [`DagError::UnknownParent`] when any parent has not been inserted yet.
+    /// Rejects forward references, which is the "never stored before its
+    /// parents" half of REQ-DAG-09; the typed admission refusals of RFC 001
+    /// §2.5 land with M1-02.
+    // r[related req-dag-09]
     pub fn insert(&mut self, id: NodeId, parents: Vec<NodeId>) -> Result<(), DagError> {
         if self.parents.contains_key(&id) {
             return Err(DagError::DuplicateNode(id));

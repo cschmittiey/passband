@@ -93,6 +93,7 @@ impl Partition {
     /// # Errors
     ///
     /// Returns a message naming every unclaimed node.
+    // r[impl req-dag-01]
     pub fn check_single_home(&self, dag: &Dag) -> Result<(), String> {
         let unowned = self.unowned(dag);
         if unowned.is_empty() {
@@ -110,6 +111,7 @@ impl Partition {
     /// # Errors
     ///
     /// Returns a message naming every stranded node.
+    // r[impl req-dag-02]
     pub fn check_connectivity(&self, dag: &Dag) -> Result<(), String> {
         let disconnected = self.disconnected(dag);
         if disconnected.is_empty() {
@@ -127,12 +129,17 @@ impl Partition {
 pub const FRAME_HEADER_BYTES: usize = 8;
 
 /// Largest payload that fits a frame inside `budget_bytes`.
+// r[related req-syn-03]
 #[must_use]
 pub const fn payload_budget(budget_bytes: usize) -> usize {
     budget_bytes.saturating_sub(FRAME_HEADER_BYTES)
 }
 
 /// The 1 Mbps cell-link budget used by the link simulator (RFC 007 §4).
+///
+/// Only the profile constants exist so far. The timed harness that would prove
+/// REQ-SYN-03 lands with M1-08, so this is `related`, not `impl`.
+// r[related req-syn-03]
 pub mod link_budget {
     /// Simulated link capacity in bits per second.
     pub const LINK_BPS: u64 = 1_000_000;
@@ -161,6 +168,7 @@ mod tests {
         dag
     }
 
+    // r[verify req-dag-01]
     #[test]
     fn single_home_partition_holds_for_correct_ownership() {
         let dag = three_node_dag();
@@ -175,6 +183,7 @@ mod tests {
         assert!(!partition.is_origin(&id(2)));
     }
 
+    // r[verify req-dag-01]
     #[test]
     fn unclaimed_nodes_break_req_dag_01() {
         let dag = three_node_dag();
@@ -189,6 +198,7 @@ mod tests {
         assert!(error.starts_with("REQ-DAG-01"), "{error}");
     }
 
+    // r[verify req-dag-02]
     #[test]
     fn stranded_non_origin_node_breaks_req_dag_02() {
         let dag = three_node_dag();
@@ -205,6 +215,7 @@ mod tests {
         assert!(partition.check_connectivity(&dag).is_err());
     }
 
+    // r[verify req-dag-02]
     #[test]
     fn a_carved_origin_may_leave_its_parent_behind() {
         let dag = three_node_dag();
@@ -220,6 +231,7 @@ mod tests {
         );
     }
 
+    // r[verify req-dag-02]
     #[test]
     fn merge_node_joins_through_any_shared_parent() {
         let mut dag = Dag::new();

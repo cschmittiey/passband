@@ -89,15 +89,32 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
 
 ## 5. Conformance Requirements
 
-- **`REQ-CRY-01` Signature verification:** Every `Node` with an invalid or mismatched signature MUST be rejected by Hubs and clients.
-- **`REQ-CRY-02` Transport PQC:** Hubs MUST select `X25519MLKEM768` whenever the client offers it, MUST reject TLS < 1.3 on every listener (including the TCP fallback), and, when configured to require PQC, MUST refuse classical-only key shares.
-- **`REQ-CRY-03` OpenMLS X-Wing roundtrip:** Two-party DM and 10-member multi-device group MUST complete key agreement, message exchange, member addition, member removal (post-compromise security), and epoch recovery across simulated packet drops.
-- **`REQ-CRY-04` History bundle integrity:** Tampering with a single byte of any message inside a forwarded `HistoryBundle` MUST cause the receiving client to reject that node, with a decode or signature-verification error depending on which byte changed, and never merge it.
-- **`REQ-CRY-05` Steward threshold enforcement:** A `HubFailover` or `StewardRotation` governance node with fewer than `threshold` valid distinct steward signatures MUST be rejected.
-- **`REQ-CRY-06` Zero plaintext leakage:** Integration test inspecting Hub Postgres tables and blob store for an E2EE room MUST verify that zero plaintext message bodies, URLs, media bytes, thumbhashes, MIME types, topic slugs, prompt layers, or search vectors are stored server-side (matching AGENTS.md rule 3).
-- **`REQ-CRY-07` Ed25519 validation agreement:** Every implementation (Rust, and any Swift/Kotlin/WASM verifier) accepts and rejects exactly what the reference ZIP 215 verifier does on the "Taming the many EdDSAs" edge-case vectors.
-- **`REQ-CRY-08` Signature context separation:** A valid signature for one object type (e.g. a `SignedLabel`) MUST fail verification when presented as another type (e.g. a `Node`) over the same digest.
-- **`REQ-CRY-09` Handle verification:** A handle whose DNS / well-known record and signed identity document disagree is never displayed as verified.
+> r[req-cry-01]
+> - **`REQ-CRY-01` Signature verification:** Every `Node` with an invalid or mismatched signature MUST be rejected by Hubs and clients.
+
+> r[req-cry-02]
+> - **`REQ-CRY-02` Transport PQC:** Hubs MUST select `X25519MLKEM768` whenever the client offers it, MUST reject TLS < 1.3 on every listener (including the TCP fallback), and, when configured to require PQC, MUST refuse classical-only key shares.
+
+> r[req-cry-03]
+> - **`REQ-CRY-03` OpenMLS X-Wing roundtrip:** Two-party DM and 10-member multi-device group MUST complete key agreement, message exchange, member addition, member removal (post-compromise security), and epoch recovery across simulated packet drops.
+
+> r[req-cry-04]
+> - **`REQ-CRY-04` History bundle integrity:** Tampering with a single byte of any message inside a forwarded `HistoryBundle` MUST cause the receiving client to reject that node, with a decode or signature-verification error depending on which byte changed, and never merge it.
+
+> r[req-cry-05]
+> - **`REQ-CRY-05` Steward threshold enforcement:** A `HubFailover` or `StewardRotation` governance node with fewer than `threshold` valid distinct steward signatures MUST be rejected.
+
+> r[req-cry-06]
+> - **`REQ-CRY-06` Zero plaintext leakage:** Integration test inspecting Hub Postgres tables and blob store for an E2EE room MUST verify that zero plaintext message bodies, URLs, media bytes, thumbhashes, MIME types, topic slugs, prompt layers, or search vectors are stored server-side (matching AGENTS.md rule 3).
+
+> r[req-cry-07]
+> - **`REQ-CRY-07` Ed25519 validation agreement:** Every implementation (Rust, and any Swift/Kotlin/WASM verifier) accepts and rejects exactly what the reference ZIP 215 verifier does on the "Taming the many EdDSAs" edge-case vectors.
+
+> r[req-cry-08]
+> - **`REQ-CRY-08` Signature context separation:** A valid signature for one object type (e.g. a `SignedLabel`) MUST fail verification when presented as another type (e.g. a `Node`) over the same digest.
+
+> r[req-cry-09]
+> - **`REQ-CRY-09` Handle verification:** A handle whose DNS / well-known record and signed identity document disagree is never displayed as verified.
 
 ## 6. Open Questions
 

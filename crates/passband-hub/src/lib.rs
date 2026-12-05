@@ -57,6 +57,10 @@ pub enum SyncPlan {
 }
 
 /// Chooses the recovery strategy for a client cursor against the Hub cursor.
+///
+/// This picks the branch REQ-SYN-02 describes (delta versus frontier diff);
+/// the reconstruction that proves byte-identical state lands with M1-08.
+// r[related req-syn-02]
 #[must_use]
 pub fn plan_sync(client: StreamCursor, hub: StreamCursor, delta_window: u64) -> SyncPlan {
     if client.epoch != hub.epoch {

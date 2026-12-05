@@ -1,0 +1,45 @@
+// tracey — spec-to-code/test traceability (https://github.com/bearcove/tracey).
+//
+// `rfcs/` is the spec. Every normative requirement carries a marker line
+// directly above its human-readable `REQ-*` bullet, for example:
+//
+//   > r[req-dag-01]
+//   > - **`REQ-DAG-01` Single-home partition:** ...
+//
+// Code cites the same id from a comment: `r[impl req-dag-01]` in the function
+// that implements it, `r[verify req-dag-01]` in the test that proves it,
+// `r[related req-dag-01]` where the link is real but coverage is not claimed.
+//
+// The marker prefix (`r`) is inferred from the spec files themselves; tracey
+// v1.4.0 rejects an explicit `prefix` field as deprecated.
+specs (
+  {
+    name passband
+    include (rfcs/*.md)
+    impls (
+      {
+        name rust
+        include (crates/**/*.rs)
+        exclude (target/**)
+      }
+      // Native clients and the web shell land with M1-13/M1-14. Add one block
+      // per language when `apps/` gains real source files — tracey accepts a
+      // glob that matches nothing, but an impl with no files only reports
+      // every rule as uncovered, which is noise until the code exists:
+      //
+      //   {
+      //     name swift
+      //     include (apps/**/*.swift)
+      //   }
+      //   {
+      //     name web
+      //     include (apps/web/**/*.ts) (apps/web/**/*.tsx)
+      //   }
+      //
+      // Integration tests live beside their crate today (`#[cfg(test)]` inline
+      // in `src/lib.rs`), so every `r[verify ...]` sits in an included file.
+      // When `crates/*/tests/` appears, point `test_include` at it so tracey
+      // treats those files as verify-only.
+    )
+  }
+)

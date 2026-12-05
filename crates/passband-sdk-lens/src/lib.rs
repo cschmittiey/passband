@@ -130,9 +130,13 @@ impl LensNode {
 
     /// Rejects trees that exceed the host's render budget.
     ///
+    /// A fragment of REQ-EXT-01: node count is bounded, but fuel and
+    /// wall-clock termination belong to the `wasm32-wasip2` runner (M1-11).
+    ///
     /// # Errors
     ///
     /// Returns [`LensError::TooManyNodes`] when the subtree is larger than `budget`.
+    // r[related req-ext-01]
     pub fn validate(&self, budget: usize) -> Result<(), LensError> {
         let count = self.node_count();
         if count > budget {

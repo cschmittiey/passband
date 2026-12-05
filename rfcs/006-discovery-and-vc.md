@@ -86,13 +86,26 @@ Because open-source speech enhancement models improve rapidly, Passband isolates
 
 ## 3. Conformance Requirements
 
-- **`REQ-DSC-01` Public-only indexing:** Discovery Recommender ingest MUST reject any event from an E2EE `SpaceId` and MUST verify author signatures on every indexed public node.
-- **`REQ-DSC-02` Local reranker privacy:** Stage 2 on-device reranking MUST run without network capability (sandboxed, or with sockets denied), and a harness that fails on any socket opened during Stage 2 MUST pass. Inspecting captured packets cannot prove that encrypted traffic carries no bookmarks or reading history.
-- **`REQ-VC-01` SFrame MLS key binding:** In an E2EE voice room, removing a participant from the MLS group MUST rotate the SFrame media key within one epoch so the removed client can no longer decode subsequent audio/video frames.
-- **`REQ-VC-02` Single-denoiser invariant:** Audio pipeline configuration MUST enforce at most one active neural `AudioProcessor` stage per microphone capture stream, counting OS-level voice isolation as one.
-- **`REQ-VC-03` Token scope enforcement:** A principal lacking `Capability::Speak` MUST receive a LiveKit token whose `canPublishSources` excludes `microphone` (and with `canPublish = false` if it holds no other publish capability).
-- **`REQ-VC-04` Per-sender media keys:** In an E2EE room, no two senders ever encrypt under the same key; each sender's frame key is derived from the MLS exporter secret and that sender's leaf index.
-- **`REQ-VC-05` Immediate revocation:** Removing a member, or their `Speak` capability, stops their published media within 5 s through LiveKit's server API, without waiting for any token to expire.
+> r[req-dsc-01]
+> - **`REQ-DSC-01` Public-only indexing:** Discovery Recommender ingest MUST reject any event from an E2EE `SpaceId` and MUST verify author signatures on every indexed public node.
+
+> r[req-dsc-02]
+> - **`REQ-DSC-02` Local reranker privacy:** Stage 2 on-device reranking MUST run without network capability (sandboxed, or with sockets denied), and a harness that fails on any socket opened during Stage 2 MUST pass. Inspecting captured packets cannot prove that encrypted traffic carries no bookmarks or reading history.
+
+> r[req-vc-01]
+> - **`REQ-VC-01` SFrame MLS key binding:** In an E2EE voice room, removing a participant from the MLS group MUST rotate the SFrame media key within one epoch so the removed client can no longer decode subsequent audio/video frames.
+
+> r[req-vc-02]
+> - **`REQ-VC-02` Single-denoiser invariant:** Audio pipeline configuration MUST enforce at most one active neural `AudioProcessor` stage per microphone capture stream, counting OS-level voice isolation as one.
+
+> r[req-vc-03]
+> - **`REQ-VC-03` Token scope enforcement:** A principal lacking `Capability::Speak` MUST receive a LiveKit token whose `canPublishSources` excludes `microphone` (and with `canPublish = false` if it holds no other publish capability).
+
+> r[req-vc-04]
+> - **`REQ-VC-04` Per-sender media keys:** In an E2EE room, no two senders ever encrypt under the same key; each sender's frame key is derived from the MLS exporter secret and that sender's leaf index.
+
+> r[req-vc-05]
+> - **`REQ-VC-05` Immediate revocation:** Removing a member, or their `Speak` capability, stops their published media within 5 s through LiveKit's server API, without waiting for any token to expire.
 
 ## 4. Open Questions
 

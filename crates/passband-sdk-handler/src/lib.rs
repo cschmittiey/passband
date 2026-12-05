@@ -187,6 +187,12 @@ fn extract_host(authority: &str) -> Result<&str, UrlRejection> {
 }
 
 /// Returns `true` for loopback, private, link-local, and reserved literals.
+///
+/// Covers the literal-address rules of REQ-EXT-03. The registry-complete list
+/// (CGNAT, benchmarking, ULA, cloud metadata) and the DNS-rebinding checks
+/// that resolve-then-connect protect against land with M1-11, so this is
+/// `related` rather than `impl`.
+// r[related req-ext-03]
 #[must_use]
 pub fn is_private_host(host: &str) -> bool {
     if host == "localhost"
@@ -237,6 +243,7 @@ mod tests {
         assert_eq!(target.to_string(), "https://arxiv.org/abs/2401.00001");
     }
 
+    // r[related req-ext-03]
     #[test]
     fn private_and_loopback_hosts_are_refused() {
         for url in [

@@ -98,12 +98,23 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 
 ## 6. Conformance Requirements
 
-- **`REQ-AGT-01` Equal capability enforcement:** Hub MUST enforce identical capability checks on human and agent `PrincipalId`s; an agent without `Capability::NameTopic` MUST receive `PermissionDenied` on `Name` while succeeding on `Proposal(NameTopic)` if granted `Capability::Propose`. `PermissionDenied { capability }` is the typed refusal for any operation attempted without the needed capability.
-- **`REQ-AGT-02` Proposal idempotency & race safety:** Approving an already-approved, dismissed, expired, or graph-stale `Proposal` MUST fail cleanly with a typed status code and execute zero side effects. The codes are `ProposalRefusal::{AlreadyApproved, AlreadyDismissed, Expired, GraphStale, SelfApproval}`.
-- **`REQ-AGT-03` Prompt-injection boundary:** `passband-mcp` and the wire context API MUST return untrusted message content as structured data records separate from governance/space prompt layers — never concatenating raw user text into unescaped system prompt strings.
-- **`REQ-AGT-04` Transparent provenance:** Every executed action resulting from a `Proposal` MUST record both `proposer: PrincipalId` and `approver: PrincipalId` in the space event log / modlog.
-- **`REQ-AGT-05` No self-approval:** A Proposal's author approving it receives `SelfApproval`, and nothing executes.
-- **`REQ-AGT-06` Operator attestation:** An agent identity whose `operator` lacks a valid `OperatorAttestation` (RFC 002 §2.3) is displayed with no operator.
+> r[req-agt-01]
+> - **`REQ-AGT-01` Equal capability enforcement:** Hub MUST enforce identical capability checks on human and agent `PrincipalId`s; an agent without `Capability::NameTopic` MUST receive `PermissionDenied` on `Name` while succeeding on `Proposal(NameTopic)` if granted `Capability::Propose`. `PermissionDenied { capability }` is the typed refusal for any operation attempted without the needed capability.
+
+> r[req-agt-02]
+> - **`REQ-AGT-02` Proposal idempotency & race safety:** Approving an already-approved, dismissed, expired, or graph-stale `Proposal` MUST fail cleanly with a typed status code and execute zero side effects. The codes are `ProposalRefusal::{AlreadyApproved, AlreadyDismissed, Expired, GraphStale, SelfApproval}`.
+
+> r[req-agt-03]
+> - **`REQ-AGT-03` Prompt-injection boundary:** `passband-mcp` and the wire context API MUST return untrusted message content as structured data records separate from governance/space prompt layers — never concatenating raw user text into unescaped system prompt strings.
+
+> r[req-agt-04]
+> - **`REQ-AGT-04` Transparent provenance:** Every executed action resulting from a `Proposal` MUST record both `proposer: PrincipalId` and `approver: PrincipalId` in the space event log / modlog.
+
+> r[req-agt-05]
+> - **`REQ-AGT-05` No self-approval:** A Proposal's author approving it receives `SelfApproval`, and nothing executes.
+
+> r[req-agt-06]
+> - **`REQ-AGT-06` Operator attestation:** An agent identity whose `operator` lacks a valid `OperatorAttestation` (RFC 002 §2.3) is displayed with no operator.
 
 ## 7. Open Questions
 

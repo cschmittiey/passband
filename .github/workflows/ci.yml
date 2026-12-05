@@ -37,6 +37,38 @@ jobs:
       - name: Verify Apache-2.0 OR MIT vs AGPL-3.0-only boundary
         run: bash scripts/check-licenses.sh
 
+  spec-coverage:
+    name: RFC spec coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Pinned tracey release, SHA-256 verified inside the script. No network
+      # at run time beyond the one download, no cargo build, no secrets.
+      - name: Install pinned tracey
+        run: |
+          bin="$(bash scripts/install-tracey.sh)"
+          printf '%s\n' "$(dirname "$bin")" >> "$GITHUB_PATH"
+          "$bin" --version
+      # Fails on broken references, stale references (RFC text changed without a
+      # code re-review) and duplicate rule ids. Warnings stay non-fatal.
+      - name: tracey query validate
+        run: tracey query validate
+      - name: Write coverage into the job summary
+        run: |
+          {
+            echo '## RFC spec coverage (`tracey query status`)'
+            echo
+            echo '```'
+            tracey query status
+            echo '```'
+            echo
+            echo '## Uncovered requirements (`tracey query uncovered`)'
+            echo
+            echo '```'
+            tracey query uncovered
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   clippy:
     name: cargo clippy
     runs-on: ubuntu-latest

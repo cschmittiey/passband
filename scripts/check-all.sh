@@ -6,6 +6,7 @@
 #   2. cargo fmt --all -- --check
 #   3. cargo clippy --workspace --all-targets -- -D warnings
 #   4. cargo test --workspace
+#   5. tracey query validate        (skipped with a hint when tracey is absent)
 #
 # Optional conformance sweep: PASSBAND_CHECK_ALL_SWEEP=1 runs
 #   PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance
@@ -29,6 +30,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 step "cargo test --workspace"
 cargo test --workspace
+
+# Spec traceability is a merge gate in CI (`spec-coverage` job). Locally it is
+# advisory: a contributor without tracey installed still gets a clean run, but
+# the hint says how to install it so the gap is visible rather than silent.
+step "tracey query validate"
+if command -v tracey >/dev/null 2>&1; then
+  tracey query validate
+  tracey query status
+else
+  printf 'tracey not on PATH — skipped RFC spec coverage check.\n'
+  printf 'Install the pinned release with: eval "$(scripts/install-tracey.sh --export)"\n'
+fi
 
 if [ "${PASSBAND_CHECK_ALL_SWEEP:-0}" = "1" ]; then
   step "conformance sweep (depth 5)"

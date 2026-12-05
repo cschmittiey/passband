@@ -89,6 +89,10 @@ impl Signature {
     ///
     /// Returns [`SignatureError::Length`] if `bytes` is not exactly
     /// [`SignatureScheme::signature_len`] long.
+    ///
+    /// Width checking is all this crate can do so far: the Ed25519 verifier
+    /// REQ-CRY-01 needs arrives with M1-04, so the reference is `related`.
+    // r[related req-cry-01]
     pub fn new(scheme: SignatureScheme, bytes: Vec<u8>) -> Result<Self, SignatureError> {
         let expected = scheme.signature_len();
         if bytes.len() != expected {
@@ -232,6 +236,7 @@ impl StewardKeyset {
     ///
     /// Signatures from principals outside the keyset are ignored, so a rogue
     /// signer can never inflate quorum (REQ-CRY-05).
+    // r[impl req-cry-05]
     #[must_use]
     pub fn is_quorate(&self, signers: impl IntoIterator<Item = PrincipalId>) -> bool {
         let distinct: BTreeSet<PrincipalId> = signers
@@ -283,6 +288,7 @@ mod tests {
         assert_ne!(forward, reversed, "key order must be part of the identity");
     }
 
+    // r[verify req-cry-05]
     #[test]
     fn quorum_counts_only_distinct_seated_stewards() {
         let keyset = StewardKeyset::new(2, [principal(1), principal(2), principal(3)])
@@ -303,6 +309,7 @@ mod tests {
         );
     }
 
+    // r[verify req-cry-05]
     #[test]
     fn malformed_keysets_are_refused() {
         assert_eq!(
