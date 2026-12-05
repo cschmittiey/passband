@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use passband_proto::{NodeId, PrincipalId};
+pub use passband_proto::{LensKind, NodeId, PrincipalId};
 
 /// Presentational axis for a [`LensNode::Stack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -170,36 +170,6 @@ impl fmt::Display for LensError {
 
 impl std::error::Error for LensError {}
 
-/// The three first-party lenses every client ships (RFC 004 §2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum LensKind {
-    /// Telegram/Discord-fast linear chat.
-    #[default]
-    Stream,
-    /// Zulip-inspired grouped topics.
-    TopicStream,
-    /// Reddit/Usenet-style asymmetric board feed.
-    Board,
-}
-
-impl LensKind {
-    /// Stable wire name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stream => "stream",
-            Self::TopicStream => "topic_stream",
-            Self::Board => "board",
-        }
-    }
-}
-
-impl fmt::Display for LensKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,7 +197,10 @@ mod tests {
                     body_markdown: "Read `rfcs/001` first.".into(),
                     badges: vec!["pinned".into()],
                     actions: vec![LensAction::OpenTopic {
-                        topic_id: passband_proto::TopicId::default(),
+                        topic_id: passband_proto::TopicId::from_hex(
+                            "01963e4a123478f1a563123456789abc",
+                        )
+                        .expect("UUIDv7 fixture"),
                     }],
                 },
             ],

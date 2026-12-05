@@ -1,0 +1,594 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use minicbor::bytes::ByteArray;
+use minicbor::{Decode, Decoder, Encode, Encoder};
+
+use crate::ids::{DelegationId, GrantId, NodeId, PrincipalId, SpaceId, TopicId};
+use crate::wire_macros::{array_struct, expect_array, numeric_enum, tagged_enum, type_error};
+use crate::{Signature, WireNode};
+
+numeric_enum!(SpaceVisibility: u8 { E2eePrivate = 0, UnlistedAuthGated = 1, PublicSigned = 2 });
+numeric_enum!(LabelSeverity: u8 { Inform = 0, Warn = 1, Blur = 2, Collapse = 3, Hide = 4 });
+numeric_enum!(ProposalRefusal: u8 {
+    AlreadyApproved = 0, AlreadyDismissed = 1, Expired = 2, GraphStale = 3, SelfApproval = 4
+});
+numeric_enum!(Capability: u16 {
+    Post = 0, React = 1, NameTopic = 2, MoveRun = 3, RenameTopic = 4,
+    UnnameTopic = 5, Crystallize = 6, ApplyLabel = 7, Moderate = 8,
+    UpdatePrompt = 9, Propose = 10, DecideProposals = 11, Speak = 12,
+    Video = 13, ScreenShare = 14, Invite = 15, ManageCapabilities = 16
+});
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum LensKind {
+    #[default]
+    Stream,
+    TopicStream,
+    Board,
+    Custom([u8; 32]),
+}
+
+impl LensKind {
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::TopicStream => "topic_stream",
+            Self::Board => "board",
+            Self::Custom(_) => "custom",
+        }
+    }
+}
+
+impl std::fmt::Display for LensKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<C> Encode<C> for LensKind {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Self::Stream => {
+                e.array(1)?;
+                e.u8(0)?;
+            },
+            Self::TopicStream => {
+                e.array(1)?;
+                e.u8(1)?;
+            },
+            Self::Board => {
+                e.array(1)?;
+                e.u8(2)?;
+            },
+            Self::Custom(id) => {
+                e.array(2)?;
+                e.u8(3)?;
+                e.bytes(id)?;
+            },
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for LensKind {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        match (len, d.u8()?) {
+            (Some(1), 0) => Ok(Self::Stream),
+            (Some(1), 1) => Ok(Self::TopicStream),
+            (Some(1), 2) => Ok(Self::Board),
+            (Some(2), 3) => Ok(Self::Custom(d.decode::<ByteArray<32>>()?.into())),
+            _ => type_error("invalid LensKind", d),
+        }
+    }
+}
+
+pub const MAX_BASIS_POINTS: u16 = 10_000;
+
+array_struct!(StickerPlacement {
+    x_bp: u16,
+    y_bp: u16,
+    scale_bp: u16,
+    rot_deg: i16
+} => validate);
+
+impl StickerPlacement {
+    /// Basis points are `0..=10_000` relative to the target bubble (RFC 004 §4.4).
+    ///
+    /// # Errors
+    /// Returns a typed error when any basis-point field exceeds 10 000.
+    pub fn validate(&self) -> Result<(), crate::DecodeError> {
+        if [self.x_bp, self.y_bp, self.scale_bp]
+            .into_iter()
+            .any(|v| v > MAX_BASIS_POINTS)
+        {
+            return Err(crate::DecodeError::Type {
+                offset: 0,
+                message: "sticker basis points exceed 10000".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+tagged_enum!(EmoteRef {
+    Unicode { value: String } = 0,
+    Custom { shortcode: String, blob_hash: ByteArray<32>, thumbhash: ByteArray<25>, alt_text: String } = 1
+});
+
+impl EmoteRef {
+    #[must_use]
+    pub fn custom(
+        shortcode: String,
+        blob_hash: [u8; 32],
+        thumbhash: [u8; 25],
+        alt_text: String,
+    ) -> Self {
+        Self::Custom {
+            shortcode,
+            blob_hash: ByteArray::from(blob_hash),
+            thumbhash: ByteArray::from(thumbhash),
+            alt_text,
+        }
+    }
+}
+
+array_struct!(ReactionPayload { emote_ref: EmoteRef, placement: Option<StickerPlacement>, remove: bool });
+array_struct!(VotePayload { choices: Vec<u16>, abstain: bool });
+array_struct!(RedactPayload { reason: Option<String> });
+array_struct!(PartialQuote {
+    target: NodeId,
+    start_utf8: u32,
+    end_utf8: u32
+});
+array_struct!(BlobRef {
+    blob_hash: ByteArray<32>, mime: String, width: u32, height: u32,
+    thumbhash: ByteArray<25>, alt_text: String
+});
+array_struct!(CrossPostRef {
+    source_space_id: SpaceId,
+    source_node_id: NodeId,
+    source_hub_hint: Option<String>,
+    embedded_snapshot: Option<WireNode>
+});
+
+array_struct!(MessagePayload {
+    body: String,
+    quotes: Vec<PartialQuote>,
+    cross_posts: Vec<CrossPostRef>,
+    attachments: Vec<BlobRef>,
+    emote_refs: Vec<EmoteRef>
+});
+array_struct!(PostPayload {
+    body: String,
+    quotes: Vec<PartialQuote>,
+    cross_posts: Vec<CrossPostRef>,
+    attachments: Vec<BlobRef>,
+    emote_refs: Vec<EmoteRef>,
+    title: String,
+    tags: Vec<String>,
+    summary: Option<String>,
+    source_commits: Vec<NodeId>
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditPayload {
+    Message(MessagePayload),
+    Post(PostPayload),
+}
+
+impl<C> Encode<C> for EditPayload {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(2)?;
+        match self {
+            Self::Message(value) => {
+                e.u8(0)?;
+                e.encode(value)?;
+            },
+            Self::Post(value) => {
+                e.u8(1)?;
+                e.encode(value)?;
+            },
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for EditPayload {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        expect_array(d, 2)?;
+        match d.u8()? {
+            0 => Ok(Self::Message(d.decode()?)),
+            1 => Ok(Self::Post(d.decode()?)),
+            _ => type_error("unknown EditPayload", d),
+        }
+    }
+}
+
+tagged_enum!(LabelTarget {
+    Node { id: NodeId } = 0,
+    Principal { id: PrincipalId } = 1,
+    Space { id: SpaceId } = 2,
+    Domain { value: String } = 3
+});
+
+/// Opaque canonical-CBOR moderation operation while RFC 005 OQ-AGT-2 is open.
+/// This prevents the wire crate from inventing moderation semantics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModerationOp(pub Vec<u8>);
+
+impl<C> Encode<C> for ModerationOp {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        minicbor::encode::Write::write_all(e.writer_mut(), &self.0)
+            .map_err(minicbor::encode::Error::write)?;
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ModerationOp {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let start = d.position();
+        d.skip()?;
+        Ok(Self(d.input()[start..d.position()].to_vec()))
+    }
+}
+
+tagged_enum!(ProposedAction {
+    NameTopic { tops: Vec<NodeId>, slug: String, default_lens: LensKind } = 0,
+    MoveRun { tops: Vec<NodeId>, dest_topic: TopicId } = 1,
+    RenameTopic { topic_id: TopicId, slug: String } = 2,
+    UnnameTopic { topic_id: TopicId } = 3,
+    CrystallizeToBoard { source_nodes: Vec<NodeId>, dest_board: TopicId, title: String, tags: Vec<String>, draft_markdown: String } = 4,
+    ApplyLabel { target: LabelTarget, code: String, severity: LabelSeverity, reason: String } = 5,
+    Moderate { target: NodeId, op: ModerationOp, reason: String } = 6,
+    UpdateTopicPrompt { topic_id: TopicId, new_prompt: String } = 7,
+    KnockToJoin { invite_note: Option<String> } = 8,
+    Advisory { title: String, details_markdown: String, assignees: Vec<PrincipalId> } = 9,
+    Poll { question: String, options: Vec<String>, multi_select: bool, allow_change_until_close: bool, closes_at_ms: i64 } = 10
+});
+
+tagged_enum!(DelegatedAction {
+    Propose { action: Box<ProposedAction> } = 0,
+    Execute { action: Box<ProposedAction> } = 1
+});
+
+array_struct!(DelegationRef {
+    cert_id: DelegationId,
+    delegator: PrincipalId
+});
+array_struct!(ProposalPayload {
+    proposal_id: NodeId,
+    target_space: SpaceId,
+    summary: String,
+    action: ProposedAction,
+    on_behalf_of: Option<DelegationRef>,
+    expires_at_ms: Option<i64>
+});
+
+pub type ProposalId = NodeId;
+
+tagged_enum!(Decision {
+    Approve = 0,
+    Dismiss = 1,
+    Enacted { note: Option<String> } = 2
+});
+array_struct!(ProposalDecision { proposal: NodeId, decision: Decision, plan_digest: ByteArray<32> });
+array_struct!(CrystallizePayload { source_nodes: Vec<NodeId>, post: NodeId });
+array_struct!(TopicRhythm {
+    last_authored_ms: i64,
+    median_gap_ms: i64,
+    gap_count: u32,
+    log_gap_histogram: Option<Vec<(u8, u32)>>
+});
+
+pub const MIN_EVIDENCE_GAPS: u32 = 5;
+pub const LOG_GAP_BASE_MS: u64 = 1_000;
+pub const LOG_GAP_BUCKET_COUNT: u8 = 60;
+pub const LOG_GAP_OVERFLOW_BUCKET: u8 = 59;
+pub const LOG_GAP_RATIO_NUMERATOR: u16 = 5;
+pub const LOG_GAP_RATIO_DENOMINATOR: u16 = 4;
+
+#[must_use]
+pub fn log_gap_bucket(gap_ms: u64) -> u8 {
+    let mut upper = LOG_GAP_BASE_MS;
+    for bucket in 0..LOG_GAP_OVERFLOW_BUCKET {
+        if gap_ms < upper {
+            return bucket;
+        }
+        upper = upper.saturating_mul(u64::from(LOG_GAP_RATIO_NUMERATOR))
+            / u64::from(LOG_GAP_RATIO_DENOMINATOR);
+    }
+    LOG_GAP_OVERFLOW_BUCKET
+}
+
+array_struct!(Topic {
+    topic_id: TopicId,
+    slug: String,
+    default_lens: LensKind,
+    origins: BTreeSet<NodeId>,
+    leaves: BTreeSet<NodeId>,
+    original_origin: NodeId
+});
+array_struct!(MoveEntry {
+    run_root: NodeId,
+    from_topic: TopicId,
+    to_topic: TopicId,
+    from_seat: Option<NodeId>,
+    to_seat: Option<NodeId>,
+    node_ids: Vec<NodeId>,
+    actor: PrincipalId,
+    moved_at_ms: i64
+});
+array_struct!(Layer2State {
+    topics: BTreeMap<TopicId, Topic>,
+    merge_homes: BTreeMap<NodeId, NodeId>,
+    move_ledger: Vec<MoveEntry>
+});
+
+array_struct!(StreamCursor {
+    epoch: u64,
+    seq: u64
+});
+array_struct!(SpaceSyncStatus {
+    space_id: SpaceId,
+    hub_cursor: StreamCursor,
+    deltas_available: bool
+});
+array_struct!(SyncStatus { spaces: Vec<SpaceSyncStatus> });
+array_struct!(GuestStreamShed { retry_after_s: u32 });
+
+array_struct!(SignedNamingOp {
+    op_id: ByteArray<32>,
+    space_id: SpaceId,
+    actor: PrincipalId,
+    device_seq: u32,
+    prev_op_id: Option<ByteArray<32>>,
+    authored_at_ms: i64,
+    op: NamingOpKind,
+    proposal_ref: Option<NodeId>,
+    signature: Signature
+} => validate);
+
+tagged_enum!(NamingOpKind {
+    CreateTopic { topic_id: TopicId, root: NodeId, slug: String, default_lens: LensKind } = 0,
+    Name { topic_id: TopicId, tops: Vec<NodeId>, slug: String, default_lens: LensKind } = 1,
+    Move { tops: Vec<NodeId>, dest_topic: TopicId } = 2,
+    Rename { topic_id: TopicId, slug: String } = 3,
+    Unname { topic_id: TopicId } = 4
+});
+
+impl SignedNamingOp {
+    #[must_use]
+    /// Canonical signed record carried by every mutating Layer 2 operation.
+    // r[impl req-dag-13]
+    pub fn compute_op_id(&self) -> [u8; 32] {
+        let unsigned = UnsignedNamingOp {
+            space_id: self.space_id,
+            actor: self.actor,
+            device_seq: self.device_seq,
+            prev_op_id: self.prev_op_id,
+            authored_at_ms: self.authored_at_ms,
+            op: &self.op,
+            proposal_ref: self.proposal_ref,
+        };
+        crate::blake3_hash(&crate::canonical_cbor(&unsigned))
+    }
+
+    /// Checks `op_id` against the signature-absent content and the UUIDv7
+    /// rule for actor-chosen topic ids. Runs on every decode.
+    ///
+    /// # Errors
+    /// Returns a typed error on an `op_id` mismatch or a non-v7 `topic_id`.
+    pub fn validate(&self) -> Result<(), crate::DecodeError> {
+        if self.op_id.as_slice() != self.compute_op_id() {
+            return Err(crate::DecodeError::Type {
+                offset: 0,
+                message: "SignedNamingOp op_id mismatch".into(),
+            });
+        }
+        match self.op {
+            NamingOpKind::CreateTopic { topic_id, .. } | NamingOpKind::Name { topic_id, .. }
+                if !topic_id.is_v7() =>
+            {
+                Err(crate::DecodeError::Type {
+                    offset: 0,
+                    message: "naming topic_id must be UUIDv7".into(),
+                })
+            },
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsignedNamingOp<'a> {
+    space_id: SpaceId,
+    actor: PrincipalId,
+    device_seq: u32,
+    prev_op_id: Option<ByteArray<32>>,
+    authored_at_ms: i64,
+    op: &'a NamingOpKind,
+    proposal_ref: Option<NodeId>,
+}
+
+impl<C> Encode<C> for UnsignedNamingOp<'_> {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(7)?;
+        e.encode(self.space_id)?;
+        e.encode(self.actor)?;
+        e.u32(self.device_seq)?;
+        e.encode(self.prev_op_id)?;
+        e.i64(self.authored_at_ms)?;
+        e.encode(self.op)?;
+        e.encode(self.proposal_ref)?;
+        Ok(())
+    }
+}
+
+tagged_enum!(CapabilityScope {
+    Space { id: SpaceId } = 0,
+    Topic { space_id: SpaceId, topic_id: TopicId } = 1
+});
+array_struct!(CapabilityGrant {
+    grant_id: GrantId,
+    subject: PrincipalId,
+    scope: CapabilityScope,
+    capabilities: BTreeSet<Capability>,
+    issued_by: PrincipalId,
+    issued_at_ms: i64,
+    expires_at_ms: Option<i64>,
+    signature: Signature
+});
+array_struct!(DelegationCert {
+    cert_id: DelegationId,
+    delegator: PrincipalId,
+    delegate: PrincipalId,
+    space_scope: Option<SpaceId>,
+    allowed_actions: Vec<DelegatedAction>,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    delegator_signature: Signature
+});
+array_struct!(DelegationRevoke {
+    cert_id: DelegationId,
+    revoked_at_ms: i64,
+    signature: Signature
+});
+
+tagged_enum!(SystemEventPayload {
+    Joined { principal: PrincipalId } = 0,
+    Left { principal: PrincipalId } = 1,
+    Kicked { principal: PrincipalId, reason: Option<String> } = 2,
+    Banned { principal: PrincipalId, reason: Option<String> } = 3,
+    Muted { principal: PrincipalId, reason: Option<String> } = 4,
+    CapabilityChanged { grant_id: GrantId } = 5,
+    ModRemoved { target: NodeId, reason: String } = 6,
+    HistoryRequested { recipient: PrincipalId } = 7,
+    VoiceStarted { topic_id: TopicId } = 8,
+    VoiceEnded { topic_id: TopicId } = 9,
+    TopicEvent { topic_id: TopicId, summary: String } = 10
+});
+
+array_struct!(GovernancePayload {
+    visibility: SpaceVisibility,
+    steward_threshold: u8,
+    stewards: Vec<PrincipalId>,
+    active_hubs: Vec<String>,
+    mirror_hubs: Vec<String>,
+    forked_from: Option<(SpaceId, NodeId)>
+});
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodePayload {
+    Message(MessagePayload),
+    Post(PostPayload),
+    Edit(EditPayload),
+    Redact(RedactPayload),
+    Reaction(ReactionPayload),
+    Proposal(ProposalPayload),
+    Governance(GovernancePayload),
+    Crystallize(CrystallizePayload),
+    ProposalDecision(ProposalDecision),
+    Vote(VotePayload),
+    SystemEvent(SystemEventPayload),
+}
+
+macro_rules! node_payload {
+    ($($variant:ident = $tag:literal),+ $(,)?) => {
+        impl NodePayload {
+            #[must_use]
+            pub const fn kind(&self) -> crate::NodeKind {
+                match self { $(Self::$variant(_) => crate::NodeKind::$variant),+ }
+            }
+        }
+        impl<C> Encode<C> for NodePayload {
+            fn encode<W: minicbor::encode::Write>(&self, e: &mut Encoder<W>, _ctx: &mut C) -> Result<(), minicbor::encode::Error<W::Error>> {
+                e.array(2)?;
+                match self { $(Self::$variant(value) => { e.u8($tag)?; e.encode(value)?; }),+ }
+                Ok(())
+            }
+        }
+        impl<'b, C> Decode<'b, C> for NodePayload {
+            fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+                expect_array(d, 2)?;
+                match d.u8()? {
+                    $($tag => Ok(Self::$variant(d.decode()?)),)+
+                    _ => type_error("unknown NodePayload tag", d),
+                }
+            }
+        }
+    };
+}
+
+node_payload!(
+    Message = 0,
+    Post = 1,
+    Edit = 2,
+    Redact = 3,
+    Reaction = 4,
+    Proposal = 5,
+    Governance = 6,
+    Crystallize = 7,
+    ProposalDecision = 8,
+    Vote = 9,
+    SystemEvent = 10
+);
+
+/// Builds a `SystemEvent` node through exactly the same path as a `Message`.
+///
+/// It is a normal Layer 1 node with real `parents` and a real `NodeId`, never
+/// a synthetic UI-only row. Ownership, reply, and carve participation are
+/// enforced by `passband-dag` (M1-02), so this is a related reference only.
+///
+/// # Errors
+/// Same as [`wire_node`].
+// r[related req-dag-14]
+pub fn system_event_node(
+    envelope: crate::Node,
+    payload: SystemEventPayload,
+) -> Result<WireNode, crate::DecodeError> {
+    wire_node(envelope, &NodePayload::SystemEvent(payload))
+}
+
+/// Encodes a payload and binds it to the envelope's content commitment.
+///
+/// # Errors
+/// Returns [`crate::DecodeError::KindMismatch`] when the envelope and payload
+/// kinds differ, or the envelope's own validation error.
+pub fn wire_node(
+    mut envelope: crate::Node,
+    payload: &NodePayload,
+) -> Result<WireNode, crate::DecodeError> {
+    if envelope.kind != payload.kind() {
+        return Err(crate::DecodeError::KindMismatch {
+            envelope: envelope.kind,
+            payload: payload.kind(),
+        });
+    }
+    let bytes = crate::canonical_cbor(payload);
+    envelope.payload_digest = crate::payload_digest(&bytes);
+    envelope.payload_len =
+        u32::try_from(bytes.len()).map_err(|_| crate::DecodeError::NodeTooLarge(bytes.len()))?;
+    envelope.validate()?;
+    Ok(WireNode {
+        envelope,
+        payload: Some(bytes),
+    })
+}
