@@ -91,7 +91,10 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 1. **Standard Protocol Client SDK (`passband-core`):** Any external agent framework (Hermes, LangGraph, custom scripts) connects as a normal authenticated client over QUIC/WS using its `DeviceCert`.
 2. **Official MCP Server Adapter (`passband-mcp`):** Thin wrapper over `passband-core` exposing standard MCP tools (`list_spaces`, `read_topic`, `post_message`, `preview_carve`, `submit_proposal`, `approve_proposal`, `search_space`) and resource subscriptions — pluggable directly into Claude, Codex, Hermes, or any MCP-compatible agent!
 3. **Optional "Quick-Prompt Bridge" (`passband-agent-bridge`):** A tiny separate sidecar binary for non-technical community admins where they simply connect their preferred provider, paste a prompt, and pick trigger rules (`@mention`, `on_thread_settle`, `on_report`). Runs strictly as an unprivileged client of the Hub protocol — zero LLM SDK bloat inside `passband-hub`!
-   - **Provider credentials:** an API key (Anthropic, OpenAI, or an OpenAI-compatible local endpoint), or an OAuth flow only where the provider offers one for third-party apps. Consumer-subscription sign-in is not an option for Claude: Anthropic's terms prohibit using Claude Free/Pro/Max OAuth tokens in third-party tools (clarified in February 2026), so the bridge must not offer "sign in with Claude". Check each provider's current terms before adding a sign-in flow.
+   - **Provider credentials:** an API key (Anthropic, OpenAI, or an OpenAI-compatible local endpoint), or an OAuth flow only where the provider offers one for third-party apps.
+     - OpenAI offers one: "Sign in with ChatGPT" (plan usage launched at DevDay, September 2026) has an open-source-app flow that lets ChatGPT Plus/Pro users spend their plan on Responses API requests without an API key. That covers "sign in with your ChatGPT/Codex account" for this open-source bridge; check its eligibility terms for self-hosted deployments.
+     - Claude has no equivalent: Anthropic's terms prohibit using Claude Free/Pro/Max OAuth tokens in third-party tools (clarified in February 2026), so the bridge must not offer "sign in with Claude".
+     - Check each provider's current terms before adding a sign-in flow.
 
 ## 6. Conformance Requirements
 
