@@ -202,15 +202,32 @@ impl DeliveryStream {
 
     /// Pumps a fan-out [`Subscription`] into a channel, keeping the subscription
     /// alive (and therefore registered) for as long as the task runs.
+    ///
+    /// The task also has to stop when the *receiver* goes away. Waiting only for
+    /// `subscription.recv()` would make a dropped session linger in the fan-out
+    /// registry until the next event on that Space — on a quiet Space, forever.
     #[must_use]
     pub fn from_subscription(mut subscription: Subscription) -> Self {
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            while let Some(delivery) = subscription.recv().await {
-                if tx.send(delivery).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    // `closed()` resolves as soon as the last sender is dropped,
+                    // i.e. when the delivery stream this task feeds is dropped.
+                    _ = tx.closed() => break,
+                    delivery = subscription.recv() => {
+                        match delivery {
+                            Some(delivery) => {
+                                if tx.send(delivery).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
+            // Dropping `subscription` here unregisters from the fan-out.
         });
         Self(rx)
     }
@@ -755,5 +772,41 @@ mod tests {
         b.cursor = Some(StreamCursor::new(7, 2));
         let batch = encode_batch(&[a, b]);
         assert_eq!(decode_batch(&batch).unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod subscription_lifetime_tests {
+    use super::*;
+    use crate::fanout::Fanout;
+    use passband_proto::SpaceId;
+
+    /// Dropping a `DeliveryStream` must unregister from the fan-out even when no
+    /// further event ever arrives on that Space.
+    ///
+    /// This is the leak the forwarding task used to create: it waited only on
+    /// `subscription.recv()`, so a closed session stayed in the registry until
+    /// something was published to that Space — on a quiet Space, forever, with
+    /// its queues and task still allocated.
+    #[tokio::test]
+    async fn a_dropped_stream_unregisters_from_a_quiet_space() {
+        let fanout = Fanout::default();
+        let space = SpaceId([0x31; 32]);
+        let stream = DeliveryStream::from_subscription(fanout.subscribe_member(space));
+        // The forwarding task registers the subscription on its first poll.
+        tokio::task::yield_now().await;
+        assert_eq!(fanout.subscriber_count(), 1);
+
+        drop(stream);
+        // Give the task a chance to observe the closed receiver; nothing is
+        // published to the Space, which is the whole point.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fanout.subscriber_count(),
+            0,
+            "a dropped stream must not linger in the fan-out registry"
+        );
     }
 }

@@ -219,7 +219,26 @@ async fn pump<H: FrameService, S: FrameSocket>(
                 };
                 let frames = match session.accept(&bytes) {
                     Ok(frames) => frames,
-                    Err(reaction) => return shut(socket, reaction).await,
+                    Err(reaction) => {
+                        // A refusal with `close: None` is non-terminal: a guest
+                        // that tries to write is told why and keeps its read
+                        // stream (RFC 008 §4.1). Treating it as a protocol
+                        // violation would end the session and take the reads
+                        // with it, which is the opposite of what the requirement
+                        // says.
+                        if reaction.close.is_some() {
+                            return shut(socket, reaction).await;
+                        }
+                        if !reaction.frames.is_empty()
+                            && socket
+                                .write_batch(encode_batch(&reaction.frames))
+                                .await
+                                .is_err()
+                        {
+                            return SessionEnd::PeerGone;
+                        }
+                        continue;
+                    }
                 };
                 for frame in frames {
                     let reaction = hub.dispatch(&mut session, frame).await;

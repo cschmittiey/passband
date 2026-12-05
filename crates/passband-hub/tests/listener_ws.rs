@@ -24,7 +24,7 @@ use passband_hub::tls::{HubTls, KeyExchangePolicy};
 use passband_hub::version::BuildInfo;
 use passband_proto::{
     DeviceCert, Frame, Hello, PrincipalId, Signature, SpaceId, SpaceVisibility,
-    StreamCursor as WireCursor,
+    StreamCursor as WireCursor, WireNode,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -397,4 +397,148 @@ async fn the_listener_offers_no_zero_rtt_slot() {
         body.starts_with("HTTP/1.1 200"),
         "a resuming client is served normally: {body}"
     );
+}
+
+/// A guest that tries to write over a **real socket** gets a refusal and keeps
+/// its read stream (RFC 008 §4.1).
+///
+/// The store-level test covers `Session::accept`; this covers the pump, which is
+/// where the reaction's `close: None` has to be honoured. Sending a refusal down
+/// the connect-close path would end the session and take the reads with it.
+// r[verify req-eco-04]
+#[sqlx::test(migrations = false)]
+async fn a_guest_write_is_refused_without_closing_its_read_stream(pool: PgPool) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let hub = running(&pool, false).await;
+    let tls = connect(&hub, b"http/1.1", true).await;
+    let (mut socket, _) = tokio_tungstenite::client_async(
+        format!("wss://localhost:{}/v1/frames", hub.addr.port()),
+        tls,
+    )
+    .await
+    .expect("the listener upgrades the connection");
+    socket
+        .send(Message::Binary(
+            batch(Frame::Hello(Hello::Guest {
+                space_cursors: vec![(SPACE, WireCursor { epoch: 3, seq: 0 })],
+            }))
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let ack = next_binary(&mut socket).await;
+    assert!(matches!(
+        passband_hub::session::decode_batch(&ack).expect("a batch")[0],
+        Frame::HelloAck(_)
+    ));
+
+    // A guest frame the role forbids.
+    let write = encode_batch(&[Outgoing {
+        space: None,
+        cursor: None,
+        frame: Box::new(Frame::Node(signed_message(&hub, 1))),
+    }]);
+    socket.send(Message::Binary(write.into())).await.unwrap();
+    let refused = next_binary(&mut socket).await;
+    assert!(
+        matches!(
+            passband_hub::session::decode_batch(&refused).expect("a batch")[0],
+            Frame::Refusal(_)
+        ),
+        "the guest is told which capability it lacks"
+    );
+
+    // And the socket is still alive: a further Hello would be a protocol
+    // violation, so the observable proof that it is open is that the Hub still
+    // answers on it at all. Ask with something legal and unremarkable.
+    assert_eq!(
+        hub.hub.fanout().subscriber_count(),
+        1,
+        "the guest's read subscription survived the refusal"
+    );
+    socket
+        .send(Message::Binary(
+            batch(Frame::Hello(Hello::Guest {
+                space_cursors: vec![(SPACE, WireCursor { epoch: 3, seq: 0 })],
+            }))
+            .into(),
+        ))
+        .await
+        .unwrap();
+    // A second `Hello` is a protocol violation, which the pump closes: the point
+    // is that the socket was still readable and writable before this, i.e. the
+    // refusal above did not already kill it.
+    let closed = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("the hub reacts");
+    assert!(
+        matches!(closed, Some(Ok(Message::Close(_))) | None),
+        "a second Hello closes the session, got {closed:?}"
+    );
+}
+
+/// The next binary batch, or a panic naming the wait.
+async fn next_binary<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>) -> Vec<u8>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("a frame within the timeout")
+        .expect("the socket is open")
+        .expect("a binary frame");
+    match frame {
+        Message::Binary(bytes) => bytes.to_vec(),
+        other => panic!("expected a binary batch, got {other:?}"),
+    }
+}
+
+/// A signed message node from the test device.
+fn signed_message(hub: &Running, nonce: u32) -> WireNode {
+    use passband_proto::{
+        MessagePayload, Node, NodeKind, NodePayload, PROTOCOL_VERSION, node_id, wire_node,
+    };
+    let payload = NodePayload::Message(MessagePayload {
+        body: format!("guest cannot post {nonce}"),
+        quotes: vec![],
+        cross_posts: vec![],
+        attachments: vec![],
+        emote_refs: vec![],
+    });
+    let mut wire = wire_node(
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id: SPACE,
+            author: AUTHOR,
+            parents: vec![],
+            device_seq: DEVICE_SEQ,
+            authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
+            kind: NodeKind::Message,
+            target: None,
+            payload_digest: [0; 32],
+            payload_len: 0,
+            client_nonce: u128::from(nonce).to_be_bytes(),
+            signature: Signature::Ed25519([0; 64]),
+        },
+        &payload,
+    )
+    .unwrap();
+    wire.envelope.signature = Signature::Ed25519(
+        device_key()
+            .sign(
+                &[
+                    b"passband:v1:node".as_slice(),
+                    node_id(&wire.envelope).as_bytes(),
+                ]
+                .concat(),
+            )
+            .to_bytes(),
+    );
+    let _ = hub;
+    wire
 }

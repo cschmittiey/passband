@@ -69,6 +69,12 @@ pub async fn bind(
 }
 
 /// Serves WebTransport sessions until the endpoint is closed.
+///
+/// Accepting a WebTransport session is not cheap: the peer's HTTP/3 settings and
+/// the CONNECT request both have to arrive. Awaiting that inside the accept loop
+/// means one stalled or slow client delays every other client, before Passband
+/// admission has seen anything. So the accept loop stays short — path check, then
+/// spawn — and the per-session setup runs on its own task.
 pub async fn serve<H: FrameService>(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
     hub: H,
@@ -82,19 +88,28 @@ pub async fn serve<H: FrameService>(
             Err(_) => continue,
         };
         if request.path() != FRAMES_PATH {
-            request.not_found().await;
+            tokio::spawn(async move { request.not_found().await });
             continue;
         }
         let peer = request.remote_address();
         let hub = hub.clone();
         tokio::spawn(async move {
-            let Ok(connection) = request.accept().await else {
+            // The handshake itself is bounded: a peer that opens a QUIC
+            // connection and then sends nothing must not hold a task forever.
+            let accepted = tokio::time::timeout(SESSION_SETUP_TIMEOUT, request.accept()).await;
+            let Ok(Ok(connection)) = accepted else {
                 return;
             };
             serve_connection(connection, hub, peer).await;
         });
     }
 }
+
+/// How long a WebTransport session may take to finish its HTTP/3 setup.
+///
+/// Generous, because a hostile path (slow start, packet loss) is not a failure,
+/// but finite, because an unbounded wait is a cheap way to hold a task.
+pub const SESSION_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Runs one accepted WebTransport connection.
 ///
@@ -113,7 +128,7 @@ pub async fn serve_connection<H: FrameService>(connection: Connection, hub: H, p
         let exporter = exporter.clone();
         let _permit: CapacityPermit = hub.track(peer.ip());
         tokio::spawn(async move {
-            let mut socket = WtSocket { send, recv };
+            let mut socket = WtSocket::new(send, recv);
             pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
         });
     }
@@ -130,36 +145,103 @@ pub fn quic_exporter(connection: &Connection) -> Option<Vec<u8>> {
 }
 
 /// `FrameSocket` over one WebTransport bidirectional stream.
+///
+/// The pump `select!`s a read against fan-out deliveries, so `read_batch` must
+/// be cancellation-safe: if a delivery wins the race, the half-read batch has to
+/// survive into the next call. A fresh `read_exact` into a stack buffer does not
+/// — the bytes already consumed from the QUIC stream are gone, and the next call
+/// reads them as a length prefix, desynchronising the stream. So the partial
+/// prefix and body are kept here and resumed.
 struct WtSocket {
     send: SendStream,
     recv: RecvStream,
+    /// Batch framing state, kept across calls so a cancelled read resumes.
+    reader: BatchReader,
+}
+
+impl WtSocket {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            reader: BatchReader::new(),
+        }
+    }
+}
+
+/// Incremental reader for one `[u32 length][body]` batch.
+///
+/// Split out from [`WtSocket`] so the cancellation-safety property can be tested
+/// against any `AsyncRead` (a duplex pipe in the test) instead of a live QUIC
+/// stream. The pump `select!`s a read against fan-out deliveries, so a read that
+/// is dropped mid-batch must resume, not restart: the bytes already taken from
+/// the stream are not given back, and re-reading a length prefix over them would
+/// desynchronise everything after.
+#[derive(Default)]
+struct BatchReader {
+    /// Bytes of the 4-byte length prefix read so far.
+    prefix: Vec<u8>,
+    /// The announced body length, once the prefix is complete.
+    announced: Option<usize>,
+    /// Body bytes read so far.
+    body: Vec<u8>,
+}
+
+impl BatchReader {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    async fn read_batch<R>(&mut self, recv: &mut R) -> Result<Vec<u8>, SocketError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        // Read into what is already buffered rather than from scratch: this is
+        // what makes a lost `select!` race harmless.
+        while self.prefix.len() < 4 {
+            let want = 4 - self.prefix.len();
+            let mut chunk = [0u8; 4];
+            match tokio::io::AsyncReadExt::read(recv, &mut chunk[..want]).await {
+                // A clean end of stream between batches is a normal close.
+                Ok(0) => return Err(SocketError::PeerGone),
+                Ok(n) => self.prefix.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(SocketError::PeerGone);
+                },
+                Err(_) => return Err(SocketError::PeerGone),
+            }
+        }
+        let len = u32::from_be_bytes(self.prefix[..4].try_into().expect("4 bytes")) as usize;
+        // The length is checked before any body byte is buffered, so a peer
+        // announcing an oversized batch cannot make the Hub allocate for it.
+        if len > passband_proto::MAX_FRAME_BYTES {
+            return Err(SocketError::Malformed);
+        }
+        let len = *self.announced.get_or_insert(len);
+        self.body.reserve(len.saturating_sub(self.body.len()));
+        while self.body.len() < len {
+            let want = len - self.body.len();
+            let mut chunk = vec![0u8; want.min(16 * 1024)];
+            match tokio::io::AsyncReadExt::read(recv, &mut chunk).await {
+                Ok(0) => return Err(SocketError::PeerGone),
+                Ok(n) => self.body.extend_from_slice(&chunk[..n]),
+                Err(_) => return Err(SocketError::PeerGone),
+            }
+        }
+        let mut batch = Vec::with_capacity(4 + len);
+        batch.extend_from_slice(&self.prefix[..4]);
+        batch.extend_from_slice(&self.body);
+        // Reset for the next batch only once this one is whole.
+        self.prefix.clear();
+        self.announced = None;
+        self.body.clear();
+        Ok(batch)
+    }
 }
 
 impl FrameSocket for WtSocket {
     async fn read_batch(&mut self) -> Result<Vec<u8>, SocketError> {
-        // The stream carries the same [u32 length][body] batch as WS, so a
-        // WebTransport client and a WS client speak identical bytes.
-        let mut prefix = [0u8; 4];
-        match tokio::io::AsyncReadExt::read_exact(&mut self.recv, &mut prefix).await {
-            Ok(_) => {},
-            // A clean end of stream between batches is a normal close.
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(SocketError::PeerGone);
-            },
-            Err(_) => return Err(SocketError::PeerGone),
-        }
-        let len = u32::from_be_bytes(prefix) as usize;
-        if len > passband_proto::MAX_FRAME_BYTES {
-            return Err(SocketError::Malformed);
-        }
-        let mut body = vec![0u8; len];
-        tokio::io::AsyncReadExt::read_exact(&mut self.recv, &mut body)
-            .await
-            .map_err(|_| SocketError::PeerGone)?;
-        let mut batch = Vec::with_capacity(4 + body.len());
-        batch.extend_from_slice(&prefix);
-        batch.extend_from_slice(&body);
-        Ok(batch)
+        self.reader.read_batch(&mut self.recv).await
     }
 
     async fn write_batch(&mut self, batch: Vec<u8>) -> Result<(), SocketError> {
@@ -181,4 +263,78 @@ impl FrameSocket for WtSocket {
 #[must_use]
 pub fn ended(end: SessionEnd) -> SessionEnd {
     end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read that is cancelled mid-batch must resume where it left off.
+    ///
+    /// This is the exact shape of the pump's `select!`: a fan-out delivery can
+    /// win while a batch is half consumed. With a fresh `read_exact` per call the
+    /// remainder of this batch would be read as the next length prefix.
+    ///
+    /// The test drives `BatchReader` directly. That keeps the property pinned to
+    /// the code that implements it; `WtSocket::read_batch` must therefore call
+    /// this same reader rather than construct one per call, and it does so from a
+    /// field that outlives the call.
+    #[tokio::test]
+    async fn a_cancelled_read_resumes_the_same_batch() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let body = b"hello in two pieces";
+        let mut wire = (u32::try_from(body.len()).unwrap()).to_be_bytes().to_vec();
+        wire.extend_from_slice(body);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // Two writes with a pause, so the reader is guaranteed to be parked
+            // in the middle of the batch when the first poll is dropped.
+            client.write_all(&wire[..6]).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            client.write_all(&wire[6..]).await.unwrap();
+            client.flush().await.unwrap();
+            // Hold the pipe open so the reader does not see EOF first.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let mut reader = BatchReader::new();
+        // First attempt: cancel it as soon as it has consumed some bytes.
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            reader.read_batch(&mut server),
+        )
+        .await;
+        assert!(
+            first.is_err(),
+            "the first attempt must be cancelled mid-batch"
+        );
+
+        let batch = reader.read_batch(&mut server).await.expect("the batch");
+        assert_eq!(batch.len(), 4 + body.len());
+        assert_eq!(
+            &batch[4..],
+            body,
+            "the batch is not corrupted by the cancel"
+        );
+    }
+
+    /// A peer that announces more than `MAX_FRAME_BYTES` is refused from the
+    /// prefix alone, before the Hub buffers a body it cannot afford.
+    #[tokio::test]
+    async fn an_oversized_announcement_is_refused_before_the_body() {
+        let (mut client, mut server) = tokio::io::duplex(16);
+        let announced = u32::try_from(passband_proto::MAX_FRAME_BYTES).unwrap() + 1;
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            client.write_all(&announced.to_be_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+        let mut reader = BatchReader::new();
+        assert_eq!(
+            reader.read_batch(&mut server).await,
+            Err(SocketError::Malformed)
+        );
+    }
 }

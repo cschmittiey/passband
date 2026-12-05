@@ -34,6 +34,14 @@ use crate::StreamCursor;
 use crate::fanout::Fanout;
 use crate::store::{HubStore, StoreError};
 
+/// How many consecutive read failures the ordered reader tolerates before it
+/// parks until the next commit.
+pub const READ_RETRY_LIMIT: u32 = 5;
+
+/// Delay between those retries. Short: the failure is a PostgreSQL blip, and the
+/// events behind it are already durable.
+pub const READ_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The boxed future a [`FrameSource`] method returns.
 ///
 /// A named alias because four `Pin<Box<dyn Future<..>>>` signatures in a row are
@@ -87,6 +95,12 @@ impl SpaceWriter {
     ///
     /// `committed()` stores a permit on a `Notify` with no waiter, so a write
     /// that arrives before the task's first `notified().await` is not lost.
+    ///
+    /// The loop re-reads the cursor whenever it wakes rather than publishing only
+    /// what one write handed it, so a frame committed by a path that did not call
+    /// [`Self::committed`] is still picked up on the next wake-up, and a failed
+    /// read is retried then too. It does not poll: a reader that never wakes is
+    /// idle because nobody wrote, and the cursor is read fresh on every wake.
     pub fn spawn(
         source: Arc<dyn FrameSource>,
         fanout: Fanout,
@@ -102,10 +116,24 @@ impl SpaceWriter {
             let (mut epoch, mut published) = (start.epoch, start.seq);
             loop {
                 waker.notified().await;
+                // A transient store error must not end every subscriber's feed,
+                // but it also must not lose the events behind it: retry a bounded
+                // number of times, then wait for the next write and try again.
+                let mut retried = 0;
                 loop {
                     let current = match source.cursor(space).await {
-                        Ok(current) => current,
-                        Err(_) => break,
+                        Ok(current) => {
+                            retried = 0;
+                            current
+                        },
+                        Err(_) => {
+                            retried += 1;
+                            if retried >= READ_RETRY_LIMIT {
+                                break;
+                            }
+                            tokio::time::sleep(READ_RETRY_DELAY).await;
+                            continue;
+                        },
                     };
                     if current.epoch != epoch {
                         // A new epoch means a stream reset or failover: live
@@ -120,7 +148,14 @@ impl SpaceWriter {
                     }
                     let frames = match source.frames_between(space, published, current.seq).await {
                         Ok(frames) => frames,
-                        Err(_) => break,
+                        Err(_) => {
+                            retried += 1;
+                            if retried >= READ_RETRY_LIMIT {
+                                break;
+                            }
+                            tokio::time::sleep(READ_RETRY_DELAY).await;
+                            continue;
+                        },
                     };
                     if frames.is_empty() {
                         break;
