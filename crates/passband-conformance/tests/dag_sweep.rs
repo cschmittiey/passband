@@ -62,6 +62,22 @@
 //! no allowlist, and no `#[ignore]`. A violation of any requirement at any step
 //! turns the suite red.
 //!
+//! ## Proving the oracle has teeth
+//!
+//! A gate that never fails is indistinguishable from a gate that cannot. Two
+//! tests point the sweep at a deliberately broken resolver through
+//! [`sweep_with`]'s hook, so `passband-dag` itself is never modified:
+//!
+//! - [`sweep_detects_broken_resolve`] drops RFC 001 §3.2 rule 3 — a merged node
+//!   goes to `parents[0]`'s home instead of through `merge_homes`. It asserts the
+//!   same `(depth, seed)` is clean against the real resolver first, then that the
+//!   mutant trips `REQ-DAG-04` and `REQ-DAG-03` with a full op trace and a
+//!   replayable seed line. Deliberately sabotaging the mutant back to the real
+//!   resolver makes it fail with "the oracle is vacuous", which is the check's
+//!   own control.
+//! - [`a_broken_resolver_fails_the_sweep`] removes a home outright, the plainest
+//!   `REQ-DAG-01` break.
+//!
 //! [#44]: https://github.com/cschmittiey/passband/issues/44
 //! [#46]: https://github.com/cschmittiey/passband/issues/46
 //! [#52]: https://github.com/cschmittiey/passband/issues/52
@@ -530,14 +546,161 @@ fn the_depth_six_gate_seeds_are_clean() {
     }
 }
 
+/// A resolver that forgets RFC 001 §3.2 rule 3: a merged node whose parents
+/// span topics must continue through `merge_homes[node]`, and this one sends it
+/// to `parents[0]`'s home instead.
+///
+/// This is the mutant `REQ-DAG-05` is pointed at. It is deliberately *not* a
+/// random perturbation of the partition: it is the single most likely way to
+/// break `resolve` while still returning a total, plausible-looking map — the
+/// shape you would get by "simplifying" the tie-break to the first parent. A
+/// partition with the merge anchor dropped is a real `REQ-DAG-04` break (the
+/// node is filed under a topic whose frontier no longer reaches it, so
+/// `REQ-DAG-03`'s `leaves` goes stale in both topics at once), not something the
+/// checks would flag by accident.
+///
+/// It lives here, in the conformance crate's test target, and is passed to the
+/// sweep through the [`sweep_with`] hook — nothing in `passband-dag` changes, so
+/// `main` never ships a broken engine.
+fn continues_through_the_first_parent(space: &SpaceState) -> ownership::Ownership {
+    let mut result = ownership::resolve(space);
+    for node in space.merge_homes.keys() {
+        // Origins are placed by rule 1, which the mutant keeps intact.
+        if space
+            .topics
+            .values()
+            .any(|topic| topic.origins.contains(node))
+        {
+            continue;
+        }
+        let Some(home) = space
+            .nodes
+            .get(node)
+            .and_then(|header| header.parents.first())
+            .and_then(|parent| result.home.get(parent).copied())
+        else {
+            continue;
+        };
+        result.home.insert(*node, home);
+    }
+    result
+}
+
+// r[verify req-dag-05]
+#[test]
+fn sweep_detects_broken_resolve() {
+    // The acceptance criterion of M1-03: a deliberately broken `resolve` must
+    // make the sweep fail. Without this, a green `every_step_upholds_the_invariants`
+    // would only mean the harness ran, not that it looked.
+    //
+    // Depth and seed are pinned constants rather than `sweep_depth()`/`seeds()`
+    // so the proof is a fixed, cheap replay (`PASSBAND_SWEEP_DEPTH=6` on the
+    // nightly must not make this test slower, and a different gate seed set must
+    // not change what it asserts).
+    const DEPTH: u8 = 4;
+    const SEED: u64 = 0x0BAD_5EEF;
+
+    // Negative control first: the same depth and seed are clean against the real
+    // resolver. Without this, "the mutant was caught" could be "this stream was
+    // already red".
+    let baseline = sweep(DEPTH, SEED);
+    assert_clean(&baseline, DEPTH, SEED);
+
+    let (report, coverage) = sweep_with(DEPTH, SEED, continues_through_the_first_parent);
+    assert!(
+        !report.is_clean(),
+        "the mutant resolver produced a clean sweep at depth {DEPTH}, seed {SEED:#x} \
+         (coverage: {:?}); the oracle is vacuous",
+        coverage.applied
+    );
+
+    // Assert the *specific* invariant, not just "something is red": the
+    // requirement a dropped merge anchor breaks is REQ-DAG-04, and the stale
+    // frontier it leaves behind also breaks REQ-DAG-03.
+    let requirements: Vec<&str> = report
+        .violations
+        .iter()
+        .map(|violation| violation.requirement)
+        .collect();
+    for expected in ["REQ-DAG-04", "REQ-DAG-03"] {
+        assert!(
+            requirements.contains(&expected),
+            "expected a {expected} violation from the mutant, got {requirements:?}"
+        );
+    }
+
+    // The REQ-DAG-04 diagnostic has to name the node and the anchor it took
+    // instead, or a human reading the log cannot tell what the mutant did.
+    let merge_violation = report
+        .violations
+        .iter()
+        .find(|violation| violation.requirement == "REQ-DAG-04")
+        .expect("a REQ-DAG-04 violation");
+    assert!(
+        merge_violation.detail.contains("continues through"),
+        "the REQ-DAG-04 diagnostic does not name the merge anchor: {}",
+        merge_violation.detail
+    );
+
+    // The trace must end with the operation that created the offending state,
+    // and it must be long enough to be a sequence rather than a single step.
+    assert!(
+        merge_violation.sequence.len() >= 2,
+        "the violation trace has {} op(s): {:?}",
+        merge_violation.sequence.len(),
+        merge_violation.sequence
+    );
+    assert!(
+        merge_violation
+            .sequence
+            .last()
+            .is_some_and(|op| op.starts_with("Name(tops=[")),
+        "the trace does not end with the carve that split the merge: {:?}",
+        merge_violation.sequence
+    );
+
+    // The failure output must be replayable without re-running the RNG: the
+    // depth and seed in the exact env form, the replay command, and every op of
+    // the offending sequence verbatim.
+    let rendered = report.render_failure(DEPTH, SEED);
+    let mut expected = vec![
+        format!("PASSBAND_SWEEP_SEED={SEED}"),
+        format!("PASSBAND_SWEEP_DEPTH={DEPTH}"),
+        "cargo test -p passband-conformance --test dag_sweep".to_owned(),
+        "REQ-DAG-04".to_owned(),
+    ];
+    for (position, op) in merge_violation.sequence.iter().enumerate() {
+        expected.push(format!("      {position}: {op}"));
+    }
+    for needle in &expected {
+        assert!(
+            rendered.contains(needle),
+            "rendered failure must contain {needle:?}:\n{rendered}"
+        );
+    }
+    println!("{rendered}");
+    // And the mutant itself replays from this test, which is the only place it
+    // exists — the env-var replay above regenerates the same *op sequence*.
+    println!(
+        "replay the mutant: cargo test -p passband-conformance --test dag_sweep \
+         sweep_detects_broken_resolve -- --nocapture"
+    );
+
+    // Determinism: the same (depth, seed, resolver) must produce the same
+    // violations, or the printed replay line would be a lie.
+    let (again, _) = sweep_with(DEPTH, SEED, continues_through_the_first_parent);
+    assert_eq!(report, again, "the mutant sweep is not deterministic");
+}
+
 // r[verify req-dag-05]
 #[test]
 fn a_broken_resolver_fails_the_sweep() {
-    // A resolver that leaves one node with no home: exactly the `REQ-DAG-01`
-    // failure mode, and the cheapest proof that the oracle is not vacuous. If
-    // the harness could not see this, a green sweep would mean nothing. The
-    // standalone mutant demonstration with full replay output is the follow-up
-    // card's job.
+    // The other half of "not vacuous": a resolver that leaves one node with no
+    // home at all, which is the plainest `REQ-DAG-01` failure mode. Cheaper and
+    // cruder than [`sweep_detects_broken_resolve`] on purpose — it shows the
+    // checker sees even a partition that is obviously incomplete, so a bug in
+    // the merge-home rule (the plausible regression) cannot hide behind a
+    // checker that only fails on grosser damage.
     fn drops_a_home(space: &SpaceState) -> ownership::Ownership {
         let mut result = ownership::resolve(space);
         if let Some(node) = result.home.keys().next().copied() {
