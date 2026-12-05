@@ -1430,7 +1430,10 @@ pub fn hex(bytes: &[u8]) -> String {
 /// Decodes a hex fixture literal, panicking on malformed hex.
 #[must_use]
 pub fn bytes(literal: &str) -> Vec<u8> {
-    assert!(literal.len() % 2 == 0, "hex literals have an even length");
+    assert!(
+        literal.len().is_multiple_of(2),
+        "hex literals have an even length"
+    );
     literal
         .as_bytes()
         .chunks(2)

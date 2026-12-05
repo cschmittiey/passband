@@ -4,7 +4,8 @@ description = "Authoritative Hub server, PostgreSQL DAG store and Mirror sync (R
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# sqlx 0.9 needs 1.94 (it replaced 0.8 so openmls and sqlx agree on libsqlite3-sys).
+rust-version = "1.94"
 authors.workspace = true
 publish.workspace = true
 
@@ -23,7 +24,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "chrono", "uuid"] }
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"

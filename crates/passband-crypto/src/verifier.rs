@@ -150,6 +150,30 @@ impl AdmissionView for NoAdmissionEvidence {
     }
 }
 
+/// The fallback for records that reach a verifier outside any ordered stream
+/// (RFC 002 §2.5.4 "No stream evidence": `ImportSeed`, `HealPush` across an
+/// epoch change, a `HistoryBundle`).
+///
+/// For those the RFC says verifiers "fall back to rule 1 alone": a record
+/// authored *at or after* the revocation cutoff is still refused (the device
+/// rules check that before consulting any admission view), but one authored
+/// before it is accepted, because no stream exists to prove otherwise. The
+/// residual risk (a thief backdating into these paths) is the one the RFC states
+/// out loud. Use [`NoAdmissionEvidence`] for live admission instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleOneOnly;
+
+impl AdmissionView for RuleOneOnly {
+    fn admitted_before_revocation(
+        &self,
+        _principal: &PrincipalId,
+        _device_seq: u32,
+        _authored_at_ms: i64,
+    ) -> bool {
+        true
+    }
+}
+
 /// A replayed key log is already exactly the device table verification needs, so
 /// the bridge is an impl rather than glue code in every Hub and client.
 ///

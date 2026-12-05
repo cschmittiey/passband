@@ -543,11 +543,13 @@ async fn private_storage_has_only_ciphertext_and_routing_metadata(pool: PgPool) 
         .map(|s| (*s, passband_proto::encode_hex(s.as_bytes())))
         .collect();
     for table in tables {
-        let rows: Vec<String> =
-            sqlx::query_scalar(&format!("SELECT to_jsonb(r)::text FROM {table} AS r"))
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        // `table` was produced by Postgres' own `quote_ident` above.
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(r)::text FROM {table} AS r"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         for row in rows {
             for (marker, hex) in &markers_with_hex {
                 assert!(

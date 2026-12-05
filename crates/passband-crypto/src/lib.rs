@@ -42,6 +42,19 @@
 //! re-derives a preimage — they all hash and verify through the same helpers as
 //! everything else in the crate.
 //!
+//! # E2EE rooms
+//!
+//! DMs, private groups and the Saved Vault are OpenMLS groups on the one suite
+//! RFC 002 §2.4 pins, X-Wing (`0x004D`), through RustCrypto primitives
+//! ([`PassbandCrypto`]). [`create_group`], [`add_member`], [`remove_member`],
+//! [`encrypt`] and [`decrypt`] carry signed DAG nodes inside MLS ciphertext; every
+//! leaf is checked against the replayed key log, commits merge only once the
+//! Hub has sequenced them, and [`Group::to_bytes`] persists the state
+//! (RFC 002 §3.1, §3.1.1, `REQ-CRY-03`). History catch-up for a joiner is
+//! [`approve_history_request`] → [`seal_history_bundle`] →
+//! [`open_history_bundle`] → [`verify_history_bundle`], where every forwarded node
+//! still carries its author's own signature (RFC 002 §3.2, `REQ-CRY-04`).
+//!
 //! # Which test proves which requirement
 //!
 //! [`REQUIREMENTS.md`](https://github.com/cschmittiey/passband/blob/main/crates/passband-crypto/REQUIREMENTS.md)
@@ -67,10 +80,13 @@ mod agent;
 mod contexts;
 mod delegation;
 mod error;
+mod error_mls;
 mod governance;
 mod handle;
+mod history;
 mod identities;
 mod keylog;
+mod mls;
 mod signatures;
 mod spaceid;
 mod verifier;
@@ -87,7 +103,9 @@ pub use delegation::{
     check_delegation_revoked, verify_delegation_cert, verify_delegation_revoke,
     verify_no_delegation_chain,
 };
-pub use error::{CryptoError, HumanOnlyScope, KeyIneligibility};
+pub use error::{
+    CryptoError, HistoryNodeFault, HistoryRefusal, HumanOnlyScope, KeyIneligibility, MlsFault,
+};
 pub use governance::{
     GovernanceTally, IgnoredApproval, PriorKeyset, require_human_stewards, steward_identity,
     verify_governance,
@@ -97,10 +115,22 @@ pub use handle::{
     current_handle_claim, is_homograph_safe, normalize_handle, resolve_dns_txt, resolve_well_known,
     verify_handle, verify_handle_claim,
 };
+pub use history::{
+    ApprovedHistoryRequest, HISTORY_BUNDLE_INFO, HistoryBundle, HistoryEntry, HistoryRecipientKey,
+    HistoryRequest, MembershipAt, SealedHistoryBundle, SignedHistoryRequest, SinceSpec,
+    XWING_PUBLIC_KEY_LEN, XWingPubKey, approve_history_request, open_history_bundle,
+    seal_history_bundle, verify_history_bundle, verify_history_request,
+};
 pub use identities::{IdentityLookup, KeyLogResolver};
 pub use keylog::{
     DeviceState, IdentityState, principal_id, replay_key_log, replay_key_log_entries,
     root_commitment,
+};
+pub use mls::{
+    Ciphersuite, CiphertextEnvelope, Commit, CommitOutcome, DeviceIdentity, Group, KeyPackage,
+    KeyPackageBytes, LeafIdentity, MlsGroupConfig, PassbandCrypto, PassbandProvider, PendingJoin,
+    RoomPolicy, RoomSecurityMode, Welcome, add_member, create_group, decrypt, encrypt, join_group,
+    new_key_package, remove_member,
 };
 pub use passband_proto::{
     AgentBadge, AgentMetadata, DelegatedAction, DelegationCert, DelegationId, DelegationRef,
@@ -122,7 +152,7 @@ pub use signatures::{
 };
 pub use verifier::{
     AdmissionView, DeviceRecord, DeviceResolver, NoAdmissionEvidence, NodeBytesError, NodeVerifier,
-    Signer, Verifier,
+    RuleOneOnly, Signer, Verifier,
 };
 
 /// Error raised when a steward keyset is itself ill-formed.
