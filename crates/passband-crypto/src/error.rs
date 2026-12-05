@@ -14,7 +14,41 @@
 
 use std::fmt;
 
-use passband_proto::{PrincipalId, SignatureContext};
+use passband_proto::{
+    DelegatedAction, DelegationId, NodeKind, PrincipalId, SignatureContext, SpaceId,
+};
+
+use crate::KeysetError;
+
+/// A scope the RFCs reserve to human principals.
+///
+/// This is deliberately a closed, tiny set rather than a capability bitmap. The
+/// RFCs grant agents *identical* protocol capabilities to humans
+/// (RFC 002 §2.3, RFC 005 §2, `REQ-AGT-01`), so "human-only" is not a general
+/// permission tier: it is the specific places where an accountable person must
+/// stand behind the action. [`crate::require_human_only`] enforces whichever
+/// value a caller names; the two here are the ones the specification itself
+/// states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HumanOnlyScope {
+    /// Being the accountable `operator` named by an agent's `AgentMetadata`
+    /// (RFC 005 §2: "Accountable human or steward council"). An agent cannot
+    /// operate an agent, or no human is ever accountable.
+    AgentOperator,
+    /// Acting as a steward in the M-of-N governance keyset (RFC 002 §4): steward
+    /// consent is the anti-rogue-admin root of the community, and a steward must
+    /// be an accountable human rather than a runtime an operator can replace.
+    StewardSeat,
+}
+
+impl fmt::Display for HumanOnlyScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AgentOperator => f.write_str("agent operator"),
+            Self::StewardSeat => f.write_str("steward seat"),
+        }
+    }
+}
 
 /// Why a key log cannot be replayed, or why a signature is not acceptable
 /// (RFC 002 §2.4, §2.5.3).
@@ -243,6 +277,238 @@ pub enum CryptoError {
     /// level, so it may be a mixed-script lookalike and is never shown as
     /// verified (RFC 002 §2.5.6).
     HandleHomograph,
+
+    /// A `DelegationCert`'s embedded `cert_id` is not `BLAKE3(unsigned(cert))`,
+    /// so the certificate was relabelled after signing or is a replay of a
+    /// different cert's ID (RFC 002 §2.5.2, §2.5.5).
+    DelegationCertIdMismatch {
+        /// The ID the certificate claims.
+        claimed: DelegationId,
+        /// The ID recomputed from its own fields.
+        computed: DelegationId,
+    },
+    /// `delegator == delegate`: a principal cannot delegate to itself
+    /// (RFC 002 §2.5.5 decode-time shape rule).
+    DelegationSelfDelegation {
+        /// The principal on both sides.
+        principal: PrincipalId,
+    },
+    /// `allowed_actions` is empty, so the certificate permits nothing at all and
+    /// cannot express authority (RFC 002 §2.5.5).
+    DelegationEmptyAllowList {
+        /// The delegating principal.
+        delegator: PrincipalId,
+    },
+    /// `issued_at_ms >= expires_at_ms`, so the certificate was never (or is not
+    /// yet) a valid window (RFC 002 §2.5.5).
+    DelegationInvalidWindow {
+        /// `issued_at_ms`.
+        issued_at_ms: i64,
+        /// `expires_at_ms`.
+        expires_at_ms: i64,
+    },
+    /// The record being authorized predates the certificate's `issued_at_ms`; a
+    /// delegation grants nothing before it exists.
+    DelegationNotYetValid {
+        /// `issued_at_ms` of the certificate.
+        issued_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// The record being authorized is later than the certificate's
+    /// `expires_at_ms` (RFC 002 §2.3.1, `REQ-CRY-10`: no eternal delegations).
+    DelegationExpired {
+        /// `expires_at_ms` of the certificate.
+        expires_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// The certificate is pinned to one space and the operation targets another
+    /// (or targets "any space", which cannot be confirmed against a pinned
+    /// certificate). No wildcard inference: scope must match exactly
+    /// (RFC 002 §2.3.1, `REQ-CRY-10`).
+    DelegationSpaceScopeMismatch {
+        /// The certificate's `space_scope` (`None` = any space).
+        granted: Option<SpaceId>,
+        /// The space the operation targets, when the caller named one.
+        required: Option<SpaceId>,
+    },
+    /// The required action is not in `allowed_actions`. `allowed_actions` is an
+    /// explicit allow-list; there is no prefix or wildcard match
+    /// (RFC 002 §2.3.1, `REQ-CRY-10`).
+    DelegationActionNotGranted {
+        /// The action the operation needs.
+        required: DelegatedAction,
+    },
+    /// A `DelegationRevoke` for this `cert_id` covers the record being
+    /// authorized: its `revoked_at_ms` is at or before the record's timestamp,
+    /// which RFC 002 §2.5.4 rule 1 rejects unconditionally.
+    DelegationRevoked {
+        /// The revoked certificate.
+        cert_id: DelegationId,
+        /// The `revoked_at_ms` cutoff.
+        revoked_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// A `DelegationRevoke` covers this record by time but no ordered-stream
+    /// admission evidence was supplied, so RFC 002 §2.5.4 rule 2 refuses it: the
+    /// holder of a compromised delegate key chooses its own timestamps.
+    DelegationRevocationNeedsAdmissionEvidence {
+        /// The revoked certificate.
+        cert_id: DelegationId,
+        /// The `revoked_at_ms` cutoff.
+        revoked_at_ms: i64,
+        /// The record's own timestamp.
+        at_ms: i64,
+    },
+    /// The presented certificate names a `delegate` other than the principal
+    /// acting on it. A certificate cannot be replayed onto a different principal
+    /// (RFC 002 §2.5.5: `DelegationRef` resolves exactly one cert whose
+    /// `delegate == Node.author`).
+    DelegationWrongDelegate {
+        /// The certificate's `delegate`.
+        expected: PrincipalId,
+        /// The principal that presented it.
+        found: PrincipalId,
+    },
+    /// Two certificates in the presented set form a chain: one cert's
+    /// `delegator` is the other cert's `delegate`. v1 pins depth at 1, so a
+    /// verifier handed such a set must refuse it rather than follow the chain
+    /// (RFC 002 §2.3.1, §2.5.5: "Verifiers MUST NOT follow chains").
+    DelegationChainNotAllowed {
+        /// The intermediate principal that would make this a chain.
+        delegator: PrincipalId,
+    },
+    /// A proposal's `on_behalf_of` names a different certificate or delegator
+    /// than the one presented, so the attribution it asserts is not the
+    /// authority being shown (RFC 005 §4.2, RFC 002 §2.5.5).
+    DelegationRefMismatch {
+        /// The `cert_id` the reference names; the certificate's own ID is the
+        /// one the caller is holding.
+        found_cert: DelegationId,
+        /// The `delegator` the reference names; the certificate's own delegator
+        /// is the one the caller is holding.
+        found_delegator: PrincipalId,
+    },
+    /// A `DelegationRevoke` names a `delegator` and device that do not match the
+    /// certificate it claims to revoke, so it cannot apply to it
+    /// (RFC 002 §2.5.5: "It applies only if `delegator == cert.delegator`").
+    DelegationRevokeDelegatorMismatch {
+        /// The certificate's `delegator`.
+        cert_delegator: PrincipalId,
+        /// The revoke's `delegator`.
+        revoke_delegator: PrincipalId,
+    },
+
+    /// The principal an `OperatorAttestation` is about is not an `Agent`
+    /// principal, so it has no `AgentMetadata` to bind to (RFC 002 §2.5.7).
+    AgentPrincipalRequired {
+        /// The principal whose genesis was inspected.
+        principal: PrincipalId,
+    },
+    /// The attestation names an `agent` other than the principal whose identity
+    /// was supplied. An attestation binds to one agent identity
+    /// (RFC 002 §2.5.7).
+    AgentAttestationWrongAgent {
+        /// The agent named by the attestation.
+        expected: PrincipalId,
+        /// The principal whose replayed identity was supplied.
+        found: PrincipalId,
+    },
+    /// The attestation's `operator` differs from the `operator` in the agent's
+    /// immutable `AgentMetadata` (RFC 002 §2.5.7, `REQ-AGT-06`).
+    AgentOperatorMismatch {
+        /// `AgentMetadata.operator` from the agent's genesis entry.
+        declared: PrincipalId,
+        /// `OperatorAttestation.operator`.
+        attested: PrincipalId,
+    },
+    /// The attestation's `metadata_digest` is not
+    /// `BLAKE3("passband:v1:agent-metadata" || canonical_cbor(AgentMetadata))`
+    /// of the agent's genesis metadata, so it attests to a different agent
+    /// description (RFC 002 §2.5.7).
+    AgentMetadataDigestMismatch {
+        /// Digest of the agent's genesis `AgentMetadata`.
+        expected: [u8; 32],
+        /// The digest the attestation claims.
+        found: [u8; 32],
+    },
+    /// A non-human principal asked for a scope reserved to humans. Which
+    /// capabilities are reserved is community policy (RFC 005 §2, `REQ-AGT-01`
+    /// grants agents identical capabilities by default); this variant reports the
+    /// refusal for whatever policy the caller supplied, plus the one reservation
+    /// the RFCs make themselves: the accountable `operator` of an agent must be a
+    /// human (RFC 005 §2 "Accountable human or steward council").
+    HumanOnlyScopeDenied {
+        /// The refusing principal.
+        principal: PrincipalId,
+        /// The reserved scope it asked for.
+        scope: HumanOnlyScope,
+    },
+
+    /// A node passed to the steward-threshold gate is not a governance node, so
+    /// M-of-N steward authority does not cover it (RFC 002 §4).
+    NotGovernanceNode {
+        /// The node's actual kind.
+        kind: NodeKind,
+    },
+    /// The governance node's author is not a steward of the prior keyset
+    /// (RFC 002 §4: "The `author` MUST also be a steward of the prior keyset").
+    GovernanceAuthorNotSteward {
+        /// The node's author.
+        author: PrincipalId,
+    },
+    /// A `GovernanceApproval` signs a different node than the one being
+    /// checked. Approvals are bound to one exact `NodeId`
+    /// (RFC 002 §4, `REQ-CRY-05`).
+    GovernanceApprovalNodeMismatch {
+        /// The `NodeId` of the node under check.
+        expected: [u8; 32],
+        /// The `governance_node` the approval names.
+        found: [u8; 32],
+    },
+    /// An approval's `steward` holds no seat in the keyset that governs this
+    /// node — the shape a signature from a rotated-out steward takes
+    /// (RFC 002 §4, `REQ-CRY-05`).
+    StewardBallotNotInKeyset {
+        /// The principal whose ballot does not count.
+        steward: PrincipalId,
+    },
+    /// The same `steward` submitted more than one approval. Distinctness is on
+    /// `PrincipalId` (RFC 002 §4), so a repeat can never add a vote; it is
+    /// reported instead of silently collapsed because a duplicated ballot on a
+    /// governance node is either a bug or an equivocation attempt.
+    DuplicateStewardBallot {
+        /// The steward that signed twice.
+        steward: PrincipalId,
+    },
+    /// No replayed key log was available for a steward whose ballot or author
+    /// signature must be checked, so the vote cannot be attributed and the gate
+    /// fails closed (RFC 002 §2.5.2, §4).
+    StewardIdentityUnavailable {
+        /// The steward with no replayed log in hand.
+        steward: PrincipalId,
+    },
+    /// The prior keyset read from a governance payload is not a valid M-of-N
+    /// keyset: threshold 0, threshold above the number of seats, or a repeated
+    /// steward (RFC 002 §4, `REQ-CRY-05`).
+    MalformedStewardKeyset {
+        /// The declared threshold.
+        threshold: u8,
+        /// Number of seats declared.
+        stewards: usize,
+        /// Which shape rule failed.
+        reason: KeysetError,
+    },
+    /// Fewer distinct, valid steward signatures than the prior keyset's
+    /// threshold (RFC 002 §4, `REQ-CRY-05`).
+    StewardThresholdNotMet {
+        /// The prior keyset's `threshold`.
+        required: u8,
+        /// Distinct stewards whose ballots verified.
+        distinct: usize,
+    },
 }
 
 impl fmt::Display for CryptoError {
@@ -401,6 +667,151 @@ impl fmt::Display for CryptoError {
             Self::HandleHomograph => {
                 f.write_str("handle fails the UTS #39 highly restrictive homograph check")
             },
+
+            Self::DelegationCertIdMismatch { claimed, computed } => write!(
+                f,
+                "delegation cert_id {claimed} does not match its own fields ({computed})"
+            ),
+            Self::DelegationSelfDelegation { principal } => {
+                write!(f, "principal {principal} cannot delegate to itself")
+            },
+            Self::DelegationEmptyAllowList { delegator } => {
+                write!(f, "delegation from {delegator} grants no action")
+            },
+            Self::DelegationInvalidWindow {
+                issued_at_ms,
+                expires_at_ms,
+            } => write!(
+                f,
+                "delegation window {issued_at_ms}..{expires_at_ms} does not advance"
+            ),
+            Self::DelegationNotYetValid {
+                issued_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "delegation issued at {issued_at_ms} does not cover a record at {at_ms}"
+            ),
+            Self::DelegationExpired {
+                expires_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "delegation expired at {expires_at_ms}, record claims {at_ms}"
+            ),
+            Self::DelegationSpaceScopeMismatch { granted, required } => match (granted, required) {
+                (Some(granted), Some(required)) => write!(
+                    f,
+                    "delegation is scoped to space {granted}, operation targets {required}"
+                ),
+                (Some(granted), None) => write!(
+                    f,
+                    "delegation is scoped to space {granted} and the operation names no space"
+                ),
+                (None, required) => write!(
+                    f,
+                    "delegation scope does not cover the required space {required:?}"
+                ),
+            },
+            Self::DelegationActionNotGranted { required } => {
+                write!(f, "delegation does not grant {required:?}")
+            },
+            Self::DelegationRevoked {
+                cert_id,
+                revoked_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "delegation {cert_id} was revoked at {revoked_at_ms}, record claims {at_ms}"
+            ),
+            Self::DelegationRevocationNeedsAdmissionEvidence {
+                cert_id,
+                revoked_at_ms,
+                at_ms,
+            } => write!(
+                f,
+                "delegation {cert_id} was revoked at {revoked_at_ms} and the record claiming \
+                 {at_ms} has no prior-admission evidence"
+            ),
+            Self::DelegationWrongDelegate { expected, found } => write!(
+                f,
+                "delegation certificate names delegate {expected}, presented by {found}"
+            ),
+            Self::DelegationChainNotAllowed { delegator } => write!(
+                f,
+                "delegation chains are not allowed: {delegator} would delegate a delegation"
+            ),
+            Self::DelegationRefMismatch {
+                found_cert,
+                found_delegator,
+            } => write!(
+                f,
+                "proposal cites delegation {found_cert} for {found_delegator}, which is not the \
+                 certificate presented"
+            ),
+            Self::DelegationRevokeDelegatorMismatch {
+                cert_delegator,
+                revoke_delegator,
+            } => write!(
+                f,
+                "delegation revoke names {revoke_delegator}, certificate belongs to {cert_delegator}"
+            ),
+
+            Self::AgentPrincipalRequired { principal } => {
+                write!(f, "principal {principal} is not an agent principal")
+            },
+            Self::AgentAttestationWrongAgent { expected, found } => write!(
+                f,
+                "attestation names agent {expected}, identity supplied is {found}"
+            ),
+            Self::AgentOperatorMismatch { declared, attested } => write!(
+                f,
+                "agent metadata declares operator {declared}, attestation names {attested}"
+            ),
+            Self::AgentMetadataDigestMismatch { expected, found } => write!(
+                f,
+                "agent metadata digest {} does not match the attested {}",
+                passband_proto::encode_hex(expected),
+                passband_proto::encode_hex(found)
+            ),
+            Self::HumanOnlyScopeDenied { principal, scope } => write!(
+                f,
+                "principal {principal} may not hold the human-only {scope} scope"
+            ),
+
+            Self::NotGovernanceNode { kind } => {
+                write!(f, "{kind:?} is not a governance node")
+            },
+            Self::GovernanceAuthorNotSteward { author } => {
+                write!(f, "governance author {author} holds no steward seat")
+            },
+            Self::GovernanceApprovalNodeMismatch { expected, found } => write!(
+                f,
+                "approval signs node {}, check is for {}",
+                passband_proto::encode_hex(found),
+                passband_proto::encode_hex(expected)
+            ),
+            Self::StewardBallotNotInKeyset { steward } => {
+                write!(f, "steward {steward} holds no seat in the prior keyset")
+            },
+            Self::DuplicateStewardBallot { steward } => {
+                write!(f, "steward {steward} submitted more than one approval")
+            },
+            Self::StewardIdentityUnavailable { steward } => {
+                write!(f, "no replayed key log is on hand for steward {steward}")
+            },
+            Self::MalformedStewardKeyset {
+                threshold,
+                stewards,
+                reason,
+            } => write!(
+                f,
+                "steward keyset is malformed ({threshold}-of-{stewards}): {reason}"
+            ),
+            Self::StewardThresholdNotMet { required, distinct } => write!(
+                f,
+                "steward threshold {required} not met: {distinct} distinct ballots"
+            ),
         }
     }
 }
