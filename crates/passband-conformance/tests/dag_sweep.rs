@@ -89,18 +89,6 @@ fn seeds() -> Vec<u64> {
     }
 }
 
-/// Whether a violation is exactly the shape of one of the two filed upstream
-/// defects.
-///
-/// Deliberately narrow: both are `REQ-DAG-06` `Name`-reversal failures, and this
-/// checks the requirement as well as the message so a differently-shaped new
-/// defect cannot slip through by producing a similar-looking string.
-fn is_filed_engine_defect(requirement: &str, detail: &str) -> bool {
-    requirement == "REQ-DAG-06"
-        && (detail.contains("was refused with top_level_topic")
-            || (detail.contains("changed ownership") && detail.contains("Unname(")))
-}
-
 /// The gate: a sweep must be completely clean. No filtering, no allowlist — a
 /// violation of any requirement at any step is a failure, with the replay
 /// instructions attached so it is actionable from the log alone.
@@ -302,34 +290,25 @@ fn a_broken_resolver_fails_the_sweep() {
 
 // r[verify req-dag-05]
 #[test]
-#[ignore = "expected to fail while passband-dag #52 is open: it exists to force the gate back on once it is fixed"]
-fn the_gate_must_be_reenabled_when_the_engine_defects_are_fixed() {
-    // Deliberately inverted: this test passes only while the sweep is still red
-    // *for the filed reasons*. #44 and #46 are now fixed, so the only shape that
-    // may still appear is #52 (a `Move`d carve root dissolving to its parent's
-    // topic). When that lands the sweep goes green and this test fails, which is
-    // the signal to drop the last `#[ignore]` and let `dag_sweep` gate the repo
-    // for real. Without this, a silent green sweep would hide the fact that
-    // nobody turned the gate back on.
+fn the_sweep_is_green_so_the_gate_is_on() {
+    // This test used to be inverted: it passed only while the sweep was still
+    // red for the filed defects (#44, #46, #52), and failing was the signal to
+    // take the `#[ignore]` off `every_step_upholds_the_invariants`. All three
+    // are fixed, so that gate is on and this test now says so positively: at the
+    // gate depth, over every seed, the sweep must report nothing at all. It is
+    // the regression tripwire for someone re-adding an allowlist or a filter to
+    // the harness — a sweep that tolerates a filed defect shape would pass
+    // `every_step_upholds_the_invariants` while silently going red for users.
     let depth = sweep_depth();
-    let mut saw_defect = false;
     for seed in seeds() {
         let report = sweep(depth, seed);
-        for violation in &report.violations {
-            assert!(
-                is_filed_engine_defect(violation.requirement, &violation.detail),
-                "a non-filed violation appeared, which is a new bug: {} {}",
-                violation.requirement,
-                violation.detail
-            );
-            saw_defect = true;
-        }
+        assert!(
+            report.is_clean(),
+            "depth {depth}, seed {seed:#x}: the gate is on, so a filed defect \
+             shape must not reappear\n{}",
+            report.render_failure(depth, seed)
+        );
     }
-    assert!(
-        saw_defect,
-        "the sweep is green: passband-dag #52 looks fixed, so remove the last `#[ignore]` \
-         and make `every_step_upholds_the_invariants` the gate it was meant to be"
-    );
 }
 
 // r[related req-dag-06]
