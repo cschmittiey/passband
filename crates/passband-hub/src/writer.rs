@@ -75,24 +75,31 @@ pub struct SpaceWriter {
 }
 
 impl SpaceWriter {
-    /// Starts a reader that publishes everything committed after it starts.
+    /// Starts a reader that publishes everything committed **after** `start`.
     ///
-    /// The start cursor is read from the store inside the task rather than passed
-    /// in, because the store is the only thing that knows the Space's current
-    /// epoch: starting from a guessed epoch would make the reader treat the real
-    /// one as a reset and skip the first event (which is exactly what a caller
-    /// that guessed would get wrong).
-    pub fn spawn(source: Arc<dyn FrameSource>, fanout: Fanout, space: SpaceId) -> Self {
+    /// `start` is the Space's cursor read *before* the caller subscribes. That
+    /// ordering is the whole point: the reader used to read its own start cursor
+    /// inside the task, so between `subscribe` returning and the task running, a
+    /// committed frame could land at or below the cursor the reader then adopted
+    /// and be published to nobody. Reading it first means every frame the
+    /// subscriber is owed is strictly after `start`, hence ahead of `published`,
+    /// hence published on the first wake-up.
+    ///
+    /// `committed()` stores a permit on a `Notify` with no waiter, so a write
+    /// that arrives before the task's first `notified().await` is not lost.
+    pub fn spawn(
+        source: Arc<dyn FrameSource>,
+        fanout: Fanout,
+        space: SpaceId,
+        start: StreamCursor,
+    ) -> Self {
         let notify = Arc::new(Notify::new());
         let waker = notify.clone();
         let task = tokio::spawn(async move {
-            // Everything from here on is published; anything already committed is
-            // the subscriber's own delta plan's job, and a session drops a frame
-            // whose cursor it already has.
-            let (mut epoch, mut published) = match source.cursor(space).await {
-                Ok(cursor) => (cursor.epoch, cursor.seq),
-                Err(_) => (0, 0),
-            };
+            // Everything strictly after this is published; anything already
+            // committed at or before it is the subscriber's own delta plan's job,
+            // and a session drops a frame whose cursor it already has.
+            let (mut epoch, mut published) = (start.epoch, start.seq);
             loop {
                 waker.notified().await;
                 loop {

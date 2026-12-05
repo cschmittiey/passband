@@ -49,6 +49,11 @@ chacha20poly1305 = "0.10"
 # Agent fixtures replay real hybrid-signed key logs (RFC 002 §2.5.3).
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 ed25519-consensus = "2.1"
+# The listener test drives HTTP/2 extended CONNECT (RFC 8441) directly: no
+# WebSocket client library speaks it, so the assertion has to be made on the
+# h2 response the Hub's own listener produces.
+h2 = "0.4"
+http = "1"
 http-body-util = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The REQ-CRY-02 downgrade test needs a client that can *offer* TLS 1.2.

@@ -26,7 +26,7 @@
 //! frames from one Space and no durable frame carries a secret, while the one
 //! session-level frame there is — `HelloAck` — goes out alone as the first batch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use passband_proto::{
@@ -151,10 +151,13 @@ pub trait SessionHost {
     ///
     /// `exporter` is the connection's TLS exporter (`tls-exporter`, RFC 9266),
     /// which the possession signature must be bound to (`REQ-SYN-08`).
+    /// `now_ms` is the Hub's clock, so the certificate-expiry rule (RFC 002
+    /// §2.5.4) is checked against the same time the `HelloAck` reports.
     fn admit_member(
         &self,
         hello: &Hello,
         exporter: Option<&[u8]>,
+        now_ms: i64,
     ) -> impl Future<Output = Result<Vec<SpaceId>, RefusalCode>> + Send;
 
     /// Admits a `Hello::Guest`. `peer` is the transport's view of the client,
@@ -166,7 +169,14 @@ pub trait SessionHost {
     ) -> impl Future<Output = Result<Vec<SpaceId>, GuestDenial>> + Send;
 
     /// Subscribes a live stream for one Space.
-    fn subscribe(&self, space: SpaceId) -> DeliveryStream;
+    ///
+    /// Async and fallible because the stream's start cursor is read from the
+    /// store *before* the subscription exists: the reverse order loses a frame
+    /// that commits in between (see [`crate::writer::SpaceWriter::spawn`]).
+    fn subscribe(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<DeliveryStream, RefusalCode>> + Send;
 }
 
 /// Receiving half of a Space's live stream.
@@ -217,6 +227,10 @@ pub struct Session {
     role: SessionRole,
     /// Spaces this session reads, with the cursor it has been brought to.
     spaces: BTreeMap<SpaceId, StreamCursor>,
+    /// Spaces whose recovery is still owed a frontier exchange (RFC 003 §2.3
+    /// step 2). Live frames for these are not delivered until the client
+    /// re-syncs, because it is missing a gap that only a diff can fill.
+    pending: BTreeSet<SpaceId>,
     /// Live streams, subscribed *before* the plan so nothing committed during
     /// the plan can fall between the two.
     streams: BTreeMap<SpaceId, DeliveryStream>,
@@ -266,7 +280,7 @@ impl Session {
                 },
                 Err(GuestDenial::Refused(code)) => return Err(Reaction::refuse(code)),
             },
-            Hello::Authenticated { .. } => match host.admit_member(hello, exporter).await {
+            Hello::Authenticated { .. } => match host.admit_member(hello, exporter, now_ms).await {
                 Ok(spaces) => spaces,
                 Err(code) => return Err(Reaction::refuse(code)),
             },
@@ -274,16 +288,24 @@ impl Session {
         allowed.sort_unstable_by_key(|space| space.0);
         allowed.dedup();
         let cursors = Self::cursors(hello);
-        // Subscribe first: a commit that lands while the plan is being read is
-        // then queued rather than missed, and the cursor check in `deliver`
-        // drops anything the plan already covered.
-        let streams = allowed
-            .iter()
-            .map(|space| (*space, host.subscribe(*space)))
-            .collect();
+        // Subscribe first, and *before* planning reads the store: a commit that
+        // lands while the plan is being read is then queued rather than missed,
+        // and the cursor check in `deliver` drops anything the plan already
+        // covered. `subscribe` reads the Space's cursor itself, so the stream's
+        // start point and the plan's agree by construction.
+        let mut streams = BTreeMap::new();
+        for space in &allowed {
+            match host.subscribe(*space).await {
+                Ok(stream) => {
+                    streams.insert(*space, stream);
+                },
+                Err(code) => return Err(Reaction::refuse(code)),
+            }
+        }
         let mut session = Self {
             role,
             spaces: BTreeMap::new(),
+            pending: BTreeSet::new(),
             streams,
         };
         let mut frames = Vec::new();
@@ -294,21 +316,40 @@ impl Session {
                 Ok(directive) => directive,
                 Err(code) => return Err(Reaction::refuse(code)),
             };
-            let (current, deltas) = match directive {
-                SyncDirective::UpToDate => (cursor, Vec::new()),
-                SyncDirective::Deltas { frames, current } => (current, frames),
-                SyncDirective::FrontierDiff { current } => (current, Vec::new()),
+            // The terminal cursor, the frames to send, and whether the client
+            // still owes a frontier exchange.
+            //
+            // `FrontierDiff` carries **no** frames on purpose: the client's
+            // known leaves are not in `Hello`, so a diff cannot be computed
+            // here. What matters is where the session ends up. On the delta and
+            // up-to-date paths the client has everything up to `current`, so the
+            // live stream may continue from there. On a frontier diff it has
+            // nothing beyond its own (possibly stale or reset-epoch) cursor, so
+            // the session must stay *at that* cursor and not advance to the Hub's
+            // — advancing would let the very next live frame through `deliver`'s
+            // "at or below what we reached" overlap check while the gap it never
+            // received stays missing.
+            let (reached, deltas, pending) = match directive {
+                SyncDirective::UpToDate => (cursor, Vec::new(), false),
+                SyncDirective::Deltas {
+                    frames,
+                    current: reached,
+                } => (reached, frames, false),
+                SyncDirective::FrontierDiff { .. } => (cursor, Vec::new(), true),
             };
             status.push(SpaceSyncStatus {
                 space_id: space,
-                hub_cursor: current.into(),
-                deltas_available: !deltas.is_empty(),
+                hub_cursor: reached.into(),
+                deltas_available: !deltas.is_empty() || pending,
             });
-            session.spaces.insert(space, current);
+            session.spaces.insert(space, reached);
+            if pending {
+                session.pending.insert(space);
+            }
             for frame in deltas {
                 frames.push(Outgoing {
                     space: Some(space),
-                    cursor: Some(current),
+                    cursor: Some(reached),
                     frame: Box::new(frame),
                 });
             }
@@ -352,6 +393,13 @@ impl Session {
         self.spaces.contains_key(&space)
     }
 
+    /// Whether this session is still owed a frontier exchange for `space`
+    /// (RFC 003 §2.3 step 2).
+    #[must_use]
+    pub fn awaiting_frontier(&self, space: SpaceId) -> bool {
+        self.pending.contains(&space)
+    }
+
     /// Takes the live streams this session subscribed, for the pump to drive.
     ///
     /// Taken rather than borrowed so the pump can `select!` on them while it also
@@ -377,6 +425,11 @@ impl Session {
     /// when it is an ephemeral frame: the ephemeral lane has no wire frame yet
     /// (issue #69) and inventing one here would be a proto change.
     ///
+    /// A Space still owed a frontier exchange drops live frames instead of
+    /// forwarding them: the client is missing a gap that only the diff can fill,
+    /// so a live frame would arrive out of causal order with the history it does
+    /// not have. It gets them through the delta stream after it re-syncs.
+    ///
     /// `ResyncRequired` becomes `Frame::ResyncRequired` carrying the cursor the
     /// client must resume from (RFC 003 §2.3 step 3).
     #[must_use]
@@ -386,14 +439,21 @@ impl Session {
         }
         match delivery {
             Delivery::Durable { cursor, frame } => {
+                // A Space waiting on a frontier diff has no usable cursor: what
+                // it is missing is the DAG it never received, not a `seq` range,
+                // so forwarding a live frame would skip that history silently.
+                if self.pending.contains(&space) {
+                    return None;
+                }
                 // The plan already delivered up to this cursor; a live frame at or
                 // below it is the overlap that subscribing-before-planning
                 // creates, and sending it twice would double-count for a client
                 // applying frames to its DAG.
-                if let Some(reached) = self.spaces.get(&space) {
-                    if cursor.epoch == reached.epoch && cursor.seq <= reached.seq {
-                        return None;
-                    }
+                if let Some(reached) = self.spaces.get(&space)
+                    && cursor.epoch == reached.epoch
+                    && cursor.seq <= reached.seq
+                {
+                    return None;
                 }
                 Some(Outgoing {
                     space: Some(space),

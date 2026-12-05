@@ -103,6 +103,7 @@ fn config(
     // 0-RTT stays off. RFC 003 §2.1 permits early data for idempotent reads but
     // requires every non-idempotent frame to be refused, and a QUIC 0-RTT stream
     // arrives before the Hub knows which frames it carries (REQ-SYN-06).
+    // r[impl req-syn-06]
     config.max_early_data_size = 0;
     Ok(config)
 }

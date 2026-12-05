@@ -29,18 +29,40 @@ use std::net::IpAddr;
 use passband_proto::{Frame, Hello, RefusalCode, SpaceId};
 
 use crate::fanout::{Delivery, GuestRefusal};
+use crate::ratelimit::AttemptLimiter;
 use crate::session::{
     CloseReason, DeliveryStream, Outgoing, Reaction, Session, decode_batch, encode_batch,
 };
 
 /// A held capacity slot, released when it is dropped.
-pub struct CapacityPermit(#[allow(dead_code)] Box<dyn Send>);
+///
+/// The release is what makes [`AttemptLimiter::claim`]'s concurrent cap usable:
+/// without it the count only ever grows, so a Hub configured with
+/// `max_concurrent` would shed every new stream from then on. `None` means this
+/// stream was not counted (no cap configured, or the claim was refused).
+pub struct CapacityPermit {
+    limiter: AttemptLimiter,
+    peer: IpAddr,
+    counted: bool,
+}
 
 impl CapacityPermit {
-    /// Wraps the Hub's own permit type; dropping this releases the slot.
+    /// Wraps a claim; dropping this releases the slot.
     #[must_use]
-    pub fn new(permit: impl Send + 'static) -> Self {
-        Self(Box::new(permit))
+    pub fn new(limiter: AttemptLimiter, peer: IpAddr, counted: bool) -> Self {
+        Self {
+            limiter,
+            peer,
+            counted,
+        }
+    }
+}
+
+impl Drop for CapacityPermit {
+    fn drop(&mut self) {
+        if self.counted {
+            self.limiter.release(self.peer);
+        }
     }
 }
 
@@ -64,9 +86,6 @@ pub trait FrameService: Clone + Send + Sync + 'static {
         session: &mut Session,
         frame: Frame,
     ) -> impl Future<Output = Reaction> + Send;
-
-    /// Subscribes a live stream for one Space.
-    fn subscribe(&self, space: SpaceId) -> DeliveryStream;
 
     /// Tracks a connection for capacity accounting; the returned permit is
     /// dropped when the session ends.

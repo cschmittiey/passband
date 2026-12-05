@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::any;
 use axum::{Extension, Router};
 
 use crate::pump::{self, FrameService, FrameSocket, SessionEnd, SocketError};
@@ -47,9 +47,15 @@ pub struct ConnectionMeta {
 }
 
 /// Router for the frame endpoint.
+///
+/// The method filter is `any`, not `get`: HTTP/1.1 WebSocket upgrades arrive as
+/// `GET`, but HTTP/2 WebSocket (RFC 8441) arrives as `CONNECT`. Axum's
+/// `WebSocketUpgrade` extractor then enforces the right method for the request
+/// version, so `any` here is not a loosening — with `get` the HTTP/2 half of
+/// RFC 003 §2.1's fallback is answered `405` before the extractor ever runs.
 pub fn router<H: FrameService>(hub: H) -> Router {
     Router::new()
-        .route("/v1/frames", get(upgrade::<H>))
+        .route("/v1/frames", any(upgrade::<H>))
         .with_state(hub)
 }
 

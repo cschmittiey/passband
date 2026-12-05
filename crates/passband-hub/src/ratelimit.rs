@@ -214,3 +214,79 @@ impl AttemptLimiter {
             .len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(max_concurrent: usize) -> AttemptLimits {
+        AttemptLimits {
+            burst_attempts: 100,
+            burst: Duration::from_secs(10),
+            sustained_attempts: 1_000,
+            sustained: Duration::from_secs(600),
+            max_concurrent,
+            retry_after_s: 7,
+        }
+    }
+
+    fn peer(last: u8) -> IpAddr {
+        IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, last))
+    }
+
+    #[test]
+    fn a_slot_is_reusable_after_release() {
+        let limiter = AttemptLimiter::new(limits(1));
+        let now = Instant::now();
+        assert!(limiter.attempt_at(peer(1), now).is_ok());
+        assert!(limiter.claim(peer(1)).is_ok());
+        assert_eq!(
+            limiter.claim(peer(2)),
+            Err(Shed { retry_after_s: 7 }),
+            "the cap is global, not per IP"
+        );
+        limiter.release(peer(1));
+        assert!(
+            limiter.claim(peer(2)).is_ok(),
+            "a released slot must be claimable, or the cap would only ever tighten"
+        );
+    }
+
+    #[test]
+    fn a_held_claim_is_not_pruned() {
+        let limiter = AttemptLimiter::new(limits(4));
+        let now = Instant::now();
+        limiter.attempt_at(peer(3), now).unwrap();
+        limiter.claim(peer(3)).unwrap();
+        // Both windows roll over.
+        limiter.prune(now + Duration::from_secs(601));
+        assert_eq!(
+            limiter.tracked(),
+            1,
+            "a peer holding a permit must not be forgotten"
+        );
+        limiter.release(peer(3));
+        limiter.prune(now + Duration::from_secs(602));
+        assert_eq!(limiter.tracked(), 0);
+    }
+
+    #[test]
+    fn a_refused_attempt_reports_the_configured_retry() {
+        let limiter = AttemptLimiter::new(AttemptLimits {
+            burst_attempts: 1,
+            ..limits(0)
+        });
+        let now = Instant::now();
+        assert!(limiter.attempt_at(peer(4), now).is_ok());
+        assert_eq!(
+            limiter.attempt_at(peer(4), now),
+            Err(Shed { retry_after_s: 7 })
+        );
+        // The next window lets it through again.
+        assert!(
+            limiter
+                .attempt_at(peer(4), now + Duration::from_secs(11))
+                .is_ok()
+        );
+    }
+}

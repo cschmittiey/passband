@@ -246,7 +246,9 @@ async fn a_member_ws_session_is_admitted_and_a_guest_receives_its_post(pool: PgP
     });
 
     // Subscribed before the write, so the post cannot land before it is listening.
-    let mut guest = SessionHost::subscribe(&hub, SPACE);
+    let mut guest = SessionHost::subscribe(&hub, SPACE)
+        .await
+        .expect("the Space's cursor is readable");
 
     let nonce = hub.issue_nonce(EXPORTER);
     let hello = member_hello(nonce, EXPORTER);
@@ -392,7 +394,9 @@ async fn a_webtransport_session_streams_a_post_to_a_guest(pool: PgPool) {
     let port = endpoint.local_addr().unwrap().port();
     tokio::spawn(passband_hub::webtransport::serve(endpoint, hub.clone()));
 
-    let mut guest = SessionHost::subscribe(&hub, SPACE);
+    let mut guest = SessionHost::subscribe(&hub, SPACE)
+        .await
+        .expect("the Space's cursor is readable");
 
     let client_config = wtransport::ClientConfig::builder()
         .with_bind_default()
@@ -621,4 +625,58 @@ async fn the_deferred_quic_crypto_completes_a_handshake() {
     let _ = connection.open_bi().await;
     let outcome = server.await.unwrap();
     assert_eq!(outcome, "ok", "server side: {outcome}");
+}
+
+/// The QUIC/WebTransport listener refuses 0-RTT too (`REQ-SYN-06`).
+///
+/// `wtransport`'s server config is built from [`passband_hub::quic::crypto`],
+/// which wraps the same rustls config the TCP listener uses. A QUIC 0-RTT stream
+/// would reach the pump before the handshake proved anything, which is exactly
+/// what the requirement forbids for a `Post`.
+///
+/// The assertion is on the rustls config that feeds the wtransport endpoint,
+/// because `wtransport::ServerConfig` does not expose its TLS settings and a test
+/// that cannot see the value cannot catch a regression in it.
+// r[verify req-syn-06]
+#[test]
+fn the_quic_tls_config_offers_no_early_data() {
+    let identity = wtransport::Identity::self_signed(["localhost"]).unwrap();
+    let chain: Vec<rustls::pki_types::CertificateDer<'static>> = identity
+        .certificate_chain()
+        .as_slice()
+        .iter()
+        .map(|cert| rustls::pki_types::CertificateDer::from(cert.der().to_vec()))
+        .collect();
+    let key = || {
+        rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            identity.private_key().secret_der().to_vec(),
+        ))
+    };
+
+    for policy in [
+        KeyExchangePolicy::PreferHybrid,
+        KeyExchangePolicy::RequireHybrid,
+    ] {
+        let tls = passband_hub::quic::hybrid_rustls_config(chain.clone(), key(), policy)
+            .expect("the QUIC TLS config builds");
+        assert_eq!(
+            tls.max_early_data_size, 0,
+            "the QUIC listener must not offer a 0-RTT slot under {policy:?}"
+        );
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![passband_hub::quic::ALPN_WEBTRANSPORT.to_vec()],
+            "and it only speaks HTTP/3 WebTransport"
+        );
+    }
+
+    // The WebTransport endpoint builds from that same crypto, so it inherits the
+    // posture rather than re-deciding it.
+    let _ = passband_hub::webtransport::server_config(
+        "127.0.0.1:0".parse().unwrap(),
+        chain,
+        key(),
+        KeyExchangePolicy::PreferHybrid,
+    )
+    .expect("the WebTransport config builds");
 }

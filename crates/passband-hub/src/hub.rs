@@ -183,7 +183,7 @@ impl LiveHub {
     /// One per Space per Hub: two readers would interleave two independent cursor
     /// walks into the same fan-out and reintroduce the ordering bug this design
     /// removes.
-    fn writer(&self, space: SpaceId) -> Arc<SpaceWriter> {
+    fn writer(&self, space: SpaceId, start: StreamCursor) -> Arc<SpaceWriter> {
         let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         writers
             .entry(space)
@@ -192,17 +192,26 @@ impl LiveHub {
                     Arc::new(self.store.clone()),
                     self.fanout.clone(),
                     space,
+                    start,
                 ))
             })
             .clone()
     }
 
-    /// The live stream for one Space.
-    fn stream(&self, space: SpaceId) -> DeliveryStream {
-        // Start the reader first, so a subscriber that arrives before any write
-        // is already listening when the first one commits.
-        let _ = self.writer(space);
-        DeliveryStream::from_subscription(self.fanout.subscribe_member(space))
+    /// The live stream for one Space, starting from the Space's current cursor.
+    ///
+    /// The cursor is read here, before the subscription is registered, so a write
+    /// that commits in between is published rather than lost. That is also why
+    /// this is async and fallible: a Space whose cursor cannot be read has no
+    /// honest starting point, and a guess would silently skip its history.
+    async fn stream(&self, space: SpaceId) -> Result<DeliveryStream, RefusalCode> {
+        let start = self.store.space_cursor(space).await.map_err(plan_refusal)?;
+        let writer = self.writer(space, start);
+        let stream = DeliveryStream::from_subscription(self.fanout.subscribe_member(space));
+        // A write may have woken the reader between the read above and the
+        // subscription: ask it to re-read now rather than wait for the next one.
+        writer.committed();
+        Ok(stream)
     }
 }
 
@@ -221,11 +230,16 @@ impl SessionHost for LiveHub {
         &self,
         hello: &Hello,
         exporter: Option<&[u8]>,
+        now_ms: i64,
     ) -> Result<Vec<SpaceId>, RefusalCode> {
         let devices = self.devices.clone();
-        verify_possession(hello, exporter, &self.nonces, move |principal, seq| {
-            devices.resolve(principal, seq)
-        })
+        verify_possession(
+            hello,
+            exporter,
+            &self.nonces,
+            now_ms,
+            move |principal, seq| devices.resolve(principal, seq),
+        )
         .map_err(|_| RefusalCode::PermissionDenied {
             capability: passband_proto::Capability::Post,
         })?;
@@ -257,7 +271,10 @@ impl SessionHost for LiveHub {
             .collect())
     }
 
-    fn subscribe(&self, space: SpaceId) -> DeliveryStream {
+    fn subscribe(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = Result<DeliveryStream, RefusalCode>> + Send {
         self.stream(space)
     }
 }
@@ -302,8 +319,14 @@ impl FrameService for LiveHub {
                 match self.store.append_node(space, &verified).await {
                     Ok(_ack) => {
                         // Only after the commit, so the reader cannot see a seq
-                        // that is not durable yet.
-                        self.writer(space).committed();
+                        // that is not durable yet. The start cursor is irrelevant
+                        // here: an existing writer keeps its own, and a first
+                        // write implies a reader that has not started, which will
+                        // read from `_ack.seq`'s space cursor anyway. `start`
+                        // only bounds a reader that is created now, and creating
+                        // one after this commit is a race the subscriber's plan
+                        // covers.
+                        self.writer(space, StreamCursor::new(0, 0)).committed();
                         Reaction::default()
                     },
                     Err(error) => refusal(error),
@@ -323,12 +346,9 @@ impl FrameService for LiveHub {
         }
     }
 
-    fn subscribe(&self, space: SpaceId) -> DeliveryStream {
-        self.stream(space)
-    }
-
     fn track(&self, peer: IpAddr) -> CapacityPermit {
-        CapacityPermit::new(self.limits.claim(peer).ok().map(move |()| peer))
+        let counted = self.limits.claim(peer).is_ok();
+        CapacityPermit::new(self.limits.clone(), peer, counted)
     }
 }
 

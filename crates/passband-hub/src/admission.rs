@@ -69,6 +69,11 @@ pub enum PossessionError {
     /// The certificate's `principal`/`device_seq` does not resolve to a device
     /// this Hub can verify against.
     UnknownDevice,
+    /// The certificate is past its `expires_at_ms`.
+    //
+    // RFC 002 §2.5.4: a device-signed record is only valid while the device is
+    // unexpired, so an expired certificate cannot mint a fresh possession proof.
+    ExpiredDevice,
     /// Only `Hello::Authenticated` carries a possession proof.
     NotAuthenticated,
 }
@@ -133,15 +138,14 @@ impl NonceStore {
         state
             .issued
             .retain(|_, issued| now.duration_since(issued.issued_at) < NONCE_TTL);
-        if state.issued.len() >= MAX_OUTSTANDING_NONCES {
-            if let Some(oldest) = state
+        if state.issued.len() >= MAX_OUTSTANDING_NONCES
+            && let Some(oldest) = state
                 .issued
                 .iter()
                 .min_by_key(|(_, issued)| issued.issued_at)
                 .map(|(nonce, _)| *nonce)
-            {
-                state.issued.remove(&oldest);
-            }
+        {
+            state.issued.remove(&oldest);
         }
         state.issued.insert(
             nonce,
@@ -239,6 +243,9 @@ impl ClaimedDevice {
 /// keys. It is a closure, not a store handle, so this module stays free of
 /// PostgreSQL and a test can supply a key directly.
 ///
+/// `now_ms` is the Hub's clock, passed in rather than read, so the expiry rule
+/// is testable without sleeping.
+///
 /// # Errors
 /// Any [`PossessionError`]; the caller maps them to a wire refusal.
 // r[impl req-syn-08]
@@ -246,6 +253,7 @@ pub fn verify_possession(
     hello: &Hello,
     exporter: Option<&[u8]>,
     nonces: &NonceStore,
+    now_ms: i64,
     resolve: impl FnOnce(PrincipalId, u32) -> Option<ClaimedDevice>,
 ) -> Result<ClaimedDevice, PossessionError> {
     let Hello::Authenticated {
@@ -265,10 +273,16 @@ pub fn verify_possession(
     };
     // The `Hello`'s own copy of the exporter is the client's claim about which
     // connection it is on; it must agree with this one.
-    if let Some(claimed) = tls_exporter {
-        if claimed.as_slice() != exporter {
-            return Err(PossessionError::WrongConnection);
-        }
+    if let Some(claimed) = tls_exporter
+        && claimed.as_slice() != exporter
+    {
+        return Err(PossessionError::WrongConnection);
+    }
+    // Expiry before the nonce is redeemed, for the same reason the connection
+    // binding comes first: an already-dead certificate must not be able to burn
+    // a live nonce.
+    if device_cert.expires_at_ms <= now_ms {
+        return Err(PossessionError::ExpiredDevice);
     }
     nonces.redeem(hub_nonce, exporter)?;
     let device = resolve(device_cert.principal, device_cert.device_seq)
@@ -333,4 +347,116 @@ pub fn sign_possession(
         SignatureContext::HelloPossession,
         &digest,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_consensus::SigningKey;
+    use passband_proto::{DeviceCert, Signature};
+
+    const EXPORTER: &[u8] = b"a connection's exporter";
+
+    fn device_key() -> SigningKey {
+        SigningKey::from([0x21; 32])
+    }
+
+    fn device(expires_at_ms: i64) -> (ClaimedDevice, DeviceCert) {
+        let ed25519 = ed25519_consensus::VerificationKey::from(&device_key()).to_bytes();
+        let cert = DeviceCert {
+            principal: PrincipalId([0x22; 32]),
+            device_seq: 5,
+            device_ed25519: minicbor::bytes::ByteArray::from(ed25519),
+            device_ml_dsa_65: None,
+            expires_at_ms,
+        };
+        (
+            ClaimedDevice {
+                principal: cert.principal,
+                device_seq: cert.device_seq,
+                ed25519,
+                ml_dsa_65: None,
+            },
+            cert,
+        )
+    }
+
+    fn hello(cert: DeviceCert, nonce: [u8; 32], exporter: &[u8]) -> Hello {
+        let signature = sign_possession(&nonce, exporter, |message| {
+            Signature::Ed25519(device_key().sign(message).to_bytes())
+        });
+        Hello::Authenticated {
+            space_cursors: Vec::new(),
+            device_cert: Box::new(cert),
+            hub_nonce: nonce,
+            possession_signature: signature,
+            tls_exporter: Some(exporter.to_vec()),
+        }
+    }
+
+    #[test]
+    fn an_expired_certificate_is_refused_and_does_not_burn_its_nonce() {
+        let nonces = NonceStore::default();
+        let (claimed, cert) = device(1_000);
+        let nonce = nonces.issue(EXPORTER);
+        let refuse = verify_possession(
+            &hello(cert.clone(), nonce, EXPORTER),
+            Some(EXPORTER),
+            &nonces,
+            1_001,
+            |_, _| Some(claimed.clone()),
+        );
+        assert_eq!(refuse, Err(PossessionError::ExpiredDevice));
+        // The nonce is still usable, so a client with a *renewed* certificate can
+        // present it without another round trip.
+        assert_eq!(nonces.outstanding(), 1, "expiry must not redeem the nonce");
+
+        let (claimed, renewed) = device(2_000);
+        assert_eq!(
+            verify_possession(
+                &hello(renewed, nonce, EXPORTER),
+                Some(EXPORTER),
+                &nonces,
+                1_001,
+                |_, _| Some(claimed.clone())
+            ),
+            Ok(claimed)
+        );
+    }
+
+    #[test]
+    fn a_certificate_expiring_exactly_now_is_refused() {
+        let nonces = NonceStore::default();
+        let (claimed, cert) = device(1_000);
+        let nonce = nonces.issue(EXPORTER);
+        assert_eq!(
+            verify_possession(
+                &hello(cert, nonce, EXPORTER),
+                Some(EXPORTER),
+                &nonces,
+                1_000,
+                |_, _| Some(claimed)
+            ),
+            Err(PossessionError::ExpiredDevice),
+            "expires_at_ms is an exclusive upper bound"
+        );
+    }
+
+    #[test]
+    fn a_live_certificate_still_proves_possession() {
+        let nonces = NonceStore::default();
+        let (claimed, cert) = device(5_000);
+        let nonce = nonces.issue(EXPORTER);
+        assert_eq!(
+            verify_possession(
+                &hello(cert, nonce, EXPORTER),
+                Some(EXPORTER),
+                &nonces,
+                4_999,
+                |_, _| Some(claimed.clone())
+            ),
+            Ok(claimed)
+        );
+        assert_eq!(nonces.outstanding(), 0, "a successful proof redeems it");
+    }
 }

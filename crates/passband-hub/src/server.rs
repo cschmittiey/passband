@@ -170,8 +170,20 @@ impl BoundHub {
                             .layer(axum::Extension(meta)),
                     ),
                 );
-                let _ = auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(tls), service)
+                // `serve_connection` alone cannot upgrade: axum's
+                // `WebSocketUpgrade` answers with a `101`/`200 CONNECT` whose body
+                // is taken over by hyper's upgrade machinery, and hyper-util only
+                // wires that up in `serve_connection_with_upgrades`. With the
+                // plain call `/v1/frames` returns a response no client can turn
+                // into a WebSocket, which is exactly the fallback transport
+                // RFC 003 §2.1 requires.
+                let mut builder = auto::Builder::new(TokioExecutor::new());
+                // RFC 8441 extended CONNECT is opt-in in hyper's h2 server, and
+                // without it HTTP/2 WebSocket (the other half of the fallback)
+                // is refused at the protocol level.
+                builder.http2().enable_connect_protocol();
+                let _ = builder
+                    .serve_connection_with_upgrades(TokioIo::new(tls), service)
                     .await;
             });
         }

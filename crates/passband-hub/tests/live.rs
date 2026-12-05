@@ -180,8 +180,10 @@ fn member_hello(cursor: StreamCursor, nonce: [u8; 32], exporter: &[u8]) -> Hello
     }
 }
 
-fn subscribe(hub: &LiveHub, space: SpaceId) -> DeliveryStream {
+async fn subscribe(hub: &LiveHub, space: SpaceId) -> DeliveryStream {
     SessionHost::subscribe(hub, space)
+        .await
+        .expect("the Space's cursor is readable")
 }
 
 fn batch(frame: Frame) -> Vec<u8> {
@@ -340,7 +342,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     let hub = hub(store.clone());
 
     // Subscribe before the write, exactly as the pump does after `Hello`.
-    let mut guest = subscribe(&hub, SPACE);
+    let mut guest = subscribe(&hub, SPACE).await;
     let nonce = hub.issue_nonce(EXPORTER);
     let hello = member_hello(StreamCursor::new(3, 0), nonce, EXPORTER);
     let (mut member, reaction) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
@@ -350,7 +352,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
         matches!(reaction.frames[0].frame.as_ref(), Frame::HelloAck(_)),
         "the first frame is the ack"
     );
-    let mut member_stream = subscribe(&hub, SPACE);
+    let mut member_stream = subscribe(&hub, SPACE).await;
 
     let wire = signed_message(SPACE, 1, vec![], "hello from a live session");
     let reaction = hub.dispatch(&mut member, Frame::Node(wire.clone())).await;
@@ -407,7 +409,7 @@ async fn frames_are_published_in_commit_order_not_call_order(pool: PgPool) {
     let (mut writer, _) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
         .await
         .expect("writer admitted");
-    let mut stream = subscribe(&hub, SPACE);
+    let mut stream = subscribe(&hub, SPACE).await;
 
     // "second" is committed first, then "first": a publisher that used call
     // order would deliver them the other way round, or drop one.
@@ -566,4 +568,88 @@ async fn a_reconnect_streams_exactly_the_missed_deltas(pool: PgPool) {
             .all(|outgoing| outgoing.cursor == Some(StreamCursor::new(3, 3))),
         "every delta reports the cursor the plan reached"
     );
+}
+
+/// An epoch change asks for a frontier diff, and the session must **not** claim
+/// to have reached the Hub's cursor while it waits for one.
+///
+/// This is the data-loss case: if the session advanced to the Hub's cursor on a
+/// frontier diff, the next live frame would pass `deliver`'s overlap check and
+/// be handed to a client whose DAG is missing everything between its old epoch
+/// and now — accepted silently, unrecoverable locally.
+// r[verify req-syn-02]
+#[sqlx::test(migrations = false)]
+async fn a_frontier_diff_leaves_the_session_at_the_clients_cursor(pool: PgPool) {
+    let store = store(&pool).await;
+    let hub = hub(store.clone());
+    let mut parents = Vec::new();
+    for nonce in 0..3 {
+        let wire = signed_message(SPACE, 60 + nonce, parents.clone(), "before the reset");
+        parents = vec![node_id(&wire.envelope)];
+        commit(&store, &wire).await;
+    }
+
+    // The client thinks it is at seq 1 in epoch 3; the Hub has moved on to a new
+    // epoch (a failover), so a `seq` delta cannot describe the gap.
+    store.reset_epoch(SPACE, 4).await.unwrap();
+    let hello = Hello::Guest {
+        space_cursors: vec![(SPACE, WireCursor { epoch: 3, seq: 1 })],
+    };
+    let (session, reaction) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
+        .await
+        .expect("guest admitted");
+
+    let ack = match reaction.frames[0].frame.as_ref() {
+        Frame::HelloAck(ack) => ack,
+        other => panic!("expected HelloAck first, got {other:?}"),
+    };
+    assert!(
+        ack.deltas_available[0].deltas_available,
+        "a frontier exchange is owed, so the client must be told to fetch one"
+    );
+    assert_eq!(
+        ack.deltas_available[0].hub_cursor.seq, 1,
+        "the ack names the cursor the session actually reached, not the Hub's"
+    );
+    assert!(
+        session.awaiting_frontier(SPACE),
+        "the session knows it still owes a frontier exchange"
+    );
+    assert_eq!(
+        session.cursor(SPACE),
+        Some(StreamCursor::new(3, 1)),
+        "the session stays at the client's cursor, so no live frame can slip past"
+    );
+    assert_eq!(
+        reaction.frames.len(),
+        1,
+        "a frontier diff sends no delta frames, because Hello carries no leaves"
+    );
+
+    // A live frame committed after that point is withheld, not forwarded: the
+    // client cannot apply it without the history in between.
+    let live = signed_message(SPACE, 99, parents, "after the reset");
+    let wire = commit(&store, &live).await;
+    assert!(
+        session
+            .deliver(
+                SPACE,
+                Delivery::Durable {
+                    cursor: StreamCursor::new(4, 4),
+                    frame: Box::new(Frame::Node(live)),
+                }
+            )
+            .is_none(),
+        "a live frame must not be delivered to a session awaiting a frontier diff ({wire})"
+    );
+
+    // A fresh client that already has the new epoch is up to date instead.
+    let current = Hello::Guest {
+        space_cursors: vec![(SPACE, WireCursor { epoch: 4, seq: 4 })],
+    };
+    let (fresh, _) = Session::hello(&hub, PEER, &current, Some(EXPORTER), 0)
+        .await
+        .expect("guest admitted");
+    assert!(!fresh.awaiting_frontier(SPACE));
+    assert_eq!(fresh.cursor(SPACE), Some(StreamCursor::new(4, 4)));
 }

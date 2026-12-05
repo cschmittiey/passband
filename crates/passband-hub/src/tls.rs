@@ -71,6 +71,7 @@ pub fn server_config(
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // 0-RTT stays off: no listener accepts early data until the frame layer
     // can tell idempotent reads from writes (RFC 003 §2.1, REQ-SYN-06).
+    // r[impl req-syn-06]
     config.max_early_data_size = 0;
     Ok(Arc::new(config))
 }

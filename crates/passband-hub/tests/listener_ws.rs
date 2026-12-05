@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The fallback transport, end to end over the **real** listener
+//! (RFC 003 §2.1: WebSocket over HTTP/1.1 and, via RFC 8441, HTTP/2).
+//!
+//! The other transport tests drive `axum::serve` directly. That is convenient
+//! but it hides the listener: `axum::serve` enables hyper's upgrade support and
+//! the extended CONNECT protocol, while `BoundHub::run` has to do that itself.
+//! Without it, `/v1/frames` answers a `101` that no client can complete, so a
+//! Hub that claims a WS fallback has none.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ed25519_consensus::{SigningKey, VerificationKey};
+use passband_hub::admission::{ClaimedDevice, sign_possession};
+use passband_hub::fanout::Fanout;
+use passband_hub::hub::{LiveConfig, LiveHub, StaticDevices};
+use passband_hub::server::{HubServer, ServerConfig};
+use passband_hub::session::{Outgoing, encode_batch};
+use passband_hub::store::HubStore;
+use passband_hub::tls::{HubTls, KeyExchangePolicy};
+use passband_hub::version::BuildInfo;
+use passband_proto::{
+    DeviceCert, Frame, Hello, PrincipalId, Signature, SpaceId, SpaceVisibility,
+    StreamCursor as WireCursor,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use sqlx::PgPool;
+
+const SPACE: SpaceId = SpaceId([0x71; 32]);
+const AUTHOR: PrincipalId = PrincipalId([0x72; 32]);
+const DEVICE_SEQ: u32 = 1;
+
+fn device_key() -> SigningKey {
+    SigningKey::from([0x73; 32])
+}
+
+fn devices() -> StaticDevices {
+    let mut devices = StaticDevices::default();
+    devices.insert(ClaimedDevice {
+        principal: AUTHOR,
+        device_seq: DEVICE_SEQ,
+        ed25519: VerificationKey::from(&device_key()).to_bytes(),
+        ml_dsa_65: None,
+    });
+    devices
+}
+
+async fn store(pool: &PgPool) -> HubStore {
+    let store = HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 3)
+        .await
+        .unwrap();
+    store
+}
+
+/// A running `BoundHub` plus what a client needs to reach it.
+struct Running {
+    addr: SocketAddr,
+    roots: RootCertStore,
+    hub: LiveHub,
+}
+
+/// A listener over a pool that is never dialed.
+///
+/// Two tests here are about the *protocol* the listener speaks (an HTTP/2
+/// extended CONNECT offer, a TLS 1.2 handshake), which is decided before any
+/// handler runs. Requiring PostgreSQL for those would make a listener
+/// regression look like a skipped test.
+fn unreachable_store() -> HubStore {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    HubStore::new(pool)
+}
+
+async fn running(pool: &PgPool, require_pqc: bool) -> Running {
+    run_listener(store(pool).await, require_pqc).await
+}
+
+async fn running_without_db(require_pqc: bool) -> Running {
+    run_listener(unreachable_store(), require_pqc).await
+}
+
+async fn run_listener(store: HubStore, require_pqc: bool) -> Running {
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = CertificateDer::from(generated.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        generated.signing_key.serialize_der(),
+    ));
+    let mut roots = RootCertStore::empty();
+    roots.add(der.clone()).unwrap();
+
+    let live = LiveHub::with_devices(
+        store.clone(),
+        Fanout::default(),
+        LiveConfig::default(),
+        devices(),
+    );
+    let policy = if require_pqc {
+        KeyExchangePolicy::RequireHybrid
+    } else {
+        KeyExchangePolicy::PreferHybrid
+    };
+    let server = HubServer::new(
+        store,
+        HubTls::new(vec![der], key, policy).unwrap(),
+        ServerConfig::new(BuildInfo::current(), None),
+    )
+    .with_live(live.clone());
+    let bound = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr = bound.local_addr().unwrap();
+    tokio::spawn(bound.run());
+    Running {
+        addr,
+        roots,
+        hub: live,
+    }
+}
+
+/// A TLS client that offers exactly `alpn` and TLS 1.3.
+fn tls_client(roots: &RootCertStore, alpn: &[u8], hybrid: bool) -> tokio_rustls::TlsConnector {
+    let groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = if hybrid {
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]
+    } else {
+        vec![rustls::crypto::aws_lc_rs::kx_group::X25519]
+    };
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups,
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    };
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+async fn connect(
+    hub: &Running,
+    alpn: &[u8],
+    hybrid: bool,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let tcp = tokio::net::TcpStream::connect(hub.addr).await.unwrap();
+    tls_client(&hub.roots, alpn, hybrid)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .expect("the handshake completes")
+}
+
+/// The connection's TLS exporter, under the same label the Hub uses.
+fn exporter(tls: &tokio_rustls::client::TlsStream<tokio::net::TcpStream>) -> Vec<u8> {
+    let mut output = [0u8; 32];
+    tls.get_ref()
+        .1
+        .export_keying_material(
+            &mut output[..],
+            passband_hub::ws::EXPORTER_LABEL,
+            Some(passband_hub::ws::EXPORTER_CONTEXT),
+        )
+        .expect("the handshake yields an exporter");
+    output.to_vec()
+}
+
+fn hello(nonce: [u8; 32], exporter: &[u8]) -> Hello {
+    Hello::Authenticated {
+        space_cursors: vec![(SPACE, WireCursor { epoch: 3, seq: 0 })],
+        device_cert: Box::new(DeviceCert {
+            principal: AUTHOR,
+            device_seq: DEVICE_SEQ,
+            device_ed25519: minicbor::bytes::ByteArray::from(
+                VerificationKey::from(&device_key()).to_bytes(),
+            ),
+            device_ml_dsa_65: None,
+            expires_at_ms: i64::MAX,
+        }),
+        hub_nonce: nonce,
+        possession_signature: sign_possession(&nonce, exporter, |message| {
+            Signature::Ed25519(device_key().sign(message).to_bytes())
+        }),
+        tls_exporter: Some(exporter.to_vec()),
+    }
+}
+
+fn batch(frame: Frame) -> Vec<u8> {
+    encode_batch(&[Outgoing {
+        space: None,
+        cursor: None,
+        frame: Box::new(frame),
+    }])
+}
+
+/// A member `Hello` over a **real WebSocket on the real TLS listener**, answered
+/// with `HelloAck` carrying this Space's cursor.
+///
+/// This is the acceptance case the issue names, minus the write (which the
+/// store-backed `live.rs` tests cover): it proves the listener serves the
+/// fallback transport at all.
+// r[verify req-syn-08]
+#[sqlx::test(migrations = false)]
+async fn a_member_hello_is_admitted_over_ws_on_the_real_listener(pool: PgPool) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let hub = running(&pool, false).await;
+    let tls = connect(&hub, b"http/1.1", true).await;
+    let exporter = exporter(&tls);
+    let nonce = hub.hub.issue_nonce(&exporter);
+
+    // `client_async` does the HTTP/1.1 `Upgrade: websocket` handshake over the
+    // stream we already wrapped, so the exporter above is the one this socket
+    // rides on, not a second connection's.
+    let (mut socket, response) = tokio_tungstenite::client_async(
+        format!("wss://localhost:{}/v1/frames", hub.addr.port()),
+        tls,
+    )
+    .await
+    .expect("the listener upgrades the connection");
+    assert_eq!(response.status(), 101);
+
+    socket
+        .send(Message::Binary(
+            batch(Frame::Hello(hello(nonce, &exporter))).into(),
+        ))
+        .await
+        .unwrap();
+    let ack = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("an ack")
+        .expect("a frame")
+        .expect("a binary frame");
+    let Message::Binary(bytes) = ack else {
+        panic!("expected a binary batch, got {ack:?}");
+    };
+    let frames = passband_hub::session::decode_batch(&bytes).expect("the batch decodes");
+    match &frames[0] {
+        Frame::HelloAck(ack) => {
+            assert_eq!(ack.deltas_available.len(), 1);
+            assert_eq!(ack.deltas_available[0].space_id, SPACE);
+            assert_eq!(ack.deltas_available[0].hub_cursor.epoch, 3);
+        },
+        other => panic!("expected HelloAck, got {other:?}"),
+    }
+}
+
+/// HTTP/2 WebSocket (RFC 8441 extended `CONNECT`) on the same listener.
+///
+/// Separate from the HTTP/1.1 case on purpose: hyper gates extended CONNECT
+/// behind `http2().enable_connect_protocol()`, so a listener can serve one and
+/// refuse the other. This test is what makes that flag load-bearing.
+#[tokio::test]
+async fn the_listener_accepts_http2_extended_connect() {
+    let hub = running_without_db(false).await;
+    let tls = connect(&hub, b"h2", true).await;
+
+    // A raw h2 client: the point is the server's protocol settings, so the
+    // assertion is on the response, not on a WebSocket library's abstraction.
+    let (mut client, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://localhost:{}/v1/frames", hub.addr.port()))
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-protocol", "passband")
+        .extension(h2::ext::Protocol::from("websocket"))
+        .body(())
+        .unwrap();
+    let (response, _send_stream) = client.send_request(request, true).unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .expect("a response within the timeout")
+        .expect("a response");
+    assert_eq!(
+        response.status(),
+        http::StatusCode::OK,
+        "extended CONNECT must be accepted, got {:?} (a 405/501 means \
+         enable_connect_protocol is missing)",
+        response.status()
+    );
+}
+
+/// TLS 1.2 is refused on the listener that serves the fallback transport too
+/// (RFC 003 §2.1: TLS 1.3 on every entry point).
+// r[verify req-cry-02]
+#[tokio::test]
+async fn the_ws_listener_refuses_tls12() {
+    let hub = running_without_db(false).await;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("a TLS 1.2 client config")
+    .with_root_certificates(hub.roots.clone())
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(hub.addr).await.unwrap();
+    let handshake = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await;
+    assert!(handshake.is_err(), "a TLS 1.2 client must not connect");
+}
+
+/// A client that completed one handshake and tries to resume it with 0-RTT.
+///
+/// `REQ-SYN-06` is about *writes* not being accepted before the handshake, and
+/// the way this Hub enforces it is structural: `HubTls` sets
+/// `max_early_data_size = 0` on every config it hands out, so the server never
+/// offers early data and there is no 0-RTT slot for a `Post` to arrive in. That
+/// is stronger than refusing the frames after the fact — the bytes have nowhere
+/// to go, and the listener has no code path that could dispatch them.
+///
+/// This drives the two observable halves: the server offers no early data, and
+/// the resumption attempt still completes as a normal (post-handshake) session.
+// r[verify req-syn-06]
+#[tokio::test]
+async fn the_listener_offers_no_zero_rtt_slot() {
+    use std::sync::Arc as StdArc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = running_without_db(false).await;
+    let cache = StdArc::new(rustls::client::ClientSessionMemoryCache::new(4));
+
+    let mut config = ClientConfig::builder_with_provider(StdArc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(hub.roots.clone())
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.resumption = rustls::client::Resumption::store(cache);
+    // The client says it is willing to send early data. The server still gets to
+    // be the one that decides.
+    config.enable_early_data = true;
+    let connector = tokio_rustls::TlsConnector::from(StdArc::new(config));
+
+    // First connection: populates the client's resumption cache. The ticket is
+    // a post-handshake message, so the stream has to actually be driven (a full
+    // request/response) before it arrives; dropping it straight away would leave
+    // the cache empty and make the second handshake a full one, which would make
+    // this test pass for the wrong reason.
+    let mut first = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            tokio::net::TcpStream::connect(hub.addr).await.unwrap(),
+        )
+        .await
+        .expect("the first handshake completes");
+    first
+        .write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("the first request");
+    let mut body = Vec::new();
+    first
+        .read_to_end(&mut body)
+        .await
+        .expect("the first response");
+    drop(first);
+    // A tick for the server's ticket to be recorded client-side.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Second connection: the client believes it may resume.
+    let tcp = tokio::net::TcpStream::connect(hub.addr).await.unwrap();
+    let connecting = connector.connect(ServerName::try_from("localhost").unwrap(), tcp);
+    let mut tls = tokio::time::timeout(Duration::from_secs(5), connecting)
+        .await
+        .expect("a handshake")
+        .expect("it succeeds");
+    // The Hub's answer to "may I send a `Post` as 0-RTT?": no slot exists.
+    assert!(
+        tls.get_mut().1.early_data().is_none(),
+        "the Hub must not offer a 0-RTT slot: max_early_data_size is 0 on every config"
+    );
+    // And nothing was taken as early data, so a client cannot be told its write
+    // was accepted and then have it silently dropped (the other 0-RTT failure).
+    assert!(
+        !tls.get_ref().1.is_early_data_accepted(),
+        "no early data may be accepted on a Hub config"
+    );
+    // Refusing early data is not refusing the client: the session works.
+    tls.write_all(b"GET /version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("the resumed session carries a request");
+    let mut body = String::new();
+    tls.read_to_string(&mut body).await.expect("a response");
+    assert!(
+        body.starts_with("HTTP/1.1 200"),
+        "a resuming client is served normally: {body}"
+    );
+}
