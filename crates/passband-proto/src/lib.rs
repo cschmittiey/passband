@@ -2,6 +2,7 @@
 
 mod codec;
 mod frames;
+mod identity;
 mod ids;
 mod node;
 mod types;
@@ -12,8 +13,15 @@ pub use codec::{
     node_id_from_signed_bytes,
 };
 pub use frames::{
-    DeviceCert, Frame, HealPush, Hello, HelloAck, ImportSeed, KeyLogEntryBytes, RefusalCode,
-    ResyncRequired, debug_frame, frame_decode, frame_encode,
+    DeviceCert, Frame, HealPush, Hello, HelloAck, ImportSeed, RefusalCode, ResyncRequired,
+    debug_frame, frame_decode, frame_encode,
+};
+pub use identity::{
+    AGENT_METADATA_DOMAIN, AgentBadge, AgentMetadata, GovernanceApproval, HandleClaim, KeyLogEntry,
+    KeyLogOp, MAX_DOMAIN_LEN, MAX_HANDLES, ML_DSA_65_PUBLIC_KEY_LEN, MlDsa65PublicKey,
+    NEXT_ROOT_DOMAIN, OperatorAttestation, PRINCIPAL_DOMAIN, PrincipalKeyLog, PrincipalKind,
+    RootPubKeys, RuntimeKind, SignatureContext, SignedObject, SignedRecord, SortedSet,
+    agent_metadata_digest, is_canonical_handle, next_rotation_digest, signing_message,
 };
 pub use ids::{
     DelegationId, GrantId, IdParseError, NodeId, PrincipalId, SpaceId, TopicId, decode_hex_into,

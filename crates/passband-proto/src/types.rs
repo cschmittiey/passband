@@ -3,8 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use minicbor::bytes::ByteArray;
 use minicbor::{Decode, Decoder, Encode, Encoder};
 
+use crate::identity::SortedSet;
 use crate::ids::{DelegationId, GrantId, NodeId, PrincipalId, SpaceId, TopicId};
-use crate::wire_macros::{array_struct, expect_array, numeric_enum, tagged_enum, type_error};
+use crate::wire_macros::{
+    array_struct, cbor_array, expect_array, numeric_enum, tagged_enum, type_error,
+};
 use crate::{Signature, WireNode};
 
 numeric_enum!(SpaceVisibility: u8 { E2eePrivate = 0, UnlistedAuthGated = 1, PublicSigned = 2 });
@@ -260,10 +263,75 @@ tagged_enum!(ProposedAction {
     Poll { question: String, options: Vec<String>, multi_select: bool, allow_change_until_close: bool, closes_at_ms: i64 } = 10
 });
 
-tagged_enum!(DelegatedAction {
-    Propose { action: Box<ProposedAction> } = 0,
-    Execute { action: Box<ProposedAction> } = 1
+numeric_enum!(ProposedActionKind: u8 {
+    NameTopic = 0, MoveRun = 1, RenameTopic = 2, UnnameTopic = 3, CrystallizeToBoard = 4,
+    ApplyLabel = 5, Moderate = 6, UpdateTopicPrompt = 7, KnockToJoin = 8, Advisory = 9, Poll = 10
 });
+
+impl ProposedAction {
+    /// The variant tag a `DelegatedAction::Propose` authorizes (RFC 002 §2.5.5).
+    #[must_use]
+    pub const fn kind(&self) -> ProposedActionKind {
+        match self {
+            Self::NameTopic { .. } => ProposedActionKind::NameTopic,
+            Self::MoveRun { .. } => ProposedActionKind::MoveRun,
+            Self::RenameTopic { .. } => ProposedActionKind::RenameTopic,
+            Self::UnnameTopic { .. } => ProposedActionKind::UnnameTopic,
+            Self::CrystallizeToBoard { .. } => ProposedActionKind::CrystallizeToBoard,
+            Self::ApplyLabel { .. } => ProposedActionKind::ApplyLabel,
+            Self::Moderate { .. } => ProposedActionKind::Moderate,
+            Self::UpdateTopicPrompt { .. } => ProposedActionKind::UpdateTopicPrompt,
+            Self::KnockToJoin { .. } => ProposedActionKind::KnockToJoin,
+            Self::Advisory { .. } => ProposedActionKind::Advisory,
+            Self::Poll { .. } => ProposedActionKind::Poll,
+        }
+    }
+}
+
+/// What a `DelegationCert` permits: a *kind* of proposal, never one instance
+/// and never a further delegation (RFC 002 §2.5.5). `[0, action_kind]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DelegatedAction {
+    Propose { action_kind: ProposedActionKind },
+}
+
+impl DelegatedAction {
+    #[must_use]
+    pub fn covers(&self, action: &ProposedAction) -> bool {
+        match self {
+            Self::Propose { action_kind } => *action_kind == action.kind(),
+        }
+    }
+}
+
+impl<C> Encode<C> for DelegatedAction {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Self::Propose { action_kind } => {
+                e.array(2)?;
+                e.u8(0)?;
+                e.encode(action_kind)?;
+            },
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for DelegatedAction {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let p = d.position();
+        match (d.array()?, d.u8()?) {
+            (Some(2), 0) => Ok(Self::Propose {
+                action_kind: d.decode()?,
+            }),
+            _ => Err(minicbor::decode::Error::message("unknown DelegatedAction").at(p)),
+        }
+    }
+}
 
 array_struct!(DelegationRef {
     cert_id: DelegationId,
@@ -450,27 +518,138 @@ array_struct!(CapabilityGrant {
     grant_id: GrantId,
     subject: PrincipalId,
     scope: CapabilityScope,
-    capabilities: BTreeSet<Capability>,
+    capabilities: SortedSet<Capability>,
     issued_by: PrincipalId,
+    issuer_device_seq: u32,
     issued_at_ms: i64,
     expires_at_ms: Option<i64>,
     signature: Signature
-});
+} => validate);
+
+impl CapabilityGrant {
+    /// `canonical_cbor(unsigned(grant))`: without `grant_id` and `signature`.
+    #[must_use]
+    pub fn unsigned_cbor(&self) -> Vec<u8> {
+        cbor_array!(
+            self.subject,
+            &self.scope,
+            &self.capabilities,
+            self.issued_by,
+            self.issuer_device_seq,
+            self.issued_at_ms,
+            self.expires_at_ms
+        )
+    }
+
+    /// `grant_id = BLAKE3(unsigned)` (RFC 002 §2.5.2, §2.5.5).
+    #[must_use]
+    pub fn compute_grant_id(&self) -> [u8; 32] {
+        crate::blake3_hash(&self.unsigned_cbor())
+    }
+
+    /// Runs on every decode.
+    ///
+    /// # Errors
+    /// Returns a typed error on a `grant_id` mismatch or an expiry that is
+    /// not after issuance.
+    // r[impl req-cry-13]
+    pub fn validate(&self) -> Result<(), crate::DecodeError> {
+        if self.grant_id.0 != self.compute_grant_id() {
+            return Err(type_err("CapabilityGrant grant_id mismatch"));
+        }
+        if self
+            .expires_at_ms
+            .is_some_and(|expires| expires <= self.issued_at_ms)
+        {
+            return Err(type_err("CapabilityGrant expires before it is issued"));
+        }
+        Ok(())
+    }
+}
+
 array_struct!(DelegationCert {
     cert_id: DelegationId,
     delegator: PrincipalId,
+    delegator_device_seq: u32,
     delegate: PrincipalId,
     space_scope: Option<SpaceId>,
-    allowed_actions: Vec<DelegatedAction>,
+    allowed_actions: SortedSet<DelegatedAction>,
     issued_at_ms: i64,
     expires_at_ms: i64,
     delegator_signature: Signature
-});
+} => validate);
+
+impl DelegationCert {
+    /// `canonical_cbor(unsigned(cert))`: without `cert_id` and the signature.
+    #[must_use]
+    pub fn unsigned_cbor(&self) -> Vec<u8> {
+        cbor_array!(
+            self.delegator,
+            self.delegator_device_seq,
+            self.delegate,
+            self.space_scope,
+            &self.allowed_actions,
+            self.issued_at_ms,
+            self.expires_at_ms
+        )
+    }
+
+    /// `cert_id = BLAKE3(unsigned)` (RFC 002 §2.5.2, §2.5.5).
+    #[must_use]
+    pub fn compute_cert_id(&self) -> [u8; 32] {
+        crate::blake3_hash(&self.unsigned_cbor())
+    }
+
+    /// Runs on every decode.
+    ///
+    /// # Errors
+    /// Returns a typed error on a `cert_id` mismatch, a self-delegation, an
+    /// empty allow-list, or an expiry that is not after issuance.
+    // r[impl req-cry-13]
+    pub fn validate(&self) -> Result<(), crate::DecodeError> {
+        if self.cert_id.0 != self.compute_cert_id() {
+            return Err(type_err("DelegationCert cert_id mismatch"));
+        }
+        if self.delegator == self.delegate {
+            return Err(type_err("a principal cannot delegate to itself"));
+        }
+        if self.allowed_actions.is_empty() {
+            return Err(type_err("DelegationCert allows no action"));
+        }
+        if self.expires_at_ms <= self.issued_at_ms {
+            return Err(type_err("DelegationCert expires before it is issued"));
+        }
+        Ok(())
+    }
+}
+
 array_struct!(DelegationRevoke {
     cert_id: DelegationId,
+    delegator: PrincipalId,
+    delegator_device_seq: u32,
     revoked_at_ms: i64,
     signature: Signature
 });
+
+impl DelegationRevoke {
+    /// `canonical_cbor(unsigned(revoke))`: without the signature.
+    #[must_use]
+    pub fn unsigned_cbor(&self) -> Vec<u8> {
+        cbor_array!(
+            self.cert_id,
+            self.delegator,
+            self.delegator_device_seq,
+            self.revoked_at_ms
+        )
+    }
+}
+
+fn type_err(message: &str) -> crate::DecodeError {
+    crate::DecodeError::Type {
+        offset: 0,
+        message: message.to_owned(),
+    }
+}
 
 tagged_enum!(SystemEventPayload {
     Joined { principal: PrincipalId } = 0,

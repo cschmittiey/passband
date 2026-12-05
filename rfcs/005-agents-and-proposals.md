@@ -18,10 +18,20 @@ pub struct AgentMetadata {
     pub operator: PrincipalId,           // Accountable human or steward council
     pub display_badge: AgentBadge,       // Visible indicator (e.g. "Agent", optional model/runtime hint)
     pub runtime_kind: RuntimeKind,       // McpBridge | QuickPrompt | ExternalClient (closed enum, not free text)
-    pub capabilities_requested: Vec<Capability>,
+    pub capabilities_requested: Vec<Capability>, // strictly ascending, no duplicates
 }
+
+pub struct AgentBadge {
+    pub label: String,              // 1..=32 bytes, e.g. "Agent"
+    pub model_hint: Option<String>, // 1..=64 bytes when present
+}
+
+#[repr(u8)]
+pub enum RuntimeKind { McpBridge = 0, QuickPrompt = 1, ExternalClient = 2 }
 ```
 Communities control whether agents are allowed per space/topic and which capabilities they hold.
+
+- Canonical bytes, the `metadata_digest` an `OperatorAttestation` signs, and its signer are pinned in RFC 002 §2.5.3 and §2.5.7. `AgentMetadata` lives in the agent's genesis key-log entry, so it cannot change without a new `PrincipalId`.
 
 - This is the canonical shape; RFC 002 §2.3 refers to it as `PrincipalKind::Agent(AgentMetadata)`.
 - `operator` is shown only when an `OperatorAttestation` signed by that operator accompanies it (RFC 002 §2.3, `REQ-AGT-06`).
@@ -57,17 +67,19 @@ pub enum CapabilityScope {
 }
 
 pub struct CapabilityGrant {
-    pub grant_id: [u8; 32],                  // BLAKE3 of canonical CBOR without signature
+    pub grant_id: [u8; 32],                  // BLAKE3 of canonical CBOR without grant_id AND signature (RFC 002 §2.5.2)
     pub subject: PrincipalId,                // Human or Agent
     pub scope: CapabilityScope,
     pub capabilities: BTreeSet<Capability>,  // Effective grant set (replaces prior grant for same (subject, scope))
     pub issued_by: PrincipalId,
+    pub issuer_device_seq: u32,              // issued_by's certified device that signs this grant
     pub issued_at_ms: i64,
     pub expires_at_ms: Option<i64>,
     pub signature: Signature,
 }
 ```
 
+- **Bytes and signer:** RFC 002 §2.5.5 pins the array layout, the `grant_id` and signature preimages, and the signer: the `issuer_device_seq` device of `issued_by`. Whether `issued_by` may issue a given grant is policy, evaluated here (M1-09), not in `passband-crypto`.
 - **Scoping & presets:** Grants apply to a whole `Space` or a single `Topic` (effective capabilities in a topic = union of active Space-level and Topic-level grants; revoking issues a newer `CapabilityGrant` with the reduced/empty set). Clients SHOULD present ergonomic role presets (`Member`, `Curator`, `Moderator`, `Admin`) that stamp `BTreeSet<Capability>` sets rather than exposing raw permission matrices.
 - **Proposal approval pairing (`REQ-AGT-08`):** Approving a `Proposal` for action `X` requires **both** `Capability::DecideProposals` AND the underlying capability required to perform `X` in that scope (for example, approving `NameTopic` requires `DecideProposals` + `NameTopic`; approving `Moderate` requires `DecideProposals` + `Moderate`). A helper granted `DecideProposals` + `NameTopic` can never approve moderation bans or prompt edits.
 

@@ -4,38 +4,17 @@ use minicbor::{Decode, Decoder, Encode, Encoder};
 
 use crate::wire_macros::{array_struct, expect_array, type_error};
 use crate::{
-    Capability, CapabilityGrant, NodeId, ProposalRefusal, SignedNamingOp, SpaceId, StreamCursor,
-    SyncStatus, TopicId, WireNode,
+    Capability, NodeId, ProposalRefusal, SignedNamingOp, SpaceId, StreamCursor, SyncStatus,
+    TopicId, WireNode,
 };
 
 array_struct!(DeviceCert {
     principal: crate::PrincipalId,
     device_seq: u32,
     device_ed25519: minicbor::bytes::ByteArray<32>,
-    device_ml_dsa_65: Option<Vec<u8>>,
+    device_ml_dsa_65: Option<crate::MlDsa65PublicKey>,
     expires_at_ms: i64
 });
-
-/// Opaque signed key-log entry bytes; M1-04 owns key-log semantics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyLogEntryBytes(pub Vec<u8>);
-
-impl<C> Encode<C> for KeyLogEntryBytes {
-    fn encode<W: minicbor::encode::Write>(
-        &self,
-        e: &mut Encoder<W>,
-        _ctx: &mut C,
-    ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        e.bytes(&self.0)?;
-        Ok(())
-    }
-}
-
-impl<'b, C> Decode<'b, C> for KeyLogEntryBytes {
-    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        Ok(Self(d.bytes()?.to_vec()))
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusalCode {
@@ -160,8 +139,8 @@ array_struct!(HealPush {
 array_struct!(ImportSeed {
     nodes: Vec<WireNode>,
     naming_ops: Vec<SignedNamingOp>,
-    key_logs: Vec<KeyLogEntryBytes>,
-    capability_grants: Vec<CapabilityGrant>,
+    key_logs: Vec<crate::PrincipalKeyLog>,
+    records: Vec<crate::SignedRecord>,
     governance_nodes: Vec<WireNode>,
     blobs: Vec<(minicbor::bytes::ByteArray<32>, Vec<u8>)>
 });
@@ -243,6 +222,9 @@ pub enum Frame {
     GuestStreamShed(crate::GuestStreamShed),
     NamingOp(SignedNamingOp),
     Refusal(RefusalCode),
+    /// Identity, delegation, capability, and governance-approval records
+    /// sequenced into a Space stream (RFC 002 §2.5.4, §2.5.8).
+    Record(crate::SignedRecord),
 }
 
 macro_rules! frame {
@@ -276,7 +258,8 @@ frame!(
     ImportSeed = 6,
     GuestStreamShed = 7,
     NamingOp = 8,
-    Refusal = 9
+    Refusal = 9,
+    Record = 10
 );
 
 // r[impl req-wire-01]

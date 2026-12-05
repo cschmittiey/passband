@@ -172,7 +172,7 @@ To ensure Mirror Hubs never have to trust an Active Hub's Layer 2 state blindly,
 
 ```rust
 pub struct SignedNamingOp {
-    pub op_id: [u8; 32],             // BLAKE3 of canonical CBOR without signature
+    pub op_id: [u8; 32],             // BLAKE3 of canonical CBOR without op_id AND signature (RFC 002 §2.5.2)
     pub space_id: SpaceId,
     pub actor: PrincipalId,          // Principal invoking the op (or approver of an executed Proposal)
     pub device_seq: u32,
