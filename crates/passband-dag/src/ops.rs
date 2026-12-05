@@ -316,8 +316,21 @@ pub fn rename(space: &mut SpaceState, topic: TopicId, slug: &str) -> Result<(), 
     Ok(())
 }
 
-/// Dissolves a carved topic back into the homes its origins' parents belong to
+/// Dissolves a carved topic back into the topic(s) its runs arrived from
 /// (RFC 001 §3.3, `REQ-DAG-06`).
+///
+/// A run's destination is the topic it was carved *out of*, which is what
+/// makes `Name` then `Unname` restore the partition. A run root that is a
+/// multi-parent merge records that seat in its `merge_homes` anchor (§3.4);
+/// any other run root — in particular a reply that was `Move`d into this topic
+/// and so has no in-topic parent — has no anchor, because §3.1 scopes
+/// `merge_homes` to multi-parent nodes, and `parents.first()` names the topic
+/// its single parent lives in rather than the topic it arrived from. For those
+/// the `move_ledger` row that seated the run is the record of the way home, so
+/// it is consulted before the `parents.first()` fallback. A run root restored to
+/// a topic that owns none of its parents is listed in that topic's `origins`
+/// again, because that is how it was seated there in the first place (§3.2
+/// rule 1).
 ///
 /// Refuses a topic whose `original_origin` is a parentless root
 /// (`TopLevelTopic`): a top-level topic is never dissolved by a ref op.
@@ -334,23 +347,59 @@ pub fn unname(space: &mut SpaceState, topic: TopicId) -> Result<(), RefusalCode>
     }
     let before = resolve(space);
 
-    // One destination per run: the home of the parent this run continues.
-    // Validating that every origin has one is the whole check; the partition
-    // change itself is just dropping the topic row and rebalancing.
+    // One destination per run. Validating that every origin has one is the
+    // whole check; the partition change itself is dropping the topic row,
+    // re-seating any run that arrived without an in-topic parent, and
+    // rebalancing.
     let mut run_destination: BTreeMap<NodeId, TopicId> = BTreeMap::new();
+    // Run roots that must be listed in `origins` of their destination again,
+    // because no parent connects them to it.
+    let mut reseat: BTreeSet<NodeId> = BTreeSet::new();
     for origin in &row.origins {
         let Some(header) = space.nodes.get(origin) else {
             return Err(RefusalCode::UnknownNode { node_id: *origin });
         };
-        let preferred = space
+        // The seat is the topic this run was carved out of. A multi-parent run
+        // root records it in `merge_homes` (§3.4); any other — in particular a
+        // reply `Move`d in, which has one parent and no anchor — records it only
+        // in the ledger row that seated it. `parents[0]`'s home is the last
+        // resort: it says where the node hangs off, which for a moved reply is a
+        // different topic entirely.
+        let anchor = space
             .merge_homes
             .get(origin)
             .copied()
             .filter(|parent| header.parents.contains(parent))
-            .or_else(|| header.parents.first().copied());
-        match preferred.and_then(|parent| before.home.get(&parent).copied()) {
+            .and_then(|parent| before.home.get(&parent).copied());
+        let arrival = space.ledger_entry(origin).filter(|entry| {
+            entry.to_topic == topic && space.topics.contains_key(&entry.from_topic)
+        });
+        let preferred = anchor
+            .or_else(|| arrival.map(|entry| entry.from_topic))
+            .or_else(|| {
+                header
+                    .parents
+                    .first()
+                    .and_then(|parent| before.home.get(parent).copied())
+            });
+        match preferred {
             Some(dest) if dest != topic => {
                 run_destination.insert(*origin, dest);
+                // How the run was seated here decides how to seat it back. The
+                // ledger says whether it inherited in the destination it came
+                // from (`from_seat: Some(..)`) or stood there as an origin
+                // (`from_seat: None`), and `!inherits` is the safety net for a
+                // run root none of whose parents still sit in its destination
+                // (one moved away since): without re-listing it as an origin it
+                // would be left unreachable (§3.2 connectivity).
+                let arrived_as_origin = arrival.is_some_and(|entry| entry.from_seat.is_none());
+                let inherits = header
+                    .parents
+                    .iter()
+                    .any(|parent| before.home.get(parent) == Some(&dest));
+                if arrived_as_origin || !inherits {
+                    reseat.insert(*origin);
+                }
             },
             // A run with no parent home can only come from a top-level root,
             // which the check above already refused.
@@ -394,6 +443,15 @@ pub fn unname(space: &mut SpaceState, topic: TopicId) -> Result<(), RefusalCode>
         .move_ledger
         .retain(|entry| entry.to_topic != topic && entry.from_topic != topic);
     carve::record_split_parents(space, &moving, &before);
+    // Re-seat after split-parent recording, so a preserved anchor is decided
+    // exactly as it was before this run root was listed again.
+    for origin in reseat {
+        if let Some(dest) = run_destination.get(&origin).copied() {
+            if let Some(destination) = space.topics.get_mut(&dest) {
+                destination.origins.insert(origin);
+            }
+        }
+    }
     ownership::rebalance(space);
     Ok(())
 }
