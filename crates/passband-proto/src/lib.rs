@@ -1,302 +1,174 @@
-//! Wire-level primitives shared by every Passband component.
-//!
-//! Owns the content-addressed identifiers of RFC 001 §2.1 and the typed
-//! refusal codes of RFC 001 §3.5. Framing and CBOR encoding land with M1-01;
-//! this skeleton is deliberately std-only.
+//! The single Passband wire contract (RFC 001 §2, RFC 003 §2).
 
-use std::fmt;
+mod codec;
+mod frames;
+mod ids;
+mod node;
+mod types;
+mod wire_macros;
 
-/// Framing version stamped on every `Node` and frame header.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub use codec::{
+    DecodeError, PayloadError, canonical_cbor, canonical_decode, decode_node, decode_wire_node,
+    node_id_from_signed_bytes,
+};
+pub use frames::{
+    DeviceCert, Frame, HealPush, Hello, HelloAck, ImportSeed, KeyLogEntryBytes, RefusalCode,
+    ResyncRequired, debug_frame, frame_decode, frame_encode,
+};
+pub use ids::{
+    DelegationId, GrantId, IdParseError, NodeId, PrincipalId, SpaceId, TopicId, decode_hex_into,
+    encode_hex,
+};
+pub use node::{
+    MAX_FRAME_BYTES, MAX_FUTURE_SKEW_MS, MAX_NODE_BYTES, MAX_PARENTS, ML_DSA_65_SIGNATURE_LEN,
+    Node, NodeKind, PAYLOAD_DOMAIN, PROTOCOL_VERSION, Signature, SignatureError, SignatureScheme,
+    WireNode, debug_node, node_id, payload_digest,
+};
+pub use types::*;
 
-/// Length of a BLAKE3 digest, in bytes.
-pub const DIGEST_LEN: usize = 32;
-
-/// Length of a UUIDv7 `TopicId`, in bytes.
-pub const UUID_LEN: usize = 16;
-
-/// Error returned when parsing a hex-encoded identifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdParseError {
-    /// Wrong number of hex characters for this identifier width.
-    Length { expected: usize, actual: usize },
-    /// A character outside `[0-9a-fA-F]` at the given byte index.
-    Hex { index: usize },
-}
-
-impl fmt::Display for IdParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Length { expected, actual } => {
-                write!(
-                    f,
-                    "identifier must be {expected} hex characters, got {actual}"
-                )
-            },
-            Self::Hex { index } => write!(f, "invalid hex digit at index {index}"),
-        }
-    }
-}
-
-impl std::error::Error for IdParseError {}
-
-/// Encodes bytes as lowercase hex.
 #[must_use]
-pub fn encode_hex(bytes: &[u8]) -> String {
-    use fmt::Write as _;
-
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        // Writing into a `String` cannot fail.
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-/// Decodes `input` into exactly `N` bytes.
-///
-/// # Errors
-///
-/// Returns [`IdParseError::Length`] when the input is not `2 * N` characters
-/// long, and [`IdParseError::Hex`] when a non-hex character appears.
-pub fn decode_hex_into<const N: usize>(input: &str) -> Result<[u8; N], IdParseError> {
-    let expected = N * 2;
-    if input.len() != expected {
-        return Err(IdParseError::Length {
-            expected,
-            actual: input.len(),
-        });
-    }
-
-    let mut out = [0u8; N];
-    for (pair_index, pair) in input.as_bytes().chunks_exact(2).enumerate() {
-        let index = pair_index * 2;
-        let hi = nibble(pair[0]).ok_or(IdParseError::Hex { index })?;
-        let lo = nibble(pair[1]).ok_or(IdParseError::Hex { index: index + 1 })?;
-        out[pair_index] = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-const fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-macro_rules! id_newtype {
-    ($(#[$meta:meta])* $name:ident, $len:expr, $doc:literal) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
-        pub struct $name([u8; $len]);
-
-        impl $name {
-            /// Width of this identifier in bytes.
-            pub const LEN: usize = $len;
-
-            /// Wraps raw bytes.
-            #[must_use]
-            pub const fn from_bytes(bytes: [u8; $len]) -> Self {
-                Self(bytes)
-            }
-
-            /// Borrows the raw bytes.
-            #[must_use]
-            pub const fn as_bytes(&self) -> &[u8; $len] {
-                &self.0
-            }
-
-            /// Renders the identifier as lowercase hex.
-            #[must_use]
-            pub fn to_hex(&self) -> String {
-                encode_hex(&self.0)
-            }
-
-            /// Parses an identifier from lowercase or uppercase hex.
-            ///
-            /// # Errors
-            ///
-            /// See [`decode_hex_into`] for the failure modes.
-            pub fn from_hex(input: &str) -> Result<Self, IdParseError> {
-                decode_hex_into::<$len>(input).map(Self)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.to_hex())
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, concat!($doc, "({})"), self.to_hex())
-            }
-        }
-    };
-}
-
-id_newtype!(
-    /// BLAKE3 digest of a canonically encoded node (RFC 001 §2.1).
-    NodeId,
-    DIGEST_LEN,
-    "NodeId"
-);
-
-id_newtype!(
-    /// Cryptographic root of a community, DM, or private group.
-    SpaceId,
-    DIGEST_LEN,
-    "SpaceId"
-);
-
-id_newtype!(
-    /// BLAKE3 digest of a principal's root public keys (RFC 002 §2.1).
-    PrincipalId,
-    DIGEST_LEN,
-    "PrincipalId"
-);
-
-id_newtype!(
-    /// Stable UUIDv7 topic identifier; survives renames (RFC 001 §3.1).
-    TopicId,
-    UUID_LEN,
-    "TopicId"
-);
-
-/// Typed refusals for Layer 2 naming operations (RFC 001 §3.5).
-///
-/// Wire errors carry these variants directly; clients never parse prose to
-/// decide which remedy to offer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefusalCode {
-    /// The requested carve covers the entire topic, so `Rename` is the only
-    /// meaningful operation.
-    WholeTopic { topic_id: TopicId },
-    /// Carving `node_id` would strand a reply owned by `topic_id`.
-    StrandedReply { topic_id: TopicId, node_id: NodeId },
-    /// The carved run is not connected to the requested tips.
-    DisconnectedRun,
-    /// A reply arrived without parents on a topic that already has a frontier.
-    UnattachedReply { suggested_topic: Option<TopicId> },
-    /// `parents` was empty while the topic already had a frontier.
-    EmptyParentsOnNonEmptyTopic { topic_id: TopicId },
-    /// `Unname` was asked to dissolve a topic anchored by a parentless root.
-    TopLevelTopic { topic_id: TopicId },
-    /// A second topic already claims this slug inside the space.
-    DuplicateSlug { slug: String },
-}
-
-impl RefusalCode {
-    /// Stable machine-readable code for this refusal.
-    #[must_use]
-    pub const fn code(&self) -> &'static str {
-        match self {
-            Self::WholeTopic { .. } => "whole_topic",
-            Self::StrandedReply { .. } => "stranded_reply",
-            Self::DisconnectedRun => "disconnected_run",
-            Self::UnattachedReply { .. } => "unattached_reply",
-            Self::EmptyParentsOnNonEmptyTopic { .. } => "empty_parents_on_non_empty_topic",
-            Self::TopLevelTopic { .. } => "top_level_topic",
-            Self::DuplicateSlug { .. } => "duplicate_slug",
-        }
-    }
-}
-
-impl fmt::Display for RefusalCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.code())?;
-        match self {
-            Self::WholeTopic { topic_id }
-            | Self::EmptyParentsOnNonEmptyTopic { topic_id }
-            | Self::TopLevelTopic { topic_id } => write!(f, " (topic {topic_id})"),
-            Self::StrandedReply { topic_id, node_id } => {
-                write!(f, " (node {node_id} in topic {topic_id})")
-            },
-            Self::UnattachedReply {
-                suggested_topic: Some(topic_id),
-            } => {
-                write!(f, " (suggested topic {topic_id})")
-            },
-            Self::UnattachedReply {
-                suggested_topic: None,
-            }
-            | Self::DisconnectedRun
-            | Self::DuplicateSlug { .. } => Ok(()),
-        }
-    }
+pub(crate) fn blake3_hash(bytes: &[u8]) -> [u8; 32] {
+    blake3::hash(bytes).into()
 }
 
 #[cfg(test)]
 mod tests {
+    use minicbor::Encoder;
+
     use super::*;
 
-    #[test]
-    fn node_ids_round_trip_through_hex() {
-        let bytes = [0xab; DIGEST_LEN];
-        let id = NodeId::from_bytes(bytes);
-
-        assert_eq!(id.to_hex().len(), DIGEST_LEN * 2);
-        assert_eq!(NodeId::from_hex(&id.to_hex()).expect("valid hex"), id);
-        assert_eq!(
-            NodeId::from_hex(&id.to_hex().to_uppercase()).expect("case-insensitive"),
-            id
-        );
-        assert_eq!(format!("{id:?}"), format!("NodeId({})", id.to_hex()));
+    fn node(kind: NodeKind) -> Node {
+        let payload = canonical_cbor(&"hello");
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id: SpaceId([1; 32]),
+            parents: vec![],
+            author: PrincipalId([2; 32]),
+            device_seq: 7,
+            authored_at_ms: 1_700_000_000_000,
+            kind,
+            target: kind.is_annotation().then_some(NodeId([3; 32])),
+            payload_digest: payload_digest(&payload),
+            payload_len: u32::try_from(payload.len()).expect("fixture length"),
+            client_nonce: [4; 16],
+            signature: Signature::Ed25519([5; 64]),
+        }
     }
 
     #[test]
-    fn distinct_id_widths_are_enforced() {
-        let digest = NodeId::from_hex(&"11".repeat(DIGEST_LEN)).expect("32-byte digest");
-        let topic = TopicId::from_hex(&"22".repeat(UUID_LEN)).expect("16-byte uuid");
+    fn signature_is_absent_from_node_id_preimage() {
+        let original = node(NodeKind::Message);
+        let mut hybrid = original.clone();
+        hybrid.signature = Signature::Hybrid {
+            ed25519: [6; 64],
+            ml_dsa_65: vec![7; 3309],
+        };
+        assert_eq!(node_id(&original), node_id(&hybrid));
 
-        assert_eq!(digest.as_bytes().len(), DIGEST_LEN);
-        assert_eq!(topic.as_bytes().len(), UUID_LEN);
-        assert_eq!(
-            TopicId::from_hex(&"00".repeat(DIGEST_LEN))
-                .unwrap_err()
-                .to_string(),
-            "identifier must be 32 hex characters, got 64"
-        );
-        assert_eq!(
-            TopicId::from_hex("zz").unwrap_err(),
-            IdParseError::Length {
-                expected: 32,
-                actual: 2
-            }
-        );
+        let unsigned = {
+            let mut e = Encoder::new(Vec::new());
+            original.encode_without_signature(&mut e).expect("encode");
+            e.into_writer()
+        };
+        assert!(!unsigned.is_empty());
+        assert_ne!(unsigned, canonical_cbor(&original));
     }
 
     #[test]
-    fn invalid_hex_reports_its_position() {
-        let mut input = "cc".repeat(DIGEST_LEN);
-        input.replace_range(4..6, "gg");
-
+    fn envelope_uses_frozen_integer_keys() {
+        let encoded = canonical_cbor(&node(NodeKind::Message));
         assert_eq!(
-            NodeId::from_hex(&input).unwrap_err(),
-            IdParseError::Hex { index: 4 }
+            encoded[0], 0xab,
+            "signed Node without target has 11 entries"
         );
+        assert!(encoded.windows(2).any(|window| window == [4, 7]));
+        assert!(debug_node(&node(NodeKind::Message)).contains("4: device_seq=7"));
+        let decoded: Node = match canonical_decode(&encoded) {
+            Ok(node) => node,
+            Err(error) => panic!("decode failed {error:?}; encoded={}", encode_hex(&encoded)),
+        };
+        assert_eq!(decoded, node(NodeKind::Message));
     }
 
     #[test]
-    fn refusal_codes_are_stable_wire_names() {
-        assert_eq!(RefusalCode::DisconnectedRun.code(), "disconnected_run");
+    fn annotations_have_empty_parents_and_targets() {
+        for kind in [
+            NodeKind::Edit,
+            NodeKind::Redact,
+            NodeKind::Reaction,
+            NodeKind::Vote,
+        ] {
+            let valid = node(kind);
+            valid.validate().expect("valid detached annotation");
+            let mut missing_target = valid.clone();
+            missing_target.target = None;
+            assert!(missing_target.validate().is_err());
+            let mut parented = valid;
+            parented.parents.push(NodeId([8; 32]));
+            assert!(parented.validate().is_err());
+        }
+        let mut invalid = node(NodeKind::Message);
+        invalid.target = Some(NodeId([8; 32]));
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn purged_envelope_still_has_identity() {
+        let payload = canonical_cbor(&"hello");
+        let node = node(NodeKind::Message);
+        let populated = WireNode {
+            envelope: node,
+            payload: Some(payload),
+        };
+        populated.verify_payload().expect("committed payload");
+        let roundtrip: WireNode =
+            canonical_decode(&canonical_cbor(&populated)).expect("signed WireNode roundtrip");
+        assert_eq!(roundtrip, populated);
+        let id = node_id(&populated.envelope);
+        let purged = WireNode {
+            envelope: populated.envelope,
+            payload: None,
+        };
+        purged.verify_payload().expect("purged payloads are valid");
+        assert_eq!(node_id(&purged.envelope), id);
+    }
+
+    // r[verify req-wire-02]
+    #[test]
+    fn noncanonical_cbor_is_never_normalized() {
+        let cases = [
+            (vec![0x18, 0x00], "non-shortest integer"),
+            (vec![0x58, 0x01, 0x00], "non-shortest bytes length"),
+            (vec![0xa2, 1, 0, 0, 0], "unsorted map"),
+            (vec![0xa2, 0, 0, 0, 1], "duplicate map key"),
+            (vec![0x9f, 0xff], "indefinite array"),
+            (vec![0xfa, 0, 0, 0, 0], "float"),
+            (vec![0x00, 0x00], "trailing bytes"),
+        ];
+        for (bytes, description) in cases {
+            assert!(canonical_decode::<u8>(&bytes).is_err(), "{description}");
+        }
+        let mut invalid_annotation = node(NodeKind::Vote);
+        invalid_annotation.target = None;
+        assert!(canonical_decode::<Node>(&canonical_cbor(&invalid_annotation)).is_err());
+    }
+
+    #[test]
+    fn topic_ids_must_be_uuid_v7() {
+        let id = TopicId::from_hex("01963e4a123478f1a563123456789abc").expect("UUIDv7");
+        assert!(id.is_v7(), "fixture version is {}", id.get_version_num());
+        let encoded = canonical_cbor(&id);
         assert_eq!(
-            RefusalCode::UnattachedReply {
-                suggested_topic: None
-            }
-            .to_string(),
-            "unattached_reply"
+            TopicId::from_bytes(*id.as_bytes()),
+            canonical_decode(&encoded).expect("decode")
         );
-        assert_eq!(
-            RefusalCode::EmptyParentsOnNonEmptyTopic {
-                topic_id: TopicId::default()
-            }
-            .code(),
-            "empty_parents_on_non_empty_topic"
+        let mut invalid = encoded;
+        invalid[7] = (invalid[7] & 0x0f) | 0x40;
+        assert_eq!(invalid[7] >> 4, 4);
+        assert!(
+            canonical_decode::<TopicId>(&invalid).is_err(),
+            "original={id:?}, mutated={}",
+            encode_hex(&invalid)
         );
     }
 }
