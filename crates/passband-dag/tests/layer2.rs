@@ -1,0 +1,846 @@
+//! Layer 2 behaviour: the single-home partition, the carve solver, the five
+//! ref-only naming operations, split-parent recording, detached annotations,
+//! and raw rhythm inputs.
+//!
+//! Each test names the RFC requirement it proves.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::*;
+use passband_dag::carve::preview;
+use passband_dag::ops::{move_run, name, rename, unname};
+use passband_dag::ownership::resolve;
+use passband_dag::{NodeHeader, PostTarget, SpaceState, post, rhythm};
+use passband_proto::{LensKind, NodeKind, RefusalCode, TopicId};
+
+/// Builds `general` with a root plus a two-branch thread:
+/// `1 <- 2 <- 3`, `2 <- 4`.
+fn branchy() -> (SpaceState, TopicId) {
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    reply(&mut space, 4, &[2], general, 1_300);
+    (space, general)
+}
+
+// r[verify req-dag-01]
+// r[verify req-dag-02]
+// r[verify req-dag-03]
+#[test]
+fn every_node_has_one_home_and_the_frontier_is_exact() {
+    let (space, general) = branchy();
+    assert_invariants(&space);
+
+    let ownership = resolve(&space);
+    for id in [1, 2, 3, 4] {
+        assert_eq!(ownership.home_of(&nid(id)), Some(general), "node {id}");
+    }
+    assert_eq!(
+        space.topics[&general].leaves,
+        BTreeSet::from([nid(3), nid(4)]),
+        "the frontier is the two branch tips"
+    );
+}
+
+#[test]
+fn a_carve_root_keeps_the_connectivity_property_exemption() {
+    let (mut space, general) = branchy();
+    let tangent = tid(3);
+    name(
+        &mut space,
+        &[nid(2)],
+        "tangent",
+        LensKind::TopicStream,
+        ctx(2_000),
+        tangent,
+    )
+    .expect("carve the 2 subtree");
+    assert_invariants(&space);
+
+    assert_eq!(
+        space.topics[&tangent].origins,
+        BTreeSet::from([nid(2)]),
+        "the run root is the new topic's only origin"
+    );
+    assert!(
+        !space.topics[&general].origins.contains(&nid(2)),
+        "the run left its old topic"
+    );
+    assert_eq!(resolve(&space).home_of(&nid(3)), Some(tangent));
+    assert_eq!(space.topics[&general].leaves, BTreeSet::from([nid(1)]));
+}
+
+#[test]
+fn ownership_is_idempotent_and_independent_of_insertion_order() {
+    let (space, general) = branchy();
+    let first = resolve(&space);
+    assert_eq!(first, resolve(&space), "the pass is pure");
+
+    // Rebuild the same graph through a different path: headers and topic rows
+    // inserted in reverse, leaves/origins set by hand.
+    let mut rebuilt = SpaceState::new();
+    let mut topic = space.topics[&general].clone();
+    topic.leaves = BTreeSet::new();
+    rebuilt.topics.insert(general, topic);
+    for id in [4, 3, 2, 1] {
+        rebuilt.nodes.insert(nid(id), space.nodes[&nid(id)].clone());
+    }
+    assert_eq!(
+        first,
+        resolve(&rebuilt),
+        "ownership depends on graph shape, not arrival order"
+    );
+}
+
+// r[verify req-dag-07]
+#[test]
+fn descendant_closure_refuses_a_run_that_tunnels_through_another_topic() {
+    // A reachable-but-awkward shape: `general` owns X, and also W which sits
+    // *below* Y — and Y belongs to another topic because W's run was carved out
+    // of it earlier. Carving from X can only stop at Y, so W would be left
+    // behind with no ancestor in the run; the closure rule must refuse instead
+    // of cutting the run in half.
+    let mut space = SpaceState::new();
+    let general = tid(1);
+    let other = tid(2);
+
+    // X <- Y (other -> general via a carve) <- W (general) <- V (general).
+    space.nodes.insert(
+        nid(1),
+        NodeHeader::topology(nid(1), vec![], NodeKind::Message, 1_000),
+    );
+    space.nodes.insert(
+        nid(2),
+        NodeHeader::topology(nid(2), vec![nid(1)], NodeKind::Message, 1_100),
+    );
+    space.nodes.insert(
+        nid(3),
+        NodeHeader::topology(nid(3), vec![nid(2)], NodeKind::Message, 1_200),
+    );
+    space.nodes.insert(
+        nid(4),
+        NodeHeader::topology(nid(4), vec![nid(3)], NodeKind::Message, 1_300),
+    );
+
+    let mut general_topic =
+        passband_dag::new_topic(general, "general".to_owned(), LensKind::Stream, nid(1));
+    general_topic.origins = BTreeSet::from([nid(1), nid(3)]);
+    space.topics.insert(general, general_topic);
+    let mut other_topic =
+        passband_dag::new_topic(other, "other".to_owned(), LensKind::Stream, nid(2));
+    other_topic.origins = BTreeSet::from([nid(2)]);
+    space.topics.insert(other, other_topic);
+
+    assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));
+    let refusal = preview(&space, &[nid(1)]).expect_err("closure must refuse");
+    match refusal {
+        RefusalCode::StrandedReply { topic_id, node_id } => {
+            assert_eq!(topic_id, general);
+            assert_eq!(node_id, nid(3), "the in-topic reply left behind is named");
+        },
+        other => panic!("expected StrandedReply, got {other:?}"),
+    }
+
+    // Naming that run is refused the same way, and mutates nothing.
+    let mut probe = space.clone();
+    let before = probe.clone();
+    assert!(matches!(
+        name(
+            &mut probe,
+            &[nid(1)],
+            "x",
+            LensKind::Stream,
+            ctx(9_000),
+            tid(9)
+        ),
+        Err(RefusalCode::StrandedReply { .. })
+    ));
+    assert_eq!(probe, before, "REQ-DAG-08: the refused carve mutated state");
+}
+
+// r[verify req-dag-07]
+#[test]
+fn preview_agrees_with_the_carve_name_applies() {
+    // A small graph with merges and branches, then every node as a candidate top.
+    let (mut space, general) = seeded();
+    let mut parents: Vec<Vec<u8>> = vec![vec![]];
+    for id in 2..=9u8 {
+        let link = u8::max(1, id.saturating_sub(3));
+        parents.push(vec![link]);
+        reply(
+            &mut space,
+            id,
+            &[link],
+            general,
+            1_000 + i64::from(id) * 100,
+        );
+    }
+    // One merge reply so carving below it has a multi-parent node to consider.
+    post(
+        &mut space,
+        NodeHeader::topology(nid(20), vec![nid(5), nid(6)], NodeKind::Message, 3_000),
+        PostTarget::Topic(general),
+    )
+    .expect("merge reply");
+    assert_invariants(&space);
+
+    let mut compared = 0;
+    for top in 2..=6u8 {
+        let plan = match preview(&space, &[nid(top)]) {
+            Ok(plan) => plan,
+            Err(_) => continue,
+        };
+        assert_eq!(plan.home, general);
+        let mut carved = space.clone();
+        let target = tid(40 + top);
+        name(
+            &mut carved,
+            &[nid(top)],
+            &format!("carve-{top}"),
+            LensKind::Stream,
+            ctx(4_000),
+            target,
+        )
+        .expect("previewed carves must apply");
+        assert_eq!(
+            resolve(&carved).members(target),
+            plan.nodes,
+            "preview and name disagree for top {top}"
+        );
+        compared += 1;
+    }
+    assert!(compared >= 3, "the parity check must actually run");
+}
+
+// r[verify req-dag-06]
+#[test]
+fn name_then_unname_restores_the_partition_and_clears_the_ledger() {
+    let (mut space, _general) = branchy();
+    let before_rows = space.topics.clone();
+    let before_merges = space.merge_homes.clone();
+    let before_ownership = resolve(&space);
+
+    let tangent = tid(3);
+    name(
+        &mut space,
+        &[nid(2)],
+        "tangent",
+        LensKind::Stream,
+        ctx(2_000),
+        tangent,
+    )
+    .expect("name");
+    assert_eq!(space.move_ledger.len(), 1, "the carve is recorded");
+    assert_invariants(&space);
+
+    unname(&mut space, tangent).expect("unname");
+    assert_eq!(resolve(&space), before_ownership, "partition restored");
+    assert_eq!(
+        space.topics, before_rows,
+        "topic rows restored, including leaves"
+    );
+    assert_eq!(space.merge_homes, before_merges, "no stale merge homes");
+    assert!(space.move_ledger.is_empty(), "no stale ledger rows");
+
+    // And it is reversible enough to do twice.
+    let again = tid(4);
+    name(
+        &mut space,
+        &[nid(2)],
+        "tangent",
+        LensKind::Stream,
+        ctx(2_500),
+        again,
+    )
+    .expect("name");
+    unname(&mut space, again).expect("unname");
+    assert!(space.move_ledger.is_empty());
+}
+
+// r[verify req-dag-06]
+#[test]
+fn move_and_reverse_move_are_lossless() {
+    let (mut space, general, other) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    let before_rows = space.topics.clone();
+    let before_ownership = resolve(&space);
+
+    move_run(&mut space, &[nid(2)], other, ctx(3_000)).expect("move into the other topic");
+    assert_eq!(resolve(&space).home_of(&nid(2)), Some(other));
+    assert_invariants(&space);
+
+    move_run(&mut space, &[nid(2)], general, ctx(3_100)).expect("move back");
+    assert_eq!(resolve(&space), before_ownership, "ownership restored");
+    assert_eq!(
+        space.topics[&general].origins, before_rows[&general].origins,
+        "origins restored"
+    );
+    assert!(
+        space.move_ledger.is_empty(),
+        "the reverse move leaves zero stale rows: {:?}",
+        space.move_ledger
+    );
+    assert_invariants(&space);
+}
+
+// r[verify req-dag-08]
+#[test]
+fn refusals_are_typed_and_atomic() {
+    let (space, general) = branchy();
+    let mut probe = space.clone();
+
+    // EmptyTops
+    let before = probe.clone();
+    assert_eq!(
+        preview(&probe, &[]),
+        Err(RefusalCode::EmptyTops),
+        "REQ-DAG-07 refusal"
+    );
+    assert_eq!(probe, before, "REQ-DAG-08: refusal changed state");
+
+    // UnknownNode
+    assert_eq!(
+        preview(&probe, &[nid(99)]),
+        Err(RefusalCode::UnknownNode { node_id: nid(99) })
+    );
+
+    // TopsSpanTopics
+    let (mut two, _, other) = two_topics();
+    reply(&mut two, 2, &[1], general, 1_100);
+    post(
+        &mut two,
+        NodeHeader::topology(nid(51), vec![nid(50)], NodeKind::Message, 2_100),
+        PostTarget::Topic(other),
+    )
+    .expect("reply in other topic");
+    assert_eq!(
+        preview(&two, &[nid(2), nid(51)]),
+        Err(RefusalCode::TopsSpanTopics)
+    );
+
+    // WholeTopic: naming everything the topic holds
+    let mut whole = probe.clone();
+    let before = whole.clone();
+    assert_eq!(
+        name(
+            &mut whole,
+            &[nid(1)],
+            "everything",
+            LensKind::Stream,
+            ctx(9_000),
+            tid(6)
+        ),
+        Err(RefusalCode::WholeTopic { topic_id: general })
+    );
+    assert_eq!(whole, before, "REQ-DAG-08: refused Name mutated state");
+
+    // UnknownTopic on Move / Rename / Unname
+    assert_eq!(
+        move_run(&mut probe, &[nid(2)], tid(9), ctx(9_000)),
+        Err(RefusalCode::UnknownTopic { topic_id: tid(9) })
+    );
+    assert_eq!(
+        rename(&mut probe, tid(9), "nope"),
+        Err(RefusalCode::UnknownTopic { topic_id: tid(9) })
+    );
+    assert_eq!(
+        unname(&mut probe, tid(9)),
+        Err(RefusalCode::UnknownTopic { topic_id: tid(9) })
+    );
+
+    // TopLevelTopic
+    assert_eq!(
+        unname(&mut probe, general),
+        Err(RefusalCode::TopLevelTopic { topic_id: general })
+    );
+
+    // DuplicateSlug
+    assert_eq!(
+        rename(&mut probe, general, "general"),
+        Ok(()),
+        "renaming to your own slug is a no-op, not a collision"
+    );
+    assert!(
+        preview(&probe, &[nid(2)]).is_ok(),
+        "sanity: the fixture is carvable"
+    );
+    let duplicate = name(
+        &mut probe,
+        &[nid(2)],
+        "general",
+        LensKind::Stream,
+        ctx(9_500),
+        tid(7),
+    );
+    assert_eq!(
+        duplicate,
+        Err(RefusalCode::DuplicateSlug {
+            slug: "general".to_owned()
+        })
+    );
+
+    // EmptyParentsOnNonEmptyTopic
+    let mut root_again = probe.clone();
+    assert_eq!(
+        post(
+            &mut root_again,
+            NodeHeader::topology(nid(70), vec![], NodeKind::Message, 9_900),
+            PostTarget::Topic(general)
+        ),
+        Err(RefusalCode::EmptyParentsOnNonEmptyTopic { topic_id: general })
+    );
+
+    // UnattachedReply: naming the wrong topic for the reply's parents.
+    let (mut split, _, other2) = two_topics();
+    reply(&mut split, 2, &[1], general, 1_100);
+    assert_eq!(
+        post(
+            &mut split,
+            NodeHeader::topology(nid(71), vec![nid(2)], NodeKind::Message, 9_900),
+            PostTarget::Topic(other2)
+        ),
+        Err(RefusalCode::UnattachedReply {
+            suggested_topic: Some(general)
+        })
+    );
+
+    // Unknown parent
+    assert_eq!(
+        post(
+            &mut split,
+            NodeHeader::topology(nid(72), vec![nid(98)], NodeKind::Message, 9_900),
+            PostTarget::Topic(general)
+        ),
+        Err(RefusalCode::UnknownNode { node_id: nid(98) })
+    );
+}
+
+// r[verify req-dag-10]
+#[test]
+fn a_carve_records_the_merge_home_of_a_node_it_splits() {
+    // Z <- P, Z <- Q, N.parents = [P, Q]. Carving P takes N along (it descends
+    // from P inside the topic), so N's parents end up in two topics.
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100); // P
+    reply(&mut space, 3, &[1], general, 1_200); // Q
+    post(
+        &mut space,
+        NodeHeader::topology(nid(4), vec![nid(2), nid(3)], NodeKind::Message, 1_300),
+        PostTarget::Topic(general),
+    )
+    .expect("merge reply");
+
+    let tangent = tid(3);
+    let plan = preview(&space, &[nid(2)]).expect("carvable");
+    assert_eq!(
+        plan.nodes,
+        BTreeSet::from([nid(2), nid(4)]),
+        "the carve takes the run root and the merge reply below it"
+    );
+    name(
+        &mut space,
+        &[nid(2)],
+        "tangent",
+        LensKind::Stream,
+        ctx(2_000),
+        tangent,
+    )
+    .expect("name");
+
+    assert_eq!(
+        space.merge_homes.get(&nid(4)),
+        Some(&nid(2)),
+        "the split merge node continues through the first parent in its new home"
+    );
+    assert_invariants(&space);
+
+    // The reason the record exists: dissolving the destination must still leave
+    // every node with exactly one valid home.
+    unname(&mut space, tangent).expect("unname");
+    assert_invariants(&space);
+    assert!(
+        space.merge_homes.is_empty(),
+        "back in one topic, the split record is no longer load-bearing"
+    );
+    assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));
+}
+
+// r[verify req-dag-10]
+// r[verify req-dag-04]
+#[test]
+fn a_carve_records_the_merge_home_of_an_outside_run_origin() {
+    // general: Z <- P1, Z <- P2. O.parents = [P1, P2] starts `detail`, a carved
+    // topic. Moving P2 out of general splits O — which is outside the run — so
+    // the carve has to record O's continuation or a later Unname has no
+    // destination for it.
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100); // P1
+    reply(&mut space, 3, &[1], general, 1_200); // P2
+    post(
+        &mut space,
+        NodeHeader::topology(nid(4), vec![nid(2), nid(3)], NodeKind::Message, 1_300),
+        PostTarget::Topic(general),
+    )
+    .expect("merge reply O");
+
+    let detail = tid(3);
+    name(
+        &mut space,
+        &[nid(4)],
+        "detail",
+        LensKind::Stream,
+        ctx(2_000),
+        detail,
+    )
+    .expect("carve O");
+    assert_invariants(&space);
+
+    let moved = tid(4);
+    // A fresh destination top-level topic for the run.
+    post(
+        &mut space,
+        NodeHeader::topology(nid(60), vec![], NodeKind::Message, 2_500),
+        PostTarget::NewTopic {
+            topic_id: moved,
+            slug: "moved".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("destination root");
+
+    name(
+        &mut space,
+        &[nid(3)],
+        "p2-run",
+        LensKind::Stream,
+        ctx(3_000),
+        tid(5),
+    )
+    .expect("carve P2 away");
+    assert_eq!(
+        space.merge_homes.get(&nid(4)),
+        Some(&nid(2)),
+        "the outside-run origin continues through parents[0]"
+    );
+    assert_eq!(resolve(&space).home_of(&nid(4)), Some(detail));
+    assert_invariants(&space);
+
+    // And the promise the record makes: unname still dissolves cleanly.
+    unname(&mut space, detail).expect("unname detail");
+    assert_invariants(&space);
+    assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));
+}
+
+// r[verify req-dag-11+2]
+#[test]
+fn annotations_follow_their_target_through_name_move_and_unname() {
+    let (mut space, general) = branchy();
+    let (_, other) = (general, tid(2));
+    // A second topic to move into.
+    post(
+        &mut space,
+        NodeHeader::topology(nid(50), vec![], NodeKind::Message, 1_400),
+        PostTarget::NewTopic {
+            topic_id: other,
+            slug: "other".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("second root");
+
+    for (index, kind) in [
+        NodeKind::Edit,
+        NodeKind::Redact,
+        NodeKind::Reaction,
+        NodeKind::Vote,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 40 + u8::try_from(index).expect("small index");
+        // Vote must target a Proposal; the others target the message.
+        let target = if kind == NodeKind::Vote {
+            post(
+                &mut space,
+                NodeHeader::topology(nid(30), vec![nid(1)], NodeKind::Proposal, 1_350),
+                PostTarget::Topic(general),
+            )
+            .expect("proposal");
+            nid(30)
+        } else {
+            nid(3)
+        };
+        annotate(&mut space, id, kind, target.0[0], 1_400 + i64::from(id))
+            .expect("annotation accepted");
+    }
+    assert_invariants(&space);
+
+    let follow = |space: &SpaceState, kind: NodeKind, id: u8| {
+        let home = resolve(space).home_of(&nid(id)).expect("annotation homed");
+        assert_eq!(
+            Some(home),
+            resolve(space).home_of(&nid(if kind == NodeKind::Vote { 30 } else { 3 })),
+            "{kind:?} must follow its target"
+        );
+        home
+    };
+
+    for (index, kind) in [
+        NodeKind::Edit,
+        NodeKind::Redact,
+        NodeKind::Reaction,
+        NodeKind::Vote,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 40 + u8::try_from(index).expect("small index");
+        assert_eq!(follow(&space, kind, id), general);
+    }
+
+    let tangent = tid(3);
+    name(
+        &mut space,
+        &[nid(3)],
+        "tangent",
+        LensKind::Stream,
+        ctx(2_000),
+        tangent,
+    )
+    .expect("name");
+    assert_invariants(&space);
+    for (index, kind) in [NodeKind::Edit, NodeKind::Redact, NodeKind::Reaction]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 40 + u8::try_from(index).expect("small index");
+        assert_eq!(follow(&space, kind, id), tangent, "after Name");
+    }
+
+    // The ballot follows its Proposal, which stayed behind in `general`.
+    assert_eq!(follow(&space, NodeKind::Vote, 43), general);
+
+    // Unname puts the run back, and the annotations ride it back for free.
+    unname(&mut space, tangent).expect("unname");
+    assert_invariants(&space);
+    for (index, kind) in [NodeKind::Edit, NodeKind::Redact, NodeKind::Reaction]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 40 + u8::try_from(index).expect("small index");
+        assert_eq!(follow(&space, kind, id), general, "after Unname");
+    }
+
+    // Name again, then move the run into the other topic.
+    let tangent = tid(4);
+    name(
+        &mut space,
+        &[nid(3)],
+        "tangent",
+        LensKind::Stream,
+        ctx(2_500),
+        tangent,
+    )
+    .expect("name");
+    move_run(&mut space, &[nid(3)], other, ctx(3_000)).expect("move the run");
+    assert_invariants(&space);
+    assert!(
+        !space.topics.contains_key(&tangent),
+        "the emptied carved topic is consumed by the move"
+    );
+    for (index, kind) in [NodeKind::Edit, NodeKind::Redact, NodeKind::Reaction]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 40 + u8::try_from(index).expect("small index");
+        assert_eq!(follow(&space, kind, id), other, "after Move");
+    }
+}
+
+// r[verify req-dag-11+2]
+#[test]
+fn a_vote_must_target_a_proposal_and_never_enters_the_topology() {
+    let (mut space, general) = branchy();
+    assert_eq!(
+        annotate(&mut space, 40, NodeKind::Vote, 3, 1_400),
+        Err(RefusalCode::UnknownNode { node_id: nid(3) }),
+        "a ballot on a message is refused"
+    );
+
+    post(
+        &mut space,
+        NodeHeader::topology(nid(30), vec![nid(1)], NodeKind::Proposal, 1_350),
+        PostTarget::Topic(general),
+    )
+    .expect("proposal");
+    annotate(&mut space, 41, NodeKind::Vote, 30, 1_450).expect("ballot on a proposal");
+
+    let ownership = resolve(&space);
+    assert_eq!(ownership.annotations.get(&nid(41)), Some(&general));
+    assert!(
+        !space.topics[&general].leaves.contains(&nid(41)),
+        "hundreds of ballots must never enter `leaves`"
+    );
+    assert!(!space.merge_homes.contains_key(&nid(41)));
+    assert_invariants(&space);
+
+    // An annotation whose target is missing is refused, not silently stored.
+    assert_eq!(
+        annotate(&mut space, 42, NodeKind::Reaction, 77, 1_500),
+        Err(RefusalCode::UnknownNode { node_id: nid(77) })
+    );
+    // And an annotation cannot carry parents.
+    let mut parented = NodeHeader::annotation(nid(43), NodeKind::Edit, nid(3), 1_600);
+    parented.parents.push(nid(2));
+    assert_eq!(
+        post(&mut space, parented, PostTarget::Topic(general)),
+        Err(RefusalCode::DisconnectedRun)
+    );
+}
+
+// r[verify req-dag-14]
+#[test]
+fn a_system_event_carves_exactly_like_a_message() {
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100);
+    // A replyable room event: a real node with real parents.
+    reply_kind(&mut space, 3, &[2], general, NodeKind::SystemEvent, 1_200);
+    reply(&mut space, 4, &[2], general, 1_300);
+    reply_kind(&mut space, 5, &[3], general, NodeKind::SystemEvent, 1_400);
+    assert_invariants(&space);
+
+    let plan = preview(&space, &[nid(3)]).expect("a SystemEvent can be a top");
+    assert_eq!(plan.nodes, BTreeSet::from([nid(3), nid(5)]));
+    assert_eq!(plan.run_root, nid(3));
+
+    let tangent = tid(3);
+    name(
+        &mut space,
+        &[nid(3)],
+        "events",
+        LensKind::Stream,
+        ctx(2_000),
+        tangent,
+    )
+    .expect("carve the event run");
+    assert_invariants(&space);
+    assert_eq!(
+        resolve(&space).home_of(&nid(5)),
+        Some(tangent),
+        "a SystemEvent is owned and carved like any message"
+    );
+    assert!(space.topics[&tangent].leaves.contains(&nid(5)));
+
+    // It also feeds the raw liveness inputs, which is why events are replyable
+    // room activity rather than an out-of-band banner.
+    let rhythm = rhythm(&space, tangent, 5_000);
+    assert_eq!(rhythm.last_authored_ms, 1_400);
+    assert_eq!(rhythm.gap_count, 1);
+}
+
+#[test]
+fn an_emptied_top_level_topic_persists_and_takes_a_fresh_root() {
+    let (mut space, general, other) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+
+    // A carved topic that loses its last node is consumed by the move.
+    let carved = tid(3);
+    name(
+        &mut space,
+        &[nid(2)],
+        "carved",
+        LensKind::Stream,
+        ctx(2_000),
+        carved,
+    )
+    .expect("name");
+    move_run(&mut space, &[nid(2)], other, ctx(3_000)).expect("move the run");
+    assert!(
+        !space.topics.contains_key(&carved),
+        "a carved topic that loses its last node is consumed"
+    );
+
+    // A top-level topic emptied the same way keeps its identity, slug, and
+    // subscriptions, and is top-level by `original_origin`, not by extent.
+    move_run(&mut space, &[nid(1)], other, ctx(3_100)).expect("move the root's run");
+    let emptied = &space.topics[&general];
+    assert_eq!(emptied.slug, "general", "the slug survives");
+    assert!(emptied.origins.is_empty(), "no origins left");
+    assert!(emptied.leaves.is_empty(), "no frontier left");
+    assert_eq!(
+        emptied.original_origin,
+        nid(1),
+        "the identity anchor is immutable"
+    );
+    assert!(passband_dag::is_top_level(&space, general));
+
+    // And it accepts a fresh parentless root (RFC 001 §2.4).
+    post(
+        &mut space,
+        NodeHeader::topology(nid(80), vec![], NodeKind::Message, 4_000),
+        PostTarget::Topic(general),
+    )
+    .expect("an emptied top-level topic takes a fresh root");
+    assert_eq!(
+        space.topics[&general].origins,
+        BTreeSet::from([nid(80)]),
+        "the fresh root becomes the topic's origin"
+    );
+    assert_invariants(&space);
+}
+
+#[test]
+fn rhythm_reports_raw_inputs_not_scores() {
+    let (mut space, general) = seeded();
+    // Gaps of 1 s, 2 s, 4 s: median 2 s, one gap per bucket.
+    reply(&mut space, 2, &[1], general, 2_000);
+    reply(&mut space, 3, &[2], general, 4_000);
+    reply(&mut space, 4, &[3], general, 8_000);
+
+    let inputs = rhythm(&space, general, 9_000);
+    assert_eq!(inputs.last_authored_ms, 8_000);
+    assert_eq!(inputs.gap_count, 3);
+    assert_eq!(inputs.median_gap_ms, 2_000);
+    let histogram = inputs.log_gap_histogram.clone().expect("histogram");
+    let total: u32 = histogram.iter().map(|(_, count)| count).sum();
+    assert_eq!(total, 3);
+    assert!(
+        histogram.iter().all(|(bucket, _)| *bucket < 60),
+        "buckets stay inside the pinned 60"
+    );
+
+    // A reply authored "before" its parent is still measured in DAG order, not
+    // arrival order.
+    let (mut inverted, topic) = seeded();
+    reply(&mut inverted, 2, &[1], topic, 5_000);
+    let inverted_inputs = rhythm(&inverted, topic, 9_000);
+    assert_eq!(inverted_inputs.last_authored_ms, 5_000);
+    assert_eq!(inverted_inputs.gap_count, 1);
+
+    // An empty topic has no evidence, not a zero score.
+    let empty = rhythm(&inverted, tid(9), 9_000);
+    assert_eq!(empty.gap_count, 0);
+    assert_eq!(empty.last_authored_ms, 0);
+    assert!(empty.log_gap_histogram.is_none());
+}
+
+#[test]
+fn leaves_are_recomputed_as_merges_land() {
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[1], general, 1_200);
+    post(
+        &mut space,
+        NodeHeader::topology(nid(4), vec![nid(2), nid(3)], NodeKind::Message, 1_300),
+        PostTarget::Topic(general),
+    )
+    .expect("merge");
+    assert_eq!(space.topics[&general].leaves, BTreeSet::from([nid(4)]));
+    assert_invariants(&space);
+
+    // The merge's parents both sit in one topic, so no split record is needed.
+    assert!(space.merge_homes.is_empty());
+}

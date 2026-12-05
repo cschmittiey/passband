@@ -1,9 +1,28 @@
-//! Pure DAG mechanics over authored nodes (RFC 001 §2).
+//! Pure DAG mechanics over authored nodes (RFC 001 §2) plus the Layer 2
+//! single-home partition, carve solver, naming operations, and replay
+//! (RFC 001 §3).
 //!
-//! This crate owns nothing but graph shape: immutable parent edges, root and
-//! frontier detection, and deterministic causal ordering. The single-home
-//! partition, carve solver, naming operations, and rhythm liveness land with
-//! M1-02 on top of these primitives.
+//! This crate owns nothing but graph shape and the ref-only partition over it:
+//! immutable parent edges, root and frontier detection, deterministic causal
+//! ordering, ONE ownership pass, carve selection with split-parent recording,
+//! and a deterministic `SignedNamingOp` replayer. It performs no I/O, reads no
+//! clock, and holds no globals — every function is a deterministic function of
+//! `(state, op)`, which is what makes Layer 2 reconstructible from signatures
+//! alone (`REQ-DAG-13`).
+
+pub mod carve;
+pub mod ops;
+pub mod ownership;
+pub mod replay;
+pub mod rhythm;
+pub mod state;
+
+pub use carve::{CarvePlan, preview, solve};
+pub use ops::{PostTarget, move_run, name, new_topic_id, post, rename, unname};
+pub use ownership::{Ownership, OwnershipDefect, Resolution, is_top_level, resolve};
+pub use replay::{ReplayReport, replay};
+pub use rhythm::rhythm;
+pub use state::{NodeHeader, OpContext, SpaceState, TopicRow, new_topic};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -65,7 +84,7 @@ impl Dag {
     /// [`DagError::UnknownParent`] when any parent has not been inserted yet.
     /// Rejects forward references, which is the "never stored before its
     /// parents" half of REQ-DAG-09; the typed admission refusals of RFC 001
-    /// §2.5 land with M1-02.
+    /// §2.5 are enforced by [`ops::post`].
     // r[related req-dag-09]
     pub fn insert(&mut self, id: NodeId, parents: Vec<NodeId>) -> Result<(), DagError> {
         if self.parents.contains_key(&id) {
