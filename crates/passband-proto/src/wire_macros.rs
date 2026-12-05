@@ -145,4 +145,17 @@ macro_rules! tagged_enum {
     (@unit $field:ident) => { () };
 }
 
-pub(crate) use {array_struct, numeric_enum, tagged_enum};
+/// Canonical CBOR of a definite array of the given values, in order. Used for
+/// the signature-absent preimages of RFC 002 §2.5.2.
+macro_rules! cbor_array {
+    ($($value:expr),+ $(,)?) => {{
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.array(<[()]>::len(&[$(cbor_array!(@unit $value)),+]) as u64)
+            .expect("Vec writes cannot fail");
+        $(e.encode($value).expect("Vec writes cannot fail");)+
+        e.into_writer()
+    }};
+    (@unit $value:expr) => { () };
+}
+
+pub(crate) use {array_struct, cbor_array, numeric_enum, tagged_enum};

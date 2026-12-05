@@ -30,11 +30,13 @@ An identity belongs to the user, never to a Hub.
      - `Genesis { root_pubkeys, next_rotation_digest, kind: PrincipalKind, created_at_ms }` (signed by `root_pubkeys` under `passband:v1:key-log`)
      - `DeviceCertIssue { device_seq: u32, device_ed25519: [u8; 32], device_ml_dsa_65: Option<Vec<u8>>, expires_at_ms: i64 }` / `DeviceCertRevoke { device_seq: u32, revoked_at_ms: i64 }` (signed by current active `root_pubkeys`)
      - `RootRotate { new_root_pubkeys, next_rotation_digest, rotated_at_ms: i64 }` — MUST reveal `new_root_pubkeys` matching the previous `next_rotation_digest` and MUST be signed by `new_root_pubkeys` (allowing recovery from a *stolen* active `RootKey`, not merely a lost one; `REQ-CRY-11`).
+   - The exact bytes, the hash link, the accepted signature schemes, the replay rules, and the fork rule are pinned in §2.5.3. "Without sig" in the `PrincipalId` formula means the signature-absent entry defined there.
 2. **Device Signing & MLS Keys (`DeviceKey`):** Generated per device (macOS, iOS, Android, Agent runtime) and certified via `DeviceCertIssue` with a unique monotonic `device_seq: u32` (referenced by every `Node.device_seq` in RFC 001 §2.2).
    - **Hardware backing, accurately:** Apple's Secure Enclave holds P-256, ML-KEM, and ML-DSA keys (CryptoKit, iOS/macOS 26) but not Ed25519 or X25519, which the device signing key and the MLS cipher suite (§2.4) use. So those are software keys. They are stored as this-device-only keychain/keystore items (e.g. `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) and, where possible, encrypted under a hardware-bound wrapping key (a Secure Enclave P-256 key, an Android Keystore AES key). The `ML-DSA-65` half of a hybrid device key can live in the Secure Enclave on Apple platforms.
-   - **Revocation:** Publishing `DeviceCertRevoke { device_seq, revoked_at_ms }` causes Hubs and clients to reject any new node signed by that `device_seq` with `authored_at_ms >= revoked_at_ms` (or received after revocation) while preserving historical nodes signed before revocation.
+   - **Revocation:** Publishing `DeviceCertRevoke { device_seq, revoked_at_ms }` causes Hubs and clients to reject any new node signed by that `device_seq` with `authored_at_ms >= revoked_at_ms` (or received after revocation) while preserving historical nodes signed before revocation. "Received after revocation" is decided by admission evidence, never by the node's own timestamp (§2.5.4).
 3. **Human Handles:** Decoupled from `PrincipalId`. Resolved via DNS TXT (`_passband.<domain>`) or Hub well-known endpoint (`/.well-known/passband/handle/<name>`), e.g., `@ellie.cat` or `@ellie@hub.example`. Changing Hubs updates the handle pointer without breaking `PrincipalId`, DMs, or message authorship.
    - Clients MUST display a handle only when both directions agree: the DNS / well-known record resolves to the `PrincipalId`, *and* the principal's signed identity document lists that handle. Otherwise they show the `PrincipalId` fingerprint. Clients SHOULD re-verify after the record's TTL and SHOULD flag mixed-script (IDN homograph) domains (`REQ-CRY-09`).
+   - The "signed identity document" for handles is the root-signed `HandleClaim` (§2.5.6), not the genesis entry, so a handle can change without touching `PrincipalId`. §2.5.6 also pins the record syntax, the equality rule, and the homograph rule.
 
 ### 2.2 Zero-Seed-Phrase Onboarding & Recovery
 Non-technical users MUST be able to sign up in under 15 seconds without writing down 24 seed words:
@@ -46,15 +48,16 @@ Non-technical users MUST be able to sign up in under 15 seconds without writing 
 ### 2.3 Agent Principal Identity
 Agents use the exact same `PrincipalId` and `DeviceCert` machinery with `PrincipalKind::Agent(AgentMetadata)` stamped in their signed identity document so clients can transparently badge agent accounts while granting identical protocol capabilities. RFC 005 §2 defines the canonical `AgentMetadata`; the model hint lives in its `display_badge`.
 
-Anyone can name any `operator`. Clients MUST NOT display or trust an operator claim unless the operator countersigned it: an `OperatorAttestation { agent: PrincipalId, metadata_digest, issued_at_ms }` signed by the operator's key. Without it, an attacker could pin their bot on someone else's name or borrow their reputation (`REQ-AGT-06`).
+Anyone can name any `operator`. Clients MUST NOT display or trust an operator claim unless the operator countersigned it: an `OperatorAttestation { agent: PrincipalId, metadata_digest, issued_at_ms }` signed by the operator's key. Without it, an attacker could pin their bot on someone else's name or borrow their reputation (`REQ-AGT-06`). The digest, the signer, and the wire layout are pinned in §2.5.7.
 
 ### 2.3.1 Scoped Delegation Certificates (`DelegationCert`)
 A principal (human or agent) may authorize another principal (agent or human) to act on their behalf for specific scoped operations — most notably submitting `Proposal`s (RFC 005 §4.2) — without sharing private keys or spoofing `Node.author`.
 
 ```rust
 pub struct DelegationCert {
-    pub cert_id: DelegationId,                 // 32-byte BLAKE3 of canonical CBOR without delegator_signature
+    pub cert_id: DelegationId,                 // BLAKE3 of canonical CBOR without cert_id AND delegator_signature (§2.5.2)
     pub delegator: PrincipalId,                // Principal being represented
+    pub delegator_device_seq: u32,             // Delegator's certified device that signs this cert (§2.5.5)
     pub delegate: PrincipalId,                 // Principal actually signing delegated nodes
     pub space_scope: Option<SpaceId>,          // None = any space; Some(id) = pinned to one space
     pub allowed_actions: Vec<DelegatedAction>, // Explicit allow-list (e.g. Propose(NameTopic), Propose(CrystallizeToBoard))
@@ -68,7 +71,8 @@ Rules:
 - **No impersonation:** A delegated action is still signed by `delegate` (`Node.author == delegate`), preserving exact cryptographic attribution and non-repudiation.
 - **No silent escalation:** Effective authority for a delegated action is the intersection of `delegator`'s current capabilities in the space and `cert.allowed_actions` (minus any revocations). A delegate can never exceed what the delegator holds or what the certificate explicitly permits.
 - **No transitive re-delegation:** A `delegate` MUST NOT mint a sub-`DelegationCert` on behalf of `delegator` (depth = 1).
-- **Revocation:** `delegator` can revoke any `DelegationCert` at any time by publishing a signed `DelegationRevoke { cert_id, revoked_at_ms }` (signed under `passband:v1:delegation-revoke`) without rotating `RootKey`. Hubs and clients MUST reject any delegated node whose `cert_id` is revoked or whose `authored_at_ms > cert.expires_at_ms` (`REQ-CRY-10`).
+- **Revocation:** `delegator` can revoke any `DelegationCert` at any time by publishing a signed `DelegationRevoke { cert_id, revoked_at_ms }` (signed under `passband:v1:delegation-revoke`) without rotating `RootKey`. Hubs and clients MUST reject any delegated node whose `cert_id` is revoked or whose `authored_at_ms > cert.expires_at_ms` (`REQ-CRY-10`). "Revoked" is forward-only, with the same admission-evidence rule as device revocation (§2.5.4), so already-committed provenance stays valid (RFC 005 §4.2).
+- The derived-ID preimage, the signature preimage, the signer, `DelegatedAction`, and the `DelegationRevoke` layout are pinned in §2.5.5.
 
 ### 2.4 Hybrid Post-Quantum Readiness
 - **Transport:** Hubs MUST support and prefer the `X25519MLKEM768` hybrid group (RFC 10024) on all QUIC/TLS 1.3 listeners (`rustls` + `aws-lc-rs` / `libcrux`), and official clients MUST offer it. Accepting classical-only peers (third-party clients, older browsers for `apps/web`) is operator policy; a Hub MAY require the hybrid group. QUIC is TLS 1.3-only by construction (RFC 9001), so rejecting TLS < 1.3 matters for the TCP fallback (RFC 003 §2.1).
@@ -77,7 +81,124 @@ Rules:
   - MLS authentication stays classical (Ed25519 leaf signatures). That is fine against harvest-now-decrypt-later, but a cryptographically relevant quantum computer could impersonate members of live groups until a suite with PQ signatures is adopted.
 - **Signatures:** `Ed25519` signed immediately in v0.1 with `Signature` enum supporting hybrid `Ed25519 + ML-DSA-65` upgrade without changing `Node` framing. See OQ-CRY-2 for what per-node ML-DSA signatures cost on a 1 Mbps link.
   - **Validation rule:** Hubs, Mirrors, and clients MUST verify Ed25519 with one pinned rule, the ZIP 215 rules (as implemented by `ed25519-consensus`), not whatever the platform library does. Libraries disagree on edge cases (non-canonical encodings, small-order points, cofactored versus cofactorless equations). In a replicated signed DAG, a signature that is valid on one Mirror and invalid on another splits the partition (`REQ-SYN-04`). `REQ-CRY-07` adds the edge-case vectors.
-  - **Domain separation:** Every signed object type has its own context string: `passband:v1:node`, `passband:v1:naming-op`, `passband:v1:key-log`, `passband:v1:device-cert`, `passband:v1:label`, `passband:v1:history-request`, `passband:v1:governance`, `passband:v1:operator-attestation`, `passband:v1:delegation-cert`, `passband:v1:delegation-revoke`, `passband:v1:capability-grant`. It is passed as the ML-DSA context (FIPS 204) and prefixed to the signed digest for Ed25519, so a signature over one type can never verify as another (`REQ-CRY-08`).
+  - **Domain separation:** Every signed object type has its own context string: `passband:v1:node`, `passband:v1:naming-op`, `passband:v1:key-log`, `passband:v1:device-cert`, `passband:v1:label`, `passband:v1:history-request`, `passband:v1:governance`, `passband:v1:operator-attestation`, `passband:v1:delegation-cert`, `passband:v1:delegation-revoke`, `passband:v1:capability-grant`, `passband:v1:handle-claim`. It is passed as the ML-DSA context (FIPS 204) and prefixed to the signed digest for Ed25519, so a signature over one type can never verify as another (`REQ-CRY-08`). §2.5.1 pins the exact message bytes.
+
+### 2.5 Signed Record Wire Contract
+
+This section pins the bytes for every identity, delegation, capability, and governance record, so that two implementations derive the same IDs, sign the same messages, and accept the same histories. `passband-proto` owns these codecs and the derived-value helpers; `passband-crypto` verifies signatures over the messages they produce and does not re-derive them (`REQ-CRY-13`).
+
+All records are canonical CBOR (RFC 001 §2.1: deterministic, strictly decoded, never re-encoded). Records other than `Node` are CBOR **arrays** in the field order shown. Enums are arrays whose first element is a `u8` tag. `Option::None` is CBOR `null`. Fixed-width byte fields are byte strings of exactly that width. Public-key and signature widths: Ed25519 public key 32 bytes, Ed25519 signature 64 bytes, ML-DSA-65 public key 1,952 bytes, ML-DSA-65 signature 3,309 bytes (FIPS 204). A wrong width is a decode error.
+
+#### 2.5.1 Signature contexts and the signed message
+Every signature covers a 32-byte **signing digest** `d` (§2.5.2) under exactly one context string `ctx` from §2.4, encoded as its ASCII bytes with no terminator and no length prefix.
+- **Ed25519:** the message is `ctx || d`. Verification follows the ZIP 215 rule (§2.4, `REQ-CRY-07`). No context string is a prefix of another and `d` has a fixed width, so the message is unambiguous.
+- **ML-DSA-65:** pure ML-DSA (FIPS 204 §5.2, not HashML-DSA) with message `M = d` and context string `ctx`. Hedged and deterministic signing both verify.
+- **`Signature::Hybrid`:** both components sign the same `d` under the same `ctx`, and the signature is valid only if both verify. A verifier MUST NOT accept a hybrid signature on the strength of one component, and MUST reject a hybrid signature from a signer that has no ML-DSA-65 public key.
+- `passband:v1:device-cert` is reserved. No v1 record is signed under it: the `DeviceCert` in `Hello` (RFC 003 §2.3) is an unsigned projection of a `DeviceCertIssue` key-log entry, checked against the replayed key log. A verifier MUST reject any signature presented under a context its record type does not name in the table below.
+
+#### 2.5.2 Derived IDs, signing digests, and signers
+For a record `R`, **`unsigned(R)`** is `R` with its signature element(s) removed and, if `R` carries its own derived ID, that ID element removed too. The remaining elements keep their order, and the array header shrinks to match. (For the `Node` map, the signature key is absent, RFC 001 §2.1.) Then `d = BLAKE3(canonical_cbor(unsigned(R)))`. Where `R` has a derived ID, the ID **is** `d`: an ID never covers itself or any signature, and the signature covers the ID. Decoders MUST recompute every embedded derived ID and reject a record whose ID does not match.
+
+| Record | Derived ID (= `d`) | Context | Signer and key |
+| --- | --- | --- | --- |
+| `Node` | `NodeId` | `passband:v1:node` | `author`, device `device_seq` |
+| `SignedNamingOp` (RFC 001 §3.6) | `op_id` | `passband:v1:naming-op` | `actor`, device `device_seq` |
+| `KeyLogEntry` | entry digest (no embedded ID) | `passband:v1:key-log` | Root keys, hybrid only (§2.5.3) |
+| `HandleClaim` | claim digest (no embedded ID) | `passband:v1:handle-claim` | `principal`'s root keys at the log head, hybrid only |
+| `DelegationCert` | `cert_id` | `passband:v1:delegation-cert` | `delegator`, device `delegator_device_seq` |
+| `DelegationRevoke` | revoke digest (no embedded ID) | `passband:v1:delegation-revoke` | `delegator`, device `delegator_device_seq` |
+| `CapabilityGrant` (RFC 005 §2.1) | `grant_id` | `passband:v1:capability-grant` | `issued_by`, device `issuer_device_seq` |
+| `OperatorAttestation` | attestation digest (no embedded ID) | `passband:v1:operator-attestation` | `operator`, device `operator_device_seq` |
+| `GovernanceApproval` (§4) | none: `d` is the governance node's `NodeId` | `passband:v1:governance` | `steward`, device `device_seq` |
+
+- **Device-signed records** accept `Signature::Ed25519`, or `Signature::Hybrid` when the named device certificate carries an ML-DSA-65 key. The signing device MUST be issued in the signer's key log and, at the record's own timestamp (`authored_at_ms`, `issued_at_ms`, or `revoked_at_ms`), MUST be unexpired (`timestamp <= expires_at_ms`) and not revoked under §2.5.4. A `GovernanceApproval` is checked at the governance node's `authored_at_ms`.
+- **Historical authorization view.** Device-signed records are checked against the signer's whole replayed key log (all entries the verifier holds), not against "the root that was active then". `RootRotate` does not revoke devices issued under the previous root. An owner recovering from a stolen root rotates *and then* revokes any device the thief issued.
+
+#### 2.5.3 Key-log bytes and replay
+```text
+KeyLogEntry      = [log_seq: u64, prev_entry_hash: bstr(32) / null, op: KeyLogOp, signature: Signature]
+KeyLogOp         = [0, root_pubkeys: RootPubKeys, next_rotation_digest: bstr(32), kind: PrincipalKind, created_at_ms: i64]   ; Genesis
+                 / [1, device_seq: u32, device_ed25519: bstr(32), device_ml_dsa_65: bstr(1952) / null, expires_at_ms: i64]   ; DeviceCertIssue
+                 / [2, device_seq: u32, revoked_at_ms: i64]                                                              ; DeviceCertRevoke
+                 / [3, new_root_pubkeys: RootPubKeys, next_rotation_digest: bstr(32), rotated_at_ms: i64]               ; RootRotate
+RootPubKeys      = [ed25519: bstr(32), ml_dsa_65: bstr(1952)]
+PrincipalKind    = [0] / [1, AgentMetadata]                    ; Human / Agent (RFC 005 §2)
+AgentMetadata    = [operator: PrincipalId, display_badge: AgentBadge, runtime_kind: u8, capabilities_requested: [* u16]]
+AgentBadge       = [label: tstr, model_hint: tstr / null]      ; label 1..=32 bytes, model_hint 1..=64 bytes
+PrincipalKeyLog  = [* KeyLogEntry]                             ; entries in log_seq order, genesis first
+```
+- **Entry digest:** `entry_digest(e) = BLAKE3(canonical_cbor([log_seq, prev_entry_hash, op]))`, the §2.5.2 `d` of the entry. It is what the entry's signature covers and what the next entry's `prev_entry_hash` holds. The hash link therefore covers the signature-absent form, so signature malleability can never fork the chain, exactly as `NodeId` ignores signature bytes.
+- **`PrincipalId`** `= BLAKE3("passband:v1:principal" || canonical_cbor([0, null, genesis_op]))`, i.e. the domain-separated hash of the genesis entry's signature-absent form. It differs from the genesis `entry_digest` by the domain prefix, so the two values never collide.
+- **`next_rotation_digest`** `= BLAKE3("passband:v1:next-root" || canonical_cbor(next_root_pubkeys))`, over a `RootPubKeys` array.
+- **Structure (decode-time):** entry `0` is `Genesis` with `prev_entry_hash = null`; every later entry has `log_seq` one greater than its predecessor, `prev_entry_hash = entry_digest(predecessor)`, and a non-`Genesis` op. `capabilities_requested` is strictly ascending with no duplicates. `runtime_kind` is `0 = McpBridge`, `1 = QuickPrompt`, `2 = ExternalClient`; unknown values are decode errors.
+- **Signature schemes by operation:** every key-log entry MUST carry `Signature::Hybrid`; an Ed25519-only key-log signature is a decode error. `Genesis` is signed by its own `root_pubkeys`; `DeviceCertIssue` and `DeviceCertRevoke` by the active root keys (those of the latest `Genesis` or `RootRotate` before the entry); `RootRotate` by its own `new_root_pubkeys`, which MUST hash to the active `next_rotation_digest` (`REQ-CRY-11`).
+- **Replay rules:** `device_seq` values in `DeviceCertIssue` are strictly increasing across the log (gaps allowed). A `DeviceCertRevoke` names an issued, not-yet-revoked `device_seq`. Timestamps in entries are informational except `expires_at_ms` and `revoked_at_ms`.
+- **Forks:** two distinct validly signed entries with the same `PrincipalId` and `log_seq` are a fork, which needs the active root key, so it is evidence of root compromise. Verifiers MUST NOT pick a branch by arrival order. If exactly one branch contains a valid `RootRotate` at or after the fork point, that branch wins: the thief cannot produce one without the pre-committed standby key. Otherwise the log is **frozen** at the last entry before the fork: entries from the fork point on are ignored on every branch, and clients surface the conflict. Both branches carrying a valid `RootRotate` means the standby key was compromised too; the log stays frozen. Fork choice depends only on the set of entries held, so every verifier holding the same entries reaches the same state.
+
+#### 2.5.4 Forward-only revocation and admission evidence
+`DeviceCertRevoke` (cutoff `t = revoked_at_ms`) and `DelegationRevoke` (cutoff `t = revoked_at_ms`) both apply this rule to the records they cover: nodes, naming ops, and records signed by the revoked device, or nodes delegated under the revoked `cert_id`. Let `x` be the covered record's own timestamp.
+1. `x >= t`: rejected, always.
+2. `x < t`: accepted only with **prior-admission evidence**, never on `x` alone, because the holder of a stolen device key chooses `x`.
+   - **Admission (live).** A Hub or client that already holds a revocation MUST refuse every covered record it has not yet admitted, whatever `x` says.
+   - **Stream evidence.** When an Active Hub admits a `DeviceCertRevoke` or `DelegationRevoke`, it MUST append it as a `Frame::Record` (§2.5.8) to the ordered stream of every Space it hosts in which the affected principal (or `delegator`) holds membership, before it admits any further record from that principal in that Space. In E2EE Spaces it is appended to the ciphertext sequence the same way. A covered record is previously admitted in a Space if and only if it sits earlier than that revocation in the same `(space_id, epoch)` stream. Mirrors replicate the same order, so every verifier of that stream agrees.
+   - **No stream evidence.** Records that reach a verifier outside an ordered stream (post-hoc `ImportSeed` recovery, a `HealPush` across an `epoch` change, a `HistoryBundle`, RFC 003 §1.4, §3.2) have no admission evidence. For these, verifiers fall back to rule 1 alone. This residual risk is explicit: a thief can backdate into these paths. Owners SHOULD therefore set `revoked_at_ms` to the earliest suspected compromise time, not to the moment of revocation.
+
+#### 2.5.5 Delegation certificates, revocations, and capability grants
+```text
+DelegationCert   = [cert_id: bstr(32), delegator: PrincipalId, delegator_device_seq: u32, delegate: PrincipalId,
+                    space_scope: SpaceId / null, allowed_actions: [+ DelegatedAction], issued_at_ms: i64,
+                    expires_at_ms: i64, delegator_signature: Signature]
+DelegatedAction  = [0, action_kind: u8]                        ; Propose: action_kind = the ProposedAction tag (RFC 005 §4)
+DelegationRevoke = [cert_id: bstr(32), delegator: PrincipalId, delegator_device_seq: u32, revoked_at_ms: i64, signature: Signature]
+CapabilityGrant  = [grant_id: bstr(32), subject: PrincipalId, scope: CapabilityScope, capabilities: [* u16],
+                    issued_by: PrincipalId, issuer_device_seq: u32, issued_at_ms: i64, expires_at_ms: i64 / null,
+                    signature: Signature]
+CapabilityScope  = [0, space_id: SpaceId] / [1, space_id: SpaceId, topic_id: TopicId]
+```
+- `cert_id = BLAKE3(canonical_cbor(unsigned(cert)))`, a 7-element array; `grant_id` likewise over 7 elements. Each is then the signing digest (§2.5.2). Vectors for both preimages are in `passband-proto/testdata/identity/`.
+- **Delegation shape (decode-time):** `delegator != delegate`; `allowed_actions` is non-empty and strictly ascending by `action_kind` (so duplicate-free); `issued_at_ms < expires_at_ms`. `DelegatedAction` authorizes a *kind* of proposal (`Propose(NameTopic)`, matching RFC 005 §4.2's "covers the `ProposedAction` variant"), not one specific instance. The only v1 variant is `Propose`; other tags are reserved and are decode errors.
+- **No transitive re-delegation** follows from the signer rule. A cert is valid only under a device key of its own `delegator`, and a `DelegationRef` resolves exactly one cert whose `delegate == Node.author`. Verifiers MUST NOT follow chains.
+- **`DelegationRevoke`** names `delegator` and its device, so a verifier can check it before it holds the cert. It applies only if `delegator == cert.delegator`. A revoke for an unknown cert is kept and applied when the cert arrives. Revocation is permanent.
+- **Grant shape (decode-time):** `capabilities` is strictly ascending and duplicate-free; an empty set is valid (it revokes, RFC 005 §2.1); if `expires_at_ms` is set, `issued_at_ms < expires_at_ms`. Whether `issued_by` may issue the grant is capability policy (RFC 005, M1-09); this section pins only its bytes and its signature.
+
+#### 2.5.6 Handle claims and handle resolution
+```text
+HandleClaim = [principal: PrincipalId, claim_seq: u64, handles: [* tstr], issued_at_ms: i64, signature: Signature]
+```
+- **Signer and freshness.** Signed under `passband:v1:handle-claim` by the root keys active at the head of `principal`'s key log, with `Signature::Hybrid` only. A claim signed by a superseded root is ignored, so a rotating client republishes its claim with the new root. The valid claim with the highest `claim_seq` is current, and its `handles` list *replaces* earlier ones. Two different valid claims with the same `claim_seq` are equivocation: no handle of that principal verifies until a higher `claim_seq` appears. `PrincipalId` never changes with handles.
+- **Canonical handle form** (the only form on the wire and the unit of equality, compared byte for byte):
+  - a domain handle `@example.com` is stored as `example.com`;
+  - a Hub handle `@name@hub.example` is stored as `name@hub.example`;
+  - `domain` is 2 or more dot-separated LDH labels, each `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`, at most 253 bytes in total, with no trailing dot. Internationalized labels appear only as A-labels (`xn--…`);
+  - `name` is `[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?`.
+  - `handles` is strictly ascending bytewise, duplicate-free, and holds at most 8 entries. A non-canonical handle is a decode error.
+- **Input normalization (UI, not wire):** strip a leading `@`, then apply UTS #46 `ToASCII` (nontransitional, `CheckHyphens`, `CheckBidi`, `CheckJoiners`, `UseSTD3ASCIIRules`) to the domain and ASCII-lowercase the `name`. A result that does not match the canonical grammar is not a handle.
+- **Forward record.** A domain handle resolves through the DNS TXT RRset at `_passband.<domain>`. Within each TXT record, character-strings are concatenated with no separator. Records of the form `passband-principal=<64 lowercase hex>` are collected and all other records are ignored. The handle resolves only if exactly one distinct `PrincipalId` results. A Hub handle resolves through `GET https://<host>/.well-known/passband/handle/<name>`, which MUST return `200` with a body that is exactly one `passband-principal=<64 lowercase hex>` line (an optional single trailing `\n`). Clients do not follow redirects, and any other response leaves the handle unresolved. Clients re-verify after the DNS TTL or the HTTP `max-age` (default and maximum 24 h).
+- **Verified** (`REQ-CRY-09`) means the forward record resolves to `P`, *and* `P`'s current `HandleClaim` lists that exact canonical handle, *and* the display form passes the homograph rule. Under the homograph rule, any label whose U-label form fails the UTS #39 §5.2 *Highly Restrictive* level is never shown as verified (stricter than §2.1's "SHOULD flag"). Otherwise clients show the `PrincipalId` fingerprint.
+
+#### 2.5.7 Operator attestations
+```text
+OperatorAttestation = [agent: PrincipalId, operator: PrincipalId, operator_device_seq: u32,
+                       metadata_digest: bstr(32), issued_at_ms: i64, signature: Signature]
+metadata_digest     = BLAKE3("passband:v1:agent-metadata" || canonical_cbor(AgentMetadata))
+```
+- The attestation digest is `BLAKE3(canonical_cbor([agent, operator, operator_device_seq, metadata_digest, issued_at_ms]))`, signed under `passband:v1:operator-attestation` by `operator`'s device `operator_device_seq` (§2.5.2).
+- It is valid only if `agent`'s genesis `kind` is `Agent(m)`, `m.operator == operator`, and `metadata_digest` matches `m`. `AgentMetadata` lives in the genesis entry, so it is immutable and the attestation binds to it for the agent's lifetime. Withdrawing an attestation is not specified yet (OQ-CRY-7).
+
+#### 2.5.8 Transport
+Signed records other than nodes and naming ops travel as one tagged union, used by the stream frame `Frame::Record` (frame tag `10`) and by `ImportSeed`:
+```text
+SignedRecord = [0, principal: PrincipalId, entry: KeyLogEntry]
+             / [1, claim: HandleClaim] / [2, attestation: OperatorAttestation]
+             / [3, cert: DelegationCert] / [4, revoke: DelegationRevoke]
+             / [5, grant: CapabilityGrant] / [6, approval: GovernanceApproval]
+ImportSeed   = [nodes: [* WireNode], naming_ops: [* SignedNamingOp], key_logs: [* PrincipalKeyLog],
+                records: [* SignedRecord], governance_nodes: [* WireNode], blobs: [* [bstr(32), bstr]]]
+```
+A `SignedRecord::KeyLogEntry` names its `principal`. A receiver appends the entry only if it extends (or forks, §2.5.3) the log it holds for that principal, and fetches missing entries otherwise.
+
+#### 2.5.9 Vectors
+`crates/passband-proto/testdata/identity/` holds, for every record type above, the signed bytes, `unsigned(R)`, `d`, the context, and the Ed25519 message `ctx || d`, plus negative vectors that MUST be rejected at decode: a mismatched embedded ID, a non-genesis entry at `log_seq` 0, a broken `prev_entry_hash`, an Ed25519-only key-log signature, a wrong ML-DSA-65 key width, an unsorted capability set, a non-canonical or unsorted handle, a self-delegation, and an unknown `DelegatedAction` tag. Signature-validity vectors (ZIP 215 edge cases and real key pairs) ship with `passband-crypto` (M1-04).
 
 ## 3. E2EE Rooms (DMs, Private Groups, Saved Vault)
 
@@ -113,6 +234,14 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
   - Rotating the Steward keyset (add/remove stewards, change threshold).
   - Updating the authoritative Active Hub endpoint(s) and Mirror Hub list.
   - Revoking a compromised Hub or Steward.
+- **Steward approvals (detached; resolves OQ-CRY-4(b)):** A governance node has one author and one author signature like every other `Node`. Its `NodeId` and the author signature are computed exactly as in RFC 001 §2.1, and `GovernancePayload` carries no approvals. Steward consent travels **beside** the node as detached records:
+  ```text
+  GovernanceApproval = [governance_node: NodeId, steward: PrincipalId, device_seq: u32, signature: Signature]
+  ```
+  Each approval signs the exact `NodeId` under `passband:v1:governance` with a certified device key of `steward` (§2.5.2). The approvals are not in the `NodeId` preimage, so collecting them never changes the node. The author signature (context `passband:v1:node`) never counts as an approval, and approval bytes never stand in for it.
+  - **Applicable steward set:** a governance node is checked against the **authenticated prior keyset**, the `(threshold, stewards)` of the governance node it supersedes. Consumers obtain it by verifying the chain from the genesis governance node forward. For the genesis node, the prior keyset is the genesis payload's own keyset, so the founding stewards consent at their own threshold. Verification takes the prior keyset as an input; how competing successors are ordered and chosen is still OQ-CRY-4(a).
+  - **Counting (`REQ-CRY-05`):** an approval counts if its `governance_node` matches, its `steward` is in the prior keyset, and its signature verifies under the device rules of §2.5.2 at the node's `authored_at_ms`. Distinctness is on `steward` (`PrincipalId`), never on signature bytes or devices. The node is accepted when the distinct counted stewards reach the prior `threshold`. The `author` MUST also be a steward of the prior keyset, and counts toward the threshold only through its own `GovernanceApproval`.
+  - Governance payloads MUST NOT be purged (RFC 001 §2.2), because the next keyset is read from them.
 - **Surviving Hub Loss:** If the Active Hub goes offline, stewards sign a `HubFailover` governance node promoting a Mirror Hub; clients automatically switch while retaining identical `SpaceId`, `TopicId`s, and DAG history. A deposed Hub that comes back must not keep accepting writes (fencing, RFC 003 §1.3). Ordering of governance nodes and the choice between competing threshold-signed ones: OQ-CRY-4.
 - **Surviving a Rogue Steward Majority (Clean Fork):** Because every DAG node is content-addressed and author-signed, any dissident group can anchor a new `SpaceId` referencing the last agreed governance commit as its fork point and point clients to a new Hub — preserving full conversation history cleanly like Usenet `alt.*` without erasure.
 
@@ -154,11 +283,15 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
 > r[req-cry-12]
 > - **`REQ-CRY-12` Deterministic `SpaceId` derivation:** A genesis Governance node MUST carry the all-zero `space_id` sentinel, `SpaceId` MUST equal `NodeId(genesis)`, and for E2EE spaces the MLS `group_id` MUST equal `SpaceId`.
 
+> r[req-cry-13]
+> - **`REQ-CRY-13` Signed record preimages:** For every record type in §2.5.2, every implementation reproduces the committed signed bytes, signature-absent preimage, derived ID or signing digest, and `ctx || d` message vectors byte for byte, and rejects every committed negative vector with a decode error.
+
 ## 6. Open Questions
 
 - **OQ-CRY-1** *(Resolved → §2.1, `REQ-CRY-11`)*: `PrincipalId` derives from a signed genesis key-log entry committing to both `Ed25519` and `ML-DSA-65` root pubkeys plus a pre-rotated `next_rotation_digest`, with a minimal 3-op linear key log (`Genesis`, `DeviceCertIssue`/`DeviceCertRevoke`, `RootRotate`).
 - **OQ-CRY-2 Per-node PQ signatures versus 1 Mbps.** An ML-DSA-65 signature is 3,309 bytes. Signing every node with it turns 1,000 messages into ~3.5 MB, about 28 s on a 1 Mbps link against `REQ-SYN-03`'s 2.5 s budget. *Recommendation:* keep per-node signatures Ed25519, and get PQ authenticity from hybrid-signed `DeviceCert`s and identity documents plus periodic hybrid-signed checkpoints: one ML-DSA signature over a Merkle root of an author's (or a Space's) recent nodes.
 - **OQ-CRY-3** *(Resolved → §4, `REQ-CRY-12`)*: Genesis Governance node uses `[0u8; 32]` sentinel, `SpaceId := NodeId(genesis)` (with optional `forked_from` lineage), and MLS `group_id == SpaceId`.
-- **OQ-CRY-4 Governance ordering, fork choice, and keys.** Governance nodes need a hash-linked chain with a monotonic `governance_seq`, so an old `HubFailover` cannot be replayed. Still undecided: (a) the rule when two threshold-signed nodes compete at the same position (a partition with overlapping quorums, or stolen steward keys); (b) which key signs governance (the `RootKey` for higher assurance, or a device key); (c) where governance nodes live, given that naming operations must never carve or move them.
+- **OQ-CRY-4 Governance ordering, fork choice, and keys.** Governance nodes need a hash-linked chain with a monotonic `governance_seq`, so an old `HubFailover` cannot be replayed. Still undecided: (a) the rule when two threshold-signed nodes compete at the same position (a partition with overlapping quorums, or stolen steward keys); (c) where governance nodes live, given that naming operations must never carve or move them. *(b) resolved → §4:* steward approvals are detached `GovernanceApproval` records signed by steward **device** keys over the exact `NodeId`, checked against an authenticated prior keyset.
 - **OQ-CRY-5 Layer 2 and metadata in E2EE spaces.** The Hub sees only `{ space_id, topic_id, epoch, ciphertext_bytes, sequence_no }`, so it cannot run `Post` admission, carving, or ownership for E2EE rooms. Yet RFC 001 and RFC 003 assume Hub-side Layer 2, and `topics.slug` would store E2EE topic names in plaintext. *Recommendation:* in E2EE spaces, `SignedNamingOp` records (RFC 001 §3.6) travel as encrypted MLS application messages, ordered by the Hub's sequence and replayed client-side through `passband_dag`. The Hub stores no slugs, origins, or leaves for these spaces. Still open: whether `topic_id` stays visible as routing metadata.
 - **OQ-CRY-6 Cross-Hub DMs.** Which Hub is Active for a DM between users with different home Hubs, how an inviter fetches the invitee's `KeyPackage`s from a foreign Hub, and how the invitee's client authenticates to that Hub.
+- **OQ-CRY-7 Withdrawing an operator attestation.** `OperatorAttestation` (§2.5.7) has no revocation record, so an operator can disown an agent only by revoking the device that signed the attestation, which also revokes everything else that device signed. *Recommendation:* add an `OperatorWithdraw { agent, withdrawn_at_ms }` record under its own context before agents ship outside trusted communities.

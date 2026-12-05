@@ -1,7 +1,5 @@
 #![cfg(test)]
 
-use std::collections::BTreeSet;
-
 use minicbor::bytes::ByteArray;
 use passband_proto::*;
 
@@ -377,23 +375,26 @@ pub fn cursor() -> StreamCursor {
 }
 
 pub fn grant() -> CapabilityGrant {
-    CapabilityGrant {
-        grant_id: GrantId([0x70; 32]),
+    let mut grant = CapabilityGrant {
+        grant_id: GrantId([0; 32]),
         subject: principal(3),
         scope: CapabilityScope::Topic {
             space_id: space(),
             topic_id: topic(1),
         },
-        capabilities: BTreeSet::from([
+        capabilities: SortedSet::from([
             Capability::Post,
             Capability::Propose,
             Capability::DecideProposals,
         ]),
         issued_by: principal(1),
+        issuer_device_seq: 4,
         issued_at_ms: 1_700_000_000_000,
         expires_at_ms: Some(1_800_000_000_000),
         signature: signature(12),
-    }
+    };
+    grant.grant_id = GrantId(grant.compute_grant_id());
+    grant
 }
 
 pub fn frames() -> Vec<(&'static str, Frame)> {
@@ -406,7 +407,10 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                     principal: principal(2),
                     device_seq: 7,
                     device_ed25519: bytes32(0x71),
-                    device_ml_dsa_65: Some(vec![0x72; 1954]),
+                    device_ml_dsa_65: Some(
+                        MlDsa65PublicKey::new(vec![0x72; ML_DSA_65_PUBLIC_KEY_LEN])
+                            .expect("fixture width"),
+                    ),
                     expires_at_ms: 1_800_000_000_000,
                 }),
                 hub_nonce: [0x73; 32],
@@ -460,8 +464,8 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
             Frame::ImportSeed(ImportSeed {
                 nodes: vec![wire(NodeKind::Message, 1)],
                 naming_ops: vec![naming_ops()[0].1.clone()],
-                key_logs: vec![KeyLogEntryBytes(vec![0x81, 0x01])],
-                capability_grants: vec![grant()],
+                key_logs: vec![crate::identity::key_log()],
+                records: crate::identity::records(),
                 governance_nodes: vec![wire(NodeKind::Governance, 6)],
                 blobs: vec![(bytes32(0x76), vec![1, 2, 3])],
             }),
@@ -475,5 +479,11 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
             Frame::NamingOp(naming_ops()[0].1.clone()),
         ),
         ("frame-refusal", Frame::Refusal(RefusalCode::EmptyTops)),
+        (
+            "frame-record",
+            Frame::Record(SignedRecord::DelegationRevoke {
+                revoke: crate::identity::delegation_revoke(),
+            }),
+        ),
     ]
 }

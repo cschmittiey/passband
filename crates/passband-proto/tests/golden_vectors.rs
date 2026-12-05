@@ -1,4 +1,5 @@
 mod common;
+mod identity;
 
 use passband_proto::*;
 use proptest::prelude::any;

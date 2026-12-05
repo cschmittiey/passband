@@ -1,6 +1,7 @@
 //! Portable identities and signature envelopes (RFC 002).
 //!
-//! This crate defines the byte-exact identity inputs and the M-of-N steward
+//! Byte-exact identity records, derived IDs and signing messages live in
+//! `passband-proto` (RFC 002 §2.5); this crate holds the M-of-N steward
 //! threshold rule. The signature schemes themselves (`Ed25519`, `ML-DSA-65`,
 //! OpenMLS X-Wing groups) arrive with M1-04/M1-05; nothing here claims to
 //! verify a signature it cannot yet check.
@@ -8,31 +9,10 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub use passband_proto::{PrincipalId, Signature, SignatureError, SignatureScheme, encode_hex};
-
-/// Domain separation prefix for the principal identity digest (RFC 002 §2.1).
-pub const PRINCIPAL_DOMAIN: &[u8] = b"passband:v1:principal";
-
-/// The exact byte string whose digest becomes a [`PrincipalId`].
-///
-/// `PRINCIPAL_DOMAIN || root_pubkeys`, in the order the identity document
-/// declares them (RFC 002 §2.1). M1-04 hashes this with BLAKE3; keeping the
-/// input construction here means every implementation agrees byte-for-byte.
-#[must_use]
-pub fn principal_signing_input(root_pubkeys: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PRINCIPAL_DOMAIN.len() + root_pubkeys.len() * 32);
-    out.extend_from_slice(PRINCIPAL_DOMAIN);
-    for key in root_pubkeys {
-        out.extend_from_slice(key);
-    }
-    out
-}
-
-/// Renders the signing input as lowercase hex for golden-vector tests.
-#[must_use]
-pub fn principal_signing_hex(root_pubkeys: &[Vec<u8>]) -> String {
-    encode_hex(&principal_signing_input(root_pubkeys))
-}
+pub use passband_proto::{
+    PRINCIPAL_DOMAIN, PrincipalId, Signature, SignatureContext, SignatureError, SignatureScheme,
+    SignedObject, encode_hex, signing_message,
+};
 
 /// Error raised when a steward keyset is itself ill-formed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,15 +152,13 @@ mod tests {
     }
 
     #[test]
-    fn principal_input_is_domain_separated_and_ordered() {
-        let a = vec![0x01, 0x02];
-        let b = vec![0x03];
-        let forward = principal_signing_input(&[a.clone(), b.clone()]);
-        let reversed = principal_signing_input(&[b, a]);
-
-        assert!(forward.starts_with(PRINCIPAL_DOMAIN));
-        assert_eq!(forward.len(), PRINCIPAL_DOMAIN.len() + 3);
-        assert_ne!(forward, reversed, "key order must be part of the identity");
+    fn principal_and_signing_inputs_come_from_proto() {
+        // RFC 002 §2.5: preimages are owned by `passband-proto`; this crate
+        // only verifies signatures over the messages it builds.
+        assert_eq!(PRINCIPAL_DOMAIN, b"passband:v1:principal");
+        let message = signing_message(SignatureContext::Governance, &[7; 32]);
+        assert!(message.starts_with(b"passband:v1:governance"));
+        assert_eq!(message.len(), "passband:v1:governance".len() + 32);
     }
 
     // r[verify req-cry-05]
