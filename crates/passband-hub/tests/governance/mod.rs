@@ -334,6 +334,9 @@ pub struct World {
     pub engine: ProposalEngine,
     pub certs: Vec<DelegationCert>,
     pub revokes: Vec<DelegationRevoke>,
+    /// Stand-in for an ordered stream that vouches every record predates a
+    /// revocation (`RuleOneOnly`), instead of the default `NoAdmissionEvidence`.
+    pub stream_evidence: bool,
     nonce: u128,
 }
 
@@ -349,12 +352,14 @@ impl World {
         Self {
             grants: GrantBook::new(SPACE, [steward.id]),
             engine: ProposalEngine::new(SPACE, policy, [steward.id]),
-            prompts: PromptBook::new(SPACE),
+            prompts: PromptBook::new(SPACE, passband_proto::SpaceVisibility::PublicSigned)
+                .expect("plaintext space"),
             steward,
             devices,
             graph: graph(),
             certs: vec![],
             revokes: vec![],
+            stream_evidence: false,
             nonce: 0,
         }
     }
@@ -382,22 +387,43 @@ impl World {
             at,
         );
         self.grants
-            .admit(grant, &self.devices, &passband_crypto::NoAdmissionEvidence)
+            .admit(
+                grant,
+                &self.devices,
+                &passband_crypto::NoAdmissionEvidence,
+                at,
+            )
             .expect("steward grant admits");
     }
 
+    /// Admits at the node's own time, as a prompt Hub would.
     pub fn submit(
         &mut self,
         node: &Node,
         payload: &ProposalPayload,
     ) -> Result<ProposalRecord, ProposalError> {
+        self.submit_at(node, payload, node.authored_at_ms)
+    }
+
+    pub fn submit_at(
+        &mut self,
+        node: &Node,
+        payload: &ProposalPayload,
+        now_ms: i64,
+    ) -> Result<ProposalRecord, ProposalError> {
         let verifier = NodeVerifier::new(&self.devices);
+        let admission: &dyn passband_crypto::AdmissionView = if self.stream_evidence {
+            &passband_crypto::RuleOneOnly
+        } else {
+            &NoAdmissionEvidence
+        };
         let evidence = Evidence {
             nodes: &verifier,
             devices: &self.devices,
-            admission: &NoAdmissionEvidence,
+            admission,
             certs: &self.certs,
             revokes: &self.revokes,
+            now_ms,
         };
         self.engine
             .submit(node, payload, &self.grants, &evidence)
@@ -410,6 +436,16 @@ impl World {
         decision: &ProposalDecision,
         execution: Option<&SignedNamingOp>,
     ) -> Result<ProposalOutcome, ProposalError> {
+        self.decide_at(node, decision, execution, node.authored_at_ms)
+    }
+
+    pub fn decide_at(
+        &mut self,
+        node: &Node,
+        decision: &ProposalDecision,
+        execution: Option<&SignedNamingOp>,
+        now_ms: i64,
+    ) -> Result<ProposalOutcome, ProposalError> {
         let verifier = NodeVerifier::new(&self.devices);
         let evidence = Evidence {
             nodes: &verifier,
@@ -417,6 +453,7 @@ impl World {
             admission: &NoAdmissionEvidence,
             certs: &self.certs,
             revokes: &self.revokes,
+            now_ms,
         };
         let mut targets = Targets {
             graph: &mut self.graph.state,
@@ -433,6 +470,7 @@ impl World {
     }
 
     pub fn vote(&mut self, node: &Node, payload: &VotePayload) -> Result<(), ProposalError> {
+        let now_ms = node.authored_at_ms;
         let verifier = NodeVerifier::new(&self.devices);
         let evidence = Evidence {
             nodes: &verifier,
@@ -440,6 +478,7 @@ impl World {
             admission: &NoAdmissionEvidence,
             certs: &self.certs,
             revokes: &self.revokes,
+            now_ms,
         };
         self.engine.record_vote(node, payload, &evidence)
     }

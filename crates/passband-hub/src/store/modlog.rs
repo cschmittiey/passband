@@ -2,7 +2,10 @@
 
 //! Persistence for the append-only modlog (see [`crate::modlog`]).
 
-use passband_proto::{Decision, DelegationId, DelegationRef, NodeId, PrincipalId, SpaceId};
+use passband_proto::{
+    Decision, DelegationId, DelegationRef, NodeId, NodePayload, PrincipalId, SpaceId,
+    canonical_decode,
+};
 
 use super::{HubStore, StoreError};
 use crate::modlog::{ModlogDraft, ModlogEntry};
@@ -24,9 +27,11 @@ impl HubStore {
     /// Appends the row for one decision, returning its `applied_seq`.
     ///
     /// Both the Proposal and the decision node must already be stored in
-    /// `space`, and their authors must be `signer` and `approver`. A retry
-    /// with the identical draft returns the original sequence; a different
-    /// draft for the same decision is refused.
+    /// `space` with their payloads. The row is checked against what was
+    /// signed: `signer` and `approver` are the node authors, `on_behalf_of`
+    /// is the Proposal's, and `proposal`, `decision` and `plan_digest` are
+    /// the decision's. A retry with the identical draft returns the original
+    /// sequence; a different draft for the same decision is refused.
     // r[impl req-agt-04+2]
     pub async fn append_modlog(
         &self,
@@ -37,24 +42,46 @@ impl HubStore {
         // Plaintext summaries and notes must not land server-side for E2EE.
         write.require_visibility(false)?;
         let author = |kind: i16, node: NodeId| {
-            sqlx::query_as::<_, (Vec<u8>, i64)>(
-                "SELECT author_id, seq FROM dag_nodes WHERE space_id = $1 AND node_id = $2 AND kind = $3",
+            sqlx::query_as::<_, (Vec<u8>, i64, Option<Vec<u8>>)>(
+                "SELECT author_id, seq, payload_cbor FROM dag_nodes
+                  WHERE space_id = $1 AND node_id = $2 AND kind = $3",
             )
             .bind(space.0.as_slice())
             .bind(node.0.to_vec())
             .bind(kind)
         };
-        let (signer, _) = author(5, draft.proposal)
+        let (signer, _, proposal_cbor) = author(5, draft.proposal)
             .fetch_optional(&mut *write.tx)
             .await?
             .ok_or(StoreError::UnknownNode(draft.proposal))?;
-        let (approver, seq) = author(8, draft.decision_node)
+        let (approver, seq, decision_cbor) = author(8, draft.decision_node)
             .fetch_optional(&mut *write.tx)
             .await?
             .ok_or(StoreError::UnknownNode(draft.decision_node))?;
         if signer != draft.signer.0 || approver != draft.approver.0 {
             return Err(StoreError::InvalidPlan(
                 "modlog principals differ from the stored node authors",
+            ));
+        }
+        // Stored payloads were verified against their envelopes on append.
+        let (Some(proposal_cbor), Some(decision_cbor)) = (proposal_cbor, decision_cbor) else {
+            return Err(StoreError::InvalidPlan(
+                "a purged payload cannot vouch for a modlog row",
+            ));
+        };
+        let (NodePayload::Proposal(proposal), NodePayload::ProposalDecision(decision)) = (
+            canonical_decode::<NodePayload>(&proposal_cbor)?,
+            canonical_decode::<NodePayload>(&decision_cbor)?,
+        ) else {
+            return Err(StoreError::InvalidRow("node payload kind"));
+        };
+        if proposal.on_behalf_of != draft.on_behalf_of
+            || decision.proposal != draft.proposal
+            || decision.decision != draft.decision
+            || *decision.plan_digest != draft.plan_digest
+        {
+            return Err(StoreError::InvalidPlan(
+                "modlog row differs from the signed proposal or decision",
             ));
         }
         let (kind, note) = decision_columns(&draft.decision);

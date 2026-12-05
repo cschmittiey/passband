@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use passband_crypto::{AdmissionView, CryptoError, DeviceResolver, authorize_device_at};
 use passband_proto::{
-    Capability, CapabilityGrant, CapabilityScope, PrincipalId, RefusalCode, SpaceId, TopicId,
+    Capability, CapabilityGrant, CapabilityScope, MAX_FUTURE_SKEW_MS, PrincipalId, RefusalCode,
+    SpaceId, TopicId,
 };
 use thiserror::Error;
 
@@ -82,10 +83,12 @@ impl GrantBook {
 
     /// Verifies and admits one grant.
     ///
-    /// Order: shape (`grant_id`, window), space, the issuer's certified device
-    /// at `issued_at_ms`, the signature under `passband:v1:capability-grant`,
+    /// Order: shape (`grant_id`, window), space, a timestamp no later than
+    /// the allowed skew past `now_ms`, the issuer's certified device at
+    /// `issued_at_ms`, the signature under `passband:v1:capability-grant`,
     /// and finally the issuer's authority: a governor, or a holder of
-    /// `ManageCapabilities` in the grant's own scope at `issued_at_ms`.
+    /// `ManageCapabilities` in the grant's own scope at `now_ms` (the Hub's
+    /// admission time, so a lapsed manager cannot backdate a grant).
     ///
     /// # Errors
     /// [`GrantError`] naming the first rule that refused.
@@ -94,11 +97,17 @@ impl GrantBook {
         grant: CapabilityGrant,
         devices: &dyn DeviceResolver,
         admission: &dyn AdmissionView,
+        now_ms: i64,
     ) -> Result<GrantAdmission, GrantError> {
         grant
             .validate()
             .map_err(|e| GrantError::Malformed(e.to_string()))?;
         let key = self.key(&grant.scope).ok_or(GrantError::WrongSpace)?;
+        if grant.issued_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+            return Err(GrantError::Refused(RefusalCode::ClockSkew {
+                hub_now_ms: now_ms,
+            }));
+        }
         let device = authorize_device_at(
             devices,
             admission,
@@ -114,7 +123,7 @@ impl GrantBook {
                 grant.issued_by,
                 &grant.scope,
                 Capability::ManageCapabilities,
-                grant.issued_at_ms,
+                now_ms,
             )
             .map_err(GrantError::Refused)?;
         }

@@ -55,6 +55,29 @@ async fn append(store: &passband_hub::store::HubStore, wire: &WireNode) -> NodeI
     verified.node_id()
 }
 
+fn proposal_payload(on_behalf_of: Option<DelegationRef>) -> NodePayload {
+    NodePayload::Proposal(ProposalPayload {
+        proposal_id: NodeId([0; 32]),
+        target_space: SPACE,
+        summary: "carve the tangent".into(),
+        action: ProposedAction::NameTopic {
+            tops: vec![NodeId([1; 32])],
+            slug: "tangent".into(),
+            default_lens: LensKind::Stream,
+        },
+        on_behalf_of,
+        expires_at_ms: None,
+    })
+}
+
+fn decision_payload(proposal: NodeId, decision: Decision) -> NodePayload {
+    NodePayload::ProposalDecision(ProposalDecision {
+        proposal,
+        decision,
+        plan_digest: [9; 32].into(),
+    })
+}
+
 // r[verify req-agt-04+2]
 #[sqlx::test(migrations = false)]
 async fn decisions_log_signer_delegator_and_approver_append_only(pool: PgPool) {
@@ -67,59 +90,57 @@ async fn decisions_log_signer_delegator_and_approver_append_only(pool: PgPool) {
         cert_id: DelegationId::from_bytes([0xce; 32]),
         delegator: PrincipalId([0xde; 32]),
     };
-    let proposal = append(
+    let delegated = append(
         &store,
-        &signed(
-            &NodePayload::Proposal(ProposalPayload {
-                proposal_id: NodeId([0; 32]),
-                target_space: SPACE,
-                summary: "carve the tangent".into(),
-                action: ProposedAction::NameTopic {
-                    tops: vec![NodeId([1; 32])],
-                    slug: "tangent".into(),
-                    default_lens: LensKind::Stream,
-                },
-                on_behalf_of: Some(on_behalf_of.clone()),
-                expires_at_ms: None,
-            }),
-            1,
-        ),
+        &signed(&proposal_payload(Some(on_behalf_of.clone())), 1),
     )
     .await;
-    let mut decision_nodes = vec![];
-    for (nonce, decision) in [
-        (2, Decision::Approve),
-        (
-            3,
-            Decision::Enacted {
-                note: Some("done".into()),
-            },
-        ),
-    ] {
-        decision_nodes.push(
-            append(
-                &store,
-                &signed(
-                    &NodePayload::ProposalDecision(ProposalDecision {
-                        proposal,
-                        decision: decision.clone(),
-                        plan_digest: [9; 32].into(),
-                    }),
-                    nonce,
-                ),
-            )
-            .await,
-        );
-    }
+    let direct = append(&store, &signed(&proposal_payload(None), 2)).await;
+    let enacted = Decision::Enacted {
+        note: Some("done".into()),
+    };
+    let approve = append(
+        &store,
+        &signed(&decision_payload(delegated, Decision::Approve), 3),
+    )
+    .await;
+    let enact = append(
+        &store,
+        &signed(&decision_payload(direct, enacted.clone()), 4),
+    )
+    .await;
+
     let draft = ModlogDraft {
         signer: AUTHOR,
         on_behalf_of: Some(on_behalf_of.clone()),
         approver: AUTHOR,
-        proposal,
-        decision_node: decision_nodes[0],
+        proposal: delegated,
+        decision_node: approve,
         decision: Decision::Approve,
         plan_digest: [9; 32],
     };
+    // A draft that disagrees with what was signed is refused before any row
+    // exists: wrong digest, verdict, proposal, delegation, or signer.
+    let lies: [fn(&mut ModlogDraft); 5] = [
+        |d| d.plan_digest = [8; 32],
+        |d| d.decision = Decision::Dismiss,
+        |d| d.proposal = NodeId([0x42; 32]),
+        |d| d.on_behalf_of = None,
+        |d| d.signer = PrincipalId([0x77; 32]),
+    ];
+    for lie in lies {
+        let mut wrong = draft.clone();
+        lie(&mut wrong);
+        assert!(
+            matches!(
+                store.append_modlog(SPACE, &wrong).await,
+                Err(StoreError::InvalidPlan(_) | StoreError::UnknownNode(_))
+            ),
+            "{wrong:?} must be refused"
+        );
+    }
+    assert!(store.modlog(SPACE).await.unwrap().is_empty());
+
     let seq = store.append_modlog(SPACE, &draft).await.unwrap();
     // Idempotent retry; a different story for the same decision is refused.
     assert_eq!(store.append_modlog(SPACE, &draft).await.unwrap(), seq);
@@ -129,27 +150,15 @@ async fn decisions_log_signer_delegator_and_approver_append_only(pool: PgPool) {
         store.append_modlog(SPACE, &changed).await,
         Err(StoreError::InvalidPlan(_))
     ));
-    // The database checks the principals against the stored node authors.
-    let mut lie = draft.clone();
-    lie.decision_node = decision_nodes[1];
-    lie.decision = Decision::Enacted {
-        note: Some("done".into()),
-    };
-    lie.signer = PrincipalId([0x77; 32]);
-    assert!(matches!(
-        store.append_modlog(SPACE, &lie).await,
-        Err(StoreError::InvalidPlan(_))
-    ));
-    // A direct decision records no on_behalf_of.
-    let direct = ModlogDraft {
+    // A direct proposal records no on_behalf_of.
+    let direct_row = ModlogDraft {
         on_behalf_of: None,
-        decision_node: decision_nodes[1],
-        decision: Decision::Enacted {
-            note: Some("done".into()),
-        },
+        proposal: direct,
+        decision_node: enact,
+        decision: enacted.clone(),
         ..draft.clone()
     };
-    store.append_modlog(SPACE, &direct).await.unwrap();
+    store.append_modlog(SPACE, &direct_row).await.unwrap();
 
     let log = store.modlog(SPACE).await.unwrap();
     assert_eq!(log.len(), 2, "exactly one row per decision");
@@ -158,12 +167,7 @@ async fn decisions_log_signer_delegator_and_approver_append_only(pool: PgPool) {
     assert_eq!(log[0].on_behalf_of, Some(on_behalf_of));
     assert_eq!(log[0].applied_seq, seq);
     assert_eq!(log[1].on_behalf_of, None);
-    assert_eq!(
-        log[1].decision,
-        Decision::Enacted {
-            note: Some("done".into())
-        }
-    );
+    assert_eq!(log[1].decision, enacted);
     assert!(log[0].applied_seq < log[1].applied_seq);
 
     // Append-only, enforced by the database.

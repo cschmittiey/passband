@@ -13,11 +13,14 @@
 //! record for them. Until it does, the Hub stores the authorized text with
 //! its provenance ([`PromptRecord`]) and admits it through the same
 //! capability check as every other write: `UpdatePrompt` at the matching scope.
+//! A plaintext book is never built for an E2EE space, where prompt layers are
+//! encrypted like any other content (`REQ-CRY-06`).
 
 use std::collections::BTreeMap;
 
 use passband_proto::{
-    Capability, CapabilityScope, NodeId, NodeKind, PrincipalId, RefusalCode, SpaceId, TopicId,
+    Capability, CapabilityScope, NodeId, NodeKind, PrincipalId, RefusalCode, SpaceId,
+    SpaceVisibility, TopicId,
 };
 
 use crate::agents::GrantBook;
@@ -89,20 +92,31 @@ pub struct PromptBook {
     history: BTreeMap<PromptLayer, Vec<PromptRecord>>,
 }
 
+/// A plaintext prompt book was requested for an E2EE space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncryptedSpace;
+
 impl PromptBook {
-    #[must_use]
-    pub fn new(space: SpaceId) -> Self {
-        Self {
+    /// A book for a space that stores plaintext.
+    ///
+    /// # Errors
+    /// [`EncryptedSpace`] for `E2eePrivate`: the Hub never holds its prompts.
+    pub fn new(space: SpaceId, visibility: SpaceVisibility) -> Result<Self, EncryptedSpace> {
+        if visibility == SpaceVisibility::E2eePrivate {
+            return Err(EncryptedSpace);
+        }
+        Ok(Self {
             space,
             history: BTreeMap::new(),
-        }
+        })
     }
 
     /// Sets a new version of `layer`, returning its version number.
     ///
-    /// Space and topic layers need `UpdatePrompt` at that scope (a writable
-    /// prompt is an injection channel, RFC 005 §3). The agent and
-    /// user-preference layers belong to their own principal.
+    /// Every layer needs `UpdatePrompt` at its scope, because a writable
+    /// prompt is an injection channel (RFC 005 §3): space and topic layers at
+    /// that scope, the agent and user-preference layers at space scope *and*
+    /// only by their own principal.
     ///
     /// # Errors
     /// `PermissionDenied { capability: UpdatePrompt }`.
@@ -130,7 +144,13 @@ impl PromptBook {
                 Capability::UpdatePrompt,
                 at_ms,
             )?,
-            PromptLayer::Agent(owner) | PromptLayer::UserPrefs(owner) if owner == by => {},
+            PromptLayer::Agent(owner) | PromptLayer::UserPrefs(owner) if owner == by => grants
+                .require(
+                    by,
+                    &CapabilityScope::Space { id: self.space },
+                    Capability::UpdatePrompt,
+                    at_ms,
+                )?,
             PromptLayer::Agent(_) | PromptLayer::UserPrefs(_) => {
                 return Err(RefusalCode::PermissionDenied {
                     capability: Capability::UpdatePrompt,

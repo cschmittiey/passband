@@ -33,13 +33,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use passband_crypto::{
     AdmissionView, CryptoError, DelegatedAction, DelegatedOperation, DeviceResolver, Verifier,
-    authorize_delegation, authorize_device_at, check_delegation_reference, verify_signed_object,
+    authorize_delegation, authorize_device_at, check_delegation_reference,
+    check_delegation_revoked, verify_signed_object,
 };
 use passband_dag::{CarvePlan, OpContext, SpaceState};
 use passband_proto::{
     Capability, CapabilityScope, Decision, DelegationCert, DelegationId, DelegationRevoke,
-    NamingOpKind, Node, NodeId, NodePayload, PrincipalId, ProposalDecision, ProposalId,
-    ProposalPayload, ProposalRefusal, ProposedAction, ProposedActionKind, RefusalCode,
+    MAX_FUTURE_SKEW_MS, NamingOpKind, Node, NodeId, NodePayload, PrincipalId, ProposalDecision,
+    ProposalId, ProposalPayload, ProposalRefusal, ProposedAction, ProposedActionKind, RefusalCode,
     SignedNamingOp, SpaceId, TopicId, VotePayload, canonical_cbor, node_id, payload_digest,
 };
 use thiserror::Error;
@@ -161,9 +162,12 @@ pub enum ProposalError {
     /// The action is malformed (e.g. a `Poll` without options).
     #[error("malformed action: {0}")]
     MalformedAction(&'static str),
-    /// `Enacted` on anything but an `Advisory`.
+    /// `Enacted` on anything but an `Advisory`, or `Approve` on one.
     #[error("decision does not apply to this action")]
     DecisionNotApplicable,
+    /// Only a steward or an assignee closes an `Advisory` (RFC 005 §4.3).
+    #[error("only a steward or an assignee may close an Advisory")]
+    NotStewardOrAssignee,
     /// The Hub cannot carry this action out yet.
     #[error("execution of {0:?} is not available")]
     ExecutionUnavailable(ProposedActionKind),
@@ -194,6 +198,9 @@ pub struct Evidence<'a> {
     pub certs: &'a [DelegationCert],
     /// Every `DelegationRevoke` the Hub holds.
     pub revokes: &'a [DelegationRevoke],
+    /// The Hub's admission time. Authority, expiry and revocation are judged
+    /// here, never at a signer-chosen timestamp.
+    pub now_ms: i64,
 }
 
 /// The mutable state an approval may touch.
@@ -253,6 +260,11 @@ impl ProposalEngine {
     /// *delegator*: a delegate never exceeds what its delegator holds.
     /// Resubmitting an admitted proposal returns it unchanged.
     ///
+    /// Authority is judged at `now_ms`, the Hub's admission time, never at
+    /// the signer-chosen `authored_at_ms`: a lapsed grant or certificate
+    /// cannot be revived by backdating. The signed timestamp still drives
+    /// the delegation's own validity window and revocation rule.
+    ///
     /// # Errors
     /// [`ProposalError`] naming the first rule that refused.
     // r[impl req-agt-07]
@@ -263,11 +275,13 @@ impl ProposalEngine {
         grants: &GrantBook,
         evidence: &Evidence<'_>,
     ) -> Result<&ProposalRecord, ProposalError> {
+        let now_ms = evidence.now_ms;
         bind(node, &NodePayload::Proposal(payload.clone()))?;
         evidence
             .nodes
             .verify_node(node)
             .map_err(ProposalError::Forged)?;
+        not_from_the_future(node, now_ms)?;
         if node.space_id != self.space || payload.target_space != node.space_id {
             return Err(ProposalError::WrongSpace);
         }
@@ -307,11 +321,26 @@ impl ProposalEngine {
                     evidence.admission,
                 )
                 .map_err(ProposalError::Delegation)?;
+                // ...and still live now: expiry and revocation at admission.
+                if now_ms > cert.expires_at_ms {
+                    return Err(ProposalError::Delegation(CryptoError::DelegationExpired {
+                        expires_at_ms: cert.expires_at_ms,
+                        at_ms: now_ms,
+                    }));
+                }
+                check_delegation_revoked(
+                    cert,
+                    evidence.revokes,
+                    evidence.devices,
+                    evidence.admission,
+                    now_ms,
+                )
+                .map_err(ProposalError::Delegation)?;
                 reference.delegator
             },
         };
         let scope = action_scope(self.space, &payload.action);
-        grants.require(proposer, &scope, Capability::Propose, node.authored_at_ms)?;
+        grants.require(proposer, &scope, Capability::Propose, now_ms)?;
         Ok(self.proposals.entry(id).or_insert(ProposalRecord {
             id,
             author: node.author,
@@ -325,11 +354,15 @@ impl ProposalEngine {
     ///
     /// Every check runs before any mutation, in this order: binding and
     /// signature, the proposal exists, decision authority (paired
-    /// `DecideProposals` + the action's own capability, or for an `Advisory`
-    /// a steward, an assignee or a `DecideProposals` holder), no
-    /// self-approval, terminal status, expiry, graph staleness, and the
-    /// execution record. Only then is the action applied, the status moved
-    /// and the log row drafted.
+    /// `DecideProposals` + the action's own capability in every scope it
+    /// touches), no self-approval, terminal status, expiry, graph
+    /// staleness, and the execution record. Only then is the action
+    /// applied, the status moved and the log row drafted. Authority and
+    /// expiry are judged at `now_ms`, the Hub's admission time.
+    ///
+    /// An `Advisory` closes only through `Enacted` or `Dismiss` by a steward
+    /// or an assignee (RFC 005 §4.3); `Enacted` reports what humans did, so
+    /// the self-approval rule applies to `Approve` alone.
     ///
     /// # Errors
     /// [`ProposalError`]; the typed refusals are `PermissionDenied` and
@@ -345,11 +378,13 @@ impl ProposalEngine {
         evidence: &Evidence<'_>,
         targets: &mut Targets<'_>,
     ) -> Result<ProposalOutcome, ProposalError> {
+        let now_ms = evidence.now_ms;
         bind(node, &NodePayload::ProposalDecision(decision.clone()))?;
         evidence
             .nodes
             .verify_node(node)
             .map_err(ProposalError::Forged)?;
+        not_from_the_future(node, now_ms)?;
         if node.space_id != self.space {
             return Err(ProposalError::WrongSpace);
         }
@@ -363,15 +398,19 @@ impl ProposalEngine {
         let at_ms = node.authored_at_ms;
         let action = &record.payload.action;
         let closes = !matches!(decision.decision, Decision::Dismiss);
+        let advisory = matches!(action, ProposedAction::Advisory { .. });
 
-        if matches!(decision.decision, Decision::Enacted { .. })
-            && !matches!(action, ProposedAction::Advisory { .. })
-        {
-            return Err(ProposalError::DecisionNotApplicable);
+        match (&decision.decision, advisory) {
+            (Decision::Enacted { .. }, false) | (Decision::Approve, true) => {
+                return Err(ProposalError::DecisionNotApplicable);
+            },
+            _ => {},
         }
-        self.require_authority(record, approver, at_ms, grants)?;
+        self.require_authority(record, approver, now_ms, grants, targets.graph)?;
         // r[impl req-agt-05+2]
-        if closes && (approver == record.author || approver == record.proposer()) {
+        if matches!(decision.decision, Decision::Approve)
+            && (approver == record.author || approver == record.proposer())
+        {
             return Err(refusal(ProposalRefusal::SelfApproval));
         }
         match record.status {
@@ -385,7 +424,7 @@ impl ProposalEngine {
             && record
                 .payload
                 .expires_at_ms
-                .is_some_and(|expires| at_ms >= expires)
+                .is_some_and(|expires| now_ms >= expires)
         {
             return Err(refusal(ProposalRefusal::Expired));
         }
@@ -488,18 +527,34 @@ impl ProposalEngine {
         &self,
         record: &ProposalRecord,
         approver: PrincipalId,
-        at_ms: i64,
+        now_ms: i64,
         grants: &GrantBook,
+        graph: &SpaceState,
     ) -> Result<(), ProposalError> {
-        let scope = action_scope(self.space, &record.payload.action);
-        if let ProposedAction::Advisory { assignees, .. } = &record.payload.action
-            && (self.stewards.contains(&approver) || assignees.contains(&approver))
-        {
-            return Ok(());
+        let action = &record.payload.action;
+        if let ProposedAction::Advisory { assignees, .. } = action {
+            return if self.stewards.contains(&approver) || assignees.contains(&approver) {
+                Ok(())
+            } else {
+                Err(ProposalError::NotStewardOrAssignee)
+            };
         }
-        grants.require(approver, &scope, Capability::DecideProposals, at_ms)?;
-        if let Some(capability) = underlying_capability(&record.payload.action) {
-            grants.require(approver, &scope, capability, at_ms)?;
+        // Every scope the action touches: its own, plus the source topic of
+        // a `MoveRun`, which moving the run out of can consume.
+        let mut scopes = vec![action_scope(self.space, action)];
+        if let ProposedAction::MoveRun { tops, .. } = action
+            && let Ok(plan) = passband_dag::solve(graph, tops)
+        {
+            scopes.push(CapabilityScope::Topic {
+                space_id: self.space,
+                topic_id: plan.home,
+            });
+        }
+        for scope in &scopes {
+            grants.require(approver, scope, Capability::DecideProposals, now_ms)?;
+            if let Some(capability) = underlying_capability(action) {
+                grants.require(approver, scope, capability, now_ms)?;
+            }
         }
         Ok(())
     }
@@ -674,7 +729,6 @@ impl ProposalEngine {
             let valid = match poll {
                 Some((options, multi, _, closes)) => {
                     if ballot.at_ms > closes {
-                        tally.closed = true;
                         false
                     } else {
                         well_formed(&ballot.vote, Some((options, multi)))
@@ -686,7 +740,8 @@ impl ProposalEngine {
                 tally.invalidated += 1;
                 continue;
             }
-            let latest_wins = poll.is_none_or(|(_, _, allow_change, _)| allow_change);
+            // A temperature check has no change policy: the first ballot stands.
+            let latest_wins = poll.is_some_and(|(_, _, allow_change, _)| allow_change);
             match counted.entry(ballot.voter) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
                     slot.insert(ballot);
@@ -731,23 +786,42 @@ pub fn dry_run(graph: &SpaceState, action: &ProposedAction) -> Result<DryRun, Re
     let carve = match action {
         ProposedAction::NameTopic { tops, .. } => Some(passband_dag::preview(graph, tops)?),
         ProposedAction::MoveRun { tops, dest_topic } => {
-            if !graph.topics.contains_key(dest_topic) {
-                return Err(RefusalCode::UnknownTopic {
-                    topic_id: *dest_topic,
-                });
-            }
-            Some(passband_dag::solve(graph, tops)?)
+            let plan = passband_dag::solve(graph, tops)?;
+            // Whether the source survives is part of the effect (RFC 001
+            // §3.3: a carved source that loses its last node is consumed).
+            let mut probe = graph.clone();
+            passband_dag::move_run(&mut probe, tops, *dest_topic, probe_ctx())?;
+            hasher.update(&[u8::from(probe.topics.contains_key(&plan.home))]);
+            Some(plan)
         },
         ProposedAction::RenameTopic { topic_id, slug } => {
             let mut probe = graph.clone();
             passband_dag::rename(&mut probe, *topic_id, slug)?;
-            hasher.update(&canonical_cbor(&graph.topics[topic_id]));
+            // Only the slug changes: replies landing in the topic do not
+            // make a rename stale.
+            hasher.update(&canonical_cbor(&graph.topics[topic_id].slug));
             None
         },
         ProposedAction::UnnameTopic { topic_id } => {
             let mut probe = graph.clone();
             passband_dag::unname(&mut probe, *topic_id)?;
-            hasher.update(&canonical_cbor(&graph.topics[topic_id]));
+            // The effect is where the unnamed topic's runs land.
+            for (id, after) in &probe.topics {
+                if graph
+                    .topics
+                    .get(id)
+                    .is_none_or(|before| before.origins != after.origins)
+                {
+                    hasher.update(&canonical_cbor(id));
+                    hasher.update(&canonical_cbor(&after.origins));
+                }
+            }
+            for (node, parent) in &probe.merge_homes {
+                if graph.merge_homes.get(node) != Some(parent) {
+                    hasher.update(&canonical_cbor(node));
+                    hasher.update(&canonical_cbor(parent));
+                }
+            }
             None
         },
         ProposedAction::UpdateTopicPrompt { topic_id, .. } => {
@@ -771,6 +845,19 @@ pub fn dry_run(graph: &SpaceState, action: &ProposedAction) -> Result<DryRun, Re
         carve,
         plan_digest: *hasher.finalize().as_bytes(),
     })
+}
+
+/// The digest never depends on who executes or when.
+fn probe_ctx() -> OpContext {
+    OpContext::new(PrincipalId([0; 32]), 0)
+}
+
+/// Live admission refuses records dated beyond the allowed clock skew.
+fn not_from_the_future(node: &Node, now_ms: i64) -> Result<(), ProposalError> {
+    if node.authored_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+        return Err(RefusalCode::ClockSkew { hub_now_ms: now_ms }.into());
+    }
+    Ok(())
 }
 
 fn topic_exists(graph: &SpaceState, topic_id: TopicId) -> Result<(), RefusalCode> {

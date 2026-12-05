@@ -8,6 +8,7 @@ use passband_crypto::{CryptoError, NoAdmissionEvidence};
 use passband_dag::{NodeHeader, PostTarget};
 use passband_hub::agents::{GrantAdmission, GrantError};
 use passband_hub::proposals::{ProposalError, ProposalStatus, SpacePolicy};
+use passband_proto::GrantId;
 use passband_proto::{
     Capability, CapabilityScope, Decision, LensKind, ModerationOp, NamingOpKind, NodeId, NodeKind,
     ProposalRefusal, ProposedAction, ProposedActionKind, RefusalCode,
@@ -127,8 +128,12 @@ fn grants_need_a_real_signature_and_issuer_authority() {
     // A non-manager cannot grant.
     let forged_authority = grant(&alice, alice.id, scope.clone(), ALL, T0 + 100);
     assert_eq!(
-        w.grants
-            .admit(forged_authority, &w.devices, &NoAdmissionEvidence),
+        w.grants.admit(
+            forged_authority,
+            &w.devices,
+            &NoAdmissionEvidence,
+            T0 + 1_000
+        ),
         Err(GrantError::Refused(RefusalCode::PermissionDenied {
             capability: Capability::ManageCapabilities
         }))
@@ -138,7 +143,8 @@ fn grants_need_a_real_signature_and_issuer_authority() {
     let mut forged = grant(&w.steward, alice.id, scope.clone(), ALL, T0 + 100);
     forged.signature = alice.sign(&forged);
     assert!(matches!(
-        w.grants.admit(forged, &w.devices, &NoAdmissionEvidence),
+        w.grants
+            .admit(forged, &w.devices, &NoAdmissionEvidence, T0 + 1_000),
         Err(GrantError::Forged(_))
     ));
 
@@ -147,11 +153,13 @@ fn grants_need_a_real_signature_and_issuer_authority() {
     let older = grant(&w.steward, alice.id, scope.clone(), ALL, T0 + 50);
     let newer = grant(&w.steward, alice.id, scope.clone(), &[], T0 + 200);
     assert_eq!(
-        w.grants.admit(newer, &w.devices, &NoAdmissionEvidence),
+        w.grants
+            .admit(newer, &w.devices, &NoAdmissionEvidence, T0 + 1_000),
         Ok(GrantAdmission::Applied)
     );
     assert_eq!(
-        w.grants.admit(older, &w.devices, &NoAdmissionEvidence),
+        w.grants
+            .admit(older, &w.devices, &NoAdmissionEvidence, T0 + 1_000),
         Ok(GrantAdmission::Superseded)
     );
     assert!(w.grants.effective(alice.id, &scope, T0 + 300).is_empty());
@@ -170,7 +178,7 @@ fn grants_need_a_real_signature_and_issuer_authority() {
         T0 + 300,
     );
     w.grants
-        .admit(topic_grant, &w.devices, &NoAdmissionEvidence)
+        .admit(topic_grant, &w.devices, &NoAdmissionEvidence, T0 + 1_000)
         .unwrap();
     assert_eq!(
         w.grants.effective(bob.id, &topic, T0 + 400),
@@ -528,6 +536,31 @@ fn delegated_proposals_work_both_ways_and_refuse_bad_certs() {
         Some(&earlier),
         "provenance unchanged"
     );
+    // Even with stream evidence that the signed time predates the
+    // revocation, a record *admitted* after it is refused: admission is now.
+    w.stream_evidence = true;
+    let (node, payload) = proposal(&agent, name_b(&w), Some(reference(&good)), T0 + 1_500, 77);
+    assert!(matches!(
+        w.submit_at(&node, &payload, T0 + 3_000),
+        Err(ProposalError::Delegation(
+            CryptoError::DelegationRevoked { .. }
+        ))
+    ));
+    w.stream_evidence = false;
+    // A cert valid at the signed time but expired at admission is refused.
+    let short = cert(&ellie, agent.id, Some(SPACE), &kinds, T0 + 2_000);
+    w.certs.push(short.clone());
+    let (node, payload) = proposal(&agent, name_b(&w), Some(reference(&short)), T0 + 1_500, 78);
+    assert!(matches!(
+        w.submit_at(&node, &payload, T0 + 3_000),
+        Err(ProposalError::Delegation(
+            CryptoError::DelegationExpired { .. }
+        ))
+    ));
+    assert!(
+        w.submit_at(&node, &payload, T0 + 1_600).is_ok(),
+        "fine while live"
+    );
 
     // A space that disables delegated proposals refuses them.
     let mut w = World::with_policy(SpacePolicy {
@@ -703,18 +736,37 @@ fn advisory_and_poll_decisions_mutate_nothing() {
         ),
         Err(ProposalError::DecisionNotApplicable)
     );
+    // An Advisory closes through Enacted or Dismiss by a steward or an
+    // assignee only: not by Approve, and not by a mere DecideProposals holder.
     let adv2 = w.propose(&alice, advisory.clone());
     let stranger = w.member(42, &[]);
+    for who in [&stranger, &decider] {
+        assert_eq!(
+            w.decide_as(
+                who,
+                adv2,
+                Decision::Enacted { note: None },
+                w.digest(&advisory),
+                None
+            ),
+            Err(ProposalError::NotStewardOrAssignee)
+        );
+    }
     assert_eq!(
         w.decide_as(
-            &stranger,
+            &assignee,
             adv2,
-            Decision::Enacted { note: None },
+            Decision::Approve,
             w.digest(&advisory),
             None
         ),
-        Err(denied(Capability::DecideProposals))
+        Err(ProposalError::DecisionNotApplicable)
     );
+    let steward = Who::new(1);
+    let closed = w
+        .decide_as(&steward, adv2, Decision::Dismiss, w.digest(&advisory), None)
+        .expect("a steward dismisses");
+    assert_eq!(closed.status, ProposalStatus::Dismissed);
 }
 
 // r[verify req-agt-09]
@@ -845,4 +897,297 @@ fn governance_voter(w: &mut World, seed: [u8; 2]) -> Who {
     );
     w.devices.add(&who);
     who
+}
+
+#[test]
+fn authority_is_judged_at_admission_time_not_the_signed_timestamp() {
+    let mut w = World::new();
+    let manager = w.member(60, &[]);
+    let scope = CapabilityScope::Space { id: SPACE };
+    let mut temporary = grant(
+        &w.steward,
+        manager.id,
+        scope.clone(),
+        &[Capability::ManageCapabilities],
+        T0 + 100,
+    );
+    temporary.expires_at_ms = Some(T0 + 1_000);
+    temporary.grant_id = GrantId::from_bytes(temporary.compute_grant_id());
+    temporary.signature = w.steward.sign(&temporary);
+    w.grants
+        .admit(temporary, &w.devices, &NoAdmissionEvidence, T0 + 100)
+        .unwrap();
+
+    // While it lasts, the manager can grant.
+    let friend = w.member(61, &[]);
+    let live = grant(
+        &manager,
+        friend.id,
+        scope.clone(),
+        &[Capability::Propose],
+        T0 + 500,
+    );
+    assert_eq!(
+        w.grants
+            .admit(live, &w.devices, &NoAdmissionEvidence, T0 + 500),
+        Ok(GrantAdmission::Applied)
+    );
+    // After it lapses, a grant dated inside the old window is refused.
+    let backdated = grant(&manager, friend.id, scope.clone(), ALL, T0 + 600);
+    assert_eq!(
+        w.grants
+            .admit(backdated, &w.devices, &NoAdmissionEvidence, T0 + 2_000),
+        Err(GrantError::Refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }))
+    );
+    // A grant from the future is refused outright.
+    let future = grant(&w.steward, friend.id, scope, ALL, T0 + 10_000_000);
+    assert!(matches!(
+        w.grants
+            .admit(future, &w.devices, &NoAdmissionEvidence, T0 + 2_000),
+        Err(GrantError::Refused(RefusalCode::ClockSkew { .. }))
+    ));
+
+    // A decision dated before the proposal expired, admitted after, is late.
+    let alice = w.member(10, &[Capability::Propose]);
+    let curator = w.member(20, ALL);
+    let (node, mut payload) = proposal(&alice, name_b(&w), None, T0 + 1_000, 1);
+    payload.expires_at_ms = Some(T0 + 2_000);
+    let node = signed_node(
+        &alice,
+        SPACE,
+        None,
+        node.authored_at_ms,
+        1,
+        &passband_proto::NodePayload::Proposal(payload.clone()),
+    );
+    let id = w.submit(&node, &payload).unwrap().id;
+    let digest = w.digest(&name_b(&w));
+    let op = name_op(&w, &curator, id);
+    let (dnode, dpayload) = decision(&curator, id, Decision::Approve, digest, T0 + 1_500, 99);
+    assert_eq!(
+        w.decide_at(&dnode, &dpayload, Some(&op), T0 + 3_000),
+        Err(refused(ProposalRefusal::Expired))
+    );
+    // Records dated past the allowed skew are refused at admission.
+    let (future_node, future_payload) = proposal(&alice, name_b(&w), None, T0 + 10_000_000, 5);
+    assert_eq!(
+        w.submit_at(&future_node, &future_payload, T0 + 3_000),
+        Err(ProposalError::Refused(RefusalCode::ClockSkew {
+            hub_now_ms: T0 + 3_000
+        }))
+    );
+    let (dnode, dpayload) = decision(&curator, id, Decision::Dismiss, digest, T0 + 10_000_000, 98);
+    assert_eq!(
+        w.decide_at(&dnode, &dpayload, None, T0 + 3_000),
+        Err(ProposalError::Refused(RefusalCode::ClockSkew {
+            hub_now_ms: T0 + 3_000
+        }))
+    );
+    // A Propose grant that lapsed cannot be used by backdating a proposal.
+    let mut w = World::new();
+    let ellie = w.member(10, &[]);
+    let mut brief = grant(
+        &w.steward,
+        ellie.id,
+        CapabilityScope::Space { id: SPACE },
+        &[Capability::Propose],
+        T0 + 100,
+    );
+    brief.expires_at_ms = Some(T0 + 1_000);
+    brief.grant_id = GrantId::from_bytes(brief.compute_grant_id());
+    brief.signature = w.steward.sign(&brief);
+    w.grants
+        .admit(brief, &w.devices, &NoAdmissionEvidence, T0 + 100)
+        .unwrap();
+    let (node, payload) = proposal(&ellie, name_b(&w), None, T0 + 500, 1);
+    assert_eq!(
+        w.submit_at(&node, &payload, T0 + 5_000),
+        Err(denied(Capability::Propose))
+    );
+}
+
+#[test]
+fn moving_a_run_needs_authority_over_its_source_topic_too() {
+    let mut w = World::new();
+    let alice = w.member(10, &[Capability::Propose]);
+    let other = passband_dag::new_topic_id(T0, [2; 10]);
+    passband_dag::post(
+        &mut w.graph.state,
+        NodeHeader::topology(NodeId([0xe5; 32]), vec![], NodeKind::Message, T0 + 3),
+        PostTarget::NewTopic {
+            topic_id: other,
+            slug: "other".into(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .unwrap();
+    let action = ProposedAction::MoveRun {
+        tops: vec![w.graph.b],
+        dest_topic: other,
+    };
+    let id = w.propose(&alice, action.clone());
+    let digest = w.digest(&action);
+
+    let mover = w.member(70, &[]);
+    let topic_grant = |w: &World, topic_id| {
+        grant(
+            &w.steward,
+            mover.id,
+            CapabilityScope::Topic {
+                space_id: SPACE,
+                topic_id,
+            },
+            &[Capability::DecideProposals, Capability::MoveRun],
+            T0 + 900,
+        )
+    };
+    let dest_only = topic_grant(&w, other);
+    w.grants
+        .admit(dest_only, &w.devices, &NoAdmissionEvidence, T0 + 900)
+        .unwrap();
+    let op = naming(
+        &mover,
+        NamingOpKind::Move {
+            tops: vec![w.graph.b],
+            dest_topic: other,
+        },
+        id,
+        T0 + 9_000,
+    );
+    let before = w.graph.state.clone();
+    assert_eq!(
+        w.decide_as(&mover, id, Decision::Approve, digest, Some(&op)),
+        Err(denied(Capability::DecideProposals))
+    );
+    assert_eq!(w.graph.state, before);
+
+    let source = topic_grant(&w, w.graph.topic);
+    w.grants
+        .admit(source, &w.devices, &NoAdmissionEvidence, T0 + 900)
+        .unwrap();
+    assert!(
+        w.decide_as(&mover, id, Decision::Approve, digest, Some(&op))
+            .unwrap()
+            .executed
+    );
+}
+
+#[test]
+fn the_plan_digest_tracks_the_effect_not_unrelated_traffic() {
+    // A reply landing in a topic does not make renaming it stale.
+    let mut w = World::new();
+    let alice = w.member(10, &[Capability::Propose]);
+    let curator = w.member(20, ALL);
+    let topic = w.graph.topic;
+    let rename = ProposedAction::RenameTopic {
+        topic_id: topic,
+        slug: "lobby".into(),
+    };
+    let id = w.propose(&alice, rename.clone());
+    let shown = w.digest(&rename);
+    let c = w.graph.c;
+    reply(&mut w.graph, NodeId([0xd4; 32]), c);
+    let op = naming(
+        &curator,
+        NamingOpKind::Rename {
+            topic_id: topic,
+            slug: "lobby".into(),
+        },
+        id,
+        T0 + 9_000,
+    );
+    assert!(
+        w.decide_as(&curator, id, Decision::Approve, shown, Some(&op))
+            .expect("an unchanged rename is not stale")
+            .executed
+    );
+    assert_eq!(w.graph.state.topics[&topic].slug, "lobby");
+
+    // Moving the last run out of a carved topic consumes it; once another
+    // run lands there, the same carve no longer does, so it is stale.
+    let mut w = World::new();
+    let alice = w.member(10, &[Capability::Propose]);
+    let curator = w.member(20, ALL);
+    let (general, b, c) = (w.graph.topic, w.graph.b, w.graph.c);
+    let side = passband_dag::new_topic_id(T0, [3; 10]);
+    let ctx = passband_dag::OpContext::new(curator.id, T0 + 20);
+    passband_dag::name(
+        &mut w.graph.state,
+        &[c],
+        "side",
+        LensKind::Stream,
+        ctx,
+        side,
+    )
+    .unwrap();
+    let action = ProposedAction::MoveRun {
+        tops: vec![c],
+        dest_topic: general,
+    };
+    let id = w.propose(&alice, action.clone());
+    let shown = w.digest(&action);
+    let d = NodeId([0xd5; 32]);
+    reply(&mut w.graph, d, b);
+    passband_dag::move_run(&mut w.graph.state, &[d], side, ctx).unwrap();
+    assert_eq!(
+        passband_dag::solve(&w.graph.state, &[c]).unwrap().nodes,
+        [c].into(),
+        "the carve itself is unchanged"
+    );
+    assert_ne!(w.digest(&action), shown, "but its effect changed");
+    let op = naming(
+        &curator,
+        NamingOpKind::Move {
+            tops: vec![c],
+            dest_topic: general,
+        },
+        id,
+        T0 + 9_000,
+    );
+    assert_eq!(
+        w.decide_as(&curator, id, Decision::Approve, shown, Some(&op)),
+        Err(refused(ProposalRefusal::GraphStale))
+    );
+}
+
+// r[verify req-agt-09]
+#[test]
+fn temperature_checks_and_poll_closure_follow_the_clock_and_first_ballot() {
+    let mut w = World::new();
+    let alice = w.member(10, &[Capability::Propose]);
+    let voter = w.member(50, &[]);
+    let rename = ProposedAction::RenameTopic {
+        topic_id: w.graph.topic,
+        slug: "lobby".into(),
+    };
+    let id = w.propose(&alice, rename);
+    // A temperature check has no change policy: the first ballot stands.
+    let (first, fp) = vote(&voter, id, &[], T0 + 10_000, 1);
+    let mut abstain = fp.clone();
+    abstain.abstain = true;
+    let second = signed_node(
+        &voter,
+        SPACE,
+        Some(id),
+        T0 + 20_000,
+        2,
+        &passband_proto::NodePayload::Vote(abstain.clone()),
+    );
+    w.vote(&first, &fp).unwrap();
+    w.vote(&second, &abstain).unwrap();
+    let tally = w.engine.tally_votes(id, T0 + 30_000).unwrap();
+    assert_eq!((tally.support, tally.abstain, tally.invalidated), (1, 0, 1));
+    assert!(tally.per_option.is_empty());
+    assert_eq!(tally.closes_at_ms, None);
+
+    // A ballot dated after close does not close the poll early.
+    let pol = w.propose(&alice, poll(false, true));
+    let (late, lp) = vote(&voter, pol, &[0], T0 + 60_000, 3);
+    w.vote(&late, &lp).unwrap();
+    let open = w.engine.tally_votes(pol, T0 + 40_000).unwrap();
+    assert!(!open.closed);
+    assert_eq!(open.invalidated, 1);
+    assert!(w.engine.tally_votes(pol, T0 + 50_001).unwrap().closed);
 }
