@@ -60,7 +60,7 @@
 //! | Identity-point `A` with a signature that holds under the cofactored equation | accepted |
 //! | `A` or `R` not on the curve | rejected |
 //! | `x = 0` with the sign bit set (`y = 1`, sign 1) | accepted here: see the note below |
-//! | Any deviation from `ctx || d`, including a swapped context | rejected |
+//! | Any deviation from `ctx \|\| d`, including a swapped context | rejected |
 //! | Signature over a different digest (mutated record) | rejected |
 //!
 //! The `x = 0, sign = 1` row is the one place where the ZIP 215 prose and the

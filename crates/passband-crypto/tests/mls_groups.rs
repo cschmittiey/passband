@@ -349,17 +349,13 @@ fn group_state_survives_serialization_mid_conversation() {
         .expect("talk");
 
     // Both devices "restart": state goes to bytes and back.
-    for i in 0..2 {
-        let identity = room.members[i].identity().clone();
-        let bytes = room.members[i].to_bytes();
-        assert_eq!(
-            bytes,
-            room.members[i].to_bytes(),
-            "serialization is deterministic"
-        );
+    for member in &mut room.members {
+        let identity = member.identity().clone();
+        let bytes = member.to_bytes();
+        assert_eq!(bytes, member.to_bytes(), "serialization is deterministic");
         let restored = Group::from_bytes(&bytes, identity).expect("restore");
-        assert_eq!(restored.epoch(), room.members[i].epoch());
-        room.members[i] = restored;
+        assert_eq!(restored.epoch(), member.epoch());
+        *member = restored;
     }
     room.broadcast(1, &bob.message(NOW + 1, vec![], b"after restart"))
         .expect("talk after restore");
