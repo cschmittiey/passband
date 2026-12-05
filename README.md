@@ -19,7 +19,8 @@ Passband combines:
 
 ## Repository layout
 
-- `rfcs/` — Authoritative protocol and architecture RFCs (`000`–`007`). Read these before coding.
+- `rfcs/` — Authoritative protocol and architecture RFCs (`000`–`008`). Read these before coding.
+- `DESIGN.md` & `docs/ui-direction.md` — Machine-readable UI design tokens (`DESIGN.md` + W3C DTCG `docs/design-tokens.json`) and product UX direction / lessons learned from the design handoff.
 - `crates/passband-proto/` — Wire frames, canonical CBOR codecs, typed IDs & refusal codes (`Apache-2.0 OR MIT`).
 - `crates/passband-dag/` — Pure Merkle DAG, single-home partition, naming ops, rhythm liveness (`Apache-2.0 OR MIT`).
 - `crates/passband-crypto/` — Portable identities, signatures, OpenMLS X-Wing E2EE, history bundles (`Apache-2.0 OR MIT`).
