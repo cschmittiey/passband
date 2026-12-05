@@ -85,7 +85,10 @@ jobs:
     name: cargo test
     runs-on: ubuntu-latest
     # `cargo test --workspace` also runs the conformance crate, so the default
-    # depth-5 sweep executes here too. Bounded so a runaway sweep fails fast.
+    # depth-5 sweep executes here too. A cold workspace build + full test run is
+    # 9.83s locally (every crate is std-only, so there is no third-party compile
+    # to absorb); 20 minutes is deliberately loose to cover a slow runner, and
+    # still bounds a runaway sweep at the default depth.
     timeout-minutes: 20
     services:
       postgres:
@@ -115,10 +118,12 @@ jobs:
   conformance:
     name: conformance sweep
     runs-on: ubuntu-latest
-    # The sweep is the gate, so a hang must surface as a red check quickly rather
-    # than occupying a runner: depth 5 measures well under a minute locally, and
-    # this budget covers a cold compile of the crate's deps plus that run with
-    # headroom (~10x). Depth 6 nightly is larger but still far inside it.
+    # A hang must surface as a red check quickly instead of occupying a runner.
+    # The conformance crate's dependency closure is passband-proto + passband-dag
+    # (std-only, no third-party crates), so a cold `cargo clean` rebuild plus run
+    # measured 3.16s locally on a 12-core Mac; the added sweep work is the only
+    # variable. 10 minutes leaves well over two orders of magnitude of headroom
+    # over that cold build while still killing a runaway depth-5 or depth-6 run.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -95,14 +95,28 @@ which also runs the sweep at depth 5) is bounded for the same reason.
 
 ### Measured runtime
 
-Wall time for `PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance` on a
-12-core Apple silicon Mac (M3 Pro), warm build cache:
+Wall time on a 12-core Apple silicon Mac (M3 Pro), Rust 1.97.1, measured on
+`main` at `1663cfd`:
 
-<!-- MEASURED_DEPTH5 -->
+| Command | Cold (after `cargo clean`) | Warm |
+| --- | --- | --- |
+| `cargo test -p passband-conformance` | 3.16s | 2.62s |
+| `PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance` | 9.83s (whole workspace) | 0.07s |
+| `cargo test --workspace` | 9.83s | 9.79s |
 
-Depth 5 sits far inside the ~60s target, which is why the conformance job's
-budget is `timeout-minutes: 10` — roughly an order of magnitude of headroom over
-a warm run, and enough to absorb a cold compile of the crate's dependencies.
+> **These numbers describe the crate as it exists today, not a depth-5 sweep.**
+> `tests/dag_sweep.rs` is not on `main` yet, so the depth-5 command currently
+> runs only the six unit tests in `src/lib.rs` and finishes in 0.07s — the env
+> var is inert until the sweep lands. The depth-5 sweep wall time gets recorded
+> here once there is a harness to time; quoting 0.07s as "depth-5 runtime" would
+> be measuring an empty test list.
+
+The conformance crate's dependency closure is `passband-proto` + `passband-dag`
+only — std-only, no third-party crates — so a cold CI build is small. That is what
+the `conformance` job's `timeout-minutes: 10` is sized against: it covers a cold
+compile plus the sweep with well over two orders of magnitude of headroom, while
+still failing a runaway depth-5 or depth-6 run long before the runner's default
+six-hour limit.
 
 ## Scope
 
