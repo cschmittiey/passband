@@ -7,8 +7,13 @@ intent.
 ```
 crates/passband-conformance
 ├── src/lib.rs          invariant checks shared by callers and tests
-└── tests/dag_sweep.rs  the DAG naming invariant sweep (REQ-DAG-05)
+└── tests/dag_sweep.rs  the DAG naming invariant sweep (REQ-DAG-05) — lands with M1-03
 ```
+
+> **Status:** the sweep harness is being built under M1-03 (#3); `tests/dag_sweep.rs`
+> is not on `main` yet, so `PASSBAND_SWEEP_DEPTH` currently selects nothing. The
+> CI wiring and the commands below are in place and correct, and start doing work
+> the moment that file lands.
 
 ## `dag_sweep` — the DAG naming invariant sweep
 
