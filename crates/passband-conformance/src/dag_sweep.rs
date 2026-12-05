@@ -250,8 +250,8 @@ impl OpCoverage {
     }
 }
 
-/// Runs the sweep to `depth` steps from `seed` against the production resolver
-/// (`REQ-DAG-05`).
+/// Runs the sweep to `depth` steps from `seed` against the production resolver.
+// r[impl req-dag-05]
 #[must_use]
 pub fn sweep(depth: u8, seed: u64) -> SweepReport {
     sweep_with(depth, seed, ownership::resolve).0
@@ -1133,7 +1133,7 @@ pub fn stale_ledger_rows(space: &SpaceState, ownership: &Ownership) -> Vec<Strin
             ));
         } else if !nodes_misplaced.is_empty() {
             stale.push(format!(
-                "{}: claims {} -> {} but {}{} {} not owned by the destination",
+                "{}: claims {} -> {} but {} {} {} not owned by the destination",
                 row.run_root,
                 row.from_topic,
                 row.to_topic,

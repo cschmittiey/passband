@@ -4,8 +4,9 @@
 //! a green `cargo test -p passband-conformance` is a claim about behaviour, not
 //! about intent. Today it verifies the single-home partition (REQ-DAG-01) and
 //! connectivity (REQ-DAG-02) over a claimed ownership map, plus the 1 Mbps
-//! framing budget; the exhaustive op-sequence sweep, CBOR golden vectors, and
-//! crypto suite land with M1-03.
+//! framing budget, and it runs the exhaustive op-sequence sweep
+//! ([`dag_sweep`], REQ-DAG-05) that re-checks REQ-DAG-01..04/06/07/08/11 after
+//! every step. CBOR golden vectors and the crypto suite land with M1-03.
 
 use std::collections::{BTreeMap, BTreeSet};
 

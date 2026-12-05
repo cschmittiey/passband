@@ -19,10 +19,10 @@
 //! PASSBAND_SWEEP_DEPTH=6 cargo test -p passband-conformance --test dag_sweep -- --nocapture
 //! ```
 //!
-//! Measured on an M3 Pro, debug build, four gate seeds: depth 5 inspects 1 868
-//! operations in **~90 ms** of test time, and depth 6 inspects 6 876 in ~330 ms,
-//! so the depth-6 nightly is affordable and the depth-5 PR gate is far inside
-//! the ~60 s budget.
+//! Measured on an M3 Pro, debug build, four gate seeds: depth 5 inspects 1 804
+//! operations in **~85 ms** of test time, so the depth-5 PR gate is far inside
+//! the ~60 s budget. Deeper soaks are cheap too — see the depth table in the
+//! PR description for the current numbers.
 //!
 //! ## Engine findings
 //!
@@ -41,20 +41,32 @@
 //!   refusing the carve**; reproduced by
 //!   [`name_over_a_moved_root_then_unname_restores_the_partition`], which now
 //!   asserts the refusal instead of the old accept-then-undissolvable shape.
-//! - **[#52]**, `Name` then `Unname` returns a `Move`d carve root to its
-//!   parent's topic — still open, tracked by `t_667b205e`, and the only reason
-//!   [`every_step_upholds_the_invariants`] is not yet the gate it is meant to be.
+//! - **[#52]**, `Name` then `Unname` returned a `Move`d carve root to its
+//!   parent's topic instead of the topic `Move` seated it in — **fixed**;
+//!   `ops::unname` now resolves the seat from the `move_ledger` row that put the
+//!   run there, reproduced at gate depth by seeds 7, 12, 15 and 20, all of which
+//!   are clean here and in the seed sweep.
 //!
-//! [`every_step_upholds_the_invariants`] therefore asserts every requirement the
-//! sweep checks *other than* the one remaining filed shape, and fails loudly if
-//! any violation appears that is not it. That is a separation of known, filed
-//! defects from new ones — not a weakened assertion: the predicate that decides
-//! "filed" is exact, and any new `REQ-DAG-01..04`/`07`/`08` failure, or any new
-//! `REQ-DAG-06` shape, still turns the suite red.
+//! Every filed shape is therefore closed, and [`every_step_upholds_the_invariants`]
+//! is the plain gate: [`SweepReport::is_clean`] over every seed, with no filter,
+//! no allowlist, and no `#[ignore]`. A violation of any requirement at any step
+//! turns the suite red.
+//!
+//! ## Known limitation at depth 6 (harness, not engine)
+//!
+//! The depth-5 PR gate is clean. A depth-6 soak still reports one `REQ-DAG-06`
+//! `Move`-reversal violation, and it is a bug in **this harness**, not in
+//! `passband-dag`: [`stale_ledger_rows`] treats `move_ledger[].node_ids` as a
+//! durable claim, but it is a time-scoped snapshot of one operation, so a later
+//! legal subset `Move` makes an earlier correct row look stale. Filed as [#56],
+//! tracked by card `t_d693d648`, which is gated behind this one because it edits
+//! the same function. The depth-6 nightly will stay red until that lands; do not
+//! read it as an engine regression.
 //!
 //! [#44]: https://github.com/cschmittiey/passband/issues/44
 //! [#46]: https://github.com/cschmittiey/passband/issues/46
 //! [#52]: https://github.com/cschmittiey/passband/issues/52
+//! [#56]: https://github.com/cschmittiey/passband/issues/56
 
 use passband_conformance::{Op, RawPost, SweepReport, stale_ledger_rows, sweep, sweep_with};
 use passband_dag::carve;
