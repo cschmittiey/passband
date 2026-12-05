@@ -118,11 +118,24 @@ pub enum ProposedAction {
     ApplyLabel { target: LabelTarget, code: String, severity: LabelSeverity, reason: String },
     Moderate { target: NodeId, op: ModerationOp, reason: String },
     UpdateTopicPrompt { topic_id: TopicId, new_prompt: String },
+    KnockToJoin { invite_note: Option<String> },       // Human/agent membership request (RFC 008 §7.1)
+    Advisory {                                         // Human-for-human off-protocol proposal (§4.3)
+        title: String,
+        details_markdown: String,
+        assignees: Vec<PrincipalId>,
+    },
+    Poll {                                             // Non-binding community vote (§4.3)
+        question: String,
+        options: Vec<String>,
+        multi_select: bool,
+        allow_change_until_close: bool,
+        closes_at_ms: i64,
+    },
 }
 ```
 
 - **Identity:** a Proposal is a Layer 1 node, so its `NodeId` already identifies it. `ProposalId := NodeId` of the Proposal node, and `target_space` MUST equal the node's `space_id` (or is dropped); otherwise the two can disagree.
-- **Decisions are signed nodes:** approving or dismissing is itself a signed node, `ProposalDecision { proposal: NodeId, decision: Approve | Dismiss, plan_digest }`, by a principal holding the matching capability. The Hub executes the action atomically with recording the decision and logs both `proposer` and `approver` (`REQ-AGT-04`).
+- **Decisions are signed nodes:** approving, dismissing, or recording human enactment is itself a signed node, `ProposalDecision { proposal: NodeId, decision: Approve | Dismiss | Enacted { note: Option<String> }, plan_digest }`, by a principal holding the matching capability (or a designated Steward/assignee for `Advisory`). The Hub executes protocol-level actions atomically with recording the decision and logs `signer`, `on_behalf_of`, and `approver` (`REQ-AGT-04`).
 - **Staleness:** a proposal is *graph-stale* when re-running `Preview` (RFC 001 §3.3) at approval time yields a plan whose digest differs from the `plan_digest` the approver was shown.
 - **No self-approval:** neither the author (`Node.author`) nor the represented `delegator` (when `on_behalf_of` is set) of a Proposal may approve it (`REQ-AGT-05`). Otherwise, an agent holding both `Propose` and approval rights — or a principal delegating to an agent and then approving their own delegated proposal — would bypass two-party review.
 - `ModerationOp` is not defined yet (OQ-AGT-2).
@@ -146,6 +159,15 @@ A user's agent may submit a `Proposal` on that user's behalf, **and vice versa**
 3. **Client UX & Provenance:**
    - Clients MUST render both principals transparently (e.g., `jade (on behalf of @ellie)` or `@ellie (on behalf of curator-agent)`) with a verified delegation indicator — never hiding who actually signed the proposal.
    - Revoking `cert_id` immediately blocks future delegated proposals from `delegate` without invalidating already-committed historical provenance in Layer 1.
+
+### 4.3 Human-Enacted Advisory Proposals & Community Polls (`Vote`)
+Proposals are not limited to Hub-automated operations:
+- **Advisory Proposals (`ProposedAction::Advisory`):** Any human or agent with `Capability::Propose` can submit an off-protocol proposal for humans to discuss and enact (e.g., *"spin up a second Mirror Hub"*, *"update community art rules"*, *"schedule an event"*). Discussion replies attach directly to the Proposal node in the DAG, and an authorized Steward/assignee closes the loop by signing `ProposalDecision::Enacted { note }` (or `Dismiss`) — creating a verifiable decision trail with zero automated Hub mutation.
+- **Non-Binding Polls (`ProposedAction::Poll`) & Temperature-Check Votes (`NodeKind::Vote`):**
+  - A `Poll` is a Proposal with zero automated execution whose options are voted on via detached `NodeKind::Vote` annotations (`parents = []`, `target = Some(proposal_id)`, RFC 001 §2.3) so hundreds of ballots never pollute `topic.leaves` or block carves (`REQ-AGT-09`).
+  - `NodeKind::Vote` MAY also target any other `Proposal` (`Advisory`, `RenameTopic`, `UpdatePrompt`, etc.) as a non-binding community temperature check visible to decision-makers on the Proposal card.
+  - **One principal, one ballot:** Each `PrincipalId` counts at most once per Proposal (if `allow_change_until_close` is true, the latest valid `Vote` with `authored_at_ms <= closes_at_ms` supersedes prior votes; votes after `closes_at_ms` are ignored in the tally).
+  - **Honest privacy note:** Because Passband votes are signed by `PrincipalId`, native polls are **verifiable non-secret ballots** (clients MAY mask live tallies until the user votes or until close, but MUST NOT claim cryptographic ballot secrecy; secret-ballot ZK/blind-signature elections are explicitly out of scope for v1).
 
 ## 5. Thin Agent Integration Surface (Reuse, Don't Reinvent!)
 
@@ -183,6 +205,9 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 
 > r[req-agt-08]
 > - **`REQ-AGT-08` Paired proposal approval authority:** Approving a `Proposal` for action `X` MUST require BOTH `Capability::DecideProposals` and the underlying capability for `X` in the target scope; lacking either returns `PermissionDenied { capability }` with zero side effects.
+
+> r[req-agt-09]
+> - **`REQ-AGT-09` Advisory proposals & one-ballot-per-principal polls:** `Advisory` and `Poll` proposals MUST execute zero automated Hub mutations; `Vote` tallies MUST count at most one valid ballot per `PrincipalId` (applying latest-wins only when `allow_change_until_close` is true and rejecting/ignoring votes cast after `closes_at_ms`).
 
 ## 7. Open Questions
 

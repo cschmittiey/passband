@@ -91,7 +91,7 @@ Passband uses a clean, zero-CLA dual-boundary license strategy:
 ## 6. Milestone Boundary
 
 ### Milestone 1 (Dogfoodable Vertical Slice)
-- Complete RFC suite (`000`–`007`) and conformance test harness (`passband-conformance`) including exhaustive DAG naming invariant sweep.
+- Complete RFC suite (`000`–`008`) and conformance test harness (`passband-conformance`) including exhaustive DAG naming invariant sweep.
 - `passband-proto`, `passband-dag`, `passband-crypto` (identities, signatures, X-Wing OpenMLS DMs & private groups, verifiable history catch-up bundles).
 - `passband-hub` backed by PostgreSQL (CNPG-ready migrations) supporting the six Layer 2 operations of RFC 001 §3.3 (`Post`, `Preview`, `Name`, `Move`, `Rename`, `Unname`), `Crystallize` nodes (a `NodeKind` authored through `Post`, not a seventh operation), Stream + Board lenses, binary QUIC/WebTransport + WS delta sync, and self-served `/source.git`.
 - `passband-core` with local SQLite + FTS5 cache, optimistic writes, UniFFI bridge, and pluggable Link Handlers (OpenGraph/oEmbed + domain extractors).
@@ -112,7 +112,7 @@ Passband uses a clean, zero-CLA dual-boundary license strategy:
 
 ## 7. Conventions & Glossary
 
-The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" in RFCs `000`–`007` are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals. Each RFC ends with an **Open Questions** section (`OQ-*`) for decisions that are not yet made; an implementation MUST NOT pick an answer to an open question on its own (AGENTS.md rule 1).
+The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" in RFCs `000`–`008` are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals. Each RFC ends with an **Open Questions** section (`OQ-*`) for decisions that are not yet made; an implementation MUST NOT pick an answer to an open question on its own (AGENTS.md rule 1).
 
 - **Space:** The cryptographic root (`SpaceId`) of a community, DM, private group, or Saved Vault (RFC 002 §4).
 - **Topic:** A Layer 2 named partition of a Space's DAG. Every node has exactly one home topic (RFC 001 §3).

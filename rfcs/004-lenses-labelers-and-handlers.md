@@ -99,9 +99,22 @@ pub struct UnfurlCard {
 
 ### 4.3 Killing Other Common Chat Workarounds (Native Win List)
 - **Longform & Code:** No arbitrary 2,000-char cliff; long messages gracefully fold behind an inline "Expand / Read as Post" affordance with syntax highlighting and one-tap copy.
-- **Portable Emote & Sticker Packs:** Content-addressed community packs (static PNG/WebP + optional WebM/Lottie animations) usable across every space with zero paywalls, plus a per-user/per-room "reduce motion / tame stickers" toggle.
-- **Personal Saved Vault:** First-class E2EE single-user multi-device room pinned in the client for notes, bookmarks, and cross-device file drops, fully indexed in local SQLite FTS5.
+- **Unified Reacji, Tapbacks, & Downloadable Stickers (§4.4):** No proprietary sticker silos or Nitro paywalls; custom emoji and stickers share one BLAKE3 content-addressed modern-codec image primitive.
+- **Personal Saved Vault:** First-class E2EE single-user multi-device room pinned in the client for notes, bookmarks, cross-device file drops, and encrypted personal state sync (RFC 008 §5), fully indexed in local SQLite FTS5.
 - **Unified Markdown:** CommonMark + GFM (tables, task lists, fenced code) + Reddit-compatible conventions (`>!spoilers!<` alongside `||spoilers||`, `^superscript`, blockquotes, collapsible sections, and `$...$` LaTeX math) + Telegram-style highlight-to-format popover and raw-markdown toggle. Inline math follows pandoc's `tex_math_dollars` delimiter rules (the opening `$` must be followed by a non-space; the closing `$` must follow a non-space and must not be followed by a digit), so "it costs $5 and $10" stays text in casual chat.
+
+### 4.4 Unified Custom Reacji, Tapbacks, and Stickers
+Passband treats custom emoji ("reacji") and stickers as **one unified, downloadable, content-addressed image primitive** — never a walled-garden DRM format:
+
+1. **Modern Codecs & Size Budgets (1 Mbps Rule):**
+   - **Static:** **AVIF** or **WebP** with alpha channel.
+   - **Animated:** **Animated WebP / AVIF** or **WebM (AV1/VP9 with alpha)**. Legacy `.gif` is NOT carried on the wire for custom reacji/stickers; clients transcode uploaded `.gif`s to animated WebP/AVIF automatically.
+   - **Defaults (Hub-configurable caps):** max **128 KiB** / `256×256` for inline & tapback reacji; max **512 KiB** / `512×512` for standalone/peel stickers. Every entry carries a ~25-byte **ThumbHash** inline and an `alt_text` string for accessibility.
+   - **Always downloadable & portable:** Every custom reacji/sticker is a normal BLAKE3 content-addressed blob that any user can save as an image or add to a personal/community Pack (`{ pack_id, entries: [{ shortcode, blob_hash, mime, width, height, thumbhash, alt_text }] }`) with zero paywalls. Native iOS/macOS clients MAY integrate VisionKit subject-lift to turn photos into WebP/AVIF stickers in one gesture.
+2. **Three Clean Visual Slots (No Mixed-Size Chaos):**
+   - **Uniform Tapback Pill Row:** Any Unicode emoji OR any custom reacji (subject to size/codec limits) renders at one uniform size (~18–20pt) inside tidy reaction pills below a message (`Reaction.placement == None`).
+   - **Standalone Jumbo / Big Reacji:** Sending 1–3 reacji or a sticker with no surrounding prose renders borderless and large (~128–192pt), while inline reacji inside prose stay line-height sized (~20–24pt).
+   - **Optional Peel-and-Stick Placement (iMessage-style):** A `Reaction` MAY carry `placement: Some(StickerPlacement { x_bp: u16, y_bp: u16, scale_bp: u16, rot_deg: i16 })` in integer basis points (`0..=10_000` relative to the target bubble, deterministic CBOR with no floats) to stick an image directly onto a message bubble. Clients MUST support peek-underneath / inspect-and-save AND a **Tidy / Reduce Motion** toggle (and dense Lens override) that cleanly folds peel-stuck stickers down into the uniform pill row below (`REQ-EXT-07`).
 
 ## 5. Conformance Requirements
 
@@ -122,6 +135,9 @@ pub struct UnfurlCard {
 
 > r[req-ext-06]
 > - **`REQ-EXT-06` Hub handler sandbox:** A Hub-side Link Handler that opens a direct socket, exceeds its memory or fuel budget, or requests a guarded-out address is terminated or refused without affecting the Hub.
+
+> r[req-ext-07]
+> - **`REQ-EXT-07` Reacji & sticker codec/size bounds:** Hubs and clients MUST enforce configured byte-size, dimension, and modern-codec allowlists (AVIF/WebP/WebM; rejecting oversized blobs or raw GIFs) on custom reacji/stickers, MUST validate integer basis-point `StickerPlacement` ranges (`0..=10_000`), and MUST provide a client fallback folding peel-stuck stickers into the uniform pill row under Tidy / Reduce Motion mode.
 
 ## 6. Open Questions
 
