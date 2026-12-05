@@ -1249,3 +1249,98 @@ fn the_issue_46_reproduction_now_fails_cleanly_instead_of_leaking_a_slug() {
         "the refused Name must not have reserved the slug"
     );
 }
+
+// r[verify req-dag-06]
+#[test]
+fn naming_a_moved_carve_root_then_unname_returns_it_to_its_seat() {
+    // #52, the third `REQ-DAG-06` shape. R is a reply to `general`'s root, so it
+    // has exactly one parent and no merge anchor. Moving it into `other` seats
+    // it there as a carve root (`other.origins` claims it, since it has no
+    // in-topic parent). Naming R and immediately dissolving the name must put R
+    // back in `other` — the topic it actually arrived through — not in the
+    // topic its one parent happens to sit in.
+    //
+    // Before the fix, `unname` fell back to `parents.first()` (the root in
+    // `general`) because `merge_homes` has no record for a single-parent node,
+    // so R silently teleported to `general` and every Mirror agreed.
+    let (mut space, general, other) = two_topics();
+    let r = reply(&mut space, 2, &[1], general, 1_100);
+
+    move_run(&mut space, &[r], other, ctx(3_000)).expect("move R into other");
+    let before_ownership = resolve(&space);
+    let before_topics = space.topics.clone();
+    let before_merges = space.merge_homes.clone();
+
+    assert_eq!(before_ownership.home_of(&r), Some(other));
+    assert!(
+        space.topics[&other].origins.contains(&r),
+        "a moved reply with no in-topic parent is seated as an origin"
+    );
+    assert!(
+        space.merge_homes.is_empty(),
+        "R has one parent, so §3.1 records no merge home: {:?}",
+        space.merge_homes
+    );
+    assert_eq!(space.move_ledger.len(), 1, "the move is recorded");
+
+    let thread = tid(3);
+    name(
+        &mut space,
+        &[r],
+        "thread",
+        LensKind::Stream,
+        ctx(4_000),
+        thread,
+    )
+    .expect("name R");
+    assert_eq!(
+        resolve(&space).home_of(&r),
+        Some(thread),
+        "the named run root lives in the fresh topic"
+    );
+    assert_invariants(&space);
+
+    unname(&mut space, thread).expect("unname the fresh topic");
+
+    assert_eq!(
+        resolve(&space),
+        before_ownership,
+        "REQ-DAG-06: Name then Unname must restore the ownership partition"
+    );
+    assert_eq!(
+        before_ownership.home_of(&r),
+        Some(other),
+        "…and the restored home is the seat the run arrived through"
+    );
+    assert_eq!(
+        resolve(&space).home_of(&r),
+        Some(other),
+        "a moved carve root dissolves to its seat, not to its parent's topic"
+    );
+    assert_ne!(resolve(&space).home_of(&r), Some(general));
+    assert_eq!(
+        space.topics, before_topics,
+        "topic rows restored, leaves too"
+    );
+    assert_eq!(space.merge_homes, before_merges, "no stale merge homes");
+    assert!(
+        space
+            .move_ledger
+            .iter()
+            .all(|entry| entry.from_topic != thread && entry.to_topic != thread),
+        "REQ-DAG-06: no ledger row mentions the dissolved topic: {:?}",
+        space.move_ledger
+    );
+    // The ledger is deliberately not restored byte-for-byte: `move_ledger` keeps
+    // at most one row per run root (§3.1), so `Name` necessarily replaced R's
+    // `general -> other` row with `other -> thread`, and dissolving `thread`
+    // drops it. What `REQ-DAG-06` requires is zero *stale* rows — none may still
+    // claim a move the partition does not reflect — and an empty ledger has
+    // none.
+    assert!(
+        space.move_ledger.is_empty(),
+        "no stale ledger rows after the dissolve: {:?}",
+        space.move_ledger
+    );
+    assert_invariants(&space);
+}
