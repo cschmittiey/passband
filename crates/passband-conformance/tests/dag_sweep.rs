@@ -325,7 +325,6 @@ fn the_gate_must_be_reenabled_when_the_engine_defects_are_fixed() {
 
 // r[related req-dag-06]
 #[test]
-#[ignore = "upstream passband-dag #44: Name then Unname returns an already-split merge to the wrong topic"]
 fn name_over_a_split_merge_then_unname_restores_the_partition() {
     // The exact five-operation sequence from #44. `passband-dag`'s
     // `record_split_parents` re-points the merge anchor from `a` to `b` when the
