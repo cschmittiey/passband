@@ -41,8 +41,8 @@ All canonical CBOR maps in the wire format use **small unsigned integer keys** (
 | `3` | `author` | `PrincipalId` (`bstr(32)`) | Human or Agent cryptographic identity |
 | `4` | `device_seq` | `u32` | Per-principal monotonic device index from the author's `DeviceCert` (RFC 002 §2.1) |
 | `5` | `authored_at_ms` | `i64` | Client-asserted UTC unix millis |
-| `6` | `kind` | `u16` (`NodeKind`) | `0=Message`, `1=Post`, `2=Edit`, `3=Redact`, `4=Reaction`, `5=Proposal`, `6=Governance`, `7=Crystallize`, `8=ProposalDecision` |
-| `7` | `target` | `Option<NodeId>` | Required and non-empty ONLY for annotation kinds (`Edit`, `Redact`, `Reaction`); absent otherwise |
+| `6` | `kind` | `u16` (`NodeKind`) | `0=Message`, `1=Post`, `2=Edit`, `3=Redact`, `4=Reaction`, `5=Proposal`, `6=Governance`, `7=Crystallize`, `8=ProposalDecision`, `9=Vote` |
+| `7` | `target` | `Option<NodeId>` | Required and non-empty ONLY for annotation kinds (`Edit`, `Redact`, `Reaction`, `Vote`); absent otherwise |
 | `8` | `payload_digest` | `[u8; 32]` | `BLAKE3("passband:v1:payload" \|\| canonical_cbor(payload))` |
 | `9` | `payload_len` | `u32` | Exact byte length of `canonical_cbor(payload)` |
 | `10` | `client_nonce` | `[u8; 16]` | Idempotency & submit correlation key |
@@ -76,14 +76,15 @@ pub struct WireNode {
 
 ### 2.3 Message, Board Post, and Annotation Unification (Resolves OQ-DAG-2)
 Both fast chat messages and rich board posts are Layer 1 `Node`s:
-- `NodeKind::Message`: body (CommonMark + GFM + Reddit markdown subset), optional `quotes: Vec<PartialQuote>` (referencing `NodeId` + UTF-8 byte span for Telegram-style partial quotes), optional `attachments: Vec<BlobRef>`, optional `emote_refs`.
+- `NodeKind::Message`: body (CommonMark + GFM + Reddit markdown subset), optional `quotes: Vec<PartialQuote>` (referencing `NodeId` + UTF-8 byte span for Telegram-style partial quotes), optional `cross_posts: Vec<CrossPostRef>` (RFC 008 §3.2), optional `attachments: Vec<BlobRef>`, optional `emote_refs`.
 - `NodeKind::Post`: everything in `Message`, plus `title: String`, `tags: Vec<String>`, optional `summary: Option<String>`, and optional `source_commits: Vec<NodeId>` (when crystallized from a chat tangent).
 - `NodeKind::Crystallize`: links a carved topic or set of `NodeId`s to a newly published `Post` node (or updated living doc) with verifiable provenance citations back into the DAG.
 - `NodeKind::Proposal` and `NodeKind::ProposalDecision` are defined in RFC 005 §4, and `NodeKind::Governance` in RFC 002 §4.
-- **Detached annotations (`Edit`, `Redact`, `Reaction`):** Annotation kinds MUST have `parents = []` and MUST set `target = Some(target_node_id)` referencing an existing non-annotation node in the same Space (or fork ancestor). Annotations MUST NOT appear in `topic.origins`, `topic.leaves`, or `merge_homes`, and MUST NOT block or be stranded by carves. Instead, every annotation automatically rides with its `target`'s home topic and moves whenever `target` moves (`REQ-DAG-11`):
+- **Detached annotations (`Edit`, `Redact`, `Reaction`, `Vote`):** Annotation kinds MUST have `parents = []` and MUST set `target = Some(target_node_id)` referencing an existing non-annotation node in the same Space (or fork ancestor). Annotations MUST NOT appear in `topic.origins`, `topic.leaves`, or `merge_homes`, and MUST NOT block or be stranded by carves. Instead, every annotation automatically rides with its `target`'s home topic and moves whenever `target` moves (`REQ-DAG-11`):
   - `Edit`: carries superseding `Message`/`Post` payload fields. Only the original `target.author` may submit a valid `Edit`; views render the latest valid `Edit` ordered by Hub `seq` (tie-break: `authored_at_ms`, then `NodeId`).
   - `Redact`: marks `target` as retracted with an optional `reason`. Valid when signed by `target.author` OR a principal holding `Capability::Moderate` in `target`'s topic/space; Hubs SHOULD purge `target`'s detached payload bytes on valid redaction in public spaces.
-  - `Reaction`: carries `{ emote_ref, remove: bool }` toggling a reaction on `target`. Latest state per `(author, target, emote_ref)` wins.
+  - `Reaction`: carries `{ emote_ref, placement: Option<StickerPlacement>, remove: bool }` toggling a tapback reaction (any Unicode emoji or custom reacji, RFC 004 §4.4) or optional peel-and-stick bubble sticker placement (`x_bp`, `y_bp`, `scale_bp`, `rot_deg` in integer basis points — no floats in signed CBOR) on `target`. Latest state per `(author, target, emote_ref)` wins.
+  - `Vote`: targets a `NodeKind::Proposal` node (`Poll` or temperature-check on any Proposal, RFC 005 §4.3) and carries `{ choices: Vec<u16>, abstain: bool }`. One ballot per `PrincipalId` per Proposal (latest valid `Vote` before `closes_at_ms` wins if mutable).
 
 ### 2.4 Strict Parenting Rules
 - **`parents` non-empty:** Attaches to exactly those parents. Multiple parents constitute a **merge** (no separate merge verb). Parents may span multiple topics.
@@ -251,8 +252,8 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 > r[req-dag-10]
 > - **`REQ-DAG-10` Split-parent merge-home recording:** When `Name` or `Move` splits a multi-parent node's parents across topics — whether a non-origin node inside the carved run or an outside-run origin of another carved topic — the op MUST atomically record `merge_homes` per §3.4 so `REQ-DAG-04` and subsequent `Unname` remain valid.
 
-> r[req-dag-11]
-> - **`REQ-DAG-11` Detached annotations:** `Edit`, `Redact`, and `Reaction` nodes MUST carry `parents = []` and a valid `target: Some(NodeId)`, MUST NOT appear in `origins`, `leaves`, or `merge_homes`, and MUST follow `target`'s home across `Name`, `Move`, and `Unname`.
+> r[req-dag-11+2]
+> - **`REQ-DAG-11` Detached annotations:** `Edit`, `Redact`, `Reaction`, and `Vote` nodes MUST carry `parents = []` and a valid `target: Some(NodeId)`, MUST NOT appear in `origins`, `leaves`, or `merge_homes`, and MUST follow `target`'s home across `Name`, `Move`, and `Unname`.
 
 > r[req-dag-12]
 > - **`REQ-DAG-12` Purgeable detached payloads:** `Node` envelopes commit to `payload_digest` and `payload_len` over canonical CBOR payload bytes; purging payload bytes (`WireNode.payload = None`) MUST leave `NodeId`, author signature verification, parent connectivity, and Layer 2 topic ownership valid.
