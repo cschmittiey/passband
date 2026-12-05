@@ -2,16 +2,26 @@
 //!
 //! Byte-exact identity records, derived IDs and signing messages live in
 //! `passband-proto` (RFC 002 §2.5); this crate holds the M-of-N steward
-//! threshold rule. The signature schemes themselves (`Ed25519`, `ML-DSA-65`,
-//! OpenMLS X-Wing groups) arrive with M1-04/M1-05; nothing here claims to
-//! verify a signature it cannot yet check.
+//! threshold rule and the key-log replay engine of RFC 002 §2.5.3. The
+//! signature schemes themselves (`Ed25519`, `ML-DSA-65`, OpenMLS X-Wing
+//! groups) arrive with M1-04/M1-05; nothing here claims to verify a signature
+//! it cannot yet check.
+
+mod error;
+mod keylog;
 
 use std::collections::BTreeSet;
 use std::fmt;
 
+pub use error::CryptoError;
+pub use keylog::{
+    DeviceState, IdentityState, principal_id, replay_key_log, replay_key_log_entries,
+    root_commitment,
+};
 pub use passband_proto::{
-    PRINCIPAL_DOMAIN, PrincipalId, Signature, SignatureContext, SignatureError, SignatureScheme,
-    SignedObject, encode_hex, signing_message,
+    DeviceCert, KeyLogEntry, KeyLogOp, MlDsa65PublicKey, NEXT_ROOT_DOMAIN, PRINCIPAL_DOMAIN,
+    PrincipalId, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature, SignatureContext,
+    SignatureError, SignatureScheme, SignedObject, encode_hex, signing_message,
 };
 
 /// Error raised when a steward keyset is itself ill-formed.
@@ -156,9 +166,30 @@ mod tests {
         // RFC 002 §2.5: preimages are owned by `passband-proto`; this crate
         // only verifies signatures over the messages it builds.
         assert_eq!(PRINCIPAL_DOMAIN, b"passband:v1:principal");
+        assert_eq!(NEXT_ROOT_DOMAIN, b"passband:v1:next-root");
         let message = signing_message(SignatureContext::Governance, &[7; 32]);
         assert!(message.starts_with(b"passband:v1:governance"));
         assert_eq!(message.len(), "passband:v1:governance".len() + 32);
+    }
+
+    #[test]
+    fn root_commitment_is_domain_separated() {
+        // RFC 002 §2.5.3: the standby commitment is
+        // BLAKE3("passband:v1:next-root" || canonical_cbor(root_pubkeys)), so it
+        // must differ from a bare hash of the same CBOR.
+        let keys = RootPubKeys {
+            ed25519: minicbor::bytes::ByteArray::from([3; 32]),
+            ml_dsa_65: MlDsa65PublicKey::new(vec![4; 1952]).expect("1952-byte key"),
+        };
+        let cbor = passband_proto::canonical_cbor(&keys);
+        assert_eq!(
+            root_commitment(&keys),
+            passband_proto::next_rotation_digest(&keys)
+        );
+        assert_ne!(
+            root_commitment(&keys).to_vec(),
+            blake3::hash(&cbor).as_bytes().to_vec()
+        );
     }
 
     // r[verify req-cry-05]

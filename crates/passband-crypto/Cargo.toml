@@ -13,3 +13,7 @@ passband-proto.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+blake3 = "1.8.9"
+minicbor = { version = "2.3.1", features = ["std"] }
