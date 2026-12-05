@@ -142,6 +142,7 @@ The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" in RFCs `000
 - The BLAKE3 specification (BLAKE3 team).
 
 **Informative**
+- `mux` (<https://git.devhack.net/mux/server>): the Git-backed conversation DAG whose three-layer model, carve rules, and `/source.git` pattern RFC 000, RFC 001, and RFC 003 build on.
 - draft-connolly-cfrg-xwing-kem: the X-Wing hybrid KEM.
 - draft-ietf-mls-pq-ciphersuites: IETF-track post-quantum MLS cipher suites.
 - RFC 9605: SFrame.
