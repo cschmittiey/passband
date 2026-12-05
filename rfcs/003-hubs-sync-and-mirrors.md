@@ -52,11 +52,11 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 ### 3.1 Core Tables
 - `spaces`: `(space_id BYTEA PK, kind SMALLINT, steward_threshold SMALLINT, active_hub_url TEXT, governance_head BYTEA, current_epoch BIGINT, current_seq BIGINT, created_at TIMESTAMPTZ)`
 - `principals`: `(principal_id BYTEA PK, kind SMALLINT, root_pubkeys BYTEA, handle TEXT UNIQUE, profile_cbor BYTEA, updated_at TIMESTAMPTZ)`
-- `dag_nodes`: `(node_id BYTEA PK, space_id BYTEA NOT NULL, author_id BYTEA NOT NULL, kind SMALLINT NOT NULL, authored_at TIMESTAMPTZ NOT NULL, seq BIGINT NOT NULL, client_nonce BYTEA NOT NULL, raw_cbor BYTEA NOT NULL, search_tsv TSVECTOR)`
+- `dag_nodes`: `(node_id BYTEA PK, space_id BYTEA NOT NULL, author_id BYTEA NOT NULL, device_seq INTEGER NOT NULL, kind SMALLINT NOT NULL, target_id BYTEA, authored_at TIMESTAMPTZ NOT NULL, seq BIGINT NOT NULL, client_nonce BYTEA NOT NULL, envelope_cbor BYTEA NOT NULL, payload_cbor BYTEA, payload_purged BOOLEAN NOT NULL DEFAULT FALSE, search_tsv TSVECTOR)`
   - Unique index on `(space_id, author_id, client_nonce)` for exact idempotency.
-  - GIN index on `search_tsv` (populated ONLY for public non-E2EE spaces; `NULL` for E2EE rooms).
-  - B-tree index on `(space_id, seq)` for fast delta sync scans.
-  - `dag_nodes` holds only signed public nodes. The Hub cannot fill `author_id`, `kind`, `authored_at`, or `client_nonce` for E2EE application messages without the plaintext RFC 002 §3.1 says it never sees, so those go in `mls_messages` (below).
+  - GIN index on `search_tsv` (populated ONLY for public non-E2EE spaces; `NULL` when `payload_purged` or for E2EE rooms).
+  - B-tree index on `(space_id, seq)` for fast delta sync scans, plus partial index on `(space_id, target_id) WHERE target_id IS NOT NULL` for detached annotations (`Edit`, `Redact`, `Reaction`).
+  - `dag_nodes` holds only signed public nodes. Purging a payload sets `payload_cbor = NULL, payload_purged = TRUE, search_tsv = NULL` while preserving `envelope_cbor` (`REQ-DAG-12`). The Hub cannot fill `author_id`, `kind`, `authored_at`, or `client_nonce` for E2EE application messages without the plaintext RFC 002 §3.1 says it never sees, so those go in `mls_messages` (below).
 - `dag_edges`: `(child_id BYTEA NOT NULL, parent_id BYTEA NOT NULL, ord SMALLINT NOT NULL, PRIMARY KEY (child_id, ord))` + reverse index on `(parent_id, child_id)`.
 - `topics`: `(topic_id UUID PK, space_id BYTEA NOT NULL, slug TEXT NOT NULL, default_lens TEXT NOT NULL, original_origin BYTEA NOT NULL, created_at TIMESTAMPTZ, UNIQUE (space_id, slug))`
   - A byte-exact `UNIQUE (space_id, slug)` lets `General` and `general` coexist; the index belongs on a normalized `slug_key` once RFC 001 OQ-DAG-6 picks the comparison rule.

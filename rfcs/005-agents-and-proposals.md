@@ -25,7 +25,51 @@ Communities control whether agents are allowed per space/topic and which capabil
 
 - This is the canonical shape; RFC 002 §2.3 refers to it as `PrincipalKind::Agent(AgentMetadata)`.
 - `operator` is shown only when an `OperatorAttestation` signed by that operator accompanies it (RFC 002 §2.3, `REQ-AGT-06`).
-- `Capability` is used throughout RFC 005 and RFC 006 but not yet defined anywhere (OQ-AGT-1).
+
+### 2.1 Capability Catalog & Signed Grants (Resolves OQ-AGT-1)
+Passband uses a **closed per-operation `Capability` enum** (replacing the ambiguous blanket `Execute` verb) granted identically to human and agent principals via signed `CapabilityGrant` records (signed under `passband:v1:capability-grant` by a principal holding `ManageCapabilities` or a Steward quorum):
+
+```rust
+#[repr(u16)]
+pub enum Capability {
+    Post = 0,
+    React = 1,
+    NameTopic = 2,
+    MoveRun = 3,
+    RenameTopic = 4,
+    UnnameTopic = 5,
+    Crystallize = 6,
+    ApplyLabel = 7,
+    Moderate = 8,
+    UpdatePrompt = 9,       // Scoped to Space (space.prompt) or Topic (topic.prompt)
+    Propose = 10,
+    DecideProposals = 11,
+    Speak = 12,
+    Video = 13,
+    ScreenShare = 14,
+    Invite = 15,
+    ManageCapabilities = 16,
+}
+
+pub enum CapabilityScope {
+    Space(SpaceId),
+    Topic(SpaceId, TopicId),
+}
+
+pub struct CapabilityGrant {
+    pub grant_id: [u8; 32],                  // BLAKE3 of canonical CBOR without signature
+    pub subject: PrincipalId,                // Human or Agent
+    pub scope: CapabilityScope,
+    pub capabilities: BTreeSet<Capability>,  // Effective grant set (replaces prior grant for same (subject, scope))
+    pub issued_by: PrincipalId,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub signature: Signature,
+}
+```
+
+- **Scoping & presets:** Grants apply to a whole `Space` or a single `Topic` (effective capabilities in a topic = union of active Space-level and Topic-level grants; revoking issues a newer `CapabilityGrant` with the reduced/empty set). Clients SHOULD present ergonomic role presets (`Member`, `Curator`, `Moderator`, `Admin`) that stamp `BTreeSet<Capability>` sets rather than exposing raw permission matrices.
+- **Proposal approval pairing (`REQ-AGT-08`):** Approving a `Proposal` for action `X` requires **both** `Capability::DecideProposals` AND the underlying capability required to perform `X` in that scope (for example, approving `NameTopic` requires `DecideProposals` + `NameTopic`; approving `Moderate` requires `DecideProposals` + `Moderate`). A helper granted `DecideProposals` + `NameTopic` can never approve moderation bans or prompt edits.
 
 ## 3. Layered Prompt Context
 
@@ -38,7 +82,7 @@ Instead of hardcoding bot behavior in code, communities and users attach version
 
 When an Agent Principal reads a room via the event stream or MCP bridge, the Hub/core delivers the composed prompt stack cleanly separated by trust boundary (system/governance prompts strictly demarcated from untrusted user message payloads to resist prompt injection!).
 
-Structural separation reduces prompt injection but does not prevent it: models can still follow instructions that arrive as data. The real boundary is capability scoping. An agent that reads untrusted content SHOULD hold `Propose` rather than direct-execution capabilities, so that an injected instruction can at worst produce a Proposal that a human dismisses (§4). Editing any prompt layer requires its own capability (`UpdateTopicPrompt`), because a writable prompt layer is itself an injection channel. In E2EE spaces, prompt layers are encrypted like any other content (`REQ-CRY-06`).
+Structural separation reduces prompt injection but does not prevent it: models can still follow instructions that arrive as data. The real boundary is capability scoping. An agent that reads untrusted content SHOULD hold `Propose` rather than direct-execution capabilities, so that an injected instruction can at worst produce a Proposal that a human dismisses (§4). Editing any prompt layer requires `Capability::UpdatePrompt` at the matching scope (§2.1), because a writable prompt layer is itself an injection channel. In E2EE spaces, prompt layers are encrypted like any other content (`REQ-CRY-06`).
 
 ## 4. Protocol-Native Proposals (Shared by Humans AND Agents!)
 
@@ -84,7 +128,7 @@ pub enum ProposedAction {
 - `ModerationOp` is not defined yet (OQ-AGT-2).
 
 ### 4.1 Why Proposals Are a Superpower
-- **Smooth Autonomy Dial:** A community can grant an agent (or regular human member!) `Capability::Propose` before trusting them with `Capability::Execute`. Any Steward or authorized Admin (human **or** trusted agent!) sees a crisp native diff/preview card and clicks **Approve** or **Dismiss** in one gesture.
+- **Smooth Autonomy Dial:** A community can grant an agent (or regular human member!) `Capability::Propose` before trusting them with direct per-operation capabilities (`NameTopic`, `Crystallize`, `Moderate`, etc.). Any Steward or authorized Admin (human **or** trusted agent!) sees a crisp native diff/preview card and clicks **Approve** or **Dismiss** in one gesture.
 - **Automatic vs. Opt-In Crystallization:** A community can configure a room's crystallization policy as:
   - `Disabled` — never propose board crystallization.
   - `ProposeOnQuiet` — when a substantive carved tangent settles, an agent emits a `CrystallizeToBoard` proposal with full commit citations; any participant or admin approves with one click.
@@ -137,7 +181,10 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 > r[req-agt-07]
 > - **`REQ-AGT-07` Bidirectional delegated proposals:** Both human-delegating-to-agent and agent-delegating-to-human `Proposal` submissions MUST succeed when backed by a valid `DelegationCert` (RFC 002 §2.3.1), and MUST be rejected with a typed refusal when the cert is missing, expired, revoked, out-of-scope, or exceeds `delegator`'s capabilities.
 
+> r[req-agt-08]
+> - **`REQ-AGT-08` Paired proposal approval authority:** Approving a `Proposal` for action `X` MUST require BOTH `Capability::DecideProposals` and the underlying capability for `X` in the target scope; lacking either returns `PermissionDenied { capability }` with zero side effects.
+
 ## 7. Open Questions
 
-- **OQ-AGT-1 Capability catalog and grants (blocks M1-09).** `Capability` appears across RFCs (`Propose`, `Execute`, `NameTopic`, `Speak`) but is never defined, and nothing says how capabilities are granted, scoped to a Space or topic, revoked, or stored. `Execute` is also ambiguous next to per-operation capabilities. *Recommendation:* a closed enum of per-operation capabilities, granted through signed role grants scoped to a Space or topic, replacing the blanket `Execute`. A starting set: `Post`, `React`, `NameTopic`, `MoveRun`, `RenameTopic`, `UnnameTopic`, `Crystallize`, `ApplyLabel`, `Moderate`, `UpdateTopicPrompt`, `Propose`, `DecideProposals`, `Speak`, `Video`, `ScreenShare`, `Invite`, `ManageCapabilities`.
-- **OQ-AGT-2 Moderation operations.** Define `ModerationOp` (for example hide, redact, lock topic, mute, kick, ban, slow mode) and how it relates to redaction (RFC 001 OQ-DAG-3) and to labels (RFC 004 §3).
+- **OQ-AGT-1** *(Resolved → §2.1, `REQ-AGT-08`)*: Closed per-operation `Capability` enum (dropping blanket `Execute`) granted via signed `CapabilityGrant` records scoped to Space or Topic, with paired `DecideProposals` + action capability on approval.
+- **OQ-AGT-2 Moderation operations.** Define `ModerationOp` (for example hide, redact, lock topic, mute, kick, ban, slow mode) and how it relates to redaction (RFC 001 §2.2/§2.3) and to labels (RFC 004 §3).
