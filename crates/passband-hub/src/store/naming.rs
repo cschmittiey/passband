@@ -80,7 +80,7 @@ impl HubStore {
     /// intact even if the retry has a different valid signature. The caller
     /// remains responsible for authorization.
     // r[related req-dag-13] Durable log only; the pure engine owns replay.
-    // r[related req-dag-10] Store the plan's merge homes; the pure engine computes them.
+    // r[related req-dag-10+2] Store the plan's merge homes; the pure engine computes them.
     pub async fn apply_naming(
         &self,
         space: SpaceId,

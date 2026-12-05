@@ -192,32 +192,46 @@ fn in_topic_descendants(
 /// (RFC 001 §3.4, `REQ-DAG-10`), matching `mux`'s `recordSplitParents`.
 ///
 /// `moving` maps every node that changes home to where it lands; nodes absent
-/// from it keep the home they had. Two shapes get a record:
+/// from it keep the home they had. Only a node whose parents **newly** span
+/// topics gets a record — a node that was already split keeps the anchor it
+/// already has, because that anchor is what a later `Unname` reads to find the
+/// way home and the carve is not entitled to change it:
 ///
-/// - **a node that moved:** it continues through the first parent in `parents`
-///   order that shares its new home;
-/// - **a node that stayed:** it continues through the first parent still in its
-///   own topic, so containment wins and a later `Unname` gets exactly one
-///   destination. For a split origin of another carved topic that is
-///   `parents[0]`, as §3.4 specifies.
+/// - **a node the carve newly split:** it continues through the first parent in
+///   `parents` order that shares its post-carve home; for an origin of another
+///   carved topic that is `parents[0]`, as §3.4 specifies;
+/// - **a node that was already split:** it keeps its recorded anchor while that
+///   anchor still names a parent it genuinely continues, which for the run root
+///   of a `Name` is the room the node arrived from, not `parents[0]`.
+///
+/// Choosing the second shape only when the second clause holds is what keeps
+/// `REQ-DAG-04` intact: moving an already-split node into the other parent's
+/// topic re-points the anchor, because the old one no longer sits in the node's
+/// home.
 ///
 /// Records the new partition made unnecessary are dropped; records for split
 /// nodes this operation did not touch stay, because they are still
 /// load-bearing.
-// r[impl req-dag-10]
+// r[impl req-dag-10+2]
 pub(crate) fn record_split_parents(
     space: &mut SpaceState,
     moving: &BTreeMap<NodeId, TopicId>,
     before: &Ownership,
 ) {
     // Post-carve homes, known without consulting `merge_homes` (which is what
-    // we are about to write): using `resolve` here would be circular —
-    // ownership needs these records to place exactly the nodes we record.
+    // we are about to write): using `resolve` here would be circular — ownership
+    // needs these records to place exactly the nodes we record.
     let post_home = |node: &NodeId| -> Option<TopicId> {
         moving
             .get(node)
             .copied()
             .or_else(|| before.home.get(node).copied())
+    };
+    let is_origin = |node: &NodeId| {
+        space
+            .topics
+            .values()
+            .any(|topic| topic.origins.contains(node))
     };
 
     let mut records: Vec<(NodeId, NodeId)> = Vec::new();
@@ -230,6 +244,26 @@ pub(crate) fn record_split_parents(
             continue;
         }
         let own_home = post_home(node);
+
+        // An anchor written before this carve is only a candidate for keeping
+        // when the carve did not create the split: §3.4 records anchors for
+        // nodes whose parents *previously shared one home* and now span two.
+        let split_before: BTreeSet<TopicId> = header
+            .parents
+            .iter()
+            .filter_map(|parent| before.home.get(parent).copied())
+            .collect();
+        let recorded = space.merge_homes.get(node).copied().filter(|anchor| {
+            split_before.len() >= 2
+                && header.parents.contains(anchor)
+                && (is_origin(node) || post_home(anchor) == own_home)
+        });
+        if recorded.is_some() {
+            // Still load-bearing; the retain below decides whether the new
+            // partition keeps needing it. Not rewritten.
+            continue;
+        }
+
         let record = header
             .parents
             .iter()

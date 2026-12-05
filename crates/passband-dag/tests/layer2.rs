@@ -493,7 +493,7 @@ fn refusals_are_typed_and_atomic() {
     );
 }
 
-// r[verify req-dag-10]
+// r[verify req-dag-10+2]
 #[test]
 fn a_carve_records_the_merge_home_of_a_node_it_splits() {
     // Z <- P, Z <- Q, N.parents = [P, Q]. Carving P takes N along (it descends
@@ -543,7 +543,7 @@ fn a_carve_records_the_merge_home_of_a_node_it_splits() {
     assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));
 }
 
-// r[verify req-dag-10]
+// r[verify req-dag-10+2]
 // r[verify req-dag-04]
 #[test]
 fn a_carve_records_the_merge_home_of_an_outside_run_origin() {
@@ -607,6 +607,79 @@ fn a_carve_records_the_merge_home_of_an_outside_run_origin() {
     unname(&mut space, detail).expect("unname detail");
     assert_invariants(&space);
     assert_eq!(resolve(&space).home_of(&nid(4)), Some(general));
+}
+
+// r[verify req-dag-06]
+// r[verify req-dag-10+2]
+#[test]
+fn naming_an_already_split_merge_keeps_its_anchor_across_unname() {
+    // #44: room A holds root `a`; room B holds root `b`. Merge `m` names its
+    // parents in the order [b, a] and posts into A, so it continues through `a`
+    // and `merge_homes[m]` must record `a`.
+    //
+    // `Name [m]` makes `m` a run root of a fresh topic. `m` is *not* newly
+    // split by that carve — it was already split before it moved, and its
+    // anchor is what `Unname` reads to find the way home. Recomputing that
+    // anchor during the carve would fall back to `parents[0]` (`b`) and undo it.
+    let (mut space, room_a, room_b) = two_topics();
+    let a = nid(1);
+    let b = nid(50);
+    let merge = post(
+        &mut space,
+        NodeHeader::topology(nid(4), vec![b, a], NodeKind::Message, 2_100),
+        PostTarget::Topic(room_a),
+    )
+    .expect("merge into room a");
+
+    assert_eq!(resolve(&space).home_of(&merge), Some(room_a));
+    assert_eq!(
+        space.merge_homes.get(&merge),
+        Some(&a),
+        "a merge posted into A continues through the first parent A owns"
+    );
+
+    let before_topics = space.topics.clone();
+    let before_merges = space.merge_homes.clone();
+    let before_ownership = resolve(&space);
+
+    let thread = tid(3);
+    name(
+        &mut space,
+        &[merge],
+        "thread",
+        LensKind::Stream,
+        ctx(3_000),
+        thread,
+    )
+    .expect("name the already-split merge");
+    assert_eq!(
+        resolve(&space).home_of(&merge),
+        Some(thread),
+        "the named merge lives in its new topic"
+    );
+    assert_eq!(
+        space.merge_homes.get(&merge),
+        Some(&a),
+        "REQ-DAG-10: naming an already-split merge must not rewrite its anchor"
+    );
+    assert_invariants(&space);
+
+    unname(&mut space, thread).expect("unname the fresh topic");
+    assert_eq!(
+        resolve(&space),
+        before_ownership,
+        "REQ-DAG-06: Name then Unname restores the ownership partition"
+    );
+    assert_eq!(
+        resolve(&space).home_of(&merge),
+        Some(room_a),
+        "the merge returns to the room it was posted in, not the other parent's"
+    );
+    assert_ne!(resolve(&space).home_of(&merge), Some(room_b));
+    assert_eq!(space.merge_homes, before_merges, "merge anchors restored");
+    assert_eq!(space.topics, before_topics, "topic rows restored");
+    assert!(space.move_ledger.is_empty(), "no stale ledger rows");
+    assert_invariants(&space);
 }
 
 // r[verify req-dag-11+2]

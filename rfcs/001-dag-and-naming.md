@@ -151,6 +151,7 @@ Given `tops`, the carve solver computes the carved set from the single-home part
 3. **Split-Parent Recording (matching `mux` `recordSplitParents`):** When `Name` or `Move` lands a carve, any multi-parent node whose parents previously shared one home and now span two topics MUST have its `merge_homes[node]` recorded atomically with the carve (`REQ-DAG-10`):
    - **Inside the carved run (excluding `run_root`):** record `merge_homes[n]` = the first parent in `n.parents` order that sits in `n`'s post-carve home (the destination/new topic).
    - **Outside the carved run (an origin of another carved topic whose parents were both in `H` and are now split across `H` and the destination topic):** record `merge_homes[o] = o.parents[0]`. That origin keeps its own topic by rule 1 while it stays named, and dissolves deterministically into `home(merge_homes[o])` if its topic is later unnamed.
+   - **Already split before the carve:** a multi-parent node whose parents *already* spanned topics keeps the `merge_homes` anchor it has; the carve MUST NOT rewrite it. That anchor is the record `Unname` reads to choose its destination, so re-deriving it from `parents` order would silently move the node to a different topic on reversal (the common case is a `merge_homes` set at `Post` time, e.g. a merge posted into topic A with `parents = [b, a]` continuing through `a`; naming that merge and then un-naming it must return it to A, not `b`). The anchor is kept only while it still names one of the node's actual parents and — for a node that is not an origin — still sits in the node's home; when a carve moves an already-split node into the other parent's topic, the anchor is re-pointed so `REQ-DAG-04` continues to hold.
 
 ### 3.5 Typed Refusal Codes
 Wire errors for actionable refusals carry stable enum codes (never parsed from prose). A refused operation MUST leave Layer 1 and Layer 2 state byte-identical (`REQ-DAG-08`).
@@ -252,8 +253,8 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 > r[req-dag-09]
 > - **`REQ-DAG-09` Admission rules:** Each violation of §2.5 is refused with its typed code, and a node is never stored before its parents.
 
-> r[req-dag-10]
-> - **`REQ-DAG-10` Split-parent merge-home recording:** When `Name` or `Move` splits a multi-parent node's parents across topics — whether a non-origin node inside the carved run or an outside-run origin of another carved topic — the op MUST atomically record `merge_homes` per §3.4 so `REQ-DAG-04` and subsequent `Unname` remain valid.
+> r[req-dag-10+2]
+> - **`REQ-DAG-10` Split-parent merge-home recording:** When `Name` or `Move` splits a multi-parent node's parents across topics — whether a non-origin node inside the carved run or an outside-run origin of another carved topic — the op MUST atomically record `merge_homes` per §3.4 so `REQ-DAG-04` and subsequent `Unname` remain valid. A multi-parent node that was **already** split keeps its existing `merge_homes` anchor through a carve; only the split a carve itself creates is recorded, so a `Name` followed by `Unname` restores the identical partition (`REQ-DAG-06`).
 
 > r[req-dag-11+2]
 > - **`REQ-DAG-11` Detached annotations:** `Edit`, `Redact`, `Reaction`, and `Vote` nodes MUST carry `parents = []` and a valid `target: Some(NodeId)`, MUST NOT appear in `origins`, `leaves`, or `merge_homes`, and MUST follow `target`'s home across `Name`, `Move`, and `Unname`.

@@ -231,7 +231,7 @@ fn post_topology(
 /// # Errors
 /// Every carve refusal plus `WholeTopic` and `DuplicateSlug`.
 // r[impl req-dag-06]
-// r[impl req-dag-10]
+// r[impl req-dag-10+2]
 pub fn name(
     space: &mut SpaceState,
     tops: &[NodeId],
@@ -269,7 +269,7 @@ pub fn name(
 /// # Errors
 /// Every carve refusal plus `UnknownTopic`.
 // r[impl req-dag-06]
-// r[impl req-dag-10]
+// r[impl req-dag-10+2]
 pub fn move_run(
     space: &mut SpaceState,
     tops: &[NodeId],
