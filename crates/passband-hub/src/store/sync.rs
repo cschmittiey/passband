@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use passband_proto::{
-    Frame, NodeId, SignedNamingOp, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_decode,
-    decode_node,
+    Frame, NodeId, NodeKind, SignedNamingOp, SpaceId, SpaceVisibility, TopicId, WireNode,
+    canonical_decode, decode_node,
 };
 
 use super::{EventKind, HubStore, StoreError, cursor_from_row, id_from_row, read_seq};
@@ -18,6 +18,12 @@ use crate::StreamCursor;
 type EventRow = (i64, i16, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 /// `(space_id, envelope, payload)`.
 type NodeWithSpace = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+/// `(node_id, kind, target_id, authored_at_ms)` from `dag_nodes`.
+type HeaderRow = (Vec<u8>, i16, Option<Vec<u8>>, i64);
+/// `(topic_id, slug, default_lens, original_origin)` from `topics`.
+type TopicRow = (sqlx::types::Uuid, String, String, Vec<u8>);
+/// `(topic_id, node_id)` from `topic_origins` / `topic_leaves`.
+type RefRow = (sqlx::types::Uuid, Vec<u8>);
 
 const NAMING_LOG: &str =
     "SELECT payload_cbor FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
@@ -285,6 +291,148 @@ impl HubStore {
         Ok((cursor_from_row(epoch, seq)?, topics))
     }
 
+    /// Rebuilds the pure DAG engine's view of a Space: every topology header in
+    /// stream order, then the persisted Layer 2 rows.
+    ///
+    /// This is what a live write needs, because Layer 2 is derived rather than
+    /// stored per node: admission replays the new node into this state and hands
+    /// the resulting ref changes to [`crate::store::append_post`], which commits
+    /// them in the same transaction and under the same Space lock as the node.
+    ///
+    /// Read in one `REPEATABLE READ READ ONLY` transaction, so a concurrent
+    /// commit cannot yield a state where a ref names a node the header list is
+    /// missing. The write then takes the Space lock and refuses a plan whose base
+    /// cursor moved, so this snapshot only ever produces a *proposal*.
+    ///
+    /// A purged payload is not a problem here: headers come from `dag_nodes`
+    /// columns and `dag_edges`, never from a body.
+    ///
+    /// # Errors
+    /// Unknown Space, or a row whose bytes do not decode.
+    pub async fn space_state(
+        &self,
+        space: SpaceId,
+    ) -> Result<passband_dag::SpaceState, StoreError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let cursor: Option<(i64, i64)> =
+            sqlx::query_as("SELECT current_epoch, current_seq FROM spaces WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let (epoch, seq) = cursor.ok_or(StoreError::UnknownSpace(space))?;
+        let _ = cursor_from_row(epoch, seq)?;
+
+        // Headers in stream order; `dag_edges` is the authority for parents.
+        let headers: Vec<HeaderRow> = sqlx::query_as(
+            "SELECT node_id, kind, target_id,
+                    (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint
+             FROM dag_nodes WHERE space_id = $1 ORDER BY seq",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        let edges: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT e.child_id, e.parent_id FROM dag_edges e
+             JOIN dag_nodes n ON n.node_id = e.child_id AND n.space_id = $1
+             ORDER BY e.child_id, e.ord",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        // `default_lens` round-trips as the stored string; the proto type is
+        // rebuilt from it without re-deriving a slug or a hash.
+        let topics: Vec<TopicRow> = sqlx::query_as(
+            "SELECT topic_id, slug, default_lens, original_origin FROM topics
+             WHERE space_id = $1 ORDER BY topic_id",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        let origins: Vec<RefRow> = sqlx::query_as(
+            "SELECT o.topic_id, o.node_id FROM topic_origins o JOIN topics t USING (topic_id)
+             WHERE t.space_id = $1",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        let leaves: Vec<RefRow> = sqlx::query_as(
+            "SELECT l.topic_id, l.node_id FROM topic_leaves l JOIN topics t USING (topic_id)
+             WHERE t.space_id = $1",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
+        let merge_homes: Vec<(Vec<u8>, Vec<u8>)> =
+            sqlx::query_as("SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+
+        let mut parents: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
+        for (child, parent) in edges {
+            parents
+                .entry(id_from_row(child)?)
+                .or_default()
+                .push(id_from_row(parent)?);
+        }
+        let mut state = passband_dag::SpaceState::new();
+        for (id, kind, target, authored_at_ms) in headers {
+            let id = id_from_row(id)?;
+            let kind = u16::try_from(kind)
+                .ok()
+                .and_then(NodeKind::from_u16)
+                .ok_or(StoreError::InvalidRow("node kind"))?;
+            state.nodes.insert(
+                id,
+                passband_dag::NodeHeader {
+                    node_id: id,
+                    parents: parents.remove(&id).unwrap_or_default(),
+                    kind,
+                    target: target.map(id_from_row).transpose()?,
+                    authored_at_ms,
+                },
+            );
+        }
+
+        let mut rows: std::collections::BTreeMap<TopicId, passband_proto::Topic> =
+            Default::default();
+        for (id, slug, lens, origin) in topics {
+            let topic_id = TopicId::from_bytes(*id.as_bytes());
+            rows.insert(
+                topic_id,
+                passband_proto::Topic {
+                    topic_id,
+                    slug,
+                    default_lens: lens_from_stored(&lens)?,
+                    origins: passband_proto::SortedSet::new(),
+                    leaves: passband_proto::SortedSet::new(),
+                    original_origin: id_from_row(origin)?,
+                },
+            );
+        }
+        for (id, node) in origins {
+            if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
+                row.origins.insert(id_from_row(node)?);
+            }
+        }
+        for (id, node) in leaves {
+            if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
+                row.leaves.insert(id_from_row(node)?);
+            }
+        }
+        state.topics = rows;
+        for (node, parent) in merge_homes {
+            state
+                .merge_homes
+                .insert(id_from_row(node)?, id_from_row(parent)?);
+        }
+        Ok(state)
+    }
+
     /// Mints a new stream epoch (Hub stream reset or failover promotion).
     /// Sequence numbers keep counting; clients on the old epoch must take the
     /// frontier-diff path regardless of how small their gap is.
@@ -297,5 +445,47 @@ impl HubStore {
             .await?;
         write.tx.commit().await?;
         Ok(())
+    }
+}
+
+/// Rebuilds a [`passband_proto::LensKind`] from the string `topics.default_lens`
+/// stores.
+///
+/// `store/naming.rs` writes it as `LensKind::as_str()` or `custom:<hex>`; this is
+/// the inverse, kept here so the read path owns the pair with the writer rather
+/// than depending on a parser the proto crate does not expose.
+fn lens_from_stored(stored: &str) -> Result<passband_proto::LensKind, StoreError> {
+    use passband_proto::LensKind;
+    match stored {
+        "stream" => Ok(LensKind::Stream),
+        "topic_stream" => Ok(LensKind::TopicStream),
+        "board" => Ok(LensKind::Board),
+        other => {
+            let Some(hex) = other.strip_prefix("custom:") else {
+                return Err(StoreError::InvalidRow("topic lens"));
+            };
+            let bytes = passband_proto::decode_hex_into::<32>(hex)
+                .map_err(|_| StoreError::InvalidRow("custom topic lens"))?;
+            Ok(LensKind::Custom(bytes))
+        },
+    }
+}
+
+#[cfg(test)]
+mod lens_round_trip {
+    use super::*;
+    use passband_proto::{LensKind, encode_hex};
+
+    /// The read path must be able to rebuild every lens `naming.rs` can write.
+    #[test]
+    fn every_stored_lens_string_reads_back() {
+        for kind in [LensKind::Stream, LensKind::TopicStream, LensKind::Board] {
+            assert_eq!(lens_from_stored(kind.as_str()).unwrap(), kind);
+        }
+        let custom = LensKind::Custom([0xAB; 32]);
+        let stored = format!("custom:{}", encode_hex(&[0xAB; 32]));
+        assert_eq!(lens_from_stored(&stored).unwrap(), custom);
+        assert!(lens_from_stored("custom:not-hex").is_err());
+        assert!(lens_from_stored("mystery").is_err());
     }
 }

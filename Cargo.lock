@@ -2451,6 +2451,7 @@ dependencies = [
  "hyper-util",
  "minicbor",
  "passband-crypto",
+ "passband-dag",
  "passband-proto",
  "quinn",
  "quinn-proto",

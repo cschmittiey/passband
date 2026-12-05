@@ -17,9 +17,9 @@ use passband_hub::store::HubStore;
 use passband_hub::tls::KeyExchangePolicy;
 use passband_hub::ws::ConnectionMeta;
 use passband_proto::{
-    DeviceCert, Frame, Hello, MessagePayload, Node, NodeKind, NodePayload, PROTOCOL_VERSION,
-    PrincipalId, Signature, SpaceId, SpaceVisibility, StreamCursor as WireCursor, WireNode,
-    wire_node,
+    DeviceCert, Frame, Hello, MessagePayload, Node, NodeId, NodeKind, NodePayload,
+    PROTOCOL_VERSION, PrincipalId, Signature, SpaceId, SpaceVisibility, StreamCursor as WireCursor,
+    TopicId, WireNode, wire_node,
 };
 use rustls::NamedGroup;
 use sqlx::PgPool;
@@ -48,7 +48,7 @@ fn devices() -> StaticDevices {
     devices
 }
 
-fn signed_message(space: SpaceId, nonce: u32, body: &str) -> WireNode {
+fn signed_message(space: SpaceId, nonce: u32, parents: Vec<NodeId>, body: &str) -> WireNode {
     let payload = NodePayload::Message(MessagePayload {
         body: body.to_owned(),
         quotes: vec![],
@@ -61,7 +61,7 @@ fn signed_message(space: SpaceId, nonce: u32, body: &str) -> WireNode {
             version: PROTOCOL_VERSION,
             space_id: space,
             author: AUTHOR,
-            parents: vec![],
+            parents,
             device_seq: DEVICE_SEQ,
             authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
             kind: NodeKind::Message,
@@ -142,6 +142,132 @@ fn batch(frame: Frame) -> Vec<u8> {
 
 fn frames_of(bytes: &[u8]) -> Vec<Frame> {
     passband_hub::session::decode_batch(bytes).expect("the hub's batch decodes")
+}
+
+/// Node signature verification against the test's certified-device table.
+struct DeviceSignatures(StaticDevices);
+
+impl passband_hub::store::SignatureVerifier for DeviceSignatures {
+    fn verify(
+        &self,
+        principal: PrincipalId,
+        device_seq: u32,
+        context: &'static [u8],
+        digest: &[u8; 32],
+        signature: &Signature,
+    ) -> bool {
+        let Some(device) =
+            passband_hub::hub::DeviceResolver::resolve(&self.0, principal, device_seq)
+        else {
+            return false;
+        };
+        let Some(context) = std::str::from_utf8(context)
+            .ok()
+            .and_then(passband_proto::SignatureContext::from_wire)
+        else {
+            return false;
+        };
+        passband_crypto::verify_signature(
+            context,
+            digest,
+            &device.ed25519,
+            device.ml_dsa_65.as_deref(),
+            signature,
+        )
+        .is_ok()
+    }
+}
+
+/// A topic with a root, committed the way the naming path commits one.
+///
+/// A live Post must be a reply: a root opens a topic, which needs the author's
+/// signed `CreateTopic` in the same transaction, and `Frame` carries no
+/// `SignedNamingOp` next to a `Node`. So the transport tests start from a topic
+/// that already exists.
+async fn seeded_topic(store: &HubStore, nonce: u32) -> NodeId {
+    use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp};
+    use passband_proto::{LensKind, NamingOpKind, SignedNamingOp, Topic};
+
+    let topic_id = TopicId::from_bytes([
+        0x01,
+        0x9A,
+        0,
+        0,
+        0,
+        0,
+        0x70,
+        0,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        nonce as u8,
+    ]);
+    let root = signed_message(SPACE, 900 + nonce, vec![], "a seeded root");
+    let root_id = passband_proto::node_id(&root.envelope);
+    let bytes = passband_proto::canonical_cbor(&root);
+    let verified =
+        passband_hub::store::VerifiedNode::verify(&bytes, &DeviceSignatures(devices())).unwrap();
+
+    let mut op = SignedNamingOp {
+        op_id: [0; 32].into(),
+        space_id: SPACE,
+        actor: AUTHOR,
+        device_seq: DEVICE_SEQ,
+        prev_op_id: None,
+        authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
+        op: NamingOpKind::CreateTopic {
+            topic_id,
+            root: root_id,
+            slug: format!("seeded-{nonce}"),
+            default_lens: LensKind::Stream,
+        },
+        proposal_ref: None,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    let digest = op.compute_op_id();
+    op.op_id = digest.into();
+    op.signature = Signature::Ed25519(
+        device_key()
+            .sign(&[b"passband:v1:naming-op".as_slice(), &digest].concat())
+            .to_bytes(),
+    );
+    let op_bytes = passband_proto::canonical_cbor(&op);
+    let signed = VerifiedNamingOp::verify(&op_bytes, &DeviceSignatures(devices()))
+        .expect("the CreateTopic verifies");
+
+    let base = store.space_cursor(SPACE).await.unwrap();
+    let refs = RefChanges {
+        topics: [(
+            topic_id,
+            Some(Topic {
+                topic_id,
+                slug: format!("seeded-{nonce}"),
+                default_lens: LensKind::Stream,
+                original_origin: root_id,
+                origins: [root_id].into(),
+                leaves: [root_id].into(),
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    store
+        .append_post(
+            SPACE,
+            &verified,
+            PostPlan {
+                base,
+                refs: &refs,
+                create_topic: Some(&signed),
+            },
+        )
+        .await
+        .expect("the seeded topic commits");
+    root_id
 }
 
 // r[verify req-cry-02]
@@ -245,6 +371,8 @@ async fn a_member_ws_session_is_admitted_and_a_guest_receives_its_post(pool: PgP
         .await
     });
 
+    // A live Post must be a reply, so the topic is seeded first.
+    let root = seeded_topic(hub.store(), 3).await;
     // Subscribed before the write, so the post cannot land before it is listening.
     let mut guest = SessionHost::subscribe(&hub, SPACE)
         .await
@@ -272,7 +400,7 @@ async fn a_member_ws_session_is_admitted_and_a_guest_receives_its_post(pool: PgP
         "the first frame on the wire is the ack"
     );
 
-    let wire = signed_message(SPACE, 1, "posted over ws");
+    let wire = signed_message(SPACE, 1, vec![root], "posted over ws");
     socket
         .send(Message::Binary(batch(Frame::Node(wire.clone())).into()))
         .await
@@ -286,7 +414,10 @@ async fn a_member_ws_session_is_admitted_and_a_guest_receives_its_post(pool: PgP
     let Delivery::Durable { cursor, frame } = delivery else {
         panic!("expected a durable delivery");
     };
-    assert_eq!(cursor.seq, 1, "the cursor the store committed at");
+    assert_eq!(
+        cursor.seq, 3,
+        "the seeded root (1) and its CreateTopic (2) came first"
+    );
     match *frame {
         Frame::Node(node) => assert_eq!(
             passband_proto::node_id(&node.envelope),
@@ -394,6 +525,7 @@ async fn a_webtransport_session_streams_a_post_to_a_guest(pool: PgPool) {
     let port = endpoint.local_addr().unwrap().port();
     tokio::spawn(passband_hub::webtransport::serve(endpoint, hub.clone()));
 
+    let root = seeded_topic(hub.store(), 4).await;
     let mut guest = SessionHost::subscribe(&hub, SPACE)
         .await
         .expect("the Space's cursor is readable");
@@ -453,7 +585,7 @@ async fn a_webtransport_session_streams_a_post_to_a_guest(pool: PgPool) {
         passband_hub::session::decode_batch(&ack)
     );
 
-    let wire = signed_message(SPACE, 2, "posted over webtransport");
+    let wire = signed_message(SPACE, 2, vec![root], "posted over webtransport");
     send.write_all(&batch(Frame::Node(wire.clone())))
         .await
         .unwrap();
@@ -466,7 +598,7 @@ async fn a_webtransport_session_streams_a_post_to_a_guest(pool: PgPool) {
     let Delivery::Durable { cursor, frame } = delivery else {
         panic!("expected a durable delivery");
     };
-    assert_eq!(cursor.seq, 1);
+    assert_eq!(cursor.seq, 3, "seeded root 1, CreateTopic 2, this reply 3");
     match *frame {
         Frame::Node(node) => assert_eq!(
             passband_proto::node_id(&node.envelope),
@@ -520,7 +652,7 @@ async fn a_ws_session_that_does_not_start_with_hello_is_closed(pool: PgPool) {
     let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/frames"))
         .await
         .unwrap();
-    let wire = signed_message(SPACE, 9, "no hello first");
+    let wire = signed_message(SPACE, 9, vec![], "no hello first");
     socket
         .send(Message::Binary(batch(Frame::Node(wire)).into()))
         .await

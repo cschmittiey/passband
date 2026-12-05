@@ -23,7 +23,7 @@ use passband_hub::store::{HubStore, SignatureVerifier, VerifiedNode};
 use passband_proto::{
     DeviceCert, Frame, Hello, MessagePayload, Node, NodeId, NodeKind, NodePayload,
     PROTOCOL_VERSION, PrincipalId, Signature, SpaceId, SpaceVisibility, StreamCursor as WireCursor,
-    WireNode, canonical_cbor, node_id, wire_node,
+    TopicId, WireNode, canonical_cbor, node_id, wire_node,
 };
 use sqlx::PgPool;
 
@@ -215,6 +215,99 @@ async fn commit(store: &HubStore, wire: &WireNode) -> NodeId {
     node_id(&wire.envelope)
 }
 
+/// A topic the live path can post into, and the root that anchors it.
+///
+/// A live Post must be a reply: a root opens a topic, which RFC 001 §3.3 says
+/// travels with the author's signed `CreateTopic`, and `Frame` carries no
+/// `SignedNamingOp` alongside a `Node`. So a test that exercises the live write
+/// path starts from a topic the naming path already opened, which is exactly what
+/// `store::append_post` with a `create_topic` does.
+async fn seeded_topic(store: &HubStore, nonce: u32) -> (NodeId, TopicId) {
+    use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp};
+    use passband_proto::{LensKind, NamingOpKind, SignedNamingOp, Topic, TopicId};
+
+    let topic_id = TopicId::from_bytes([
+        0x01,
+        0x9A,
+        0,
+        0,
+        0,
+        0,
+        0x70,
+        0,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        nonce as u8,
+    ]);
+    let root = signed_message(SPACE, 1000 + nonce, vec![], "a seeded root");
+    let root_id = node_id(&root.envelope);
+    let bytes = canonical_cbor(&root);
+    let verified = VerifiedNode::verify(&bytes, &DeviceSignatures(devices())).unwrap();
+
+    // The author's signed CreateTopic, which the root's transaction needs.
+    let mut op = SignedNamingOp {
+        op_id: [0; 32].into(),
+        space_id: SPACE,
+        actor: AUTHOR,
+        device_seq: DEVICE_SEQ,
+        prev_op_id: None,
+        authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
+        op: NamingOpKind::CreateTopic {
+            topic_id,
+            root: root_id,
+            slug: format!("seeded-{nonce}"),
+            default_lens: LensKind::Stream,
+        },
+        proposal_ref: None,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    let digest = op.compute_op_id();
+    op.op_id = digest.into();
+    op.signature = Signature::Ed25519(
+        device_key()
+            .sign(&[b"passband:v1:naming-op".as_slice(), &digest].concat())
+            .to_bytes(),
+    );
+    let op_bytes = canonical_cbor(&op);
+    let signed = VerifiedNamingOp::verify(&op_bytes, &DeviceSignatures(devices()))
+        .expect("the CreateTopic verifies");
+
+    let base = store.space_cursor(SPACE).await.unwrap();
+    let refs = RefChanges {
+        topics: [(
+            topic_id,
+            Some(Topic {
+                topic_id,
+                slug: format!("seeded-{nonce}"),
+                default_lens: LensKind::Stream,
+                original_origin: root_id,
+                origins: [root_id].into(),
+                leaves: [root_id].into(),
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    store
+        .append_post(
+            SPACE,
+            &verified,
+            PostPlan {
+                base,
+                refs: &refs,
+                create_topic: Some(&signed),
+            },
+        )
+        .await
+        .expect("the seeded topic commits");
+    (root_id, topic_id)
+}
+
 // r[verify req-syn-08]
 #[sqlx::test(migrations = false)]
 async fn a_forged_possession_proof_is_refused_and_subscribes_nothing(pool: PgPool) {
@@ -340,6 +433,9 @@ async fn a_member_hello_without_an_exporter_is_refused(pool: PgPool) {
 async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool: PgPool) {
     let store = store(&pool).await;
     let hub = hub(store.clone());
+    // Seed the topic before subscribing, so the stream starts after the fixture
+    // rather than replaying it (the plan is the client's job, not this test's).
+    let (root, _topic) = seeded_topic(&store, 1).await;
 
     // Subscribe before the write, exactly as the pump does after `Hello`.
     let mut guest = subscribe(&hub, SPACE).await;
@@ -354,7 +450,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     );
     let mut member_stream = subscribe(&hub, SPACE).await;
 
-    let wire = signed_message(SPACE, 1, vec![], "hello from a live session");
+    let wire = signed_message(SPACE, 1, vec![root], "hello from a live session");
     let reaction = hub.dispatch(&mut member, Frame::Node(wire.clone())).await;
     assert!(
         reaction.frames.is_empty(),
@@ -365,7 +461,10 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     let (guest_cursor, guest_frame) = next_durable(&mut guest).await;
     assert_eq!(member_cursor, guest_cursor, "one cursor for one commit");
     assert_eq!(guest_cursor.epoch, 3);
-    assert_eq!(guest_cursor.seq, 1);
+    assert_eq!(
+        guest_cursor.seq, 3,
+        "the seeded root (1) and its CreateTopic (2) came first"
+    );
     for frame in [&member_frame, &guest_frame] {
         match frame {
             Frame::Node(received) => {
@@ -380,7 +479,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     let reaction = hub.dispatch(&mut member, Frame::Node(second.clone())).await;
     assert!(reaction.frames.is_empty());
     let (cursor, frame) = next_durable(&mut guest).await;
-    assert_eq!(cursor.seq, 2);
+    assert_eq!(cursor.seq, 4, "the reply after this one");
     match frame {
         Frame::Node(received) => {
             assert_eq!(node_id(&received.envelope), node_id(&second.envelope))
@@ -409,30 +508,48 @@ async fn frames_are_published_in_commit_order_not_call_order(pool: PgPool) {
     let (mut writer, _) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
         .await
         .expect("writer admitted");
+    // A live Post has to be a reply (a root needs a signed CreateTopic), so the
+    // fixture opens the topic *before* subscribing: the stream must start from the
+    // seeded frontier, not replay it.
+    let (root, _topic) = seeded_topic(&store, 9).await;
     let mut stream = subscribe(&hub, SPACE).await;
 
     // "second" is committed first, then "first": a publisher that used call
     // order would deliver them the other way round, or drop one.
-    let first = signed_message(SPACE, 11, vec![], "first");
-    let second = signed_message(SPACE, 12, vec![], "second");
+    let first = signed_message(SPACE, 11, vec![root], "first");
+    let second = signed_message(SPACE, 12, vec![root], "second");
     commit(&store, &second).await;
     commit(&store, &first).await;
 
     // A live write wakes the reader, which then publishes *everything* committed
-    // after its cursor, in log order: seq 1 (second), 2 (first), 3 (third).
-    let third = signed_message(SPACE, 13, vec![], "third");
+    // after its cursor, in log order.
+    let third = signed_message(SPACE, 13, vec![root], "third");
     let reaction = hub.dispatch(&mut writer, Frame::Node(third.clone())).await;
-    assert!(reaction.frames.is_empty());
+    assert!(
+        reaction.frames.is_empty(),
+        "a live reply is acked by the stream: {reaction:?}"
+    );
 
-    let mut seqs = Vec::new();
-    for _ in 0..3 {
+    // The reader was created when the member's session subscribed (before the
+    // fixture), so a raw subscription sees the whole log from its own start. What
+    // this test is about is the *order*: every seq arrives exactly once and in
+    // ascending commit order, so "second" (committed first) precedes "first".
+    let mut seen = Vec::new();
+    for _ in 0..5 {
         let (cursor, _) = next_durable(&mut stream).await;
-        seqs.push(cursor.seq);
+        seen.push(cursor.seq);
     }
     assert_eq!(
-        seqs,
-        vec![1, 2, 3],
-        "published in commit order (second, first, third), got {seqs:?}"
+        seen,
+        vec![1, 2, 3, 4, 5],
+        "published in commit order, got {seen:?}"
+    );
+    // The last three are the two direct store commits and the live one, so the
+    // live write did not jump the queue or get dropped.
+    assert_eq!(
+        &seen[2..],
+        &[3, 4, 5],
+        "the live write is published after the two earlier commits"
     );
 }
 
@@ -652,4 +769,89 @@ async fn a_frontier_diff_leaves_the_session_at_the_clients_cursor(pool: PgPool) 
         .expect("guest admitted");
     assert!(!fresh.awaiting_frontier(SPACE));
     assert_eq!(fresh.cursor(SPACE), Some(StreamCursor::new(4, 4)));
+}
+
+/// A live Post must place its node in a topic, not just record the event.
+///
+/// `append_node` (Layer 1 only) would commit the message while the topic's
+/// `leaves` never learned about it, so every later delta would describe a DAG the
+/// refs disagree with. The live path has to run the pure engine's placement and
+/// commit both in one transaction (`REQ-DAG-13`).
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_live_post_lands_in_its_topic_and_a_reply_extends_it(pool: PgPool) {
+    let store = store(&pool).await;
+    let hub = hub(store.clone());
+    let (root_id, topic_id) = seeded_topic(&store, 7).await;
+
+    let nonce = hub.issue_nonce(EXPORTER);
+    let hello = member_hello(StreamCursor::new(3, 0), nonce, EXPORTER);
+    let (mut session, _) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
+        .await
+        .expect("the member is admitted");
+
+    // A live reply through the dispatch path.
+    let reply = signed_message(SPACE, 201, vec![root_id], "a live reply");
+    let reply_id = node_id(&reply.envelope);
+    let reaction = hub.dispatch(&mut session, Frame::Node(reply.clone())).await;
+    assert!(
+        reaction.frames.is_empty(),
+        "a write is acked by the stream, not by an extra frame: {reaction:?}"
+    );
+
+    // The topic's leaves now contain the reply, which only happens if Layer 2
+    // was admitted and committed with the node.
+    let (_cursor, board) = store.board(SPACE, Some(topic_id)).await.unwrap();
+    assert_eq!(board.len(), 1);
+    assert!(
+        board[0].leaves.contains(&reply_id),
+        "the live post must extend the topic's frontier, got {:?}",
+        board[0].leaves
+    );
+    assert!(
+        !board[0].leaves.contains(&root_id),
+        "the reply continues the root, so the frontier moved onto the reply"
+    );
+    let stored_root = store.wire_node(root_id).await.unwrap().expect("stored");
+    assert!(
+        stored_root.1.envelope.parents.is_empty(),
+        "still the origin"
+    );
+
+    // The event really is the reply, so the frontier and the log agree.
+    let stored = store.wire_node(reply_id).await.unwrap().expect("stored");
+    assert_eq!(stored.1.envelope.parents, vec![root_id]);
+}
+
+/// A live Post that would need a topic created is refused, not committed
+/// half-way: the signed `CreateTopic` a root requires is not in the frame.
+#[sqlx::test(migrations = false)]
+async fn a_live_root_post_is_refused_rather_than_committed_without_a_topic(pool: PgPool) {
+    let store = store(&pool).await;
+    let hub = hub(store.clone());
+    let nonce = hub.issue_nonce(EXPORTER);
+    let hello = member_hello(StreamCursor::new(3, 0), nonce, EXPORTER);
+    let (mut session, _) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
+        .await
+        .expect("the member is admitted");
+
+    let root = signed_message(SPACE, 210, vec![], "a root with no CreateTopic");
+    let root_id = node_id(&root.envelope);
+    let reaction = hub.dispatch(&mut session, Frame::Node(root)).await;
+    assert!(
+        matches!(
+            reaction.frames.as_slice(),
+            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(_))
+        ),
+        "the client is told, not silently accepted: {reaction:?}"
+    );
+    assert!(
+        store.wire_node(root_id).await.unwrap().is_none(),
+        "and nothing was committed"
+    );
+    assert_eq!(
+        store.space_cursor(SPACE).await.unwrap().seq,
+        0,
+        "no event, no seq"
+    );
 }

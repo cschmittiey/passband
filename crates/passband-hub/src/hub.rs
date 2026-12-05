@@ -198,6 +198,16 @@ impl LiveHub {
             .clone()
     }
 
+    /// Wakes the Space's reader, if one exists.
+    ///
+    /// Deliberately not `writer(...)`: see the comment at the call site.
+    fn notify_reader(&self, space: SpaceId) {
+        let writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(writer) = writers.get(&space) {
+            writer.committed();
+        }
+    }
+
     /// The live stream for one Space, starting from the Space's current cursor.
     ///
     /// The cursor is read here, before the subscription is registered, so a write
@@ -206,12 +216,43 @@ impl LiveHub {
     /// honest starting point, and a guess would silently skip its history.
     async fn stream(&self, space: SpaceId) -> Result<DeliveryStream, RefusalCode> {
         let start = self.store.space_cursor(space).await.map_err(plan_refusal)?;
-        let writer = self.writer(space, start);
-        let stream = DeliveryStream::from_subscription(self.fanout.subscribe_member(space));
-        // A write may have woken the reader between the read above and the
-        // subscription: ask it to re-read now rather than wait for the next one.
-        writer.committed();
-        Ok(stream)
+        // The reader is started at the cursor read *before* the subscription, so
+        // every frame this subscriber is owed is strictly after it. Nothing is
+        // published on a new subscription: history up to `start` is the client's
+        // delta plan's job, and replaying it here would double-send.
+        let _ = self.writer(space, start);
+        Ok(DeliveryStream::from_subscription(
+            self.fanout.subscribe_member(space),
+        ))
+    }
+
+    /// Builds the Layer 2 write set a live Post has to commit with its node.
+    ///
+    /// The node's placement is derived by the pure engine from the Space's
+    /// current state, so the result carries both the cursor it was derived at and
+    /// the ref changes; `append_post` refuses it if the Space moved meanwhile.
+    ///
+    /// Returned owned (not as a `PostPlan`) so the borrow the plan needs is taken
+    /// at the call site for exactly the length of the commit, rather than leaked
+    /// or lifetime-laundered.
+    async fn plan_post(
+        &self,
+        space: SpaceId,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<(StreamCursor, crate::store::RefChanges), RefusalCode> {
+        let state = self.store.space_state(space).await.map_err(plan_refusal)?;
+        let base = self.store.space_cursor(space).await.map_err(plan_refusal)?;
+        let envelope = &verified.wire().envelope;
+        let admission = crate::layer2::admit(
+            &state,
+            verified.node_id(),
+            envelope.parents.clone(),
+            envelope.kind,
+            envelope.target,
+            envelope.authored_at_ms,
+        )
+        .map_err(RefusalCode::from)?;
+        Ok((base, admission.refs))
     }
 }
 
@@ -312,21 +353,44 @@ impl FrameService for LiveHub {
                         },
                         Err(error) => return refusal(error),
                     };
+                // Layer 2 admission. A live Post seats its node in a topic, and
+                // that placement is derived by the pure engine, not carried on
+                // the wire — so the node has to travel with the ref changes
+                // `append_post` commits (RFC 001 §3.3, `REQ-DAG-13`). The state
+                // is read at its own cursor and `append_post` refuses the plan if
+                // the Space committed in between, so this is a proposal, not a
+                // lock.
+                let (base, refs) = match self.plan_post(space, &verified).await {
+                    Ok(plan) => plan,
+                    Err(code) => return Reaction::refuse(code),
+                };
                 // Capability admission belongs to the caller (RFC 005); the
                 // store still enforces nonce reuse, lineage, visibility, and the
                 // governance fence under its Space lock, which is what a live
                 // Post must not be able to skip.
-                match self.store.append_node(space, &verified).await {
+                match self
+                    .store
+                    .append_post(
+                        space,
+                        &verified,
+                        crate::store::PostPlan {
+                            base,
+                            refs: &refs,
+                            create_topic: None,
+                        },
+                    )
+                    .await
+                {
                     Ok(_ack) => {
                         // Only after the commit, so the reader cannot see a seq
-                        // that is not durable yet. The start cursor is irrelevant
-                        // here: an existing writer keeps its own, and a first
-                        // write implies a reader that has not started, which will
-                        // read from `_ack.seq`'s space cursor anyway. `start`
-                        // only bounds a reader that is created now, and creating
-                        // one after this commit is a race the subscriber's plan
-                        // covers.
-                        self.writer(space, StreamCursor::new(0, 0)).committed();
+                        // that is not durable yet.
+                        //
+                        // This notifies an existing reader and never creates
+                        // one: a reader exists because somebody subscribed, and
+                        // without a subscriber there is nobody to publish to. A
+                        // reader created here would start at the post-commit
+                        // cursor and could quietly skip this very frame.
+                        self.notify_reader(space);
                         Reaction::default()
                     },
                     Err(error) => refusal(error),

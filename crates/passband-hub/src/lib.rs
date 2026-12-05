@@ -21,6 +21,7 @@ pub mod fanout;
 pub mod governance;
 pub mod http;
 pub mod hub;
+pub mod layer2;
 pub mod modlog;
 pub mod prompts;
 pub mod proposals;
