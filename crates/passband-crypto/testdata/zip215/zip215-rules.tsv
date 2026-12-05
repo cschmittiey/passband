@@ -1,0 +1,56 @@
+# Ed25519 ZIP 215 edge-case vectors, isolating each rule change.
+#
+# "Taming the many EdDSAs" ships twelve vectors (see the sibling
+# taming-the-many-eddsas.tsv). That set does not separate the three rules
+# ZIP 215 changes, so this file pins each one on its own.
+#
+# Derivation, stated honestly:
+#   Rows 0-8 were composed from the ZIP 215 specification text
+#   (https://zips.z.cash/zip-0215) and checked against an independent
+#   implementation of the rule written directly from that text: decode A and R
+#   accepting unreduced y, reject s >= L, require [8][s]B = [8]R + [8][k]A.
+#
+#   Rows 9 and 10 pin the one place where implementations reading RFC 8032
+#   Appendix A instead of ZIP 215 disagree. ZIP 215 requires only that A and R
+#   are *points* on the curve and that the cofactored equation holds, so
+#   y = 1 with the sign bit set (x = 0, sign 1) decodes to the identity and is
+#   ACCEPTED; RFC 8032's own decoding rule rejects that byte pattern because
+#   x = 0 with a sign bit is not a canonical point encoding. RFC 002 §2.4 pins
+#   ed25519-consensus, which follows ZIP 215 here, so these rows are accept and
+#   will fail loudly if a library swap silently adopts the stricter RFC 8032
+#   reading. No honest signer produces either encoding.
+# p       = 2^255 - 19
+# L       = 2^252 + 27742317777372353535851937790883648493
+# p + 1   = 2^255 - 18, the smallest unreduced y, encoded 0xee..0x7f little-endian
+# 1 == accept, 0 == reject
+#
+# Columns: index, expected, message_hex, public_key_hex, signature_hex
+#   signature_hex = R_hex || s_hex, the 64-byte RFC 8032 layout
+# Lines starting with '#' are comments.
+#
+# Every row signs the same 32-byte message:
+#   1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30
+0	1	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f	eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000
+1	1	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f	edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f0000000000000000000000000000000000000000000000000000000000000000
+2	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f	01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+3	1	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000000	01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+4	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0000000000000000000000000000000000000000000000000000000000000000	0000000000000000000000000000000000000000000000000000000000000000edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010
+5	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000000	0100000000000000000000000000000000000000000000000000000000000000eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010
+6	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000000	0100000000000000000000000000000000000000000000000000000000000000ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010
+7	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0200000000000000000000000000000000000000000000000000000000000000	01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+8	0	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000000	02000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+9	1	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000080	01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+10	1	1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30	0100000000000000000000000000000000000000000000000000000000000000	01000000000000000000000000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000
+#
+# Row notes:
+#   0: accept -- unreduced-y A and R (identity point encoded as y = p+1): accepted, y decodes mod p
+#   1: accept -- unreduced-y A and R (order-4 point encoded as y = p): accepted, y decodes mod p
+#   2: reject -- unreduced-y A of a full-order point (y = p+3) against identity R: still rejected, because the group equation must hold
+#   3: accept -- canonical identity A and R with s = 0: accepted, the cofactored equation holds
+#   4: reject -- s = L exactly: rejected, s must be < L
+#   5: reject -- s = L + 1, a non-canonical encoding of the valid s = 1: rejected, so s is not malleable
+#   6: reject -- s = L - 1: canonical but the cofactored equation fails
+#   7: reject -- A is not a curve point (y = 2): rejected
+#   8: reject -- R is not a curve point (y = 2): rejected
+#   9: accept -- A = y 1 with the sign bit set (x = 0, sign 1) decodes to the identity, and the cofactored equation holds (ZIP 215 accepts; RFC 8032 decoding would not)
+#  10: accept -- R = y 1 with the sign bit set: same case for R

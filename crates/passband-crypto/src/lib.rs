@@ -1,14 +1,34 @@
-//! Portable identities and signature envelopes (RFC 002).
+//! Portable identities, author signatures and steward threshold governance
+//! (RFC 002).
 //!
 //! Byte-exact identity records, derived IDs and signing messages live in
-//! `passband-proto` (RFC 002 §2.5); this crate holds the M-of-N steward
-//! threshold rule and the key-log replay engine of RFC 002 §2.5.3. The
-//! signature schemes themselves (`Ed25519`, `ML-DSA-65`, OpenMLS X-Wing
-//! groups) arrive with M1-04/M1-05; nothing here claims to verify a signature
-//! it cannot yet check.
+//! `passband-proto` (RFC 002 §2.5). This crate replays a principal's key log,
+//! verifies signatures over those messages under the pinned contexts, decides
+//! whether a node's signing device is authorized to author it, and holds the
+//! M-of-N steward counting rule.
+//!
+//! Three rules shape the verification half of the crate:
+//!
+//! - **One Ed25519 rule.** Every Ed25519 check goes through
+//!   [`verify_ed25519_zip215`], the ZIP 215 acceptance rule (`REQ-CRY-07`), so
+//!   Rust, Swift, Kotlin, and WASM verifiers cannot disagree on an edge case and
+//!   split a partition.
+//! - **One context-carrying path.** Every *record* signature is checked through
+//!   [`verify_signature`] / [`verify_signed_object`] / [`Verifier::verify_node`],
+//!   which build `ctx || d` themselves from the record's pinned context. The raw
+//!   [`verify_ed25519_zip215`] primitive sits one layer below and only this
+//!   crate's own paths use it (`REQ-CRY-08`).
+//! - **Validity is not authorization.** [`verify_ed25519_zip215`] answers "is
+//!   this signature valid"; [`Verifier::verify_node`] answers "did a device this
+//!   principal certified, unexpired and unrevoked, sign this". Neither answer
+//!   implies the other, and neither replays a key log — that is
+//!   [`replay_key_log`].
 
+mod contexts;
 mod error;
 mod keylog;
+mod signatures;
+mod verifier;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -22,6 +42,18 @@ pub use passband_proto::{
     DeviceCert, KeyLogEntry, KeyLogOp, MlDsa65PublicKey, NEXT_ROOT_DOMAIN, PRINCIPAL_DOMAIN,
     PrincipalId, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature, SignatureContext,
     SignatureError, SignatureScheme, SignedObject, encode_hex, signing_message,
+};
+
+pub use contexts::{
+    ALL as CONTEXTS, CAPABILITY_GRANT, DELEGATION_CERT, DELEGATION_REVOKE, DEVICE_CERT, GOVERNANCE,
+    HANDLE_CLAIM, HISTORY_REQUEST, KEY_LOG, LABEL, NAMING_OP, NODE, OPERATOR_ATTESTATION,
+};
+pub use signatures::{
+    verify_ed25519_zip215, verify_signature, verify_signed_object, verify_with_signer,
+};
+pub use verifier::{
+    AdmissionView, DeviceRecord, DeviceResolver, NoAdmissionEvidence, NodeBytesError, NodeVerifier,
+    Signer, Verifier,
 };
 
 /// Error raised when a steward keyset is itself ill-formed.

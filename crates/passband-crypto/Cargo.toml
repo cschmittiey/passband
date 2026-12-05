@@ -8,12 +8,22 @@ rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
 
-[dependencies]
-passband-proto.workspace = true
+[features]
+default = ["ml-dsa"]
+# The hybrid `Ed25519 + ML-DSA-65` slot (RFC 002 §2.4, §2.5.1). Off, the crate
+# refuses a hybrid signature with `CryptoError::MlDsaUnsupported` instead of
+# silently checking only the Ed25519 half.
+ml-dsa = ["dep:ml-dsa"]
 
-[lints]
-workspace = true
+[dependencies]
+ed25519-consensus = { version = "2.1", default-features = false }
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
+passband-proto.workspace = true
 
 [dev-dependencies]
 blake3 = "1.8.9"
 minicbor = { version = "2.3.1", features = ["std"] }
+
+[lints]
+workspace = true
+
