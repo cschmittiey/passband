@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! TCP/TLS 1.3 listener serving the HTTP routes (RFC 003 §2.1 fallback
-//! listener). The QUIC/WebTransport listener and the WS frame session are
-//! not implemented yet; both will reuse [`crate::tls::server_config`].
+//! TCP/TLS 1.3 listener for the HTTP routes and the WebSocket frame fallback
+//! (RFC 003 §2.1). QUIC/WebTransport is [`crate::quic`] + [`crate::webtransport`].
+//!
+//! The TLS config is chosen per handshake from the ClientHello
+//! ([`HubTls::config_for`]), so a client that offers `X25519MLKEM768` gets a
+//! hybrid-only config even when it sent only a classical key share first. That is
+//! this listener's job alone, which is why the ClientHello inspection lives here
+//! and not in the router.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
+use axum::extract::ConnectInfo;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -16,13 +23,15 @@ use tokio::sync::Semaphore;
 use tokio_rustls::LazyConfigAcceptor;
 
 use crate::http::{HttpState, router};
+use crate::hub::LiveHub;
 use crate::source_git::SourceMirror;
 use crate::store::HubStore;
 use crate::tls::HubTls;
 use crate::version::BuildInfo;
+use crate::ws::{exporter_for, router as ws_router};
 
-/// Listener configuration. Everything is passed in; nothing is read from
-/// process globals, so tests can run several Hubs side by side.
+/// Listener configuration. Everything is passed in; nothing is read from process
+/// globals, so tests can run several Hubs side by side.
 #[derive(Clone)]
 pub struct ServerConfig {
     pub build: BuildInfo,
@@ -56,35 +65,54 @@ pub struct HubServer {
     store: HubStore,
     tls: HubTls,
     cfg: ServerConfig,
+    live: Option<LiveHub>,
 }
 
 /// A bound, not yet running, listener.
 pub struct BoundHub {
     listener: TcpListener,
     tls: Arc<HubTls>,
-    app: axum::Router,
+    app: Router,
     slots: Arc<Semaphore>,
     handshake_timeout: Duration,
 }
 
 impl HubServer {
+    /// An HTTP-only Hub: no live frame sessions.
     #[must_use]
     pub fn new(store: HubStore, tls: HubTls, cfg: ServerConfig) -> Self {
-        Self { store, tls, cfg }
+        Self {
+            store,
+            tls,
+            cfg,
+            live: None,
+        }
+    }
+
+    /// A Hub that also serves live frame sessions on `/v1/frames`.
+    #[must_use]
+    pub fn with_live(mut self, live: LiveHub) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// Binds the TCP listener (use port 0 in tests, then read `local_addr`).
     pub async fn bind(self, addr: SocketAddr) -> Result<BoundHub, HubError> {
+        let state = HttpState {
+            store: self.store,
+            build: self.cfg.build,
+            source: self.cfg.source,
+        };
+        let app = match self.live {
+            Some(live) => router(state).merge(ws_router(live)),
+            None => router(state),
+        };
         Ok(BoundHub {
             listener: TcpListener::bind(addr).await?,
             tls: Arc::new(self.tls),
             slots: Arc::new(Semaphore::new(self.cfg.max_connections.max(1))),
             handshake_timeout: self.cfg.handshake_timeout,
-            app: router(HttpState {
-                store: self.store,
-                build: self.cfg.build,
-                source: self.cfg.source,
-            }),
+            app,
         })
     }
 
@@ -99,19 +127,19 @@ impl BoundHub {
         Ok(self.listener.local_addr()?)
     }
 
-    /// Accept loop. A failed handshake (for example a TLS 1.2-only client)
-    /// closes that connection only.
+    /// Accept loop. A failed handshake (for example a TLS 1.2-only client) closes
+    /// that connection only.
     pub async fn run(self) -> Result<(), HubError> {
         loop {
-            // Wait for a free slot before accepting, so excess peers queue
-            // in the kernel backlog instead of costing a task each.
+            // Wait for a free slot before accepting, so excess peers queue in the
+            // kernel backlog instead of costing a task each.
             let slot = self
                 .slots
                 .clone()
                 .acquire_owned()
                 .await
                 .expect("semaphore is never closed");
-            let (tcp, _peer) = self.listener.accept().await?;
+            let (tcp, peer) = self.listener.accept().await?;
             let tls = self.tls.clone();
             let app = self.app.clone();
             let deadline = self.handshake_timeout;
@@ -126,7 +154,22 @@ impl BoundHub {
                 let Ok(Some(tls)) = tokio::time::timeout(deadline, handshake).await else {
                     return;
                 };
-                let service = TowerToHyperService::new(app);
+                // `REQ-SYN-08` needs the connection's TLS exporter, and the
+                // handshake object is the only place it exists. Deriving it here
+                // and carrying it in a request extension keeps it out of the
+                // router's state and out of every HTTP route that does not need
+                // it, and means a handler cannot accidentally recompute it.
+                let meta = crate::ws::ConnectionMeta {
+                    peer,
+                    exporter: exporter_for(&tls),
+                };
+                let service = TowerToHyperService::new(
+                    app.layer(
+                        tower::ServiceBuilder::new()
+                            .layer(axum::Extension(ConnectInfo(peer)))
+                            .layer(axum::Extension(meta)),
+                    ),
+                );
                 let _ = auto::Builder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(tls), service)
                     .await;

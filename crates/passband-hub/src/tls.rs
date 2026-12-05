@@ -31,6 +31,10 @@ pub const HYBRID_GROUP: NamedGroup = NamedGroup::X25519MLKEM768;
 pub enum TlsSetupError {
     #[error("TLS configuration rejected: {0}")]
     Rustls(#[from] rustls::Error),
+    #[error("TLS configuration has no QUIC-compatible initial cipher suite")]
+    NoInitialSuite,
+    #[error("listener setup failed: {0}")]
+    Io(String),
 }
 
 /// Crypto provider with the key-exchange groups for `policy`, hybrid first.

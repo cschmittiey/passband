@@ -93,6 +93,10 @@ pub struct AppendAck {
     pub node_id: NodeId,
     pub seq: u64,
     pub deduplicated: bool,
+    /// The governance head this Hub believed current when it wrote, so a
+    /// client can refuse an ack from a deposed Hub (RFC 003 §1.3,
+    /// `REQ-SYN-09`). `None` before any head is recorded.
+    pub governance_head: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +155,9 @@ impl HubStore {
         let mut write = self.write_space(space).await?;
         // r[impl req-cry-06]
         write.require_visibility(false)?;
+        // r[impl req-syn-09]
+        write.require_active().await?;
+        let head = write.head();
         let existing: Option<(Vec<u8>, i64)> = sqlx::query_as(
             "SELECT node_id, seq FROM dag_nodes WHERE space_id = $1 AND author_id = $2 AND client_nonce = $3",
         )
@@ -171,6 +178,7 @@ impl HubStore {
                 node_id: existing,
                 seq: read_seq(seq)?,
                 deduplicated: true,
+                governance_head: head,
             });
         }
 
@@ -241,6 +249,7 @@ impl HubStore {
             node_id: verified.node_id,
             seq: read_seq(seq)?,
             deduplicated: false,
+            governance_head: head,
         })
     }
 

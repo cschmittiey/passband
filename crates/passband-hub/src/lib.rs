@@ -15,18 +15,28 @@
 //! ([`proposals`]) and the append-only [`modlog`]. The QUIC/WebTransport
 //! listener, the WS frame session and MLS delivery build on these later.
 
+pub mod admission;
 pub mod agents;
 pub mod fanout;
+pub mod governance;
 pub mod http;
+pub mod hub;
 pub mod modlog;
 pub mod prompts;
 pub mod proposals;
+pub mod pump;
+pub mod quic;
+pub mod ratelimit;
 pub mod server;
+pub mod session;
 pub mod source_git;
 pub mod store;
 pub mod sync;
 pub mod tls;
 pub mod version;
+pub mod webtransport;
+pub mod writer;
+pub mod ws;
 
 use std::fmt;
 
@@ -56,6 +66,22 @@ impl StreamCursor {
 impl fmt::Display for StreamCursor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.epoch, self.seq)
+    }
+}
+
+/// The wire form of a cursor (RFC 003 §2.2 `StreamCursor`).
+impl From<StreamCursor> for passband_proto::StreamCursor {
+    fn from(cursor: StreamCursor) -> Self {
+        Self {
+            epoch: cursor.epoch,
+            seq: cursor.seq,
+        }
+    }
+}
+
+impl From<passband_proto::StreamCursor> for StreamCursor {
+    fn from(cursor: passband_proto::StreamCursor) -> Self {
+        Self::new(cursor.epoch, cursor.seq)
     }
 }
 

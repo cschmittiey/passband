@@ -3,9 +3,11 @@
 //! `passband-hub` server entrypoint.
 //!
 //! `passband-hub serve` runs the TLS 1.3 listener (HTTP Tier 1 reads,
-//! `/version`, `/source.git`) against PostgreSQL from `DATABASE_URL`. Without
-//! `serve`, the binary reports the delta-sync policy it would apply, so
-//! operators can check a deployment without a database.
+//! `/version`, `/source.git`, the WebSocket frame endpoint) against PostgreSQL
+//! from `DATABASE_URL`, plus a QUIC/WebTransport listener when
+//! `--webtransport-listen` is given. Without `serve`, the binary reports the
+//! delta-sync policy it would apply, so operators can check a deployment
+//! without a database.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,6 +18,8 @@ use passband_hub::{DEFAULT_DELTA_WINDOW, StreamCursor, choose_plan};
 const USAGE: &str = "usage: passband-hub [--delta-window <events>] [--client-cursor <epoch>:<seq>]
        passband-hub serve --listen <addr:port> --tls-cert <chain.pem> --tls-key <key.pem>
                           [--require-pqc] [--source-mirror <bare-repo-dir>]
+                          [--webtransport-listen <udp-addr:port>]
+                          [--hub-url <https://hub.example>]
        (serve reads DATABASE_URL from the environment)";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,11 +29,18 @@ struct ServeArgs {
     tls_key: PathBuf,
     require_pqc: bool,
     source_mirror: Option<PathBuf>,
+    /// UDP address for the QUIC/WebTransport listener (RFC 003 §2.1 primary
+    /// transport). Without it the Hub serves the TCP fallback only.
+    webtransport_listen: Option<SocketAddr>,
+    /// This Hub's own URL as a governance head names it, so fencing can refuse a
+    /// write once the Space has moved to another Hub (`REQ-SYN-09`).
+    hub_url: Option<String>,
 }
 
 fn parse_serve(mut args: impl Iterator<Item = String>) -> Result<ServeArgs, String> {
     let (mut listen, mut cert, mut key, mut require_pqc, mut mirror) =
         (None, None, None, false, None);
+    let (mut webtransport, mut hub_url) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -43,6 +54,14 @@ fn parse_serve(mut args: impl Iterator<Item = String>) -> Result<ServeArgs, Stri
             "--tls-cert" => cert = Some(PathBuf::from(value("--tls-cert")?)),
             "--tls-key" => key = Some(PathBuf::from(value("--tls-key")?)),
             "--source-mirror" => mirror = Some(PathBuf::from(value("--source-mirror")?)),
+            "--webtransport-listen" => {
+                let v = value("--webtransport-listen")?;
+                webtransport = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --webtransport-listen address: {v}"))?,
+                );
+            },
+            "--hub-url" => hub_url = Some(value("--hub-url")?),
             "--require-pqc" => require_pqc = true,
             other => return Err(format!("unrecognized serve argument: {other}")),
         }
@@ -53,10 +72,14 @@ fn parse_serve(mut args: impl Iterator<Item = String>) -> Result<ServeArgs, Stri
         tls_key: key.ok_or("serve needs --tls-key")?,
         require_pqc,
         source_mirror: mirror,
+        webtransport_listen: webtransport,
+        hub_url,
     })
 }
 
 fn serve(args: ServeArgs) -> Result<(), String> {
+    use passband_hub::fanout::Fanout;
+    use passband_hub::hub::{LiveConfig, LiveHub};
     use passband_hub::server::{HubServer, ServerConfig};
     use passband_hub::source_git::SourceMirror;
     use passband_hub::store::HubStore;
@@ -93,13 +116,72 @@ fn serve(args: ServeArgs) -> Result<(), String> {
         let pool = sqlx::PgPool::connect(&database_url)
             .await
             .map_err(|e| format!("connecting to PostgreSQL: {e}"))?;
-        let store = HubStore::new(pool);
+        // With a URL, the store can refuse a write once a newer governance head
+        // stops naming this Hub (`REQ-SYN-09`). Without one it reports the head
+        // and keeps serving, which is correct for a single-Hub deployment.
+        let store = match &args.hub_url {
+            Some(url) => HubStore::with_url(pool, url.clone()),
+            None => HubStore::new(pool),
+        };
         store.migrate().await.map_err(|e| e.to_string())?;
         println!(
             "passband-hub {} ({}) listening on {}",
             build.version, build.commit, args.listen
         );
+
+        // The live Hub serves frame sessions on the TCP listener's `/v1/frames`
+        // route and, when configured, on a QUIC/WebTransport endpoint too. Both
+        // entry points share one store, one fan-out, and one ordered reader per
+        // Space, so a write reaches a WS client and a WebTransport client through
+        // the same commit-ordered path.
+        // The certified-device table comes from the membership store (RFC 005),
+        // which this slice does not have yet: a `Hello::Authenticated` is refused
+        // until it is wired here, rather than admitted against a guess.
+        let devices = passband_hub::hub::StaticDevices::default();
+        if devices.is_empty() {
+            eprintln!(
+                "passband-hub: no device table yet; member Hello frames are refused and only guest streams work"
+            );
+        }
+        let live = LiveHub::with_devices(
+            store.clone(),
+            Fanout::default(),
+            LiveConfig::default(),
+            devices,
+        );
+        if args.hub_url.is_none() {
+            eprintln!(
+                "passband-hub: no --hub-url; governance fencing will report the head but never refuse a write (REQ-SYN-09 needs a URL to compare against)"
+            );
+        }
+        if args.webtransport_listen.is_none() {
+            eprintln!(
+                "passband-hub: no --webtransport-listen; serving the TCP WebSocket fallback only (RFC 003 section 2.1 primary transport is QUIC)"
+            );
+        }
+        if let Some(addr) = args.webtransport_listen {
+            // Reuses HubTls semantics through the QUIC crypto config, so a client
+            // that offers X25519MLKEM768 gets it on UDP as well.
+            // The task is kept alive by the runtime for the process's lifetime;
+            // dropping the handle would not stop it, but holding it makes that
+            // explicit rather than relying on it.
+            let webtransport_task = passband_hub::webtransport::bind(
+                addr,
+                CertificateDer::pem_file_iter(&args.tls_cert)
+                    .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                    .map_err(|e| format!("reading {}: {e}", args.tls_cert.display()))?,
+                PrivateKeyDer::from_pem_file(&args.tls_key)
+                    .map_err(|e| format!("reading {}: {e}", args.tls_key.display()))?,
+                policy,
+                live.clone(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            println!("passband-hub: WebTransport listening on udp/{addr}");
+            std::mem::forget(webtransport_task);
+        }
         HubServer::new(store, tls, ServerConfig::new(build, source))
+            .with_live(live)
             .serve(args.listen)
             .await
             .map_err(|e| e.to_string())
@@ -267,10 +349,43 @@ mod tests {
                 tls_key: "k.pem".into(),
                 require_pqc: true,
                 source_mirror: None,
+                webtransport_listen: None,
+                hub_url: None,
             })
         );
         assert!(args(&["--listen", "0.0.0.0:443", "--tls-cert", "c.pem"]).is_err());
         assert!(args(&["--listen", "nope"]).is_err());
         assert!(args(&["--tls12"]).is_err(), "there is no downgrade flag");
+        // The live listeners are opt-in, and both parse when given.
+        assert_eq!(
+            args(&[
+                "--listen",
+                "0.0.0.0:443",
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--webtransport-listen",
+                "[::]:4433",
+                "--hub-url",
+                "https://hub.example"
+            ])
+            .unwrap()
+            .webtransport_listen,
+            Some("[::]:4433".parse().unwrap())
+        );
+        assert!(
+            args(&[
+                "--listen",
+                "0.0.0.0:443",
+                "--tls-cert",
+                "c.pem",
+                "--tls-key",
+                "k.pem",
+                "--webtransport-listen",
+                "nope"
+            ])
+            .is_err()
+        );
     }
 }

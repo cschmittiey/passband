@@ -11,15 +11,27 @@ publish.workspace = true
 
 [dependencies]
 passband-proto.workspace = true
-# Pure Layer 2 engine: `dry_run`/staleness re-run the exact carve solver (RFC 001 §3.3).
+# Pure Layer 2 engine: `dry_run`/staleness re-run the exact carve solver
+# (RFC 001 §3.3), and a live Post's placement reuses the same `post`
+# (`REQ-DAG-13`).
 passband-dag.workspace = true
-# Delegation, operator-attestation and signed-record verification (RFC 002, REQ-CRY-10).
+# Delegation, operator-attestation and signed-record verification (RFC 002,
+# REQ-CRY-10), plus the Hello possession proof (RFC 003, REQ-SYN-08).
+# Dual-licensed (Apache-2.0 OR MIT), which AGPL-3.0-only may link; the boundary
+# rule only forbids the reverse direction.
 passband-crypto.workspace = true
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "query", "tokio", "ws"] }
 blake3 = "1"
 chrono = { version = "0.4", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+# QUIC/WebTransport (RFC 003 §2.1). `wtransport` carries both the server and
+# the client session, so the end-to-end test drives a real WebTransport
+# connection rather than a mock.
+quinn = { version = "0.11", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
+quinn-proto = { version = "0.11", default-features = false }
+wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "quinn"] }
 minicbor = { version = "2", features = ["std"] }
 # aws-lc-rs is the rustls provider that ships the hybrid `X25519MLKEM768`
 # group (RFC 002 §2.4, REQ-CRY-02); ring has no ML-KEM.
@@ -29,6 +41,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync",
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "chrono", "uuid"] }
+# zstd for frame batches over 512 B (RFC 003 §2.2).
+zstd = "0.13"
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"
@@ -41,6 +55,11 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "net", "time", "io-util"] }
+tokio-tungstenite = "0.29"
+# The end-to-end WebTransport test needs a client that can pin a self-signed
+# certificate (`dangerous-configuration`) and a server identity to hand it
+# (`self-signed`). Both are dev-only: shipping code builds its TLS from `HubTls`.
+wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "quinn", "self-signed", "dangerous-configuration"] }
 
 [lints]
 workspace = true
