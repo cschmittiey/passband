@@ -9,12 +9,18 @@
 //!
 //! This crate supplies the PostgreSQL store, delta sync and frontier diff,
 //! live fan-out with the ephemeral lane, guest admission, the Tier 1 HTTP
-//! read path, the AGPL source endpoints, and the TLS 1.3 listener. The
-//! QUIC/WebTransport listener, the WS frame session and MLS delivery build on
-//! these later.
+//! read path, the AGPL source endpoints, and the TLS 1.3 listener, plus the
+//! agent and proposal governance engine (RFC 005): capability grants
+//! ([`agents`]), prompt layers ([`prompts`]), proposals, decisions and votes
+//! ([`proposals`]) and the append-only [`modlog`]. The QUIC/WebTransport
+//! listener, the WS frame session and MLS delivery build on these later.
 
+pub mod agents;
 pub mod fanout;
 pub mod http;
+pub mod modlog;
+pub mod prompts;
+pub mod proposals;
 pub mod server;
 pub mod source_git;
 pub mod store;

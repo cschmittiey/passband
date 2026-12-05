@@ -1123,7 +1123,8 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     let store = HubStore::new(pool.clone());
     store.migrate().await.unwrap();
     let first = installed_migrations(&pool).await;
-    assert_eq!(first.len(), 1);
+    // 0001 hub schema, 0002 append-only modlog (M1-09).
+    assert_eq!(first.len(), 2);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 
@@ -1145,6 +1146,7 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
             "mls_commits",
             "mls_key_packages",
             "mls_messages",
+            "modlog",
             "move_ledger",
             "principals",
             "space_events",
