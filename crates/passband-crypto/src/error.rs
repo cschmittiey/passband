@@ -176,6 +176,73 @@ pub enum CryptoError {
         /// The record's own timestamp.
         at_ms: i64,
     },
+
+    /// A node presented as a space genesis is not [`passband_proto::NodeKind::Governance`]
+    /// (RFC 002 §4, `REQ-CRY-12`).
+    GenesisNotGovernance {
+        /// The kind the node actually carries.
+        kind: passband_proto::NodeKind,
+    },
+    /// A space genesis node does not carry the all-zero `space_id` sentinel
+    /// (RFC 002 §4, `REQ-CRY-12`): it is naming a space that must not exist yet,
+    /// or its identifier was set from something other than its own `NodeId`.
+    GenesisSpaceIdNotSentinel {
+        /// The `space_id` the node carries.
+        space_id: passband_proto::SpaceId,
+    },
+    /// A space genesis node carries parents. A genesis is the space's first node,
+    /// and RFC 001 §2.5 rule 3 refuses a node whose parents are not already known
+    /// (RFC 002 §4).
+    GenesisHasParents {
+        /// How many parents the node claims.
+        parents: usize,
+    },
+
+    /// A `HandleClaim` breaks the pinned shape: a non-canonical or non-ascending
+    /// handle, more than 8 entries, or a signature field of the wrong width
+    /// (RFC 002 §2.5.6).
+    MalformedHandleClaim,
+    /// A `HandleClaim` carries an Ed25519-only signature. RFC 002 §2.5.6 requires
+    /// the hybrid root key, so one half must never be accepted alone.
+    HandleClaimNotHybrid,
+    /// A `HandleClaim` signature does not verify under the principal's active root
+    /// keys. Covers a tampered claim, a claim re-pointed at another principal, and
+    /// a claim signed by a superseded root (RFC 002 §2.5.6).
+    HandleClaimSignatureInvalid {
+        /// The `claim_seq` of the refused claim.
+        claim_seq: u64,
+    },
+    /// No `HandleClaim` is held for the principal, so there is no signed handle
+    /// list to compare against (RFC 002 §2.5.6).
+    HandleClaimMissing,
+    /// Two different valid `HandleClaim`s share one `claim_seq`: equivocation. No
+    /// handle of that principal verifies until a higher `claim_seq` appears
+    /// (RFC 002 §2.5.6).
+    HandleClaimEquivocation {
+        /// The contested `claim_seq`.
+        claim_seq: u64,
+    },
+    /// The handle does not map onto the canonical grammar (RFC 002 §2.5.6).
+    HandleNotCanonical,
+    /// The handle's namespace named no principal, named two different principals,
+    /// or answered in a form the RFC does not accept (RFC 002 §2.5.6).
+    HandleUnresolved,
+    /// The forward record resolves to a different principal than the one whose
+    /// claim was checked. The two directions disagree, so the handle is not
+    /// verified (`REQ-CRY-09`).
+    HandleForwardMismatch {
+        /// The principal the signed claim belongs to.
+        expected: PrincipalId,
+        /// The principal the forward record named.
+        found: PrincipalId,
+    },
+    /// The canonical handle is absent from the principal's current signed claim.
+    /// A handle nobody signed is never verified (`REQ-CRY-09`, RFC 002 §2.5.6).
+    HandleNotInClaim,
+    /// The handle's display form fails the UTS #39 §5.2 *Highly Restrictive*
+    /// level, so it may be a mixed-script lookalike and is never shown as
+    /// verified (RFC 002 §2.5.6).
+    HandleHomograph,
 }
 
 impl fmt::Display for CryptoError {
@@ -290,6 +357,50 @@ impl fmt::Display for CryptoError {
                 "device {device_seq} was revoked at {revoked_at_ms} and the record claiming {at_ms} \
                  has no prior-admission evidence"
             ),
+
+            Self::GenesisNotGovernance { kind } => {
+                write!(
+                    f,
+                    "a space genesis must be a Governance node, found {kind:?}"
+                )
+            },
+            Self::GenesisSpaceIdNotSentinel { space_id } => write!(
+                f,
+                "a space genesis must carry the all-zero space_id sentinel, found {space_id}"
+            ),
+            Self::GenesisHasParents { parents } => {
+                write!(f, "a space genesis must have no parents, found {parents}")
+            },
+
+            Self::MalformedHandleClaim => {
+                f.write_str("handle claim is not in the canonical RFC 002 §2.5.6 shape")
+            },
+            Self::HandleClaimNotHybrid => {
+                f.write_str("a handle claim must carry a hybrid Ed25519 + ML-DSA-65 signature")
+            },
+            Self::HandleClaimSignatureInvalid { claim_seq } => write!(
+                f,
+                "handle claim {claim_seq} does not verify under the principal's active root keys"
+            ),
+            Self::HandleClaimMissing => f.write_str("no handle claim is held for this principal"),
+            Self::HandleClaimEquivocation { claim_seq } => write!(
+                f,
+                "two different valid handle claims share claim_seq {claim_seq}"
+            ),
+            Self::HandleNotCanonical => f.write_str("handle is not in canonical form"),
+            Self::HandleUnresolved => {
+                f.write_str("the handle's forward record names no single principal")
+            },
+            Self::HandleForwardMismatch { expected, found } => write!(
+                f,
+                "handle resolves to {found} but the signed claim belongs to {expected}"
+            ),
+            Self::HandleNotInClaim => {
+                f.write_str("the current signed handle claim does not list this handle")
+            },
+            Self::HandleHomograph => {
+                f.write_str("handle fails the UTS #39 highly restrictive homograph check")
+            },
         }
     }
 }

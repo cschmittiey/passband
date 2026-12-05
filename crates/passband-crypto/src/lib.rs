@@ -4,8 +4,9 @@
 //! Byte-exact identity records, derived IDs and signing messages live in
 //! `passband-proto` (RFC 002 §2.5). This crate replays a principal's key log,
 //! verifies signatures over those messages under the pinned contexts, decides
-//! whether a node's signing device is authorized to author it, and holds the
-//! M-of-N steward counting rule.
+//! whether a node's signing device is authorized to author it, derives a
+//! Space's permanent identifier from its genesis node, verifies human handles
+//! against a root-signed claim, and holds the M-of-N steward counting rule.
 //!
 //! Three rules shape the verification half of the crate:
 //!
@@ -26,14 +27,21 @@
 
 mod contexts;
 mod error;
+mod handle;
 mod keylog;
 mod signatures;
+mod spaceid;
 mod verifier;
 
 use std::collections::BTreeSet;
 use std::fmt;
 
 pub use error::CryptoError;
+pub use handle::{
+    ForwardRecord, HandleProof, TXT_PREFIX, VerifiedHandle, WELL_KNOWN_PREFIX,
+    current_handle_claim, is_homograph_safe, normalize_handle, resolve_dns_txt, resolve_well_known,
+    verify_handle, verify_handle_claim,
+};
 pub use keylog::{
     DeviceState, IdentityState, principal_id, replay_key_log, replay_key_log_entries,
     root_commitment,
@@ -43,6 +51,7 @@ pub use passband_proto::{
     PrincipalId, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature, SignatureContext,
     SignatureError, SignatureScheme, SignedObject, encode_hex, signing_message,
 };
+pub use spaceid::{GENESIS_SENTINEL, genesis_space_id, space_id, space_id_from_signed_bytes};
 
 pub use contexts::{
     ALL as CONTEXTS, CAPABILITY_GRANT, DELEGATION_CERT, DELEGATION_REVOKE, DEVICE_CERT, GOVERNANCE,
