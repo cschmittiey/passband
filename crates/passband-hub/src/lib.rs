@@ -12,16 +12,18 @@
 //! read path, the AGPL source endpoints, and the TLS 1.3 listener, plus the
 //! agent and proposal governance engine (RFC 005): capability grants
 //! ([`agents`]), prompt layers ([`prompts`]), proposals, decisions and votes
-//! ([`proposals`]) and the append-only [`modlog`]. The QUIC/WebTransport
-//! listener, the WS frame session and MLS delivery build on these later.
+//! ([`proposals`]) and the append-only [`modlog`]. The untrusted MLS delivery
+//! service ([`mls`]) is an internal API; it does not terminate an MLS group.
 
 pub mod admission;
 pub mod agents;
+pub mod blobs;
 pub mod fanout;
 pub mod governance;
 pub mod http;
 pub mod hub;
 pub mod layer2;
+pub mod mls;
 pub mod modlog;
 pub mod prompts;
 pub mod proposals;
