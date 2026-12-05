@@ -165,6 +165,35 @@ Wire errors for actionable refusals carry stable enum codes (never parsed from p
 
 Refusals outside the naming layer are defined with their RFCs: `NonceReuse` (RFC 003 §2.3), and `PermissionDenied` plus the Proposal status codes (RFC 005 §6).
 
+### 3.6 Verifiable Layer 2 (`SignedNamingOp` Log — Resolves OQ-DAG-7)
+To ensure Mirror Hubs never have to trust an Active Hub's Layer 2 state blindly, to let E2EE clients replay topic carving locally (RFC 002 OQ-CRY-5), and to enable cryptographic post-hoc Hub resurrection from client caches (RFC 003 §1.4), every mutating Layer 2 naming operation (`CreateTopic`, `Name`, `Move`, `Rename`, `Unname`) is an **actor-signed `SignedNamingOp` record** appended to the Space's ordered event log:
+
+```rust
+pub struct SignedNamingOp {
+    pub op_id: [u8; 32],             // BLAKE3 of canonical CBOR without signature
+    pub space_id: SpaceId,
+    pub actor: PrincipalId,          // Principal invoking the op (or approver of an executed Proposal)
+    pub device_seq: u32,
+    pub prev_op_id: Option<[u8; 32]>,// Optional causal hint; total order is fixed by space seq or recovery replay
+    pub authored_at_ms: i64,
+    pub op: NamingOpKind,            // CreateTopic | Name | Move | Rename | Unname
+    pub proposal_ref: Option<NodeId>,// Set when executed via an approved Proposal (RFC 005 §4)
+    pub signature: Signature,        // Signed by actor's certified device key under `passband:v1:naming-op`
+}
+
+pub enum NamingOpKind {
+    CreateTopic { topic_id: TopicId, root: NodeId, slug: String, default_lens: LensKind },
+    Name { topic_id: TopicId, tops: Vec<NodeId>, slug: String, default_lens: LensKind },
+    Move { tops: Vec<NodeId>, dest_topic: TopicId },
+    Rename { topic_id: TopicId, slug: String },
+    Unname { topic_id: TopicId },
+}
+```
+
+- **Pure replay & zero Hub forgery (`REQ-DAG-13`):** Because `passband_dag::ownership::resolve` and the six operations in §3.3 are 100% pure, Mirrors and clients derive Layer 2 tables (`topics`, `origins`, `leaves`, `merge_homes`, `move_ledger`) by verifying every `SignedNamingOp` signature and capability grant and replaying them in order. A rogue Active Hub cannot fabricate a `Move`, `Rename`, or `Unname` under any principal's identity.
+- **Deterministic `TopicId`:** For `CreateTopic` and `Name`, the submitting actor supplies a fresh UUIDv7 `topic_id` inside the signed op so Mirrors, clients, and recovered Hubs derive byte-identical `TopicId`s on replay.
+- **Post-hoc replay determinism:** If a Space is rebuilt post-hoc from a union of client caches without an unbroken `seq` stream (RFC 003 §1.4), `SignedNamingOp`s whose referenced nodes are present are replayed in deterministic topological/timestamp order `(prev_op_id causal edges, authored_at_ms, op_id)`, skipping any op that no longer satisfies §3.4 invariants rather than corrupting the partition.
+
 ## 4. Layer 3: Rhythm-Based Liveness & Derived Views
 
 ### 4.1 Scale-Free Liveness Inputs
@@ -228,6 +257,9 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 > r[req-dag-12]
 > - **`REQ-DAG-12` Purgeable detached payloads:** `Node` envelopes commit to `payload_digest` and `payload_len` over canonical CBOR payload bytes; purging payload bytes (`WireNode.payload = None`) MUST leave `NodeId`, author signature verification, parent connectivity, and Layer 2 topic ownership valid.
 
+> r[req-dag-13]
+> - **`REQ-DAG-13` Verifiable Layer 2 replay:** Every mutating Layer 2 naming operation (`CreateTopic`, `Name`, `Move`, `Rename`, `Unname`) MUST be carried as an actor-signed `SignedNamingOp` (`passband:v1:naming-op`); Mirrors and clients MUST reject unsigned or unauthorized naming ops and MUST derive an identical single-home partition and `leaves` set by replaying the verified op log through `passband-dag`.
+
 ## 6. Open Questions
 
 - **OQ-DAG-1** *(Resolved → §3.4, `REQ-DAG-10`)*: `Name`/`Move` record `merge_homes` for both in-run split merges and outside-run split origins (matching `mux` `recordSplitParents`).
@@ -236,4 +268,4 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 - **OQ-DAG-4** *(Resolved → §2.2)*: `Node` carries per-principal `device_seq: u32` (CBOR key `4`).
 - **OQ-DAG-5** *(Resolved → §2.2)*: Canonical CBOR maps use pinned small unsigned integer keys (COSE/CWT style).
 - **OQ-DAG-6 Slug comparison.** RFC 003's `UNIQUE (space_id, slug)` is byte-exact, so `General`, `general`, and `gеneral` (with a Cyrillic `е`) are three different topics. Options: ASCII-only `[a-z0-9-]{1,64}`, or Unicode slugs enforced and compared with the PRECIS UsernameCaseMapped profile (RFC 8265) plus a UTS #39 confusable-skeleton check. Either way, the Hub indexes a normalized `slug_key`, not the display slug.
-- **OQ-DAG-7 Verifiable Layer 2.** `Name`, `Move`, `Rename`, and `Unname` are authenticated requests, not signed records. So Mirrors (RFC 003 §1.2) must trust the Active Hub's Layer 2 snapshots, and a rogue Hub could fabricate moves under any `actor`. *Recommendation:* actor-signed `NamingOp` records appended to the space event log, which Mirrors and clients replay through `passband_dag`. `resolve` being pure already makes replay possible, and E2EE spaces need client-side Layer 2 anyway (RFC 002 OQ-CRY-5).
+- **OQ-DAG-7** *(Resolved → §3.6, `REQ-DAG-13`)*: Mutating Layer 2 operations are actor-signed `SignedNamingOp` records replayed deterministically by Mirrors, clients, and recovered Hubs.
