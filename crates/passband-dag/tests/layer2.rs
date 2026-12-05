@@ -992,3 +992,260 @@ fn leaves_are_recomputed_as_merges_land() {
     // The merge's parents both sit in one topic, so no split record is needed.
     assert!(space.merge_homes.is_empty());
 }
+
+// r[verify req-dag-06]
+// r[verify req-dag-07]
+// r[verify req-dag-08]
+#[test]
+fn naming_a_parentless_run_root_is_refused_and_leaks_nothing() {
+    // #46: `Move` may relocate a whole top-level run out of its topic, and a
+    // top-level topic emptied that way is never deleted (§3.3). The parentless
+    // root therefore lives on in another topic, where `Name` used to accept it
+    // as a carve target and seat it as the new topic's `original_origin`.
+    // §3.1 then calls that topic top-level, and §3.3's `Unname` refuses it for
+    // the life of the space: the topic row and its slug leak, and `REQ-DAG-06`
+    // cannot hold because the reversal is impossible.
+    //
+    // §2.4 says the only way to create a top-level topic is a root post into
+    // `NewTopic`. `Name` cannot forge one, so the carve is refused instead —
+    // and `Preview` refuses identically, because it runs the same solver.
+    let a = nid(1);
+    let general = tid(1);
+    let other = tid(2);
+    let mut space = SpaceState::new();
+    for (node, topic, slug, at) in [
+        (a, general, "general", 1_000),
+        (nid(50), other, "other", 2_000),
+    ] {
+        post(
+            &mut space,
+            NodeHeader::topology(node, vec![], NodeKind::Message, at),
+            PostTarget::NewTopic {
+                topic_id: topic,
+                slug: slug.to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("root");
+    }
+
+    // The whole top-level run leaves `general`, which survives empty (§3.3).
+    move_run(&mut space, &[a], other, ctx(3_000)).expect("move the parentless root");
+    assert_eq!(resolve(&space).home_of(&a), Some(other));
+    assert!(
+        space.topics.contains_key(&general),
+        "§3.3: an emptied top-level topic is never deleted"
+    );
+    assert!(
+        space.topics[&general].origins.is_empty() && space.topics[&general].leaves.is_empty(),
+        "the surviving top-level topic has no frontier"
+    );
+    // `other` still owns its own root, so this is not a `WholeTopic` carve: the
+    // only thing that can and must refuse it is the parentless-root rule.
+    assert!(resolve(&space).members(other).len() > 1);
+
+    let before = space.clone();
+    let expected = RefusalCode::ParentlessRoot { node_id: a };
+
+    // REQ-DAG-07: preview refuses with the same typed code.
+    assert_eq!(
+        preview(&space, &[a]),
+        Err(expected.clone()),
+        "Preview must refuse a parentless run root"
+    );
+
+    // REQ-DAG-08: `Name` refuses and leaves Layer 1 + Layer 2 byte-identical.
+    let thread = tid(3);
+    let outcome = name(
+        &mut space,
+        &[a],
+        "thread",
+        LensKind::Stream,
+        ctx(4_000),
+        thread,
+    );
+    assert_eq!(
+        outcome,
+        Err(expected),
+        "Name must refuse a parentless run root"
+    );
+    assert_eq!(space, before, "REQ-DAG-08: refused Name mutated state");
+    assert!(
+        !space.topics.contains_key(&thread),
+        "no topic row may be leaked by a refused Name"
+    );
+
+    // And the slug stays free: the refusal did not seat a row that would keep
+    // `ensure_slug_free` rejecting the name forever.
+    reply(&mut space, 2, &[50], other, 5_000);
+    let carved = name(
+        &mut space,
+        &[nid(2)],
+        "thread",
+        LensKind::Stream,
+        ctx(5_100),
+        thread,
+    )
+    .expect("the same slug is still free for a legal carve");
+    assert_eq!(carved, thread);
+    assert_invariants(&space);
+}
+
+// r[verify req-dag-07]
+#[test]
+fn a_parentless_root_refuses_as_whole_topic_when_it_is_the_whole_topic() {
+    // `Name` never carves an entire topic, so `WholeTopic` is the refusal that
+    // tells the client to offer `Rename` instead (§3.3). Every top-level topic
+    // holds a parentless root in its `origins` at least once, so the parentless
+    // rule must not shadow that better message: it applies only to a partial
+    // carve, which is the shape that used to leak.
+    let (space, general) = branchy();
+    let mut whole = space.clone();
+    let before = whole.clone();
+    assert_eq!(
+        preview(&whole, &[nid(1)]),
+        Err(RefusalCode::WholeTopic { topic_id: general }),
+        "a full top-level carve keeps its actionable WholeTopic refusal"
+    );
+    assert_eq!(
+        name(
+            &mut whole,
+            &[nid(1)],
+            "everything",
+            LensKind::Stream,
+            ctx(4_000),
+            tid(6),
+        ),
+        Err(RefusalCode::WholeTopic { topic_id: general }),
+        "REQ-DAG-07: Name must agree with Preview"
+    );
+    assert_eq!(whole, before, "REQ-DAG-08: refused Name mutated state");
+
+    // The same parentless root, carved out of a topic that still owns another
+    // root: a partial carve, so the parentless rule is what refuses it. A
+    // top-level topic that was emptied and refilled legitimately holds several
+    // parentless roots, which is the shape that used to leak.
+    let (mut partial, general, other) = two_topics();
+    move_run(&mut partial, &[nid(1)], other, ctx(4_050)).expect("empty general");
+    post(
+        &mut partial,
+        NodeHeader::topology(nid(9), vec![], NodeKind::Message, 4_100),
+        PostTarget::Topic(general),
+    )
+    .expect("refill the emptied top-level topic");
+    move_run(&mut partial, &[nid(1)], general, ctx(4_150)).expect("move the root back");
+    assert_eq!(
+        space.topics[&general].origins.len(),
+        1,
+        "sanity: the first fixture has one root"
+    );
+    assert_eq!(
+        resolve(&partial).members(general),
+        BTreeSet::from([nid(1), nid(9)]),
+        "the topic now holds two parentless roots"
+    );
+    assert!(!resolve(&partial).members(other).is_empty());
+    let before = partial.clone();
+    assert_eq!(
+        preview(&partial, &[nid(1)]),
+        Err(RefusalCode::ParentlessRoot { node_id: nid(1) })
+    );
+    assert_eq!(
+        name(
+            &mut partial,
+            &[nid(1)],
+            "root-only",
+            LensKind::Stream,
+            ctx(4_200),
+            tid(6),
+        ),
+        Err(RefusalCode::ParentlessRoot { node_id: nid(1) })
+    );
+    assert_eq!(partial, before, "REQ-DAG-08: refused Name mutated state");
+}
+
+// r[verify req-dag-07]
+#[test]
+fn move_still_relocates_a_parentless_root() {
+    // The refusal belongs to `Name` alone: `Move` legitimately relocates a whole
+    // top-level run (§3.3), and the sweep depends on it. This is the positive
+    // control that the new rule did not spread to the wrong operation.
+    let (mut space, general, other) = two_topics();
+    move_run(&mut space, &[nid(1)], other, ctx(3_000)).expect("Move must still accept the root");
+    assert_eq!(resolve(&space).home_of(&nid(1)), Some(other));
+    assert!(space.topics.contains_key(&general));
+    assert_invariants(&space);
+}
+
+// r[verify req-dag-06]
+// r[verify req-dag-08]
+#[test]
+fn the_issue_46_reproduction_now_fails_cleanly_instead_of_leaking_a_slug() {
+    // The literal five-step reproduction from #46. Before the fix, step 4 was
+    // accepted and step 5 refused with `TopLevelTopic`, leaving a topic row and
+    // the slug `thread` occupied for the life of the space. Now step 4 refuses,
+    // state is untouched, and — the part that matters to a user — the name is
+    // still available for a carve that is legal.
+    let a = nid(1);
+    let b = nid(50);
+    let general = tid(1);
+    let other = tid(2);
+    let thread = tid(3);
+    let mut space = SpaceState::new();
+    for (node, topic, slug, at) in [(a, general, "general", 1_000), (b, other, "other", 2_000)] {
+        post(
+            &mut space,
+            NodeHeader::topology(node, vec![], NodeKind::Message, at),
+            PostTarget::NewTopic {
+                topic_id: topic,
+                slug: slug.to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("root");
+    }
+    move_run(&mut space, &[a], other, ctx(3_000)).expect("move the parentless root");
+    let before = resolve(&space);
+
+    assert_eq!(
+        preview(&space, &[a]),
+        Err(RefusalCode::ParentlessRoot { node_id: a }),
+        "step 3 used to accept"
+    );
+    let untouched = space.clone();
+    assert_eq!(
+        name(
+            &mut space,
+            &[a],
+            "thread",
+            LensKind::Stream,
+            ctx(4_000),
+            thread,
+        ),
+        Err(RefusalCode::ParentlessRoot { node_id: a }),
+        "step 4 used to accept"
+    );
+    assert_eq!(space, untouched, "REQ-DAG-08: nothing changed");
+    assert!(
+        !space.topics.contains_key(&thread),
+        "no topic row leaked, so no `TopLevelTopic` dead end can exist"
+    );
+    assert_eq!(resolve(&space), before, "the partition is unchanged");
+
+    // The slug `thread` is genuinely free, not silently burned.
+    let mut demo = space.clone();
+    reply(&mut demo, 2, &[50], other, 4_050);
+    let thread2 = name(
+        &mut demo,
+        &[nid(2)],
+        "thread",
+        LensKind::Stream,
+        ctx(4_100),
+        thread,
+    );
+    assert_eq!(
+        thread2,
+        Ok(thread),
+        "the refused Name must not have reserved the slug"
+    );
+}

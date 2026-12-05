@@ -309,6 +309,12 @@ pub fn refusals() -> Vec<(&'static str, RefusalCode)> {
             RefusalCode::TopLevelTopic { topic_id: topic(4) },
         ),
         (
+            "refusal-parentless-root",
+            RefusalCode::ParentlessRoot {
+                node_id: node_id(8),
+            },
+        ),
+        (
             "refusal-duplicate-slug",
             RefusalCode::DuplicateSlug {
                 slug: "general".into(),

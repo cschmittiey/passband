@@ -33,6 +33,7 @@ pub enum RefusalCode {
     NonceReuse { existing: NodeId },
     PermissionDenied { capability: Capability },
     Proposal(ProposalRefusal),
+    ParentlessRoot { node_id: NodeId },
 }
 
 impl RefusalCode {
@@ -54,6 +55,7 @@ impl RefusalCode {
             Self::NonceReuse { .. } => "nonce_reuse",
             Self::PermissionDenied { .. } => "permission_denied",
             Self::Proposal(_) => "proposal",
+            Self::ParentlessRoot { .. } => "parentless_root",
         }
     }
 }
@@ -122,7 +124,8 @@ refusal!(
     EmptyTops => 10,
     ClockSkew { hub_now_ms: i64 } => 11,
     NonceReuse { existing: NodeId } => 12,
-    PermissionDenied { capability: Capability } => 13
+    PermissionDenied { capability: Capability } => 13,
+    ParentlessRoot { node_id: NodeId } => 15
 );
 
 array_struct!(HelloAck {

@@ -267,8 +267,20 @@ pub fn is_top_level(space: &SpaceState, topic_id: TopicId) -> bool {
     space
         .topics
         .get(&topic_id)
-        .and_then(|topic| space.nodes.get(&topic.original_origin))
-        .is_some_and(|header| header.parents.is_empty() && !header.is_annotation())
+        .is_some_and(|topic| is_parentless(space, topic.original_origin))
+}
+
+/// Returns `true` when `node` is a topology root with no parents (RFC 001 §2.4).
+///
+/// This is the single predicate behind "top-level" (§3.1) and behind the
+/// `ParentlessRoot` carve refusal (§3.3/§3.5), so the two can never disagree
+/// about which node would forge a top-level topic.
+#[must_use]
+pub fn is_parentless(space: &SpaceState, node: NodeId) -> bool {
+    space
+        .nodes
+        .get(&node)
+        .is_some_and(|header| !header.is_annotation() && header.parents.is_empty())
 }
 
 /// Returns `true` when `topic` begins at `node`.

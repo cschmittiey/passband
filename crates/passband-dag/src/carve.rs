@@ -130,15 +130,30 @@ pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCo
 /// outcome of the two can never diverge. `Move` uses [`solve`] directly
 /// because relocating a whole topic is legal there.
 ///
+/// A carve whose `run_root` is a parentless root is refused
+/// ([`RefusalCode::ParentlessRoot`]): `Name` seats that node as the new topic's
+/// `original_origin`, and §3.1 calls a topic top-level exactly when its
+/// `original_origin` is a parentless root — so the topic `Name` created could
+/// never be dissolved by `Unname` (§3.3, `RefusalCode::TopLevelTopic`), leaking
+/// the row and its slug for the life of the space. §2.4 reserves top-level
+/// creation to a root post into `NewTopic`. Checked after `WholeTopic` so a
+/// full-topic carve keeps the refusal that tells the client to offer `Rename`.
+///
 /// # Errors
 /// Every refusal [`solve`] produces, plus `WholeTopic` when the carve would take
-/// every node its home topic owns.
+/// every node its home topic owns, and `ParentlessRoot` when the run root has no
+/// parents.
 // r[impl req-dag-07]
 pub fn preview(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCode> {
     let plan = solve(space, tops)?;
     if plan.nodes == ownership::resolve(space).members(plan.home) {
         return Err(RefusalCode::WholeTopic {
             topic_id: plan.home,
+        });
+    }
+    if ownership::is_parentless(space, plan.run_root) {
+        return Err(RefusalCode::ParentlessRoot {
+            node_id: plan.run_root,
         });
     }
     Ok(plan)
