@@ -18,11 +18,14 @@
 //! verified under the wrong context.
 
 /// Every source file in this crate, as `(path, contents)`.
-const SOURCES: [(&str, &str); 5] = [
+const SOURCES: [(&str, &str); 8] = [
     ("src/lib.rs", include_str!("../src/lib.rs")),
     ("src/contexts.rs", include_str!("../src/contexts.rs")),
     ("src/error.rs", include_str!("../src/error.rs")),
+    ("src/handle.rs", include_str!("../src/handle.rs")),
+    ("src/keylog.rs", include_str!("../src/keylog.rs")),
     ("src/signatures.rs", include_str!("../src/signatures.rs")),
+    ("src/spaceid.rs", include_str!("../src/spaceid.rs")),
     ("src/verifier.rs", include_str!("../src/verifier.rs")),
 ];
 
@@ -67,6 +70,9 @@ fn every_verifying_module_goes_through_the_context_helper() {
     let modules = [
         ("src/verifier.rs", "verify_signature"),
         ("src/signatures.rs", "signing_message"),
+        // A handle claim is a signed record like any other: it must not reach a
+        // primitive directly.
+        ("src/handle.rs", "verify_signature"),
     ];
     for (path, helper) in modules {
         let contents = SOURCES

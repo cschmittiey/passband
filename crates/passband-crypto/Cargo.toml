@@ -17,8 +17,10 @@ ml-dsa = ["dep:ml-dsa"]
 
 [dependencies]
 ed25519-consensus = { version = "2.1", default-features = false }
+idna = "1.1.0"
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
 passband-proto.workspace = true
+unicode-security = "0.1.3"
 
 [dev-dependencies]
 blake3 = "1.8.9"
