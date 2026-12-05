@@ -46,6 +46,14 @@ twice when it was written out):
   `tracey query rule req-cry-NN`, which owns them. `tests/requirements_map.rs`
   asserts both halves mechanically: every `mod::*` count equals the file's
   `#[test]` tally, and every `mod::test_name` cited below resolves to a real `fn`.
+- **Replay authenticates, so key-log fixtures are really signed.** Every
+  `IdentityState` comes from `replay_key_log`, which checks each entry's hybrid
+  signature against the keys RFC 002 §2.5.3 names for its operation and refuses an
+  ineligible (small-order or off-curve) enrolled Ed25519 key. A fixture with filler
+  signature bytes is a forged log and is refused. So the suites that build identities
+  (`keylog_replay`, `agent_policy`, `delegation_policy`, `governance_policy`) need
+  real ML-DSA-65 signing and are gated on `ml-dsa`; with the feature off, replay
+  answers `MlDsaUnsupported` ("cannot check"), never a verdict.
 - **Two sweeps are gated on `ml-dsa`.** `mutating_any_signed_keylog_field_*` and
   `mutating_any_signed_handle_claim_*` need a real hybrid signature to start from: a
   key-log entry and a handle claim are hybrid-signed by the wire contract, so with
@@ -62,12 +70,13 @@ twice when it was written out):
 | `verifier_with_keylog::a_replayed_key_log_resolves_devices_and_revocation_ends_verification` | a replayed log plus the verifier compose |
 | `end_to_end::genesis_through_delegation_to_revocation_walks_the_whole_public_api` | the same node verifies, then stops verifying after revocation |
 | `properties::mutating_any_signed_node_field_fails_verification` | every signed node field, plus `target` in both `Option` directions |
+| `keylog_replay::an_appended_device_signed_by_a_foreign_root_is_refused` | a device key cannot be grafted onto a real principal's log, so its nodes cannot be authored |
 
 ## REQ-CRY-05 — steward threshold enforcement
 
 | test | what it pins |
 | --- | --- |
-| `governance_policy::*` (16 tests) | distinctness on `steward`, author must be seated, rotated-out stewards, duplicate ballots |
+| `governance_policy::*` (18 tests) | distinctness on `steward`, author must be seated, rotated-out stewards, duplicate ballots counted once, including one steward approving from two devices (different bytes, one vote); a non-counting approval is set aside with its reason, so junk relayed beside a node cannot veto it |
 | `lib::quorum_counts_only_distinct_seated_stewards` | non-stewards cannot inflate quorum |
 | `lib::malformed_keysets_are_refused` | zero threshold, threshold > N, duplicate seats |
 | `end_to_end::steward_quorum_and_agent_attestation_hold_alongside_the_delegation_walk` | 2-of-3 accepts, 1 ballot does not |
@@ -82,12 +91,13 @@ twice when it was written out):
 | `zip215::non_canonical_s_is_rejected_for_a_real_signature` | `s >= L` malleability |
 | `verifier_with_keylog::the_log_root_signature_is_checkable_with_the_pinned_rule` | a real signature checked with the pinned rule |
 | `no_bypass::only_the_primitive_module_constructs_verification_keys` | no module can install a second Ed25519 rule |
+| `key_eligibility::*` (3 tests) | enrollment refuses small-order keys (#43) without moving any published verdict; a small-order key is forged with no secret |
 
 ## REQ-CRY-08 — signature context separation
 
 | test | what it pins |
 | --- | --- |
-| `cross_context::*` (3 tests) | a signature for one type does not verify as another |
+| `cross_context::*` (5 tests) | a signature for one type does not verify as another; the full 11 × 12 context matrix with exact variants, `label` presented as `node` by name; every wire string round-trips |
 | `contexts::contexts_match_proto_and_are_pairwise_unambiguous` | the register matches proto, no prefix collisions |
 | `fixture_consistency::contexts_fixture_matches_the_pinned_wire_table` | the pinned table, 12 distinct messages per digest |
 | `fixture_consistency::contexts_fixture_is_prefix_free` | prefix-freedom, plus the reserved `device-cert` context refusing every signature |
@@ -125,8 +135,8 @@ decode instead.
 
 | test | what it pins |
 | --- | --- |
-| `keylog_replay::*` (19 tests) | genesis placement, hash links, device_seq monotonicity, revoke-as-mark |
-| `golden_keylog::committed_full_log_replays_to_the_committed_identity` | proto's committed `keylog-full.vec` |
+| `keylog_replay::*` (27 tests) | genesis placement, hash links, device_seq monotonicity, revoke-as-mark; the signer of each op (genesis by itself, devices by the active root, rotation by the standby), both hybrid halves, and enrollment eligibility |
+| `golden_keylog::*` (2 tests) | proto's codec vector derives its `PrincipalId` but is refused by replay (placeholder keys); the signed fixture replays to the committed identity |
 | `conformance::genesis_fixture_reproduces_principal_id` | `PrincipalId` from the pinned genesis, independently re-derived |
 | `fixture_consistency::key_log_fixture_replays_from_pinned_digests` | every entry digest and hash link pinned |
 | `fixture_consistency::key_log_fixture_rotation_is_pre_committed` | the standby commitment, before and after rotation |

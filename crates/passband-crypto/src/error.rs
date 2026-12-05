@@ -50,6 +50,27 @@ impl fmt::Display for HumanOnlyScope {
     }
 }
 
+/// Why an Ed25519 public key may not be enrolled in a key log
+/// (RFC 002 §2.5.3 "Key eligibility").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyIneligibility {
+    /// The 32 bytes do not decode to a curve point under the decoder the
+    /// pinned ZIP 215 verifier uses.
+    NotAPoint,
+    /// The point has small order (`[8]A` is the identity), which includes the
+    /// identity point itself.
+    SmallOrder,
+}
+
+impl fmt::Display for KeyIneligibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAPoint => f.write_str("not a curve point"),
+            Self::SmallOrder => f.write_str("small-order point"),
+        }
+    }
+}
+
 /// Why a key log cannot be replayed, or why a signature is not acceptable
 /// (RFC 002 §2.4, §2.5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +151,32 @@ pub enum CryptoError {
     DeviceAlreadyRevoked {
         /// The twice-revoked device.
         device_seq: u32,
+    },
+    /// A key-log entry's hybrid signature does not verify under the keys RFC 002
+    /// §2.5.3 names for its operation: its own `root_pubkeys` for `Genesis`, the
+    /// active root for `DeviceCertIssue` / `DeviceCertRevoke`, and its own
+    /// `new_root_pubkeys` for `RootRotate`.
+    ///
+    /// The "cannot check" outcomes ([`CryptoError::MlDsaUnsupported`]) are not
+    /// folded into this variant, so a verifier built without ML-DSA-65 support
+    /// never reports a genuine log as forged.
+    KeyLogSignatureInvalid {
+        /// The entry whose signature failed.
+        log_seq: u64,
+    },
+    /// A key-log entry enrolls an Ed25519 key that may not sign for a principal
+    /// (RFC 002 §2.5.3 "Key eligibility"): the bytes are not an Edwards point
+    /// under the pinned decoder, or the point has small order. A small-order
+    /// key verifies a signature `(R = [s]B, s)` over every message under the
+    /// cofactored ZIP 215 equation, so anyone could sign as it.
+    ///
+    /// This is an enrollment rule only. The raw ZIP 215 verifier
+    /// ([`crate::verify_ed25519_zip215`]) and its vectors are unchanged.
+    IneligibleEd25519Key {
+        /// The entry that tried to enroll the key.
+        log_seq: u64,
+        /// Why the key is ineligible.
+        reason: KeyIneligibility,
     },
 
     /// The Ed25519 public key bytes do not decode to a point on the twisted
@@ -475,10 +522,11 @@ pub enum CryptoError {
         /// The principal whose ballot does not count.
         steward: PrincipalId,
     },
-    /// The same `steward` submitted more than one approval. Distinctness is on
-    /// `PrincipalId` (RFC 002 §4), so a repeat can never add a vote; it is
-    /// reported instead of silently collapsed because a duplicated ballot on a
-    /// governance node is either a bug or an equivocation attempt.
+    /// A further approval from a `steward` whose approval already counted.
+    /// Distinctness is on `PrincipalId` (RFC 002 §4), so a repeat can never add a
+    /// vote. It is reported in [`crate::GovernanceTally::ignored`], not raised
+    /// against the node: approvals travel beside the node, and a duplicate must
+    /// not let a relay veto a quorate one.
     DuplicateStewardBallot {
         /// The steward that signed twice.
         steward: PrincipalId,
@@ -560,6 +608,16 @@ impl fmt::Display for CryptoError {
             },
             Self::DeviceAlreadyRevoked { device_seq } => {
                 write!(f, "device {device_seq} is already revoked")
+            },
+            Self::KeyLogSignatureInvalid { log_seq } => write!(
+                f,
+                "entry {log_seq} is not signed by the keys RFC 002 §2.5.3 names for its operation"
+            ),
+            Self::IneligibleEd25519Key { log_seq, reason } => {
+                write!(
+                    f,
+                    "entry {log_seq} enrolls an ineligible Ed25519 key: {reason}"
+                )
             },
 
             Self::InvalidEd25519PublicKey => {

@@ -42,12 +42,13 @@
 //!
 //! What this rule deliberately does **not** decide is whether the public key is
 //! one a Passband principal is allowed to enroll. A key of small order, and even
-//! the identity point, pass ZIP 215 — hence rows 9-11 of the published set are
-//! accepted — but a device certificate is issued by a root key in a signed key
-//! log, so enrollment eligibility is an authorization question for this crate's
-//! verification path and RFC 002 §2.5.2, not a signature question. Conflating
-//! the two is how a verifier ends up rejecting real signatures (partition) or
-//! accepting unenrolled keys (forgery).
+//! the identity point, pass ZIP 215 — hence rows 0-1 and 10-11 of the published
+//! set are accepted — but such a key is one anyone can sign as. Enrollment is a
+//! separate rule, [`check_ed25519_enrollment`] (RFC 002 §2.5.3 "Key
+//! eligibility"), applied by key-log replay to every key an entry enrolls. Keeping
+//! the two apart is the point: folding eligibility into the verifier would reject
+//! real signatures on some Mirrors (partition), and leaving it out entirely would
+//! let a principal enroll a universally forgeable key.
 //!
 //! # Edge cases, explicitly
 //!
@@ -90,7 +91,7 @@
 
 use passband_proto::{Signature, SignatureContext, SignedObject, signing_message};
 
-use crate::error::CryptoError;
+use crate::error::{CryptoError, KeyIneligibility};
 
 /// Checks one Ed25519 signature under the pinned ZIP 215 rule.
 ///
@@ -116,6 +117,38 @@ pub fn verify_ed25519_zip215(
         .map_err(|_| CryptoError::InvalidEd25519PublicKey)?;
     key.verify(&ed25519_consensus::Signature::from(*signature), message)
         .map_err(|_| CryptoError::InvalidEd25519Signature)
+}
+
+/// Decides whether an Ed25519 public key may be **enrolled** in a key log
+/// (RFC 002 §2.5.3 "Key eligibility").
+///
+/// Eligible means: the bytes decode to a curve point under the same decoder the
+/// pinned ZIP 215 verifier uses, and that point does not have small order.
+/// Everything else ZIP 215 accepts stays accepted, including non-canonical `y`
+/// encodings and mixed-order points.
+///
+/// This is not a second verifier. [`verify_ed25519_zip215`] still accepts a
+/// valid signature under a small-order key, and the published vectors keep their
+/// verdicts. What changes is that such a key can never become a principal's
+/// root or device key, because with `[8]A = O` the cofactored equation
+/// `[8][s]B = [8]R + [8][k]A` reduces to `[8][s]B = [8]R`, which `R = [s]B`
+/// satisfies for every message. A small-order key is a key anyone can sign as.
+///
+/// # Errors
+///
+/// [`KeyIneligibility::NotAPoint`] or [`KeyIneligibility::SmallOrder`].
+pub fn check_ed25519_enrollment(public_key: &[u8; 32]) -> Result<(), KeyIneligibility> {
+    // Same decode as the verifier: anything it refuses can never verify anyway.
+    ed25519_consensus::VerificationKey::try_from(*public_key)
+        .map_err(|_| KeyIneligibility::NotAPoint)?;
+    let point = curve25519_dalek_ng::edwards::CompressedEdwardsY(*public_key)
+        .decompress()
+        .ok_or(KeyIneligibility::NotAPoint)?;
+    if point.is_small_order() {
+        Err(KeyIneligibility::SmallOrder)
+    } else {
+        Ok(())
+    }
 }
 
 /// Checks the ML-DSA-65 half of a hybrid signature (FIPS 204 pure ML-DSA,

@@ -36,16 +36,54 @@ pub struct Principal {
     /// The device key that signs this principal's records.
     device: ed25519_consensus::SigningKey,
     pub device_seq: u32,
+    /// A second certified device (`device_seq + 1`), for the multi-device cases.
+    second_device: ed25519_consensus::SigningKey,
     root: MockRoot,
 }
 
-/// A hybrid root key pair. The Ed25519 half really signs; the ML-DSA-65 half is
-/// filler, because key-log entry signatures are never verified by this crate's
-/// policy layer (replay is structural — see `keylog.rs`). Keeping the widths
-/// right means the logs are *encodable* and pass every decoder check.
+/// A real hybrid root key pair. Replay authenticates every key-log entry
+/// (RFC 002 §2.5.3), so both halves sign for real; that is why the policy suites
+/// need the `ml-dsa` feature.
 struct MockRoot {
     ed25519: ed25519_consensus::SigningKey,
+    ml_dsa: ml_dsa::SigningKey<ml_dsa::MlDsa65>,
     ml_dsa_65: Vec<u8>,
+}
+
+impl MockRoot {
+    fn from_seed(seed: u8) -> Self {
+        use ml_dsa::Keypair as _;
+        let ml_dsa =
+            ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed.wrapping_add(2); 32].into());
+        let ml_dsa_65 = ml_dsa.verifying_key().encode().to_vec();
+        Self {
+            ed25519: ed25519_consensus::SigningKey::from(
+                [seed.wrapping_mul(3).wrapping_add(1); 32],
+            ),
+            ml_dsa,
+            ml_dsa_65,
+        }
+    }
+
+    /// Signs a key-log entry: Ed25519 over `ctx || d`, ML-DSA-65 over `d` with
+    /// `ctx` as the FIPS 204 context (RFC 002 §2.5.1).
+    fn sign_entry(&self, entry: &KeyLogEntry) -> Signature {
+        let digest = entry.signing_digest();
+        let context = SignatureContext::KeyLog;
+        Signature::Hybrid {
+            ed25519: self
+                .ed25519
+                .sign(&signing_message(context, &digest))
+                .to_bytes(),
+            ml_dsa_65: self
+                .ml_dsa
+                .expanded_key()
+                .sign_deterministic(&digest, context.as_str().as_bytes())
+                .expect("FIPS 204 context is under 255 bytes")
+                .encode()
+                .to_vec(),
+        }
+    }
 }
 
 impl Principal {
@@ -71,12 +109,7 @@ impl Principal {
     }
 
     fn new(seed: u8, kind: PrincipalKind) -> Self {
-        let root = MockRoot {
-            ed25519: ed25519_consensus::SigningKey::from(
-                [seed.wrapping_mul(3).wrapping_add(1); 32],
-            ),
-            ml_dsa_65: vec![seed.wrapping_add(2); ML_DSA_PK_LEN],
-        };
+        let root = MockRoot::from_seed(seed);
         let device =
             ed25519_consensus::SigningKey::from([seed.wrapping_mul(7).wrapping_add(5); 32]);
         let device_seq = 1;
@@ -85,7 +118,7 @@ impl Principal {
 
         // Inside `log_seq` 1: certify the device. Its `device_ed25519` must be
         // the device key's public half so signatures verify.
-        let issue = KeyLogEntry {
+        let mut issue = KeyLogEntry {
             log_seq: 1,
             prev_entry_hash: Some(ByteArray::from(genesis.entry_digest())),
             op: KeyLogOp::DeviceCertIssue {
@@ -96,8 +129,28 @@ impl Principal {
             },
             signature: hybrid_signature(seed),
         };
+        // Issued by the active root, the genesis root (RFC 002 §2.5.3).
+        issue.signature = root.sign_entry(&issue);
 
-        let log = PrincipalKeyLog::new(vec![genesis, issue]).expect("fixture log is well-formed");
+        // A second device, so a steward can approve from two keys (RFC 002 §4:
+        // distinctness is never on devices or signature bytes).
+        let second_device =
+            ed25519_consensus::SigningKey::from([seed.wrapping_mul(11).wrapping_add(13); 32]);
+        let mut issue_second = KeyLogEntry {
+            log_seq: 2,
+            prev_entry_hash: Some(ByteArray::from(issue.entry_digest())),
+            op: KeyLogOp::DeviceCertIssue {
+                device_seq: device_seq + 1,
+                device_ed25519: ByteArray::from(second_device.verification_key().to_bytes()),
+                device_ml_dsa_65: None,
+                expires_at_ms: 9_000_000_000_000,
+            },
+            signature: hybrid_signature(seed),
+        };
+        issue_second.signature = root.sign_entry(&issue_second);
+
+        let log = PrincipalKeyLog::new(vec![genesis, issue, issue_second])
+            .expect("fixture log is well-formed");
         let state = replay_key_log(&log).expect("fixture log replays");
 
         Self {
@@ -107,8 +160,23 @@ impl Principal {
             log,
             device,
             device_seq,
+            second_device,
             root,
         }
+    }
+
+    /// A steward approval for `node` signed by this principal's **second**
+    /// device: same `PrincipalId`, different key, different signature bytes.
+    pub fn ballot_from_second_device(&self, node: &Node) -> GovernanceApproval {
+        let mut approval = GovernanceApproval {
+            governance_node: node_id(node),
+            steward: self.id,
+            device_seq: self.device_seq + 1,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        let message = signing_message(SignatureContext::Governance, &approval.signing_digest());
+        approval.signature = Signature::Ed25519(self.second_device.sign(&message).to_bytes());
+        approval
     }
 
     /// The principal's root keys, for tests that rotate them.
@@ -227,16 +295,11 @@ fn genesis_entry(root: &MockRoot, kind: PrincipalKind, created_at_ms: i64) -> Ke
         signature: hybrid_signature(0),
     };
     // Genesis is signed by its own root keys (RFC 002 §2.5.3).
-    let digest = entry.entry_digest();
-    let message = signing_message(SignatureContext::KeyLog, &digest);
-    entry.signature = Signature::Hybrid {
-        ed25519: root.ed25519.sign(&message).to_bytes(),
-        ml_dsa_65: vec![0xab; 3309],
-    };
+    entry.signature = root.sign_entry(&entry);
     entry
 }
 
-/// Structurally valid hybrid filler for entries the policy layer never checks.
+/// Structurally valid placeholder, replaced by a real signature before use.
 fn hybrid_signature(seed: u8) -> Signature {
     Signature::Hybrid {
         ed25519: [seed.wrapping_add(9); 64],

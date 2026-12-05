@@ -87,8 +87,11 @@ pub use delegation::{
     check_delegation_revoked, verify_delegation_cert, verify_delegation_revoke,
     verify_no_delegation_chain,
 };
-pub use error::{CryptoError, HumanOnlyScope};
-pub use governance::{PriorKeyset, require_human_stewards, steward_identity, verify_governance};
+pub use error::{CryptoError, HumanOnlyScope, KeyIneligibility};
+pub use governance::{
+    GovernanceTally, IgnoredApproval, PriorKeyset, require_human_stewards, steward_identity,
+    verify_governance,
+};
 pub use handle::{
     ForwardRecord, HandleProof, TXT_PREFIX, VerifiedHandle, WELL_KNOWN_PREFIX,
     current_handle_claim, is_homograph_safe, normalize_handle, resolve_dns_txt, resolve_well_known,
@@ -114,7 +117,8 @@ pub use contexts::{
     HANDLE_CLAIM, HISTORY_REQUEST, KEY_LOG, LABEL, NAMING_OP, NODE, OPERATOR_ATTESTATION,
 };
 pub use signatures::{
-    verify_ed25519_zip215, verify_signature, verify_signed_object, verify_with_signer,
+    check_ed25519_enrollment, verify_ed25519_zip215, verify_signature, verify_signed_object,
+    verify_with_signer,
 };
 pub use verifier::{
     AdmissionView, DeviceRecord, DeviceResolver, NoAdmissionEvidence, NodeBytesError, NodeVerifier,
