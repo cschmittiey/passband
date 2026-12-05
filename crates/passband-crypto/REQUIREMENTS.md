@@ -15,7 +15,7 @@ cargo test -p passband-crypto --no-default-features    # the PQ-off path
 cargo test -p passband-crypto --test requirements_map    # this file, checked against the tree
 ```
 
-Three conventions the table relies on:
+Four conventions the table relies on:
 
 - **Fixtures are literals, never generated.** `tests/common/fixtures.rs` holds every
   pinned hex value. `examples/gen_fixtures.rs` regenerates it and is *never* called
