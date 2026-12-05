@@ -8,18 +8,22 @@
 
 To deliver **Telegram-grade single-hop speed on 1 Mbps mobile links** without sacrificing community survival when a server dies:
 
-1. **Active Hub (Write Authority per Space/Room):** Each Space (or sharded subset of rooms inside a huge community) designates one **Active Hub** in its signed governance document. Clients connect directly to the Active Hub over a single hop for sub-100ms message delivery, strict ordering of MLS commits, and atomic Layer 2 naming ops.
-2. **Mirror Hubs (Asynchronous Usenet-Style Replicators):** Any number of Mirror Hubs subscribe to the Active Hub's signed event stream and pull content-addressed **DAG Packs** (compressed batches of signed `Node`s + governance/naming ledger snapshots). Mirrors verify every author and steward signature independently.
+1. **Active Hub (Write Authority per Space/Room):** Each Space (or sharded subset of rooms inside a huge community) designates one **Active Hub** in its signed governance document. Clients connect directly to the Active Hub over a single hop for sub-100ms message delivery, strict ordering of MLS commits, and atomic Layer 2 naming ops. Sharding a Space across several Active Hubs (per-shard cursors, cross-shard `Move`) is not specified yet; until it is, a Space has exactly one Active Hub (OQ-SYN-1).
+2. **Mirror Hubs (Asynchronous Usenet-Style Replicators):** Any number of Mirror Hubs subscribe to the Active Hub's signed event stream and pull content-addressed **DAG Packs** (compressed batches of signed `Node`s + governance/naming ledger snapshots). Mirrors verify every author and steward signature independently. Layer 2 state (topics, origins, leaves, `merge_homes`, move ledger) carries no signatures today, so Mirrors take it on trust from the Active Hub; RFC 001 OQ-DAG-7 proposes making it verifiable.
 3. **Failover & Read Offloading:** If an Active Hub becomes unreachable, clients can read cached history immediately from local SQLite, read fresh public board snapshots from any Mirror Hub, and seamlessly switch writes to the newly promoted Hub once M-of-N Stewards sign a `HubFailover` governance record.
+   - **Fencing:** A deposed Active Hub can come back and keep accepting writes from clients that have not yet seen the failover, producing two divergent sequences. So every write acknowledgement carries the governance head the Hub believes is current. Clients MUST NOT accept a write ack from a Hub that is not the Active Hub named by the newest verified governance head they know. A Hub MUST stop accepting writes for a Space as soon as it sees a newer governance head that does not name it (`REQ-SYN-09`). Signed nodes written to the deposed Hub can still be merged into the new Hub's DAG later; its Layer 2 operations and `seq` numbers cannot.
 
 ## 2. Transport & Framing (Built for 1 Mbps Cell Links)
 
 ### 2.1 Transport Stack
 - **Primary:** **QUIC / WebTransport** (UDP, TLS 1.3 w/ `X25519MLKEM768`, 0-RTT session resumption for idempotent reads, zero head-of-line blocking across concurrent room streams and media transfers, seamless IP migration when walking from Wi-Fi to cellular!).
-- **Fallback:** **WebSocket over HTTP/2 or HTTP/3** for restrictive corporate/hotel networks that block UDP/443.
+  - 0-RTT data can be replayed (RFC 8446 §8, RFC 9001 §9.2). Hubs MUST reject every non-idempotent frame sent as early data (`Post`, naming operations, Proposal approvals, MLS `Commit`s) and require the full handshake for it (`REQ-SYN-06`).
+- **Fallback:** **WebSocket over HTTP/1.1 (RFC 6455) or HTTP/2 (RFC 8441)** on TCP/443 with TLS 1.3, for restrictive corporate/hotel networks that block UDP/443. HTTP/3 runs over QUIC on UDP, so WebSocket over HTTP/3 (RFC 9220) does not help on those networks. WebTransport over HTTP/2 (`draft-ietf-webtrans-http2`) is the matching TCP fallback for WebTransport clients.
 
 ### 2.2 Compact Binary Wire Framing
 All real-time frames use length-prefixed **deterministic CBOR** with optional zstd compression for batches > 512 bytes (typically 3x–5x smaller than JSON over slow links).
+- Frames carry a `u32` length prefix and MUST NOT exceed `MAX_FRAME_BYTES` (pinned in `passband-proto`); a peer that announces a larger frame is disconnected before the body is read.
+- Compression and secrets do not mix: a frame or batch that holds attacker-influenced content (other people's messages) MUST NOT also hold secrets such as session tokens, LiveKit grants, or capability grants, because the compressed length then leaks the secret (CRIME/BREACH-style).
 
 ```rust
 pub struct StreamCursor {
@@ -31,11 +35,15 @@ pub struct StreamCursor {
 ### 2.3 Delta Sync & Gap Recovery
 Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 1. On connect, client sends `Hello { space_cursors: Vec<(SpaceId, StreamCursor)>, device_cert }`.
+   - A `DeviceCert` is public, so on its own it proves nothing. `Hello` MUST also prove possession of the device key: a signature over a Hub-issued nonce, bound to the connection through the TLS exporter (RFC 9266 `tls-exporter`) where the platform exposes it (`REQ-SYN-08`).
 2. Hub replies with `HelloAck { server_time_ms, deltas_available: Vec<SpaceSyncStatus> }`:
    - If `client.epoch == hub.epoch` and `hub.seq - client.seq <= DELTA_WINDOW` (e.g., 5,000 events), Hub streams ONLY the exact missed delta frames immediately.
    - If `epoch` changed (e.g., after failover) or gap exceeds `DELTA_WINDOW`, Hub streams a compact **frontier diff** (comparing client's known leaf `NodeId`s against Hub's current `leaves` — fetching only missing DAG subgraphs!).
+   - `Hello` does not carry the client's known leaves, so the frontier-diff exchange MUST let the client send them (per topic, or as a set-reconciliation sketch). It MUST also deliver Layer 2 state, as a snapshot or as the op-log suffix: missing DAG subgraphs alone do not convey carves, moves, and renames. E2EE spaces have no Hub-visible DAG, so their recovery runs on the ciphertext sequence instead (RFC 002 OQ-CRY-5).
 3. **Slow-subscriber safety:** If a live subscriber falls behind its outbound buffer, Hub drops live frames and sends a `ResyncRequired { current_cursor }` rather than stalling other clients; client silently catches up via delta fetch.
 4. **Optimistic client writes:** Client commits outbound messages immediately into local SQLite (`pending_outbox`) with a 16-byte `client_nonce`, renders them immediately in the UI, and retries idempotently on reconnect. Hub deduplicates by `(space_id, author, client_nonce)`.
+   - A retry with the same key but a different `NodeId` is refused with `NonceReuse { existing: NodeId }`. It is never acknowledged with the old `NodeId`, which would silently drop the new message (`REQ-SYN-07`).
+   - In E2EE spaces the Hub cannot see `author` or `client_nonce`, so the envelope carries its own idempotency nonce, scoped to the submitting device.
 
 ## 3. PostgreSQL Storage Schema (CNPG-Ready)
 
@@ -48,25 +56,35 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
   - Unique index on `(space_id, author_id, client_nonce)` for exact idempotency.
   - GIN index on `search_tsv` (populated ONLY for public non-E2EE spaces; `NULL` for E2EE rooms).
   - B-tree index on `(space_id, seq)` for fast delta sync scans.
+  - `dag_nodes` holds only signed public nodes. The Hub cannot fill `author_id`, `kind`, `authored_at`, or `client_nonce` for E2EE application messages without the plaintext RFC 002 §3.1 says it never sees, so those go in `mls_messages` (below).
 - `dag_edges`: `(child_id BYTEA NOT NULL, parent_id BYTEA NOT NULL, ord SMALLINT NOT NULL, PRIMARY KEY (child_id, ord))` + reverse index on `(parent_id, child_id)`.
 - `topics`: `(topic_id UUID PK, space_id BYTEA NOT NULL, slug TEXT NOT NULL, default_lens TEXT NOT NULL, original_origin BYTEA NOT NULL, created_at TIMESTAMPTZ, UNIQUE (space_id, slug))`
+  - A byte-exact `UNIQUE (space_id, slug)` lets `General` and `general` coexist; the index belongs on a normalized `slug_key` once RFC 001 OQ-DAG-6 picks the comparison rule.
 - `topic_origins`: `(topic_id UUID NOT NULL, node_id BYTEA NOT NULL, PRIMARY KEY (topic_id, node_id))`
 - `topic_leaves`: `(topic_id UUID NOT NULL, node_id BYTEA NOT NULL, PRIMARY KEY (topic_id, node_id))`
 - `merge_homes`: `(space_id BYTEA NOT NULL, node_id BYTEA NOT NULL, continued_parent BYTEA NOT NULL, PRIMARY KEY (space_id, node_id))`
 - `move_ledger`: `(space_id BYTEA NOT NULL, run_root BYTEA NOT NULL, from_topic UUID NOT NULL, to_topic UUID NOT NULL, from_seat BYTEA, to_seat BYTEA, node_ids BYTEA[] NOT NULL, actor_id BYTEA NOT NULL, moved_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (space_id, run_root))`
 - `space_events`: `(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, event_kind SMALLINT NOT NULL, payload_cbor BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (space_id, seq))`
 - `mls_key_packages` & `mls_commits`: Untrusted Delivery Service tables for E2EE rooms.
+- `mls_messages`: `(space_id BYTEA NOT NULL, seq BIGINT NOT NULL, epoch BIGINT NOT NULL, topic_id UUID, submitter_device BYTEA NOT NULL, envelope_nonce BYTEA NOT NULL, ciphertext BYTEA NOT NULL, received_at TIMESTAMPTZ NOT NULL, PRIMARY KEY (space_id, seq))` + unique index on `(space_id, submitter_device, envelope_nonce)` for idempotent retries (§2.3). Whether `topic_id` stays visible is RFC 002 OQ-CRY-5.
 - `blobs`: `(blob_hash BYTEA PK, size_bytes BIGINT, mime_type TEXT, encrypted BOOLEAN, thumbhash BYTEA, storage_key TEXT, created_at TIMESTAMPTZ)`
+  - Encrypted blobs MUST NOT carry server-side `thumbhash` or `mime_type`: `CHECK (NOT encrypted OR (thumbhash IS NULL AND mime_type IS NULL))` (`REQ-CRY-06`).
+  - `blob_refs (space_id, blob_hash, node_id)` is needed so the Hub can serve a blob only to members of a Space that references it, and garbage-collect blobs after redaction (RFC 001 OQ-DAG-3).
+- Tables owned by other RFCs and still to be specified with their M1 jobs: memberships and capability grants (RFC 005; every write and every LiveKit token is authorized against them), device certificates and revocations (RFC 002), the governance chain head (RFC 002 §4), proposals (RFC 005 §4), cached labels and unfurl cards (RFC 004), and prompt layers (RFC 005 §3).
 
 ### 3.2 Concurrency & Serialization
 Mutations within a single `Space` serialize through a per-space PostgreSQL advisory transaction lock (`pg_advisory_xact_lock`) or dedicated per-space single-writer task backed by serializable transactions, ensuring monotonic `seq` assignment, exact MLS epoch ordering, and atomic multi-table Layer 2 ref updates (eliminating loose-ref crash windows!).
+- `seq` MUST be gapless, because delta sync (§2.3) cannot tell a missing event from one that never existed. Derive it under the per-space lock (`UPDATE spaces SET current_seq = current_seq + 1 ... RETURNING current_seq`), not from a PostgreSQL `SEQUENCE`, which leaves gaps when transactions roll back.
+- `pg_advisory_xact_lock` takes a 64-bit key, so derive it from the 32-byte `SpaceId` (e.g. its first 8 bytes); a collision only adds contention. Transaction-level advisory locks stay correct behind a transaction-pooling PgBouncer (CNPG `Pooler`); session-level ones would not.
 
 ## 4. Media Pipeline (1 Mbps Optimization)
 
 1. **Content-addressed blobs:** Identified by BLAKE3 hash; stored on S3-compatible object storage or local disk volume.
 2. **Instant progressive rendering:** Every image/video attachment carries a tiny (~25-byte) **ThumbHash** inline in the message `Node` so the client paints an instant color-accurate placeholder before fetching a single media byte.
 3. **Adaptive compression + uncompressed toggle:** Clients transcode standard photo/video uploads to WebP/AVIF + H.265/AV1 at operator/user quality targets by default, with a one-tap **"Send Uncompressed File"** toggle.
-4. **No artificial paywalls:** Hub operators configure their own max blob size and retention policies. For oversized files exceeding a Hub's cap, clients can negotiate an optional direct encrypted transfer over QUIC/WebRTC DataChannel.
+   - HEVC (H.265) carries patent-pool licensing and is not reliably decodable in every browser (which matters for `apps/web`). The default video target SHOULD be AV1 where a hardware encoder exists, with H.264 as the universal fallback, using platform encoders rather than bundled software codecs.
+4. **Metadata stripping:** Clients MUST strip EXIF/XMP location and device metadata from photos and videos by default. "Send Uncompressed File" sends the original bytes, so the UI must say that metadata is kept.
+5. **No artificial paywalls:** Hub operators configure their own max blob size and retention policies. For oversized files exceeding a Hub's cap, clients can negotiate an optional direct encrypted transfer over QUIC/WebRTC DataChannel. A direct transfer shows each peer's IP address to the other, so it is opt-in per transfer, with a relayed (TURN) path as the private option.
 
 ## 5. Self-Served Corresponding Source (AGPLv3 Compliance)
 
@@ -75,7 +93,20 @@ Following `mux`, `passband-hub` supports embedding a bare Git mirror of its exac
 ## 6. Conformance Requirements
 
 - **`REQ-SYN-01` Idempotent retry:** Submitting the same `(space_id, author, client_nonce)` 10 times across simulated disconnects MUST produce exactly one `Node` and one `seq` entry, returning the same `NodeId` on every ack.
-- **`REQ-SYN-02` Delta exactness:** A client disconnecting at `seq = N` and reconnecting at `seq = N + 500` MUST reconstruct byte-identical local DAG and topic state to a client that stayed online continuously.
-- **`REQ-SYN-03` 1 Mbps link budget:** In `passband-conformance`'s throttled link harness (1 Mbps down / 512 kbps up / 150ms RTT / 2% packet loss), cold sync of 1,000 text messages MUST complete in under 2.5 seconds and optimistic send-to-local-render MUST complete in under 50ms.
+- **`REQ-SYN-02` Delta exactness:** A client disconnecting at `seq = N` and reconnecting at `seq = N + 500` MUST reconstruct byte-identical local DAG and topic state to a client that stayed online continuously. The same MUST hold when the gap exceeds `DELTA_WINDOW` or crosses an epoch change (the frontier-diff path).
+- **`REQ-SYN-03` 1 Mbps link budget:** In `passband-conformance`'s throttled link harness (1 Mbps down / 512 kbps up / 150ms RTT / 2% packet loss), cold sync of 1,000 text messages MUST complete in under 2.5 seconds and optimistic send-to-local-render MUST complete in under 50ms. The harness MUST record which congestion controller it ran (see the budget note below).
 - **`REQ-SYN-04` Mirror replication parity:** A Mirror Hub replicating a Space via DAG Packs MUST verify all signatures and reach an identical single-home partition and `leaves` set to the Active Hub.
 - **`REQ-SYN-05` Clean failover:** Promoting a Mirror Hub via an M-of-N signed `HubFailover` governance node MUST allow an existing client to resume posting with zero history loss.
+- **`REQ-SYN-06` No writes in 0-RTT:** A `Post`, naming operation, Proposal approval, or MLS `Commit` sent as 0-RTT early data is rejected and has no effect.
+- **`REQ-SYN-07` Nonce reuse:** Submitting a different node under an already-used `(space_id, author, client_nonce)` returns `NonceReuse { existing }` and stores nothing.
+- **`REQ-SYN-08` Possession proof:** A `Hello` that presents a valid `DeviceCert` without a fresh proof of possession of its key is refused.
+- **`REQ-SYN-09` Fencing:** After a `HubFailover`, a client never accepts a write acknowledgement from the deposed Hub, and the deposed Hub refuses writes once it has seen the newer governance head.
+- **`REQ-WIRE-01` Golden vectors:** Encoding each committed fixture reproduces its canonical CBOR hex byte-for-byte, and decoding the hex reproduces the fixture, in every implementation (Rust, Swift, Kotlin, WASM). Fixtures cover every `NodeKind`, every frame, and every `RefusalCode`.
+- **`REQ-WIRE-02` Non-canonical rejection:** Non-canonical encodings (unsorted or duplicate map keys, non-shortest integers or lengths, indefinite-length items) are rejected with a typed error and never normalized (RFC 001 §2.1).
+
+**Budget note for `REQ-SYN-03` (back-of-envelope, not normative).** A short text reply carries about 112 incompressible bytes (one 32-byte parent, the 16-byte nonce, a 64-byte Ed25519 signature) plus roughly 60 bytes of compressed body and framing: ~172 bytes per node, or ~172 KB for 1,000 nodes. At the full 1 Mbps (125 KB/s), including two round trips of setup, that takes ~1.7 s. With 2% random loss on a 150 ms path, a loss-based controller (Reno/CUBIC) sustains only about 69 KB/s (Mathis et al.), which stretches the same sync to ~2.8 s, over budget. The 2.5 s target therefore implies at most ~150 bytes per node under loss-based congestion control, or ~275 at line rate. Text map keys (RFC 001 OQ-DAG-5) and per-node ML-DSA signatures (RFC 002 OQ-CRY-2) do not fit inside it.
+
+## 7. Open Questions
+
+- **OQ-SYN-1 Sharded Spaces.** Per-shard `StreamCursor`s, atomicity of a `Move` between shards, and how governance names per-shard Active Hubs. *Recommendation:* out of scope until after M2; one Active Hub per Space until then.
+- **OQ-SYN-2 Hub identity.** Governance names Hubs by URL, so `RevokeHub` and Hub-to-Hub authentication rest only on WebPKI certificates, and Mirrors have no key with which to sign DAG Packs or fencing acknowledgements. *Recommendation:* each Hub has its own signing key (`HubId`) listed in governance. Hub-to-Hub sessions, DAG Packs, and write acks are signed with it. Also decide which Mirrors may pull from an Active Hub (only those in the governance Mirror list, or anyone for public Spaces).

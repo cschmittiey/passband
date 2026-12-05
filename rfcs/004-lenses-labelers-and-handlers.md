@@ -29,6 +29,10 @@ Instead, a **Lens** is a pure, deterministic WASM component (`wasm32-wasip2` / W
 
 Native SwiftUI and Jetpack Compose shells map `LensNode` directly onto first-party platform components, inheriting system fonts, Liquid Glass / HIG chrome, dark mode, keyboard navigation, and accessibility automatically.
 
+- **Identity:** `LensId := BLAKE3(component bytes)`. A topic's `default_lens` (RFC 001 §3.1) pins an exact component, and replacing it is an explicit, attributable topic update, so a Lens never changes behavior silently under a community.
+- **Author identity stays with the host:** Lens output references authors only by `PrincipalId`. The host renders names, avatars, agent badges, and verification marks itself, so a Lens cannot make one person's message appear to come from someone else.
+- **iOS:** third-party iOS apps get no JIT, so Lenses there run in an interpreter. Wasmtime's Pulley interpreter is documented at roughly 10x slower than native code, so render budgets (`REQ-EXT-01`) must be calibrated per execution tier. Downloadable Lenses also have to clear App Store review (OQ-EXT-1).
+
 ### 2.2 Built-In First-Party Lenses
 Every client ships with three core built-in lenses (implemented against the same data model):
 1. **`Stream`** — Telegram/Discord-fast linear chat with optional collapsible `mux`-style DAG rail, swipe-to-reply, partial-quote highlighting, and inline reactions.
@@ -48,26 +52,30 @@ pub struct SignedLabel {
     pub target: LabelTarget,            // NodeId | PrincipalId | SpaceId | Domain(String)
     pub code: String,                   // e.g. "spam", "ai-slop", "spoiler", "nsfw", "verified-dev"
     pub severity: LabelSeverity,        // Inform | Warn | Blur | Collapse | Hide
-    pub confidence: Option<f32>,        // Optional 0.0..=1.0
+    pub confidence_bp: Option<u16>,     // Optional 0..=10_000 basis points (no floats in signed CBOR)
     pub reason: Option<String>,
     pub expires_at_ms: Option<i64>,
     pub issued_at_ms: i64,
-    pub signature: Signature,
+    pub neg: bool,                      // true retracts this labeler's earlier label for (target, code)
+    pub signature: Signature,           // Over the label's digest, `passband:v1:label` context (RFC 002 §2.4)
 }
 ```
+
+- `confidence` was an `f32`. Floats are a canonicalization hazard in signed deterministic CBOR (NaN payloads, `-0.0`, and preferred-serialization width all have to match byte-for-byte), so it is now fixed-point.
+- A labeler updates or retracts a label by issuing a newer one for the same `(labeler, target, code)`. Clients apply only the newest `issued_at_ms` for each tuple; `neg: true` withdraws it.
 
 ### 3.2 Layered Policy Resolution
 - **Community Default Labelers:** A community's governance document may attach default Labelers (e.g., an anti-spam labeler or domain-specific content tagger).
 - **Personal Labeler Subscriptions:** Any user can subscribe to additional independent Labelers (for personal safety, anti-slop filtering, ideological/taste filters, or trusted friend-group vouches) and override soft-label display behavior (`Inform` / `Blur` / `Hide`) locally in their client.
-- **Vouch Graph:** Communities may optionally require an invite/vouch edge from an existing member to join or post publicly, giving Labelers and Discovery Recommenders a verifiable Sybil-resistance graph without central gatekeepers.
-- **Lens Integration:** Lenses receive the resolved `Vec<SignedLabel>` per node so any custom view automatically honors blur/collapse/badge rules without reimplementing moderation logic.
+- **Vouch Graph:** Communities may optionally require an invite/vouch edge from an existing member to join or post publicly, giving Labelers and Discovery Recommenders a verifiable Sybil-resistance graph without central gatekeepers. A vouch MAY be expressed as a `SignedLabel` with `target: PrincipalId` and `code: "vouch"`, reusing label signing, expiry, and retraction. Vouch edges are public by construction, and the UI should say so before a user vouches.
+- **Lens Integration:** The host enforces `Hide`, `Collapse`, and `Blur` itself. Hidden nodes are never passed to a Lens, and blurred or collapsed nodes are wrapped in host chrome around whatever the Lens renders. Lenses receive the resolved `Vec<SignedLabel>` per node for badges and styling, but cannot override a moderation decision (`REQ-EXT-05`).
 
 ## 4. Pluggable Link Handlers (Killing `fxtwitter` Forever)
 
 Users should never have to manually edit URLs to `fxtwitter.com`, `vxtwitter.com`, or `ddinstagram.com` just to share a video or image thread with friends.
 
 ### 4.1 Handler Registry & Execution Model
-A **Link Handler** is a small sandboxed module (`passband-sdk-handler`) declaring URL match patterns (e.g. `x.com/*/status/*`, `twitter.com/*/status/*`, `instagram.com/p/*`, `bsky.app/profile/*/post/*`, `github.com/*/*/pull/*`, `arxiv.org/abs/*`, plus fallback `OpenGraph / oEmbed`) and returning a canonical `UnfurlCard`:
+A **Link Handler** is a small sandboxed module (`passband-sdk-handler`) declaring URL match patterns (e.g. `x.com/*/status/*`, `twitter.com/*/status/*`, `instagram.com/p/*`, `bsky.app/profile/*/post/*`, `github.com/*/*/pull/*`, `arxiv.org/abs/*`, plus fallback `OpenGraph / oEmbed`) and returning a canonical `UnfurlCard`. Patterns use WHATWG URLPattern syntax, so every host matches them identically:
 ```rust
 pub struct UnfurlCard {
     pub canonical_url: String,
@@ -84,17 +92,27 @@ pub struct UnfurlCard {
 
 ### 4.2 Privacy-Respecting Execution Boundary
 - **Public Rooms & Boards:** The Active Hub runs community-enabled Link Handlers server-side, proxies/transcodes media into thumbhashed cached blobs (so a 1 Mbps mobile client receives a tiny progressive WebP/MP4 instead of fetching 15 MB from third-party CDNs!), and caches `UnfurlCard`s with strict SSRF protection (no private IP ranges, strict byte/timeout budgets).
+  - Every fetch goes through the guard: each redirect hop, oEmbed endpoints discovered in page markup, and `og:image` / media URLs. The guard resolves the name, checks every resolved address, and connects to the address it checked rather than resolving again, which defeats DNS rebinding.
+  - Hub-side handlers are community-supplied WASM running on the Hub, so they get the same sandbox limits as Lenses (memory, fuel, wall-clock) and reach the network only through the host's guarded fetch (`REQ-EXT-06`).
+  - Caching third-party media makes the Hub operator its host, so operators need cache TTLs, per-domain enablement, and a takedown path.
 - **E2EE Rooms (DMs & Private Groups):** Hubs NEVER see shared URLs. Clients execute enabled Link Handlers locally (or via a user-configured oblivious/personal unfurl proxy) and may optionally attach the resulting encrypted `UnfurlCard` + thumbhash inside the MLS message envelope so recipients see an instant preview with zero extra requests!
 
 ### 4.3 Killing Other Common Chat Workarounds (Native Win List)
 - **Longform & Code:** No arbitrary 2,000-char cliff; long messages gracefully fold behind an inline "Expand / Read as Post" affordance with syntax highlighting and one-tap copy.
 - **Portable Emote & Sticker Packs:** Content-addressed community packs (static PNG/WebP + optional WebM/Lottie animations) usable across every space with zero paywalls, plus a per-user/per-room "reduce motion / tame stickers" toggle.
 - **Personal Saved Vault:** First-class E2EE single-user multi-device room pinned in the client for notes, bookmarks, and cross-device file drops, fully indexed in local SQLite FTS5.
-- **Unified Markdown:** CommonMark + GFM (tables, task lists, fenced code) + Reddit-compatible conventions (`>!spoilers!<` alongside `||spoilers||`, `^superscript`, blockquotes, collapsible sections, and `$...$` LaTeX math) + Telegram-style highlight-to-format popover and raw-markdown toggle.
+- **Unified Markdown:** CommonMark + GFM (tables, task lists, fenced code) + Reddit-compatible conventions (`>!spoilers!<` alongside `||spoilers||`, `^superscript`, blockquotes, collapsible sections, and `$...$` LaTeX math) + Telegram-style highlight-to-format popover and raw-markdown toggle. Inline math follows pandoc's `tex_math_dollars` delimiter rules (the opening `$` must be followed by a non-space; the closing `$` must follow a non-space and must not be followed by a digit), so "it costs $5 and $10" stays text in casual chat.
 
 ## 5. Conformance Requirements
 
-- **`REQ-EXT-01` Lens sandbox isolation:** A malicious WASM Lens attempting filesystem access, network sockets, unbounded memory (> 32 MiB), or infinite loops (> 16ms fuel budget per render frame) MUST be terminated safely by the host without crashing or stalling the client.
-- **`REQ-EXT-02` Label signature verification:** Clients MUST reject any `SignedLabel` whose signature does not verify against `labeler` or whose `expires_at_ms` has passed.
-- **`REQ-EXT-03` SSRF defense in Hub Link Handlers:** Hub-side unfurlers MUST block loopback, RFC 1918, link-local, CGNAT, and cloud metadata IP ranges (post-DNS resolution, resisting DNS rebinding) and enforce strict response size & redirect caps.
+- **`REQ-EXT-01` Lens sandbox isolation:** A malicious WASM Lens attempting filesystem access, network sockets, unbounded memory (> 32 MiB), or infinite loops MUST be terminated safely by the host without crashing or stalling the client. Loops are bounded two ways: a per-render *fuel* budget (an instruction count, calibrated per execution tier) and a 16 ms wall-clock deadline enforced by epoch interruption. Fuel is not a unit of time, so the two limits are configured separately.
+- **`REQ-EXT-02` Label signature verification:** Clients MUST reject any `SignedLabel` whose signature does not verify against `labeler` or whose `expires_at_ms` has passed, and MUST apply only the newest label per `(labeler, target, code)` (§3.1).
+- **`REQ-EXT-03` SSRF defense in Hub Link Handlers:** Hub-side unfurlers MUST refuse every destination that the IANA IPv4 and IPv6 Special-Purpose Address Registries mark as not globally reachable (including loopback, RFC 1918, link-local, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, `198.18.0.0/15`, `240.0.0.0/4`, multicast, and ULA `fc00::/7`) plus cloud metadata endpoints. IPv6 forms that embed an IPv4 address (IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, Teredo `2001::/32`) pass only if the embedded address passes the IPv4 rules. Checks run on the address actually connected (resisting DNS rebinding) and on every redirect hop, with strict response-size and redirect caps.
 - **`REQ-EXT-04` E2EE link privacy:** Posting a URL in an E2EE room MUST trigger zero outbound HTTP requests from the Hub.
+- **`REQ-EXT-05` Host-enforced moderation:** A Lens never receives a node labeled `Hide`, and a `Blur` or `Collapse` node is wrapped in host chrome whatever the Lens outputs.
+- **`REQ-EXT-06` Hub handler sandbox:** A Hub-side Link Handler that opens a direct socket, exceeds its memory or fuel budget, or requests a guarded-out address is terminated or refused without affecting the Hub.
+
+## 6. Open Questions
+
+- **OQ-EXT-1 Lenses on iOS.** App Store Review Guideline 2.5.2 bars downloaded code that changes an app's features. Guideline 4.7 admits plug-ins only with extra obligations: filtering and reporting of objectionable content, an index of offered software, and age gating. 4.7.2 also forbids exposing native platform APIs or technologies to such software without Apple's permission, which a native `LensNode` renderer may run into. Options: ship vetted Lenses inside the app bundle on iOS, or treat downloadable Lenses as 4.7 plug-ins with those obligations. Decide before the M2 Lens runtime.
+- **OQ-EXT-2 Label distribution.** How clients fetch labels from a Labeler (a push subscription, a pull endpoint, or labels as DAG nodes), and how Hubs cache a community's default Labelers for clients on slow links.

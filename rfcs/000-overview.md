@@ -71,6 +71,8 @@ passband/
     passband-conformance/        # Invariant sweep fuzzer, wire compat vectors, 1mbps link simulator (Apache-2.0 OR MIT)
     passband-sdk-lens/           # Sandboxed WASM Lens & Labeler SDK + declarative UI schema (Apache-2.0 OR MIT)
     passband-sdk-handler/        # Pluggable Link Handler / Unfurler SDK (Apache-2.0 OR MIT)
+    passband-mcp/                # M1-12: thin MCP server adapter over passband-core, RFC 005 §5 (Apache-2.0 OR MIT)
+    passband-agent-bridge/       # M1-12: optional quick-prompt agent sidecar, RFC 005 §5 (Apache-2.0 OR MIT)
   apps/
     macos/                       # Native macOS app (SwiftUI + AppKit) (AGPL-3.0)
     ios/                         # Native iOS/iPadOS app (SwiftUI + UIKit) (AGPL-3.0)
@@ -83,7 +85,7 @@ passband/
 
 Passband uses a clean, zero-CLA dual-boundary license strategy:
 
-- **Protocol RFCs, SDKs, `passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*`:** Dual-licensed under **Apache-2.0 OR MIT**. Anyone may build third-party clients, Lenses, Labelers, Link Handlers, or agent bridges freely.
+- **Protocol RFCs, SDKs, `passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*`, `passband-mcp`, `passband-agent-bridge`:** Dual-licensed under **Apache-2.0 OR MIT**. Anyone may build third-party clients, Lenses, Labelers, Link Handlers, or agent bridges freely. This is the default for every crate under `crates/` except `passband-hub`; `scripts/check-licenses.sh` enforces it.
 - **Official Hub Server (`passband-hub`) and Official Apps (`apps/*`):** Licensed under **AGPL-3.0-only**. Any modified network-facing Hub must serve its corresponding source (following `mux`'s embedded `/source.git` pattern). No BSL, no source-available gimmicks, no CLA barrier.
 
 ## 6. Milestone Boundary
@@ -91,7 +93,7 @@ Passband uses a clean, zero-CLA dual-boundary license strategy:
 ### Milestone 1 (Dogfoodable Vertical Slice)
 - Complete RFC suite (`000`–`007`) and conformance test harness (`passband-conformance`) including exhaustive DAG naming invariant sweep.
 - `passband-proto`, `passband-dag`, `passband-crypto` (identities, signatures, X-Wing OpenMLS DMs & private groups, verifiable history catch-up bundles).
-- `passband-hub` backed by PostgreSQL (CNPG-ready migrations) supporting `Post`, `Name`, `Move`, `Rename`, `Unname`, `Preview`, `Crystallize`, Stream + Board lenses, binary QUIC/WebTransport + WS delta sync, and self-served `/source.git`.
+- `passband-hub` backed by PostgreSQL (CNPG-ready migrations) supporting the six Layer 2 operations of RFC 001 §3.3 (`Post`, `Preview`, `Name`, `Move`, `Rename`, `Unname`), `Crystallize` nodes (a `NodeKind` authored through `Post`, not a seventh operation), Stream + Board lenses, binary QUIC/WebTransport + WS delta sync, and self-served `/source.git`.
 - `passband-core` with local SQLite + FTS5 cache, optimistic writes, UniFFI bridge, and pluggable Link Handlers (OpenGraph/oEmbed + domain extractors).
 - Protocol-native Agent Principals, layered prompts, `Proposal` frames, and a thin MCP/API bridge.
 - Native macOS Swift app (`apps/macos`) implementing HIG-clean Stream, Board, DAG rail, after-the-fact carving, Saved Vault, and E2EE DMs; plus a thin WASM web viewer (`apps/web`) for viewing shared public boards/posts.
@@ -107,3 +109,41 @@ Passband uses a clean, zero-CLA dual-boundary license strategy:
 - Native Linux and Windows desktop shells (scheduled post-M2 once protocol and UniFFI surface stabilize).
 - Pure serverless P2P mode without Hubs.
 - Building a custom WebRTC SFU or a custom LLM agent runtime from scratch.
+
+## 7. Conventions & Glossary
+
+The key words "MUST", "MUST NOT", "SHOULD", "SHOULD NOT", and "MAY" in RFCs `000`–`007` are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when, they appear in all capitals. Each RFC ends with an **Open Questions** section (`OQ-*`) for decisions that are not yet made; an implementation MUST NOT pick an answer to an open question on its own (AGENTS.md rule 1).
+
+- **Space:** The cryptographic root (`SpaceId`) of a community, DM, private group, or Saved Vault (RFC 002 §4).
+- **Topic:** A Layer 2 named partition of a Space's DAG. Every node has exactly one home topic (RFC 001 §3).
+- **Top-level topic (room / channel / board):** A topic anchored by a parentless root. `Unname` refuses these (`TopLevelTopic`).
+- **Carved topic (thread / tangent):** A topic created by `Name` from a run of nodes in an existing topic.
+- **Run / run root:** The connected set of nodes a carve relocates, and its topmost node.
+- **Origin:** A node listed in a topic's `origins`; exempt from the connectivity invariant.
+- **Frontier (`leaves`):** The nodes a topic owns that have no children in the same topic.
+- **Principal / Device:** A human or agent identity (`PrincipalId`) and a key pair certified for it by a `DeviceCert` (RFC 002 §2).
+- **Steward:** A member of a Space's M-of-N governance keyset (RFC 002 §4).
+- **Active Hub / Mirror Hub:** The write authority for a Space, and an asynchronous verifying replica of it (RFC 003 §1).
+- **Lens / Labeler / Link Handler:** A sandboxed view, a signed annotator, and a URL unfurler (RFC 004).
+- **Proposal:** A `NodeKind::Proposal` asking a principal with the matching capability to execute a typed action (RFC 005 §4).
+- **Crystallize:** Publishing a board `Post` from a carved tangent, linked back to its sources by a `Crystallize` node (RFC 001 §2.3).
+
+## 8. References
+
+**Normative**
+- RFC 2119 / RFC 8174 (BCP 14): requirement key words.
+- RFC 8949: CBOR, including §4.2 deterministic encoding.
+- RFC 8446: TLS 1.3. RFC 9000 / RFC 9001: QUIC and QUIC-TLS.
+- RFC 10024: hybrid ECDHE-MLKEM key agreement for TLS 1.3 (`X25519MLKEM768`).
+- RFC 9420: MLS protocol. RFC 9750: MLS architecture.
+- FIPS 203 (ML-KEM) and FIPS 204 (ML-DSA).
+- RFC 8032: EdDSA, with the ZIP 215 validation rules adopted in RFC 002 §2.4.
+- RFC 9562: UUIDs, including UUIDv7.
+- The BLAKE3 specification (BLAKE3 team).
+
+**Informative**
+- draft-connolly-cfrg-xwing-kem: the X-Wing hybrid KEM.
+- draft-ietf-mls-pq-ciphersuites: IETF-track post-quantum MLS cipher suites.
+- RFC 9605: SFrame.
+- RFC 8441: WebSockets over HTTP/2.
+- RFC 9266: `tls-exporter` channel binding.

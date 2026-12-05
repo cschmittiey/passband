@@ -30,7 +30,7 @@ body:
     attributes:
       label: Target RFC(s)
       description: Which document this creates or amends, and which section.
-      placeholder: "rfcs/002-dag.md §3.2, or new rfcs/008-media-pipeline.md"
+      placeholder: "rfcs/001-dag-and-naming.md §3.2, or new rfcs/008-media-pipeline.md"
     validations:
       required: true
 
