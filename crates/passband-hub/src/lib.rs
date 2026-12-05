@@ -7,9 +7,10 @@
 //! Mirror Hubs. This crate is `AGPL-3.0-only` and must never be linked into the
 //! `Apache-2.0 OR MIT` crates (see AGENTS.md §7).
 //!
-//! The skeleton models the stream cursor and gap-recovery decision from
-//! RFC 003 §2.2–2.3. PostgreSQL storage, QUIC/WebTransport transport, and MLS
-//! delivery land with M1-06 through M1-09.
+//! This crate supplies the PostgreSQL store and stream recovery policy. Network
+//! transport and MLS delivery endpoints build on these in later milestones.
+
+pub mod store;
 
 use std::fmt;
 
