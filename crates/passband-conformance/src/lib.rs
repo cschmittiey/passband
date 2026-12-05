@@ -12,6 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use passband_dag::Dag;
 use passband_proto::NodeId;
 
+pub mod dag_sweep;
+
+pub use dag_sweep::{
+    Op, OpCoverage, RawPost, Resolver, SweepReport, Violation, stale_ledger_rows, sweep, sweep_with,
+};
+
 /// A *claimed* ownership partition over the DAG (RFC 001 §3).
 ///
 /// Hubs and clients hold such a claim in storage; this type exists so the
