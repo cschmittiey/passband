@@ -72,6 +72,40 @@ twice when it was written out):
 | `properties::mutating_any_signed_node_field_fails_verification` | every signed node field, plus `target` in both `Option` directions |
 | `keylog_replay::an_appended_device_signed_by_a_foreign_root_is_refused` | a device key cannot be grafted onto a real principal's log, so its nodes cannot be authored |
 
+## REQ-CRY-03 — OpenMLS X-Wing roundtrip
+
+| test | what it pins |
+| --- | --- |
+| `mls_groups::*` (11 tests) | a 1:1 DM; a 10-member group (13 devices: three members have two) that adds, talks, removes a principal's every device (the removed devices cannot open the next epoch), and keeps going; in-epoch loss and reordering; a device that missed commits refusing out-of-order ones and recovering from the Hub's log in order; a pre-commit message opening after the commit; two commits competing for one epoch resolving to the Hub's order; a commit refused for a missing key log (or misrouted into the application slot) still applying on retry; a message from a future epoch answering "catch up"; state surviving serialization and refusing the wrong device; only certified live devices as leaves; the `REQ-CRY-06` Hub-view scan |
+| `mls_interop::*` (4 tests) | the RustCrypto-backed provider and upstream's libcrux X-Wing provider share one group, X-Wing crossing both ways; a raw OpenMLS member cannot pass off another author's node as its own or commit an uncertified device in; a public (plaintext or external) handshake is refused before processing; no suite but `0x004D` negotiates |
+
+The MLS suites draw HPKE and ratchet randomness from OpenMLS's provider RNG inside
+the library (it is an `OpenMlsProvider` parameter, not a global). No assertion
+depends on a random value: only on what opens, what verifies, and which typed
+refusal comes back, so the "no unseeded randomness in tests" rule above still holds
+for what the tests themselves compute.
+
+## REQ-CRY-04 — history bundle integrity
+
+| test | what it pins |
+| --- | --- |
+| `history_bundle::*` (11 tests) | every byte of every forwarded node (and of its declared `NodeId`), flipped two ways, is rejected naming that node; each tamper family has its own refusal (signature, decode, id mismatch, non-member, duplicate, revoked device); every byte of the sealed blob fails to open; a bundle opens only as the answer to its own signed request; `EphemeralDeniable` refuses instead of downgrading; room policy; a removed approver, a sibling device of the joiner, and another room's node are all refused; revocation inside a bundle follows RFC 002 §2.5.4's rule-1 fallback; the request's recipient key is bound by the joiner's signature |
+
+A tampered payload byte is a `Decode` refusal, not a separate one: `WireNode`
+decoding checks the payload digest itself, and the payload is not in the `NodeId`
+preimage.
+
+## REQ-CRY-06 — zero plaintext leakage (related: the crypto half)
+
+| test | what it pins |
+| --- | --- |
+| `mls_groups::nothing_a_hub_stores_for_an_e2ee_room_contains_plaintext` | the key package, commit, welcome, envelope, signed history request, and sealed bundle a Hub receives contain no body, URL, media bytes, thumbhash, MIME type, slug, or plaintext digest, raw or hex, and neither do their `Debug` dumps |
+
+The requirement names an integration test over Hub Postgres tables and the blob
+store, which this crate cannot run, so the test carries `r[related req-cry-06]`,
+not `verify`. The Hub half is `crates/passband-hub/tests/postgres.rs` (M1-06), and
+M1-08 sends real output of this module through it.
+
 ## REQ-CRY-05 — steward threshold enforcement
 
 | test | what it pins |
@@ -156,15 +190,16 @@ decode instead.
 | `fixture_consistency::space_id_fixture_is_the_genesis_node_id` | sentinel vs derived id |
 | `properties::principal_id_is_invariant_under_construction_route` | (identity half) construction route cannot move the id |
 | `end_to_end::genesis_through_delegation_to_revocation_walks_the_whole_public_api` | a real genesis governance node founds the space |
+| `mls_groups::a_two_party_dm_agrees_on_keys_and_talks_both_ways` | the MLS `group_id` is exactly the 32 `SpaceId` bytes, on the creator and on the joiner |
+| `mls_interop::a_rustcrypto_device_and_a_libcrux_device_share_an_xwing_group` | an independent OpenMLS client sees the same `group_id` |
 
-The MLS `group_id == SpaceId` clause is M1-05 and is deliberately **not** claimed
-by either `impl` annotation here, so it does not count as covered.
+The MLS `group_id == SpaceId` clause is implemented by `create_group` /
+`join_group` (M1-05); a welcome for another group is refused.
 
 ## Requirements deliberately out of scope for this crate
 
-- `REQ-CRY-02` (transport PQC), `REQ-CRY-03` (OpenMLS), `REQ-CRY-04` (history
-  bundles), `REQ-CRY-06` (zero plaintext leakage) — hub/client transport and storage,
-  not `passband-crypto`.
+- `REQ-CRY-02` (transport PQC) — hub/client transport, not `passband-crypto`.
+  `REQ-CRY-06`'s Postgres/blob-store half is the Hub's (see above).
 - `REQ-CRY-13` (signed-record preimage vectors) — owned by `passband-proto`; this
   crate consumes those preimages and never re-derives them. `fixture_consistency`
   re-checks them from the raw bytes as an independent implementation would, but the

@@ -167,8 +167,9 @@ fn parse_principal_line(line: &[u8]) -> Option<PrincipalId> {
         return None;
     }
     let mut bytes = [0u8; 32];
-    for (index, pair) in hex.chunks_exact(2).enumerate() {
-        bytes[index] = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    // `hex.len() == 64` above, so `as_chunks` leaves no remainder.
+    for (index, [high, low]) in hex.as_chunks::<2>().0.iter().enumerate() {
+        bytes[index] = (nibble(*high)? << 4) | nibble(*low)?;
     }
     Some(PrincipalId::from_bytes(bytes))
 }

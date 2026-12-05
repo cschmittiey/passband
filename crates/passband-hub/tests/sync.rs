@@ -284,7 +284,8 @@ async fn heal_push_merges_partial_caches_and_rejects_forgeries_per_object(pool: 
 
     // Total wipeout of the Hub's copy of the Space.
     for table in ["space_events", "dag_edges", "dag_nodes", "spaces"] {
-        sqlx::query(&format!("DELETE FROM {table}"))
+        // `table` comes from the fixed literal list above.
+        sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(&pool)
             .await
             .unwrap();

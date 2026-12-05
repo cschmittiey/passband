@@ -15,10 +15,11 @@
 use std::fmt;
 
 use passband_proto::{
-    DelegatedAction, DelegationId, NodeKind, PrincipalId, SignatureContext, SpaceId,
+    DelegatedAction, DelegationId, NodeId, NodeKind, PrincipalId, SignatureContext, SpaceId,
 };
 
 use crate::KeysetError;
+pub use crate::error_mls::{HistoryNodeFault, HistoryRefusal, MlsFault};
 
 /// A scope the RFCs reserve to human principals.
 ///
@@ -75,6 +76,25 @@ impl fmt::Display for KeyIneligibility {
 /// (RFC 002 §2.4, §2.5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
+    /// An MLS group operation was refused (RFC 002 §3.1).
+    Mls(MlsFault),
+    /// A `HistoryRequest` was refused (RFC 002 §3.2).
+    HistoryRefused(HistoryRefusal),
+    /// A sealed `HistoryBundle` does not open for this request and key, or its
+    /// plaintext is not a bundle (RFC 002 §3.2.1).
+    HistoryBundleUnreadable,
+    /// The `recipient_pub_key` of a history request is not an X-Wing key.
+    MalformedXWingKey,
+    /// One node in a `HistoryBundle` failed verification; nothing from the
+    /// bundle is merged (`REQ-CRY-04`).
+    HistoryNodeRejected {
+        /// Position of the entry in the bundle.
+        index: u32,
+        /// The `NodeId` the bundle declared for the entry.
+        node_id: NodeId,
+        /// What was wrong with it.
+        fault: HistoryNodeFault,
+    },
     /// The log carries no entries, so there is no genesis entry to anchor it.
     EmptyLog,
     /// [`crate::principal_id`] was asked of an entry that is not `Genesis`.
@@ -562,6 +582,19 @@ pub enum CryptoError {
 impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Mls(fault) => write!(f, "MLS: {fault}"),
+            Self::HistoryRefused(reason) => write!(f, "history request refused: {reason}"),
+            Self::HistoryBundleUnreadable => f.write_str("history bundle does not open"),
+            Self::MalformedXWingKey => f.write_str("not a 1216-byte X-Wing public key"),
+            Self::HistoryNodeRejected {
+                index,
+                node_id,
+                fault,
+            } => write!(
+                f,
+                "history node {index} ({}) rejected: {fault}",
+                passband_proto::encode_hex(node_id.as_bytes())
+            ),
             Self::EmptyLog => f.write_str("a key log must contain its genesis entry"),
             Self::NotGenesis { log_seq } => {
                 write!(f, "entry {log_seq} is not a genesis entry")

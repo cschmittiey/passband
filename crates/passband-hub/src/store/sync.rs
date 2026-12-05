@@ -277,10 +277,10 @@ impl HubStore {
                     .insert(id_from_row(leaf)?);
             }
         }
-        if let Some(topic) = topic {
-            if topics.is_empty() {
-                return Err(StoreError::UnknownTopic(topic));
-            }
+        if let Some(topic) = topic
+            && topics.is_empty()
+        {
+            return Err(StoreError::UnknownTopic(topic));
         }
         Ok((cursor_from_row(epoch, seq)?, topics))
     }

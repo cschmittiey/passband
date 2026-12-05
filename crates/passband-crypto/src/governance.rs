@@ -312,15 +312,14 @@ pub fn verify_governance(
         .map(|ignored| ignored.steward)
         .filter(|steward| !tally.counted.contains(steward))
         .collect();
-    if tally.counted.len() + uncheckable.len() >= usize::from(keyset.threshold()) {
-        if let Some(cannot_check) = tally
+    if tally.counted.len() + uncheckable.len() >= usize::from(keyset.threshold())
+        && let Some(cannot_check) = tally
             .ignored
             .iter()
             .map(|ignored| ignored.reason)
             .find(|reason| is_cannot_check(*reason))
-        {
-            return Err(cannot_check);
-        }
+    {
+        return Err(cannot_check);
     }
     Err(CryptoError::StewardThresholdNotMet {
         required: keyset.threshold(),
