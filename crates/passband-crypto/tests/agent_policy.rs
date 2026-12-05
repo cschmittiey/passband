@@ -5,6 +5,11 @@
 //! own signature over the exact metadata digest the agent's genesis committed to,
 //! and a non-human principal is refused a human-only scope whatever capabilities
 //! it holds.
+//!
+//! Needs the `ml-dsa` feature: the fixtures replay real key logs, and replay
+//! authenticates every hybrid key-log signature (RFC 002 §2.5.3).
+
+#![cfg(feature = "ml-dsa")]
 
 mod policy;
 
@@ -278,7 +283,9 @@ fn agent_metadata_is_immutable_across_the_key_log() {
     // `PrincipalKind` lives in the genesis entry, and `PrincipalId` hashes that
     // entry, so the metadata cannot be changed without a new identity. Asserting
     // it here documents why no later key-log entry can be consulted for it.
-    assert_eq!(agent.state.head_seq(), 1);
+    // Genesis plus two device issues: later entries exist, and none of them can
+    // carry metadata.
+    assert_eq!(agent.state.head_seq(), 2);
     match agent.state.kind() {
         passband_crypto::PrincipalKind::Agent(metadata) => {
             assert_eq!(metadata.operator, human.id);

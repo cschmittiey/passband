@@ -28,7 +28,7 @@ const MAP: &str = include_str!("../REQUIREMENTS.md");
 /// Deliberately spelled out rather than globbed: a rename should be a compile
 /// error here, and `determinism.rs::every_test_source_is_listed_here` independently
 /// checks that nothing new appeared under `tests/` unscanned.
-const SOURCES: [(&str, &str); 11] = [
+const SOURCES: [(&str, &str); 12] = [
     ("node_verification", include_str!("node_verification.rs")),
     ("node_bytes", include_str!("node_bytes.rs")),
     ("governance_policy", include_str!("governance_policy.rs")),
@@ -38,6 +38,7 @@ const SOURCES: [(&str, &str); 11] = [
         include_str!("handle_verification.rs"),
     ),
     ("delegation_policy", include_str!("delegation_policy.rs")),
+    ("key_eligibility", include_str!("key_eligibility.rs")),
     ("keylog_replay", include_str!("keylog_replay.rs")),
     ("zip215", include_str!("zip215.rs")),
     ("space_id", include_str!("space_id.rs")),

@@ -32,9 +32,11 @@ use proptest::test_runner::RngSeed;
 use support::*;
 
 use passband_crypto::{
-    CryptoError, IdentityState, KeyLogEntry, PrincipalKeyLog, principal_id, replay_key_log,
-    replay_key_log_entries, verify_signature, verify_signed_object,
+    CryptoError, KeyLogEntry, PrincipalKeyLog, principal_id, verify_signature, verify_signed_object,
 };
+// Replay authenticates hybrid key-log signatures, so its tests need ML-DSA-65.
+#[cfg(feature = "ml-dsa")]
+use passband_crypto::{IdentityState, replay_key_log, replay_key_log_entries};
 use passband_proto::{
     CapabilityGrant, DelegatedAction, DelegationCert, DelegationRevoke, GovernanceApproval,
     HandleClaim, KeyLogOp, Node, NodeKind, OperatorAttestation, PrincipalId, ProposedActionKind,
@@ -219,6 +221,8 @@ proptest! {
 
     /// A key log built from arbitrary seeds replays to the same state however
     /// many times it is replayed, and replays identically from re-encoded bytes.
+    // Replay authenticates hybrid key-log signatures, so it needs ML-DSA-65.
+    #[cfg(feature = "ml-dsa")]
     #[test]
     // r[verify req-cry-11]
     fn replay_is_idempotent_for_arbitrary_logs(
@@ -263,6 +267,8 @@ proptest! {
     /// Rotating the root then replaying twice agrees, and the standby commitment
     /// advances exactly one entry at a time. A replay that mutated the state in
     /// place would pass once and fail twice.
+    // Replay authenticates hybrid key-log signatures, so it needs ML-DSA-65.
+    #[cfg(feature = "ml-dsa")]
     #[test]
     // r[verify req-cry-11]
     fn rotation_replay_is_idempotent(
@@ -292,6 +298,8 @@ proptest! {
 // ---------------------------------------------------------------------------
 
 // r[verify req-cry-11]
+// Replay authenticates hybrid key-log signatures, so it needs ML-DSA-65.
+#[cfg(feature = "ml-dsa")]
 #[test]
 fn replaying_the_committed_fixture_twice_is_equal() {
     let log: PrincipalKeyLog =
@@ -1004,6 +1012,7 @@ fn every_signed_type_refuses_its_signature_under_another_context() {
 
 /// Decodes a hex fixture literal from `tests/common/fixtures.rs`, so the pinned
 /// bytes live in exactly one place.
+#[cfg(feature = "ml-dsa")]
 fn fixture_bytes(literal: &str) -> Vec<u8> {
     literal
         .as_bytes()

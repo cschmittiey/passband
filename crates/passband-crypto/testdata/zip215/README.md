@@ -1,8 +1,14 @@
 # Ed25519 ZIP 215 interoperability vectors
 
 Two files sit here. Both are plain TSV so a Swift, Kotlin, or WASM verifier can
-consume them without any Rust tooling, and both are read by
-`tests/zip215.rs` in this crate.
+consume them without any Rust tooling. Both are read by `tests/zip215.rs` in
+this crate and, from disk the way an out-of-tree verifier would, by
+`crates/passband-conformance/tests/ed25519_zip215.rs`.
+
+Accepted verdicts are about signature *validity* only. Rows 0-1 and 10-11 accept
+signatures under small-order keys; such keys are never *enrollable* (RFC 002
+§2.5.3 "Key eligibility", `tests/key_eligibility.rs`), which leaves every verdict
+here unchanged.
 
 - `taming-the-many-eddsas.tsv` — the twelve published case vectors from
   *Taming the many EdDSAs* (the `ed25519-speccheck` project by the authors of

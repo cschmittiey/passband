@@ -4,23 +4,30 @@
 //! `KeyLogOp`, `RootPubKeys`, `PrincipalKeyLog`, the entry digest, the
 //! `PrincipalId` preimage and the `next_rotation_digest` preimage. This module
 //! adds the only thing a codec cannot: **replay**, which decides whether a log
-//! describes a coherent identity and what that identity currently authorizes.
+//! describes an authentic, coherent identity and what that identity currently
+//! authorizes.
 //!
-//! Replay is deliberately structural and clock-free. It does not verify
-//! signatures (that is [`crate::Verifier`], which needs real keys) and it does
-//! not consult a wall clock (that would make the result non-deterministic).
-//! Instead it returns the whole device table plus its revocation marks, and
-//! expiry is evaluated at the caller's chosen timestamp via
-//! [`IdentityState::active_devices_at`].
+//! Replay runs two passes. The structural pass checks the hash-linked chain and
+//! the replay rules; the authentication pass then checks every entry's hybrid
+//! signature against the keys RFC 002 §2.5.3 names for its operation, and
+//! refuses any enrolled Ed25519 key that is not eligible (small-order or not a
+//! point). An [`IdentityState`] therefore only ever comes from a log its own
+//! root keys signed, which is what every verifier downstream relies on.
+//!
+//! Replay is clock-free: it does not consult a wall clock (that would make the
+//! result non-deterministic). It returns the whole device table plus its
+//! revocation marks, and expiry is evaluated at the caller's chosen timestamp
+//! via [`IdentityState::active_devices_at`].
 
 use std::collections::BTreeMap;
 
 use passband_proto::{
     DeviceCert, KeyLogEntry, KeyLogOp, PrincipalId, PrincipalKeyLog, PrincipalKind, RootPubKeys,
-    next_rotation_digest,
+    SignedObject, next_rotation_digest,
 };
 
 use crate::CryptoError;
+use crate::signatures::{check_ed25519_enrollment, verify_signature};
 
 /// The authorization state a replayed key log establishes (RFC 002 §2.5.3).
 ///
@@ -157,13 +164,12 @@ impl IdentityState {
 ///
 /// # Errors
 ///
-/// Every [`CryptoError`] variant this returns is a structural refusal; the
+/// Structural refusals first ([`CryptoError::BrokenHashLink`] and friends),
+/// then [`CryptoError::IneligibleEd25519Key`] and
+/// [`CryptoError::KeyLogSignatureInvalid`] from the authentication pass. The
 /// calling decision is "reject the log whole", never "trust the prefix".
-///
-/// This does not verify signatures: a log that replays cleanly is only
-/// internally consistent. Authenticating it needs real signature
-/// verification over [`passband_proto::SignedObject::signing_message`], which
-/// lands with the verifier work in M1-04.
+/// [`CryptoError::MlDsaUnsupported`] means this build cannot check the log, not
+/// that the log is forged.
 // r[impl req-cry-11]
 pub fn replay_key_log(log: &PrincipalKeyLog) -> Result<IdentityState, CryptoError> {
     replay_key_log_entries(log.entries())
@@ -181,6 +187,86 @@ pub fn replay_key_log(log: &PrincipalKeyLog) -> Result<IdentityState, CryptoErro
 /// See [`replay_key_log`].
 // r[impl req-cry-11]
 pub fn replay_key_log_entries(entries: &[KeyLogEntry]) -> Result<IdentityState, CryptoError> {
+    let state = replay_structure(entries)?;
+    authenticate_entries(entries)?;
+    Ok(state)
+}
+
+/// Checks every entry's signer and every key it enrolls (RFC 002 §2.5.3).
+///
+/// Runs after the structural pass, so by the time it walks the log the entries
+/// are known to be a single hash-linked chain starting at `Genesis`. For each
+/// entry, in order:
+///
+/// 1. **Key eligibility.** An enrolled Ed25519 key (`Genesis.root_pubkeys`,
+///    `RootRotate.new_root_pubkeys`, `DeviceCertIssue.device_ed25519`) must pass
+///    [`check_ed25519_enrollment`]: a point, and not small-order.
+/// 2. **Signer, by operation.** `Genesis` is signed by its own `root_pubkeys`;
+///    `DeviceCertIssue` and `DeviceCertRevoke` by the active root (the latest
+///    `Genesis` or `RootRotate` before the entry); `RootRotate` by its own
+///    `new_root_pubkeys`. So the old root cannot certify anything once it has been
+///    rotated away, and a rotation proves possession of the pre-committed standby
+///    key rather than of the root it replaces (`REQ-CRY-11`).
+/// 3. **Hybrid signature** under `passband:v1:key-log`, both halves.
+///
+/// Without this pass a log is only internally consistent: anyone could append a
+/// `DeviceCertIssue` naming their own key to a real principal's log and author
+/// nodes as that principal.
+// r[impl req-cry-11]
+fn authenticate_entries(entries: &[KeyLogEntry]) -> Result<(), CryptoError> {
+    let mut active_root: Option<&RootPubKeys> = None;
+    for entry in entries {
+        let log_seq = entry.log_seq;
+        let signer = match &entry.op {
+            KeyLogOp::Genesis { root_pubkeys, .. } => {
+                enroll(log_seq, &root_pubkeys.ed25519)?;
+                root_pubkeys
+            },
+            KeyLogOp::RootRotate {
+                new_root_pubkeys, ..
+            } => {
+                enroll(log_seq, &new_root_pubkeys.ed25519)?;
+                new_root_pubkeys
+            },
+            KeyLogOp::DeviceCertIssue { device_ed25519, .. } => {
+                enroll(log_seq, device_ed25519)?;
+                active_root.ok_or(CryptoError::GenesisNotFirst { log_seq })?
+            },
+            KeyLogOp::DeviceCertRevoke { .. } => {
+                active_root.ok_or(CryptoError::GenesisNotFirst { log_seq })?
+            },
+        };
+
+        verify_signature(
+            <KeyLogEntry as SignedObject>::CONTEXT,
+            &entry.signing_digest(),
+            &signer.ed25519,
+            Some(signer.ml_dsa_65.as_bytes()),
+            &entry.signature,
+        )
+        .map_err(|error| match error {
+            // "Cannot check" stays distinct from "forged".
+            CryptoError::MlDsaUnsupported => error,
+            _ => CryptoError::KeyLogSignatureInvalid { log_seq },
+        })?;
+
+        if matches!(
+            entry.op,
+            KeyLogOp::Genesis { .. } | KeyLogOp::RootRotate { .. }
+        ) {
+            active_root = Some(signer);
+        }
+    }
+    Ok(())
+}
+
+fn enroll(log_seq: u64, key: &[u8; 32]) -> Result<(), CryptoError> {
+    check_ed25519_enrollment(key)
+        .map_err(|reason| CryptoError::IneligibleEd25519Key { log_seq, reason })
+}
+
+/// The structural replay rules of RFC 002 §2.5.3, with no signature work.
+fn replay_structure(entries: &[KeyLogEntry]) -> Result<IdentityState, CryptoError> {
     let (genesis, rest) = entries.split_first().ok_or(CryptoError::EmptyLog)?;
 
     let KeyLogOp::Genesis {

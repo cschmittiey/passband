@@ -170,3 +170,84 @@ fn the_two_record_types_disagree_on_context_but_not_on_digest() {
     let node_id = NodeId::from_bytes(digest);
     assert_eq!(node_id.as_bytes(), &digest);
 }
+
+/// The full matrix, exact variants: for every signing context `a` and every
+/// presented context `b` over the **same** digest, the signature verifies iff
+/// `a == b`. A mismatch is always `InvalidEd25519Signature` (never a softer
+/// refusal that a caller might treat as "cannot check"), and the reserved
+/// `device-cert` context refuses before any key work.
+///
+/// The `REQ-CRY-08` example pair is asserted by name first: a signature minted
+/// under `passband:v1:label` presented as a `Node` (`passband:v1:node`).
+// r[verify req-cry-08]
+#[test]
+fn every_context_pair_over_one_digest_verifies_only_on_the_diagonal() {
+    let key = ed25519_consensus::SigningKey::from([0x61; 32]);
+    let signer = Signer {
+        ed25519: key.verification_key().to_bytes(),
+        ml_dsa_65: None,
+    };
+    let digest = [0x7e; 32];
+    let sign_under = |context: SignatureContext| {
+        Signature::Ed25519(key.sign(&signing_message(context, &digest)).to_bytes())
+    };
+
+    // The named case.
+    let label_signature = sign_under(SignatureContext::Label);
+    assert_eq!(
+        verify_with_signer(SignatureContext::Label, &digest, &signer, &label_signature),
+        Ok(())
+    );
+    assert_eq!(
+        verify_with_signer(SignatureContext::Node, &digest, &signer, &label_signature),
+        Err(CryptoError::InvalidEd25519Signature)
+    );
+
+    let mut checked = 0;
+    for signed_under in SignatureContext::ALL {
+        if signed_under == SignatureContext::DeviceCert {
+            continue; // reserved: nothing in v1 signs under it
+        }
+        let signature = sign_under(signed_under);
+        for presented_as in SignatureContext::ALL {
+            let expected = if presented_as == SignatureContext::DeviceCert {
+                Err(CryptoError::ReservedContext {
+                    context: SignatureContext::DeviceCert,
+                })
+            } else if presented_as == signed_under {
+                Ok(())
+            } else {
+                Err(CryptoError::InvalidEd25519Signature)
+            };
+            assert_eq!(
+                verify_with_signer(presented_as, &digest, &signer, &signature),
+                expected,
+                "signed under {signed_under}, presented as {presented_as}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked,
+        11 * 12,
+        "every usable context against every context"
+    );
+}
+
+/// Every context's wire string round-trips through `from_wire`, and the twelve
+/// strings are distinct (the `REQ-CRY-08` acceptance criterion's second half).
+// r[verify req-cry-08]
+#[test]
+fn every_context_round_trips_its_wire_string() {
+    let mut seen = std::collections::BTreeSet::new();
+    for context in SignatureContext::ALL {
+        assert_eq!(SignatureContext::from_wire(context.as_str()), Some(context));
+        assert!(context.as_str().starts_with("passband:v1:"));
+        assert!(
+            seen.insert(context.as_str()),
+            "{context} repeats a wire string"
+        );
+    }
+    assert_eq!(seen.len(), 12);
+    assert_eq!(SignatureContext::from_wire("passband:v1:nope"), None);
+}

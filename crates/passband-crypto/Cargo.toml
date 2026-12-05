@@ -16,6 +16,10 @@ default = ["ml-dsa"]
 ml-dsa = ["dep:ml-dsa"]
 
 [dependencies]
+# The curve library `ed25519-consensus` itself decodes points with. Used directly
+# only for the enrollment small-order check (RFC 002 §2.5.3 "Key eligibility"),
+# so the eligibility rule decodes exactly as the pinned verifier does.
+curve25519-dalek-ng = { version = "4.1", default-features = false }
 ed25519-consensus = { version = "2.1", default-features = false }
 idna = "1.1.0"
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }

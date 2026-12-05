@@ -29,23 +29,37 @@
 //! > of the prior keyset, and counts toward the threshold only through its own
 //! > `GovernanceApproval`.
 //!
-//! Every clause is a separate refusal here, and none of them is inferable from
-//! another:
+//! "An approval counts if" is a filter, not a gate on the whole set. Approvals
+//! are detached records that travel **beside** the node, so whoever relays them
+//! can add to the set. If one non-counting approval refused the node, anyone
+//! could veto a quorate `HubFailover` by appending a junk ballot, and two
+//! verifiers holding different approval sets would reach different verdicts.
+//! So each approval either counts or is set aside with its typed reason, and the
+//! node is accepted exactly when the distinct counted stewards reach the
+//! threshold. The reasons are returned in [`GovernanceTally::ignored`], so a
+//! duplicated or forged ballot is still visible to the caller, just not fatal:
 //!
-//! - A ballot for a different node is [`CryptoError::GovernanceApprovalNodeMismatch`].
-//! - A ballot from a principal with no seat — the shape a **rotated-out steward's**
-//!   signature takes, since the keyset is the prior one — is
+//! - A ballot for a different node: [`CryptoError::GovernanceApprovalNodeMismatch`].
+//! - A ballot from a principal with no seat, the shape a **rotated-out
+//!   steward's** signature takes since the keyset is the prior one:
 //!   [`CryptoError::StewardBallotNotInKeyset`].
-//! - A steward that signs twice is [`CryptoError::DuplicateStewardBallot`]. The
-//!   RFC says a duplicate cannot *count* twice; this crate refuses the node
-//!   outright. Both satisfy "does not double-count", but only the refusal is
-//!   visible: a duplicated ballot is either a bug in the collector or an attempt
-//!   at equivocation, and silently collapsing it hides the signal. A caller that
-//!   wants the lenient reading can deduplicate before calling.
-//! - An approval whose signature does not verify is
-//!   [`CryptoError::InvalidEd25519Signature`] and friends from the shared
-//!   signature path.
-//! - Too few distinct stewards is [`CryptoError::StewardThresholdNotMet`].
+//! - A second ballot from a steward already counted, from the same device or
+//!   another one: [`CryptoError::DuplicateStewardBallot`]. Distinctness is on
+//!   `PrincipalId`, so a steward approving from both phone and laptop counts
+//!   once, and is not refused.
+//! - A ballot whose signing device or signature does not verify: the device-rule
+//!   and signature variants from the shared path.
+//!
+//! The node itself is different: a node of the wrong kind, a malformed prior
+//! keyset, an author with no seat, or an author signature that does not verify
+//! refuses the node outright, because those are properties of the node rather
+//! than of one approval beside it.
+//!
+//! When the threshold is not met and some approval could not be *checked*
+//! (no replayed key log for its steward, or a build without ML-DSA-65), the
+//! cannot-check error is returned instead of
+//! [`CryptoError::StewardThresholdNotMet`], so "could not decide" never reads as
+//! "rejected".
 //!
 //! # The keyset is always the active one
 //!
@@ -153,13 +167,47 @@ impl<'a> PriorKeyset<'a> {
     }
 }
 
-/// Counts the distinct, valid steward ballots on a governance node and decides
+/// An approval that did not count, and why (RFC 002 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IgnoredApproval {
+    /// Position of the approval in the slice passed to [`verify_governance`].
+    pub index: usize,
+    /// The `steward` the approval names.
+    pub steward: PrincipalId,
+    /// Why it does not count.
+    pub reason: CryptoError,
+}
+
+/// What [`verify_governance`] counted on a quorate node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceTally {
+    counted: BTreeSet<PrincipalId>,
+    ignored: Vec<IgnoredApproval>,
+}
+
+impl GovernanceTally {
+    /// The distinct stewards whose approvals counted.
+    #[must_use]
+    pub const fn counted(&self) -> &BTreeSet<PrincipalId> {
+        &self.counted
+    }
+
+    /// Approvals that were set aside, in input order, with their reasons.
+    #[must_use]
+    pub fn ignored(&self) -> &[IgnoredApproval] {
+        &self.ignored
+    }
+}
+
+/// Counts the distinct, valid steward approvals on a governance node and decides
 /// whether they reach the prior keyset's threshold (RFC 002 §4, `REQ-CRY-05`).
 ///
-/// `identities` supplies the replayed key log of each steward whose ballot is
-/// checked, and of the node's author. A steward with no replayed log in hand is
-/// [`CryptoError::StewardIdentityUnavailable`] — the gate cannot attribute the
-/// ballot, so it fails closed rather than trusting signature bytes on their own.
+/// `identities` supplies the replayed key log of each steward whose approval is
+/// checked, and of the node's author. An approval from a steward with no
+/// replayed log cannot be attributed, so it does not count; if that leaves the
+/// node short of quorum the result is
+/// [`CryptoError::StewardIdentityUnavailable`] rather than
+/// [`CryptoError::StewardThresholdNotMet`].
 ///
 /// `node` must be a governance node. That is checked, not assumed: a `Message`
 /// passed here would otherwise let a caller believe a non-governance record had
@@ -167,15 +215,13 @@ impl<'a> PriorKeyset<'a> {
 ///
 /// # Errors
 ///
-/// [`CryptoError::NotGovernanceNode`],
+/// About the node: [`CryptoError::NotGovernanceNode`],
 /// [`CryptoError::MalformedStewardKeyset`],
-/// [`CryptoError::GovernanceAuthorNotSteward`],
-/// [`CryptoError::GovernanceApprovalNodeMismatch`],
-/// [`CryptoError::StewardBallotNotInKeyset`],
-/// [`CryptoError::DuplicateStewardBallot`],
-/// [`CryptoError::StewardIdentityUnavailable`],
-/// [`CryptoError::StewardThresholdNotMet`], the device-rule variants for any
-/// signing device, and the signature refusals of [`crate::verify_signature`].
+/// [`CryptoError::GovernanceAuthorNotSteward`], and the device-rule and signature
+/// refusals for the author's own signature. About the count:
+/// [`CryptoError::StewardThresholdNotMet`], or a cannot-check error
+/// ([`CryptoError::StewardIdentityUnavailable`], [`CryptoError::MlDsaUnsupported`])
+/// when an approval that could not be checked might have made the difference.
 // r[impl req-cry-05]
 pub fn verify_governance(
     node: &Node,
@@ -183,7 +229,7 @@ pub fn verify_governance(
     keyset: PriorKeyset<'_>,
     identities: &dyn IdentityLookup,
     admission: &dyn AdmissionView,
-) -> Result<(), CryptoError> {
+) -> Result<GovernanceTally, CryptoError> {
     if node.kind != NodeKind::Governance {
         return Err(CryptoError::NotGovernanceNode { kind: node.kind });
     }
@@ -195,8 +241,8 @@ pub fn verify_governance(
             reason,
         })?;
 
-    // The author must hold a seat, and counts only through its own ballot
-    // (RFC 002 §4). Checked before the ballots so a node authored by a
+    // The author must hold a seat, and counts only through its own approval
+    // (RFC 002 §4). Checked before the approvals so a node authored by a
     // non-steward is refused even when enough stewards signed it: otherwise a
     // non-steward could choose what the stewards are voting on.
     if !keyset.contains(&node.author) {
@@ -209,7 +255,7 @@ pub fn verify_governance(
     let devices = KeyLogResolver(identities);
 
     // The author's own signature over the node (RFC 001 §2.1). It never counts as
-    // a ballot: a separate `GovernanceApproval` from the author is required.
+    // an approval: a separate `GovernanceApproval` from the author is required.
     if identities.identity(&node.author).is_none() {
         return Err(CryptoError::StewardIdentityUnavailable {
             steward: node.author,
@@ -224,47 +270,115 @@ pub fn verify_governance(
     )?;
     verify_signed_object(&author_device.signer, node, &node.signature)?;
 
-    let mut counted: BTreeSet<PrincipalId> = BTreeSet::new();
-    for approval in approvals {
-        let steward = approval.steward;
-
-        if !keyset.contains(&steward) {
-            return Err(CryptoError::StewardBallotNotInKeyset { steward });
-        }
-        if approval.governance_node.0 != node_id {
-            return Err(CryptoError::GovernanceApprovalNodeMismatch {
-                expected: node_id,
-                found: approval.governance_node.0,
-            });
-        }
-        if !counted.insert(steward) {
-            return Err(CryptoError::DuplicateStewardBallot { steward });
-        }
-
-        if identities.identity(&steward).is_none() {
-            return Err(CryptoError::StewardIdentityUnavailable { steward });
-        }
-        // Ballots are checked at the governance node's `authored_at_ms`
-        // (RFC 002 §2.5.2, §4), not at a timestamp of the ballot's own choosing:
-        // a `GovernanceApproval` carries none, which is exactly why it cannot
-        // pick one.
-        let device = authorize_device_at(
+    let mut tally = GovernanceTally {
+        counted: BTreeSet::new(),
+        ignored: Vec::new(),
+    };
+    for (index, approval) in approvals.iter().enumerate() {
+        match check_approval(
+            approval,
+            node_id,
+            node.authored_at_ms,
+            keyset,
+            &tally.counted,
+            identities,
             &devices,
             admission,
-            steward,
-            approval.device_seq,
-            node.authored_at_ms,
-        )?;
-        verify_signed_object(&device.signer, approval, &approval.signature)?;
+        ) {
+            Ok(()) => {
+                tally.counted.insert(approval.steward);
+            },
+            Err(reason) => tally.ignored.push(IgnoredApproval {
+                index,
+                steward: approval.steward,
+                reason,
+            }),
+        }
     }
 
-    if counted.len() < usize::from(keyset.threshold()) {
-        return Err(CryptoError::StewardThresholdNotMet {
-            required: keyset.threshold(),
-            distinct: counted.len(),
+    if tally.counted.len() >= usize::from(keyset.threshold()) {
+        return Ok(tally);
+    }
+    // Short of quorum. "Could not decide" is only the honest answer when the
+    // approvals that could not be checked might have made the difference: the
+    // counted stewards plus the distinct, not-yet-counted stewards behind
+    // uncheckable approvals must be able to reach the threshold. Otherwise the
+    // node is rejected outright, so a relay cannot turn a definitive rejection
+    // into a retryable one by attaching an approval for an unknown steward.
+    let uncheckable: BTreeSet<PrincipalId> = tally
+        .ignored
+        .iter()
+        .filter(|ignored| is_cannot_check(ignored.reason))
+        .map(|ignored| ignored.steward)
+        .filter(|steward| !tally.counted.contains(steward))
+        .collect();
+    if tally.counted.len() + uncheckable.len() >= usize::from(keyset.threshold()) {
+        if let Some(cannot_check) = tally
+            .ignored
+            .iter()
+            .map(|ignored| ignored.reason)
+            .find(|reason| is_cannot_check(*reason))
+        {
+            return Err(cannot_check);
+        }
+    }
+    Err(CryptoError::StewardThresholdNotMet {
+        required: keyset.threshold(),
+        distinct: tally.counted.len(),
+    })
+}
+
+/// An approval the verifier could not check, as opposed to one that failed.
+const fn is_cannot_check(reason: CryptoError) -> bool {
+    matches!(
+        reason,
+        CryptoError::StewardIdentityUnavailable { .. } | CryptoError::MlDsaUnsupported
+    )
+}
+
+/// Whether one approval counts (RFC 002 §4 "Counting"). `Err` is the reason it
+/// does not; it never refuses the node by itself.
+#[allow(clippy::too_many_arguments)]
+fn check_approval(
+    approval: &GovernanceApproval,
+    node_id: [u8; 32],
+    authored_at_ms: i64,
+    keyset: PriorKeyset<'_>,
+    counted: &BTreeSet<PrincipalId>,
+    identities: &dyn IdentityLookup,
+    devices: &KeyLogResolver<'_>,
+    admission: &dyn AdmissionView,
+) -> Result<(), CryptoError> {
+    let steward = approval.steward;
+    if !keyset.contains(&steward) {
+        return Err(CryptoError::StewardBallotNotInKeyset { steward });
+    }
+    if approval.governance_node.0 != node_id {
+        return Err(CryptoError::GovernanceApprovalNodeMismatch {
+            expected: node_id,
+            found: approval.governance_node.0,
         });
     }
-    Ok(())
+    // Only an approval that already *counted* makes a later one a duplicate, so
+    // a forged first ballot cannot shadow the steward's real one.
+    if counted.contains(&steward) {
+        return Err(CryptoError::DuplicateStewardBallot { steward });
+    }
+    if identities.identity(&steward).is_none() {
+        return Err(CryptoError::StewardIdentityUnavailable { steward });
+    }
+    // Approvals are checked at the governance node's `authored_at_ms`
+    // (RFC 002 §2.5.2, §4), not at a timestamp of the approval's own choosing:
+    // a `GovernanceApproval` carries none, which is exactly why it cannot pick
+    // one.
+    let device = authorize_device_at(
+        devices,
+        admission,
+        steward,
+        approval.device_seq,
+        authored_at_ms,
+    )?;
+    verify_signed_object(&device.signer, approval, &approval.signature)
 }
 
 /// Refuses a keyset whose stewards include an agent principal.

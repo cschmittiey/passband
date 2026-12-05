@@ -3,6 +3,11 @@
 //! Every rejection here is a case the requirement names, and each has its own
 //! error variant, so the table in [`refusal_matrix_distinguishes_every_case`]
 //! fails if two distinct refusals ever collapse into one.
+//!
+//! Needs the `ml-dsa` feature: the fixtures replay real key logs, and replay
+//! authenticates every hybrid key-log signature (RFC 002 §2.5.3).
+
+#![cfg(feature = "ml-dsa")]
 
 mod policy;
 

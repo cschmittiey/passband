@@ -1058,6 +1058,7 @@ dependencies = [
 name = "passband-conformance"
 version = "0.1.0"
 dependencies = [
+ "passband-crypto",
  "passband-dag",
  "passband-proto",
 ]
@@ -1074,6 +1075,7 @@ name = "passband-crypto"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "curve25519-dalek-ng",
  "ed25519-consensus",
  "idna",
  "minicbor",

@@ -25,7 +25,7 @@
 /// bytes the compiler compiled. The list has to be exhaustive — see
 /// `every_test_source_is_listed_here`, which checks it against the directory
 /// listing rather than against a hand-maintained count.
-const TEST_SOURCES: [(&str, &str); 24] = [
+const TEST_SOURCES: [(&str, &str); 25] = [
     ("tests/agent_policy.rs", include_str!("agent_policy.rs")),
     (
         "tests/common/fixtures.rs",
@@ -54,6 +54,10 @@ const TEST_SOURCES: [(&str, &str); 24] = [
         include_str!("handle_verification.rs"),
     ),
     ("tests/hybrid.rs", include_str!("hybrid.rs")),
+    (
+        "tests/key_eligibility.rs",
+        include_str!("key_eligibility.rs"),
+    ),
     ("tests/keylog_replay.rs", include_str!("keylog_replay.rs")),
     ("tests/no_bypass.rs", include_str!("no_bypass.rs")),
     ("tests/node_bytes.rs", include_str!("node_bytes.rs")),

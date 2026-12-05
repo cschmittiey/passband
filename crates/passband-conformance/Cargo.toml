@@ -12,5 +12,9 @@ publish.workspace = true
 passband-dag.workspace = true
 passband-proto.workspace = true
 
+[dev-dependencies]
+# The shared ZIP 215 vector set (REQ-CRY-07) is run against the real crate here.
+passband-crypto.workspace = true
+
 [lints]
 workspace = true
