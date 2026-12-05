@@ -1,0 +1,202 @@
+//! `REQ-SYN-02`: a client that missed a run of frames and replays them must end
+//! up byte-identical to a client that stayed connected.
+//!
+//! The test is shaped like the requirement, not like the code: build one stream
+//! of frames, feed all of it to cache A, feed the first half and then the second
+//! half to cache B, and compare the reconstructed state. If replay had any
+//! order-dependence or any "already applied" shortcut that lost data, the two
+//! caches would diverge.
+
+mod common;
+
+use common::{SPACE, create_topic_op, node, topic};
+use passband_core::sync::{FrameLog, apply_log, causal_order};
+use passband_core::{SpaceCache, SpaceConfig};
+use passband_dag::ownership;
+use passband_proto::{Frame, NodeKind, SpaceVisibility};
+
+fn cache() -> SpaceCache {
+    let cache = SpaceCache::open_in_memory().expect("cache");
+    cache
+        .register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+    cache
+}
+
+/// A chain of messages plus a naming op, as a Hub would stream them.
+fn stream() -> Vec<Frame> {
+    let mut frames = Vec::new();
+    let mut parents = Vec::new();
+    let mut first = passband_proto::NodeId([0; 32]);
+    for seq in 0..12_u8 {
+        let wire = node(
+            parents.clone(),
+            NodeKind::Message,
+            seq + 1,
+            &format!("m{seq}"),
+            1_000 + i64::from(seq),
+        );
+        if seq == 0 {
+            first = common::id(&wire);
+        }
+        parents = vec![common::id(&wire)];
+        frames.push(Frame::Node(wire));
+    }
+    // The run's root post opens the topic, so the stream carries a
+    // `CreateTopic` op for it (RFC 001 §2.4).
+    frames.push(Frame::NamingOp(create_topic_op(topic(0x31), first, 2_000)));
+    frames
+}
+
+#[test]
+// r[verify req-syn-02]
+fn a_replayed_gap_reconstructs_the_same_state_as_a_continuous_client() {
+    let frames = stream();
+    let split = 6;
+
+    let mut continuous = cache();
+    let mut log = FrameLog::new(SPACE);
+    for frame in &frames {
+        log.push(frame.clone());
+    }
+    apply_log(&mut continuous, &log).expect("continuous apply");
+
+    // The second client syncs the first half, then "disconnects" and replays the
+    // rest from its cursor. Its frames must be applied in causal order, exactly
+    // as a delta window would deliver them.
+    let mut resumed = cache();
+    let mut first = FrameLog::new(SPACE);
+    for frame in &frames[..split] {
+        first.push(frame.clone());
+    }
+    apply_log(&mut resumed, &first).expect("first half");
+
+    // The transport hands the missed window over in `seq` order, which is NOT
+    // causal order once two authors interleave — so reverse it before ordering
+    // it. If `causal_order` were a no-op this half would be applied backwards.
+    let shuffled: Vec<Frame> = frames[split..].iter().rev().cloned().collect();
+    let tail = causal_order(&resumed, &shuffled).expect("causal order");
+    let mut second = FrameLog::new(SPACE);
+    for frame in tail {
+        second.push(frame);
+    }
+    let outcome = apply_log(&mut resumed, &second).expect("second half");
+    assert_eq!(
+        outcome.nodes + outcome.naming_ops,
+        frames.len() - split,
+        "the whole missed window must apply, not a prefix"
+    );
+
+    // Byte-identical DAG, partition, and index.
+    assert_eq!(
+        continuous.linear_stream(SPACE).expect("a"),
+        resumed.linear_stream(SPACE).expect("b"),
+        "causal order must match after replay"
+    );
+    assert_eq!(
+        continuous.layer2(SPACE).expect("a"),
+        resumed.layer2(SPACE).expect("b"),
+        "Layer 2 must match after replay"
+    );
+    assert_eq!(
+        continuous.ownership(SPACE).expect("a").len(),
+        resumed.ownership(SPACE).expect("b").len()
+    );
+    assert_eq!(
+        continuous.search(SPACE, "m7", 10).expect("a"),
+        resumed.search(SPACE, "m7", 10).expect("b"),
+        "the FTS index must hold the same rows"
+    );
+}
+
+#[test]
+// r[verify req-syn-02]
+fn replaying_the_same_log_twice_changes_nothing() {
+    // Idempotency is what lets a client retry a sync after a dropped connection
+    // without corrupting anything.
+    let frames = stream();
+    let mut cache = cache();
+    let mut log = FrameLog::new(SPACE);
+    for frame in &frames {
+        log.push(frame.clone());
+    }
+    let first = apply_log(&mut cache, &log).expect("first");
+    assert_eq!(first.nodes, 12);
+    assert_eq!(first.naming_ops, 1);
+
+    let second = apply_log(&mut cache, &log).expect("second");
+    assert_eq!(second.nodes, 0, "nothing new on replay");
+    assert_eq!(second.naming_ops, 0);
+    assert_eq!(
+        u64::try_from(second.duplicates).expect("small"),
+        13,
+        "every object should report as already present"
+    );
+}
+
+#[test]
+fn causal_order_rescues_a_batch_that_arrives_child_first() {
+    // A transport delivers by `seq`, but two authors' frames interleave, so a
+    // child can precede its parent inside one delta window.
+    let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
+    let child = node(
+        vec![common::id(&root)],
+        NodeKind::Message,
+        2,
+        "child",
+        1_001,
+    );
+    let cache = cache();
+    let ordered = causal_order(
+        &cache,
+        &[Frame::Node(child.clone()), Frame::Node(root.clone())],
+    )
+    .expect("order");
+    match (&ordered[0], &ordered[1]) {
+        (Frame::Node(first), Frame::Node(second)) => {
+            assert_eq!(common::id(first), common::id(&root));
+            assert_eq!(common::id(second), common::id(&child));
+        },
+        other => panic!("expected two node frames, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_frame_for_another_space_is_refused() {
+    // Silently dropping a mis-routed frame would hide a transport bug behind a
+    // green sync.
+    let mut cache = cache();
+    let mut other = node(vec![], NodeKind::Message, 1, "x", 1_000);
+    other.envelope.space_id = passband_proto::SpaceId([0x99; 32]);
+    let mut log = FrameLog::new(SPACE);
+    log.push(Frame::Node(other));
+    // The node's own space is unregistered, so this surfaces as UnknownSpace —
+    // either way it must not be silently accepted.
+    assert!(apply_log(&mut cache, &log).is_err());
+    assert!(cache.linear_stream(SPACE).expect("stream").is_empty());
+}
+
+#[test]
+fn a_missing_parent_inside_a_log_is_an_error_not_a_partial_apply() {
+    let mut cache = cache();
+    let grandparent = node(vec![], NodeKind::Message, 1, "gp", 1_000);
+    let grandchild = node(
+        vec![passband_proto::NodeId([0x77; 32])],
+        NodeKind::Message,
+        3,
+        "gc",
+        1_002,
+    );
+    let mut log = FrameLog::new(SPACE);
+    log.push(Frame::Node(grandparent.clone()));
+    log.push(Frame::Node(grandchild));
+    let err = apply_log(&mut cache, &log).expect_err("must fail");
+    assert!(matches!(err, passband_core::CoreError::ParentMissing(_)));
+    // The first frame did land; the failure is reported, not hidden. The caller
+    // re-syncs, and idempotency makes that harmless.
+    assert_eq!(cache.linear_stream(SPACE).expect("stream").len(), 1);
+    let _ = ownership::resolve;
+}
