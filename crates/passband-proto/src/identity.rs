@@ -218,6 +218,7 @@ impl<C, T: Ord + Encode<()>> Encode<C> for SortedSet<T> {
     }
 }
 
+// r[impl req-wire-02]
 impl<'b, C, T: Ord + Decode<'b, ()>> Decode<'b, C> for SortedSet<T> {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
         let p = d.position();
