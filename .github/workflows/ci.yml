@@ -84,6 +84,9 @@ jobs:
   test:
     name: cargo test
     runs-on: ubuntu-latest
+    # `cargo test --workspace` also runs the conformance crate, so the default
+    # depth-5 sweep executes here too. Bounded so a runaway sweep fails fast.
+    timeout-minutes: 20
     services:
       postgres:
         # PostgreSQL 19. Pin the multi-arch index digest so local Compose and CI run
@@ -112,6 +115,11 @@ jobs:
   conformance:
     name: conformance sweep
     runs-on: ubuntu-latest
+    # The sweep is the gate, so a hang must surface as a red check quickly rather
+    # than occupying a runner: depth 5 measures well under a minute locally, and
+    # this budget covers a cold compile of the crate's deps plus that run with
+    # headroom (~10x). Depth 6 nightly is larger but still far inside it.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
