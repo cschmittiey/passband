@@ -263,53 +263,78 @@ impl<'a> NodeVerifier<'a> {
     ///
     /// The device-rule variants of [`CryptoError`].
     pub fn authorize_device(&self, node: &Node) -> Result<DeviceRecord, CryptoError> {
-        let principal = node.author;
-        let device_seq = node.device_seq;
-        let at_ms = node.authored_at_ms;
+        authorize_device_at(
+            self.devices,
+            self.admission,
+            node.author,
+            node.device_seq,
+            node.authored_at_ms,
+        )
+    }
+}
 
-        let device =
-            self.devices
-                .device(&principal, device_seq)
-                .ok_or(CryptoError::UnknownDevice {
-                    principal,
-                    device_seq,
-                })?;
+/// The device rules of RFC 002 §2.5.2 and §2.5.4 for one record signature.
+///
+/// A node, a delegation certificate, an operator attestation, and a steward
+/// ballot all ask the same four questions about their signer, so the rules live
+/// in exactly one function instead of once per record type:
+///
+/// 1. the certificate exists in the signer's key log;
+/// 2. it belongs to the principal the record names;
+/// 3. it had not expired at the record's own timestamp;
+/// 4. it is not revoked at that timestamp, or — for a timestamp earlier than the
+///    revocation — the caller supplied prior-admission evidence.
+///
+/// # Errors
+///
+/// [`CryptoError::UnknownDevice`], [`CryptoError::WrongPrincipal`],
+/// [`CryptoError::DeviceExpired`], [`CryptoError::DeviceRevoked`], or
+/// [`CryptoError::RevocationNeedsAdmissionEvidence`].
+pub(crate) fn authorize_device_at(
+    devices: &dyn DeviceResolver,
+    admission: &dyn AdmissionView,
+    principal: PrincipalId,
+    device_seq: u32,
+    at_ms: i64,
+) -> Result<DeviceRecord, CryptoError> {
+    let device = devices
+        .device(&principal, device_seq)
+        .ok_or(CryptoError::UnknownDevice {
+            principal,
+            device_seq,
+        })?;
 
-        if device.principal != principal {
-            return Err(CryptoError::WrongPrincipal {
-                expected: principal,
-                found: device.principal,
-            });
-        }
-        if at_ms > device.expires_at_ms {
-            return Err(CryptoError::DeviceExpired {
+    if device.principal != principal {
+        return Err(CryptoError::WrongPrincipal {
+            expected: principal,
+            found: device.principal,
+        });
+    }
+    if at_ms > device.expires_at_ms {
+        return Err(CryptoError::DeviceExpired {
+            device_seq,
+            expires_at_ms: device.expires_at_ms,
+            at_ms,
+        });
+    }
+    if let Some(revoked_at_ms) = device.revoked_at_ms {
+        if at_ms >= revoked_at_ms {
+            return Err(CryptoError::DeviceRevoked {
                 device_seq,
-                expires_at_ms: device.expires_at_ms,
+                revoked_at_ms,
                 at_ms,
             });
         }
-        if let Some(revoked_at_ms) = device.revoked_at_ms {
-            if at_ms >= revoked_at_ms {
-                return Err(CryptoError::DeviceRevoked {
-                    device_seq,
-                    revoked_at_ms,
-                    at_ms,
-                });
-            }
-            if !self
-                .admission
-                .admitted_before_revocation(&principal, device_seq, at_ms)
-            {
-                return Err(CryptoError::RevocationNeedsAdmissionEvidence {
-                    device_seq,
-                    revoked_at_ms,
-                    at_ms,
-                });
-            }
+        if !admission.admitted_before_revocation(&principal, device_seq, at_ms) {
+            return Err(CryptoError::RevocationNeedsAdmissionEvidence {
+                device_seq,
+                revoked_at_ms,
+                at_ms,
+            });
         }
-
-        Ok(device)
     }
+
+    Ok(device)
 }
 
 impl Verifier for NodeVerifier<'_> {

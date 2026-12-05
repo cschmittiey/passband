@@ -18,15 +18,19 @@
 //! verified under the wrong context.
 
 /// Every source file in this crate, as `(path, contents)`.
-const SOURCES: [(&str, &str); 8] = [
+const SOURCES: [(&str, &str); 12] = [
     ("src/lib.rs", include_str!("../src/lib.rs")),
     ("src/contexts.rs", include_str!("../src/contexts.rs")),
     ("src/error.rs", include_str!("../src/error.rs")),
     ("src/handle.rs", include_str!("../src/handle.rs")),
+    ("src/identities.rs", include_str!("../src/identities.rs")),
     ("src/keylog.rs", include_str!("../src/keylog.rs")),
     ("src/signatures.rs", include_str!("../src/signatures.rs")),
     ("src/spaceid.rs", include_str!("../src/spaceid.rs")),
     ("src/verifier.rs", include_str!("../src/verifier.rs")),
+    ("src/agent.rs", include_str!("../src/agent.rs")),
+    ("src/delegation.rs", include_str!("../src/delegation.rs")),
+    ("src/governance.rs", include_str!("../src/governance.rs")),
 ];
 
 /// The one file allowed to touch the raw verification primitives.

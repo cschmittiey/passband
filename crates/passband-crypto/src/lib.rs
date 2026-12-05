@@ -24,10 +24,31 @@
 //!   principal certified, unexpired and unrevoked, sign this". Neither answer
 //!   implies the other, and neither replays a key log — that is
 //!   [`replay_key_log`].
+//!
+//! # The policy layer
+//!
+//! On top of those primitives sit the three authority rules RFC 002 defines:
+//!
+//! - `delegation` — is a `DelegationCert` real, in window, unrevoked, and
+//!   in scope for this operation? (`REQ-CRY-10`)
+//! - `agent` — is an agent principal's operator claim countersigned, and may
+//!   it hold a human-only scope? (RFC 002 §2.3, §2.5.7, `REQ-AGT-06`)
+//! - `governance` — do enough distinct seated stewards consent to this
+//!   governance node? (`REQ-CRY-05`)
+//!
+//! Every one of them is fail-closed: a missing certificate, a missing key log, a
+//! malformed keyset, or a signature that does not verify produces a typed refusal,
+//! never a partial trust. None of them panics on attacker-supplied input, and none
+//! re-derives a preimage — they all hash and verify through the same helpers as
+//! everything else in the crate.
 
+mod agent;
 mod contexts;
+mod delegation;
 mod error;
+mod governance;
 mod handle;
+mod identities;
 mod keylog;
 mod signatures;
 mod spaceid;
@@ -36,20 +57,34 @@ mod verifier;
 use std::collections::BTreeSet;
 use std::fmt;
 
-pub use error::CryptoError;
+pub use agent::{
+    VerifiedOperator, agent_metadata, is_agent, require_human_only, require_human_operator,
+    verified_operator, verify_operator_attestation,
+};
+pub use delegation::{
+    DelegatedOperation, authorize_delegation, can_delegate, check_delegation_reference,
+    check_delegation_revoked, verify_delegation_cert, verify_delegation_revoke,
+    verify_no_delegation_chain,
+};
+pub use error::{CryptoError, HumanOnlyScope};
+pub use governance::{PriorKeyset, require_human_stewards, steward_identity, verify_governance};
 pub use handle::{
     ForwardRecord, HandleProof, TXT_PREFIX, VerifiedHandle, WELL_KNOWN_PREFIX,
     current_handle_claim, is_homograph_safe, normalize_handle, resolve_dns_txt, resolve_well_known,
     verify_handle, verify_handle_claim,
 };
+pub use identities::{IdentityLookup, KeyLogResolver};
 pub use keylog::{
     DeviceState, IdentityState, principal_id, replay_key_log, replay_key_log_entries,
     root_commitment,
 };
 pub use passband_proto::{
-    DeviceCert, KeyLogEntry, KeyLogOp, MlDsa65PublicKey, NEXT_ROOT_DOMAIN, PRINCIPAL_DOMAIN,
-    PrincipalId, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature, SignatureContext,
-    SignatureError, SignatureScheme, SignedObject, encode_hex, signing_message,
+    AgentBadge, AgentMetadata, DelegatedAction, DelegationCert, DelegationId, DelegationRef,
+    DelegationRevoke, DeviceCert, GovernanceApproval, GovernancePayload, KeyLogEntry, KeyLogOp,
+    MlDsa65PublicKey, NEXT_ROOT_DOMAIN, Node, NodeKind, OperatorAttestation, PRINCIPAL_DOMAIN,
+    PrincipalId, PrincipalKeyLog, PrincipalKind, ProposedAction, ProposedActionKind, RootPubKeys,
+    RuntimeKind, Signature, SignatureContext, SignatureError, SignatureScheme, SignedObject,
+    SpaceId, SpaceVisibility, agent_metadata_digest, encode_hex, signing_message,
 };
 pub use spaceid::{GENESIS_SENTINEL, genesis_space_id, space_id, space_id_from_signed_bytes};
 
