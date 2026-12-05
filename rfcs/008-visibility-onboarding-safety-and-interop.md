@@ -26,11 +26,13 @@ A binary split between E2EE small groups and globally public boards leaves mid-t
 | Tier | Confidentiality | Search & Hub Unfurling | Public Firehose / Discovery | Anonymous Guest Read |
 | --- | --- | --- | --- | --- |
 | `E2eePrivate` | **OpenMLS X-Wing + per-sender SFrame** (soft cap ~256 members / 1024 devices) | Client-only | **NEVER** | **NEVER** |
-| `UnlistedAuthGated` | Transport PQC + signed DAG (Non-E2EE); Hub enforces strict membership ACL | Hub Postgres FTS + Hub Link Handlers | **NEVER** (excluded from Recommenders & public firehose) | **NEVER** |
+| `UnlistedAuthGated` | Transport PQC + signed DAG (Non-E2EE); Hub enforces strict membership ACL | Hub Postgres FTS (members only, `REQ-ECO-09`) + Hub Link Handlers | **NEVER** (excluded from Recommenders & public firehose) | **NEVER** |
 | `PublicSigned` | Transport PQC + signed DAG (Non-E2EE) | Hub Postgres FTS + Hub Link Handlers | **Yes** (emits signed public firehose) | **Yes** |
 
 - **Isolation rule (`REQ-ECO-01`):** A Hub MUST NOT emit events from `UnlistedAuthGated` or `E2eePrivate` spaces onto any public firehose or Recommender ingest stream, and MUST refuse unauthenticated (`Guest`) reads on those spaces.
 - Mirror Hubs replicating an `UnlistedAuthGated` Space MUST enforce the same membership ACL and MUST NOT expose its DAG Packs or search index publicly.
+- **Member-scoped Hub search (`REQ-ECO-09`):** An `UnlistedAuthGated` Space keeps its `search_tsv` vectors on the same `dag_nodes` rows as a `PublicSigned` Space (RFC 003 §3.1). The boundary is who may query them, not where they are stored: the Hub already holds the plaintext payload, so a separate index would protect nothing. Every Hub search is limited, before ranking, to the Spaces the caller may read: `PublicSigned` Spaces, plus `UnlistedAuthGated` Spaces of which the authenticated caller is a current member. A `Guest` or non-member search that names an `UnlistedAuthGated` Space is refused exactly as a read of that Space would be, whether or not anything matches. A search across several Spaces silently leaves out the ones the caller cannot read. Mirror Hubs apply the same rule, and unlisted search results never feed the public firehose or Recommenders (`REQ-ECO-01`).
+- **Search after a visibility change:** Every governance node carries `visibility`, but whether a later node may change it is still open (OQ-ECO-3). Until that is settled, a Hub decides whether a Space is searchable from its newest verified governance head. If that head sets `E2eePrivate`, the Hub MUST set `search_tsv = NULL` on every `dag_nodes` row of the Space in the same transaction that applies the head, so `REQ-CRY-06` still holds.
 
 ---
 
@@ -169,7 +171,11 @@ To keep chat feeling live and multiplayer without bloating Postgres or the signe
 > r[req-eco-08]
 > - **`REQ-ECO-08` Ephemeral lane non-persistence:** Ephemeral frames (`Typing`, `Presence`, `ActiveViewers`) MUST NEVER be written to `dag_nodes` or `space_events` and MUST drop gracefully without stalling durable delta delivery.
 
+> r[req-eco-09]
+> - **`REQ-ECO-09` Member-scoped Hub search:** A Hub search MUST return hits from an `UnlistedAuthGated` Space only to an authenticated current member of that Space. A `Hello::Guest` or non-member search naming that Space MUST be refused exactly as a read of it would be, with the same response whether or not any content matches. A search across several Spaces MUST omit hits from every Space the caller cannot read. Mirror Hubs MUST enforce the same rule.
+
 ## 11. Open Questions
 
 - **OQ-ECO-1 Push Relay federation & rate limits.** Define how official iOS builds discover/verify the default `passband-push-relay` endpoint and how Hubs authenticate to it (e.g. proof-of-delivery token issued by the client's device) to prevent relay spam.
 - **OQ-ECO-2 Privacy Pass / blind-token anti-abuse.** Evaluate optional Privacy Pass (RFC 9576) issuance for Hubs wanting stronger Sybil resistance than adaptive PoW without phone numbers.
+- **OQ-ECO-3 Visibility changes.** `GovernancePayload.visibility` is carried on every governance node, so a later node could move a Space to another tier. Decide whether that is allowed and what happens to existing history. Moving `PublicSigned` to `UnlistedAuthGated` cannot recall copies already sent to guests or the firehose, and moving either non-E2EE tier to `E2eePrivate` leaves earlier plaintext on the Hub. *Recommendation:* fix visibility at genesis and treat a tier change as a fork (`forked_from`). §2 already clears search vectors if a head ever sets `E2eePrivate`.
