@@ -27,30 +27,63 @@ Changing any byte of a node (parents, body, author, timestamp, attachments, meta
 
 **Strict decoding.** Implementations MUST reject non-canonical encodings (unsorted or duplicate map keys, non-shortest integers or lengths, indefinite-length items) with a typed decode error rather than normalizing them. They MUST store and relay the exact bytes they received and MUST NOT re-encode a decoded node: re-encoding would silently drop fields a newer protocol version added and change the `NodeId`. `REQ-WIRE-01` and `REQ-WIRE-02` (RFC 003 §6) pin this with golden vectors.
 
-### 2.2 Node Structure
+### 2.2 Node Structure & Integer CBOR Map Keys (Resolves OQ-DAG-3, OQ-DAG-4, OQ-DAG-5)
+
+To fit within the 1 Mbps link budget (RFC 003 §6) and allow legal payload purging (DMCA, CSAM, GDPR erasure) without invalidating `NodeId`s or downstream Merkle proofs, every Layer 1 `Node` is split into a signed **envelope** (`Node`) and a detached **payload** (`WireNode { envelope, payload: Option<Bytes> }`).
+
+All canonical CBOR maps in the wire format use **small unsigned integer keys** (COSE/CWT style, saving ~74 bytes per node over text field names). The pinned key table for `Node`:
+
+| CBOR Key | Rust Field | Type | Notes |
+| --- | --- | --- | --- |
+| `0` | `version` | `u16` | Protocol version = `1` |
+| `1` | `space_id` | `SpaceId` (`bstr(32)`) | Cryptographic root (`[0u8; 32]` sentinel ONLY for Space genesis; RFC 002 §4) |
+| `2` | `parents` | `Vec<NodeId>` | `0` = root or detached annotation; `1` = reply; `>=2` = merge |
+| `3` | `author` | `PrincipalId` (`bstr(32)`) | Human or Agent cryptographic identity |
+| `4` | `device_seq` | `u32` | Per-principal monotonic device index from the author's `DeviceCert` (RFC 002 §2.1) |
+| `5` | `authored_at_ms` | `i64` | Client-asserted UTC unix millis |
+| `6` | `kind` | `u16` (`NodeKind`) | `0=Message`, `1=Post`, `2=Edit`, `3=Redact`, `4=Reaction`, `5=Proposal`, `6=Governance`, `7=Crystallize`, `8=ProposalDecision` |
+| `7` | `target` | `Option<NodeId>` | Required and non-empty ONLY for annotation kinds (`Edit`, `Redact`, `Reaction`); absent otherwise |
+| `8` | `payload_digest` | `[u8; 32]` | `BLAKE3("passband:v1:payload" \|\| canonical_cbor(payload))` |
+| `9` | `payload_len` | `u32` | Exact byte length of `canonical_cbor(payload)` |
+| `10` | `client_nonce` | `[u8; 16]` | Idempotency & submit correlation key |
+| `11` | `signature` | `Signature` | Absent when computing `NodeId` and signature preimage (§2.1) |
 
 ```rust
 pub struct Node {
-    pub version: u16,               // Protocol version = 1
-    pub space_id: SpaceId,          // Community or DM/Private-Group cryptographic root
-    pub parents: Vec<NodeId>,       // 0 = root; 1 = reply; >=2 = merge
-    pub author: PrincipalId,        // Human or Agent cryptographic identity
-    pub authored_at_ms: i64,        // Client-asserted UTC unix millis
-    pub kind: NodeKind,             // Message | Post | Edit | Redact | Reaction | Proposal | Governance | Crystallize
-    pub payload: NodePayload,       // Plaintext (signed public) OR E2EE CiphertextEnvelope (RFC 002)
-    pub client_nonce: [u8; 16],     // Idempotency & submit correlation key
-    pub signature: Signature,       // Author signature over BLAKE3(canonical_cbor_without_sig)
+    pub version: u16,
+    pub space_id: SpaceId,
+    pub parents: Vec<NodeId>,
+    pub author: PrincipalId,
+    pub device_seq: u32,
+    pub authored_at_ms: i64,
+    pub kind: NodeKind,
+    pub target: Option<NodeId>,
+    pub payload_digest: [u8; 32],
+    pub payload_len: u32,
+    pub client_nonce: [u8; 16],
+    pub signature: Signature,
+}
+
+pub struct WireNode {
+    pub envelope: Node,
+    pub payload: Option<Vec<u8>>, // Canonical CBOR of NodePayload; None when purged or header-only sync
 }
 ```
 
-The node does not yet say which of the author's device keys produced `signature`; see OQ-DAG-4.
+- **Payload separation & purging:** When `payload` is present, verifiers MUST check `payload.len() == envelope.payload_len` and `BLAKE3("passband:v1:payload" || payload) == envelope.payload_digest`. When a Hub or Mirror purges a payload (for legal takedown or retention policy), it deletes the payload bytes and serves `payload: None` while keeping `envelope` intact so `NodeId`, `signature`, parent edges, and Layer 2 topic ownership remain 100% verifiable (`REQ-DAG-12`).
+- **Device attribution:** `device_seq` identifies the exact `DeviceCert` under `author`'s key log (RFC 002 §2.1) in 1–5 bytes on the wire, enabling O(1) signature lookup and targeted device revocation.
+- **Debugging helper:** `passband-proto` MUST expose a human-readable diagnostic formatter mapping integer CBOR keys to field names for logs and CLI tools.
 
-### 2.3 Message vs. Board Post Unification
+### 2.3 Message, Board Post, and Annotation Unification (Resolves OQ-DAG-2)
 Both fast chat messages and rich board posts are Layer 1 `Node`s:
 - `NodeKind::Message`: body (CommonMark + GFM + Reddit markdown subset), optional `quotes: Vec<PartialQuote>` (referencing `NodeId` + UTF-8 byte span for Telegram-style partial quotes), optional `attachments: Vec<BlobRef>`, optional `emote_refs`.
 - `NodeKind::Post`: everything in `Message`, plus `title: String`, `tags: Vec<String>`, optional `summary: Option<String>`, and optional `source_commits: Vec<NodeId>` (when crystallized from a chat tangent).
 - `NodeKind::Crystallize`: links a carved topic or set of `NodeId`s to a newly published `Post` node (or updated living doc) with verifiable provenance citations back into the DAG.
-- `NodeKind::Proposal` is defined in RFC 005 §4 and `NodeKind::Governance` in RFC 002 §4. The payloads and DAG placement of `Edit`, `Redact`, and `Reaction` are not yet specified (OQ-DAG-2, OQ-DAG-3).
+- `NodeKind::Proposal` and `NodeKind::ProposalDecision` are defined in RFC 005 §4, and `NodeKind::Governance` in RFC 002 §4.
+- **Detached annotations (`Edit`, `Redact`, `Reaction`):** Annotation kinds MUST have `parents = []` and MUST set `target = Some(target_node_id)` referencing an existing non-annotation node in the same Space (or fork ancestor). Annotations MUST NOT appear in `topic.origins`, `topic.leaves`, or `merge_homes`, and MUST NOT block or be stranded by carves. Instead, every annotation automatically rides with its `target`'s home topic and moves whenever `target` moves (`REQ-DAG-11`):
+  - `Edit`: carries superseding `Message`/`Post` payload fields. Only the original `target.author` may submit a valid `Edit`; views render the latest valid `Edit` ordered by Hub `seq` (tie-break: `authored_at_ms`, then `NodeId`).
+  - `Redact`: marks `target` as retracted with an optional `reason`. Valid when signed by `target.author` OR a principal holding `Capability::Moderate` in `target`'s topic/space; Hubs SHOULD purge `target`'s detached payload bytes on valid redaction in public spaces.
+  - `Reaction`: carries `{ emote_ref, remove: bool }` toggling a reaction on `target`. Latest state per `(author, target, emote_ref)` wins.
 
 ### 2.4 Strict Parenting Rules
 - **`parents` non-empty:** Attaches to exactly those parents. Multiple parents constitute a **merge** (no separate merge verb). Parents may span multiple topics.
@@ -107,10 +140,13 @@ Ownership MUST be derived by a single pure topological pass (`passband_dag::owne
 | `Rename` | No (refs only) | Updates `slug` on `TopicId`. Takes no `tops`, structurally unable to alter topic extent. |
 | `Unname` | No (refs only) | Dissolves a non-root topic back into the home(s) its origins' parents belong to (one destination per run, reseating each destination's frontier). Refuses topics with a parentless root (`RefusalCode::TopLevelTopic`). |
 
-### 3.4 Carve Selection Rules
+### 3.4 Carve Selection Rules & Split-Parent Recording (Resolves OQ-DAG-1)
 Given `tops`, the carve solver computes the carved set from the single-home partition under two mandatory properties:
 1. **Containment:** Only nodes owned by the tips' shared home topic `H` are eligible. Walks stop at any node owned by another topic.
 2. **Descendant-Closure:** A node belongs to the carve iff **every** reply owned by `H` that descends from it also belongs to the carve. If any requested `top` drops out during closure, the op is refused with `RefusalCode::StrandedReply`.
+3. **Split-Parent Recording (matching `mux` `recordSplitParents`):** When `Name` or `Move` lands a carve, any multi-parent node whose parents previously shared one home and now span two topics MUST have its `merge_homes[node]` recorded atomically with the carve (`REQ-DAG-10`):
+   - **Inside the carved run (excluding `run_root`):** record `merge_homes[n]` = the first parent in `n.parents` order that sits in `n`'s post-carve home (the destination/new topic).
+   - **Outside the carved run (an origin of another carved topic whose parents were both in `H` and are now split across `H` and the destination topic):** record `merge_homes[o] = o.parents[0]`. That origin keeps its own topic by rule 1 while it stays named, and dissolves deterministically into `home(merge_homes[o])` if its topic is later unnamed.
 
 ### 3.5 Typed Refusal Codes
 Wire errors for actionable refusals carry stable enum codes (never parsed from prose). A refused operation MUST leave Layer 1 and Layer 2 state byte-identical (`REQ-DAG-08`).
@@ -183,13 +219,21 @@ Implementations MUST pass all checks in `crates/passband-conformance`:
 > r[req-dag-09]
 > - **`REQ-DAG-09` Admission rules:** Each violation of §2.5 is refused with its typed code, and a node is never stored before its parents.
 
+> r[req-dag-10]
+> - **`REQ-DAG-10` Split-parent merge-home recording:** When `Name` or `Move` splits a multi-parent node's parents across topics — whether a non-origin node inside the carved run or an outside-run origin of another carved topic — the op MUST atomically record `merge_homes` per §3.4 so `REQ-DAG-04` and subsequent `Unname` remain valid.
+
+> r[req-dag-11]
+> - **`REQ-DAG-11` Detached annotations:** `Edit`, `Redact`, and `Reaction` nodes MUST carry `parents = []` and a valid `target: Some(NodeId)`, MUST NOT appear in `origins`, `leaves`, or `merge_homes`, and MUST follow `target`'s home across `Name`, `Move`, and `Unname`.
+
+> r[req-dag-12]
+> - **`REQ-DAG-12` Purgeable detached payloads:** `Node` envelopes commit to `payload_digest` and `payload_len` over canonical CBOR payload bytes; purging payload bytes (`WireNode.payload = None`) MUST leave `NodeId`, author signature verification, parent connectivity, and Layer 2 topic ownership valid.
+
 ## 6. Open Questions
 
-- **OQ-DAG-1 Carves that split a node's parents.** With `R←P`, `R←Q`, `P←Z`, and `N` with `parents = [P, Q]` (all in topic `T`), `Name(tops=[N])` carves `{Q, N}`: `P` stays because its reply `Z` stays. Afterwards `N`'s parents live in two topics, but `N` has no `merge_homes` entry (it was a same-topic merge when posted), so rule 3 of §3.2 cannot resolve it and `REQ-DAG-04` fails. *Recommendation:* `Name`/`Move` record `merge_homes[N]` = its in-run parent for every carved non-origin node whose parents end up split. The entry names a parent, so it stays valid under later renames and dissolutions. The alternative is to refuse such carves. The nightly depth-6 sweep reaches this shape from an empty graph (five `Post`s, then `Name`), so M1-02 needs the answer.
-  - **Second case, outside the run** (as `mux`'s `carve.go` handles it): an origin of *another* carved topic is split too when a carve takes one of its parents. With `R←B`, `R←X`, `B←Y`, and `O` with `parents = [R, B]` (all in `H`), `Name(tops=[O])` makes `O` the origin of a new topic `V` (`B` stays because `Y` stays). A later `Name(tops=[Y])` carves `{B, Y}` into `U`, so `O`'s parents now sit in `H` and `U`. `O` keeps home `V` by rule 1, but `REQ-DAG-04` as written still requires an entry, and `Unname(V)` needs one destination for `O`'s run. `mux` records `merge_homes[O] = parents[0]` at carve time for such origins; *recommendation:* do the same, so `Unname(V)` dissolves into `home(merge_homes[O])`. This shape takes seven operations from an empty graph (five `Post`s and two carves), one more than the nightly sweep's depth, so the sweep will not find it on its own.
-- **OQ-DAG-2 Where annotations attach.** If `Edit`, `Redact`, and `Reaction` attach through `parents`, every reaction becomes a frontier leaf, gets swept into carves by descendant-closure, and forces replies to name reaction tips. *Recommendation:* annotation kinds carry `target: NodeId`, ride with their target's home, never appear in `leaves`, and move with their target. Also open: who may edit, and how views pick the current revision.
-- **OQ-DAG-3 Removal versus content addressing.** A `Redact` node cannot remove bytes that Mirrors already hold, and the `NodeId` needs those bytes to verify. Legal takedowns (DMCA, CSAM, GDPR erasure) need a way to purge payload bytes without breaking `NodeId`s or signatures. *Recommendation:* the node commits to `payload_digest = BLAKE3(payload)` and the payload travels beside it, so payloads can be purged while the DAG, ownership, and signatures stay verifiable (similar in spirit to Matrix's redaction algorithm). This also allows header-first sync on 1 Mbps links. It changes the wire format, so decide before M1-01 commits golden vectors.
-- **OQ-DAG-4 Which device signed.** `Node` does not identify the signing device key, so verifiers must try every certified key of the author, and device revocation (RFC 002 OQ-CRY-1) cannot target the nodes a lost device signed. Options: a 32-byte `DeviceCert` digest (+32 incompressible bytes per node), or a per-principal `device_seq: u32` assigned in the `DeviceCert` (1–5 bytes). *Recommendation:* `device_seq`, given the 1 Mbps budget (RFC 003 §6). Wire-affecting.
-- **OQ-DAG-5 CBOR map keys.** Text field names cost bytes on every node: the nine `Node` keys take 83 bytes as text versus 9 as small integers, and the 74-byte difference is about 43% of the ~172-byte per-node estimate in RFC 003 §6. zstd hides this inside batches, but not in single live frames. *Recommendation:* small unsigned-integer map keys (COSE/CWT style), with the field table pinned in this RFC. Wire-affecting.
+- **OQ-DAG-1** *(Resolved → §3.4, `REQ-DAG-10`)*: `Name`/`Move` record `merge_homes` for both in-run split merges and outside-run split origins (matching `mux` `recordSplitParents`).
+- **OQ-DAG-2** *(Resolved → §2.3, `REQ-DAG-11`)*: `Edit`, `Redact`, and `Reaction` are detached annotations carrying `target: NodeId`, never entering `parents` or `leaves`.
+- **OQ-DAG-3** *(Resolved → §2.2, `REQ-DAG-12`)*: `Node` commits to `payload_digest` + `payload_len` and `WireNode` carries `payload: Option<Vec<u8>>` beside the envelope so payloads can be purged cleanly.
+- **OQ-DAG-4** *(Resolved → §2.2)*: `Node` carries per-principal `device_seq: u32` (CBOR key `4`).
+- **OQ-DAG-5** *(Resolved → §2.2)*: Canonical CBOR maps use pinned small unsigned integer keys (COSE/CWT style).
 - **OQ-DAG-6 Slug comparison.** RFC 003's `UNIQUE (space_id, slug)` is byte-exact, so `General`, `general`, and `gеneral` (with a Cyrillic `е`) are three different topics. Options: ASCII-only `[a-z0-9-]{1,64}`, or Unicode slugs enforced and compared with the PRECIS UsernameCaseMapped profile (RFC 8265) plus a UTS #39 confusable-skeleton check. Either way, the Hub indexes a normalized `slug_key`, not the display slug.
 - **OQ-DAG-7 Verifiable Layer 2.** `Name`, `Move`, `Rename`, and `Unname` are authenticated requests, not signed records. So Mirrors (RFC 003 §1.2) must trust the Active Hub's Layer 2 snapshots, and a rogue Hub could fabricate moves under any `actor`. *Recommendation:* actor-signed `NamingOp` records appended to the space event log, which Mirrors and clients replay through `passband_dag`. `resolve` being pure already makes replay possible, and E2EE spaces need client-side Layer 2 anyway (RFC 002 OQ-CRY-5).
