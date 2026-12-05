@@ -101,6 +101,8 @@ pub enum StoreError {
     MlsEpoch { expected: u64, got: u64 },
     #[error("MLS epoch exceeds PostgreSQL storage range")]
     MlsEpochRange,
+    #[error("MLS KeyPackage is registered to another delivery queue")]
+    KeyPackageScopeConflict,
     #[error("ciphertext blob length exceeds PostgreSQL storage range")]
     BlobSizeRange,
     #[error("blob already exists with incompatible metadata")]

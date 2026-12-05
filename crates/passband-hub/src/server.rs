@@ -59,6 +59,12 @@ impl ServerConfig {
 pub enum HubError {
     #[error("listener I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Store(#[from] crate::store::StoreError),
+    #[error("invalid MLS delivery frame: {0}")]
+    InvalidMlsFrame(&'static str),
+    #[error("MLS KeyPackage device is not authorized")]
+    KeyPackageDevice(#[source] passband_crypto::CryptoError),
 }
 
 pub struct HubServer {
