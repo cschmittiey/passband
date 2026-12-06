@@ -343,7 +343,6 @@ impl HubTransport for FakeHub {
         // A short reply: the Hub sends only the first N nodes it owes, as a
         // buggy or half-flushed batch would. It happens once, so a client that
         // asks again converges; a client that trusts the first reply does not.
-        let mut state = state;
         let trim = state.trim_frontier.take();
         if let Some(n) = trim {
             missing.truncate(n);
@@ -863,14 +862,13 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         })
         .expect("body first");
 
-    assert_eq!(
+    assert!(
         core.cache()
             .node(SPACE, id)
             .expect("read")
             .expect("row")
             .payload
             .is_some(),
-        true,
         "the body is kept whichever encoding arrived first"
     );
     assert_eq!(

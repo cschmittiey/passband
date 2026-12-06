@@ -954,18 +954,6 @@ impl SpaceCache {
             .is_some())
     }
 
-    fn has_naming_op(&self, space: SpaceId, op_id: [u8; 32]) -> Result<bool, CoreError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT 1 FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
-                params![space.0.as_slice(), op_id.as_slice()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
     fn check_nonce(
         &self,
         space: SpaceId,
