@@ -22,14 +22,17 @@ final class HardeningTests: XCTestCase {
         StreamRow(
             entry: FfiEntry(
                 nodeId: Data(repeating: byte, count: 32), author: people.me, authoredAtMs: 0,
-                kind: 0, text: "row \(byte)", status: .confirmed
+                kind: 0, parents: [], text: "row \(byte)", payloadPresent: true, quotes: [],
+                status: .confirmed
             ),
             people: people, sending: false
         )
     }
 
-    /// RFC 001 §2.5 rule 1: at most 16 parents. Core does not check this
-    /// before persisting (#94), so the composer must stop at 16.
+    /// RFC 001 §2.5 rule 1: at most 16 parents. Core now refuses an
+    /// over-limit draft before it is signed (#94) and exports the cap, but the
+    /// composer must still stop at 16 rather than let the user build a draft
+    /// core will reject.
     func testAReplyNeverOffersASeventeenthParent() throws {
         let people = try DemoWorld().people
         var replies = ReplySet()

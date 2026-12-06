@@ -27,8 +27,17 @@ actor CoreClient {
     }
 
     /// Signs and queues a text message; the returned row renders at once.
-    func enqueueText(space: Data, parents: [Data], body: String) throws -> FfiEntry {
-        let entry = try core.enqueueText(space: space, parents: parents, body: body)
+    ///
+    /// `targetTopic` is the Layer 2 request field of RFC 001 §2.4 and must
+    /// travel with the submission, or a real Hub cannot place the reply. The
+    /// demo hub ignores it, so this signature is the whole plumbing.
+    func enqueueText(
+        space: Data, parents: [Data], body: String,
+        targetTopic: FfiPostTarget? = nil, quotes: [FfiPartialQuote] = []
+    ) throws -> FfiEntry {
+        let entry = try core.enqueueText(
+            space: space, parents: parents, body: body, targetTopic: targetTopic, quotes: quotes
+        )
         enqueuedThisSession.append(entry.nodeId)
         return entry
     }

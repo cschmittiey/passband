@@ -889,6 +889,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
 }
 
 #[test]
+// r[verify req-dag-09] An admission violation is refused, never stored.
 fn an_over_limit_draft_is_refused_and_the_outbox_stays_usable() {
     // #94: `enqueue` used to persist before validating, so a 17-parent draft
     // became a durable row that `pending()`/`timeline()` could not decode:
@@ -1113,6 +1114,7 @@ fn one_room(hub: &FakeHub, topic_id: TopicId) -> (NodeId, NodeId) {
 }
 
 #[test]
+// r[verify req-dag-03] The frontier is every leaf of the topic, derived.
 fn topic_leaves_is_the_frontier_and_a_send_continues_it_exactly() {
     // RFC 001 §2.5: empty parents on a non-empty topic are refused, and the
     // frontier a client must name is the topic's leaves. Before #92 the shell
@@ -1319,6 +1321,7 @@ fn a_plain_text_row_carries_its_parents_and_an_empty_quote_list() {
 }
 
 #[test]
+// r[verify req-dag-11+2] An annotation has no parents and a real target.
 fn an_annotations_payload_kinds_are_queued_and_decoded_by_core() {
     // #92 item 7: only text messages could be queued. A reaction, an edit and a
     // redaction are detached annotations (RFC 001 §2.3, REQ-DAG-11).
@@ -1499,6 +1502,9 @@ fn seeded_stream(hub: &FakeHub, topic_id: TopicId, length: usize) -> Vec<NodeId>
 }
 
 #[test]
+// r[verify req-dag-07] Preview and Name cannot disagree.
+// r[verify req-dag-08] A refusal leaves the partition byte-identical.
+// r[verify req-dag-06] Name then Unname restores the partition.
 fn preview_and_name_agree_and_a_whole_topic_or_a_root_is_refused_with_its_node() {
     // REQ-DAG-07: Preview and Name must not disagree. The refusals #92 asks for
     // are the ones a UI attaches inline, so they must carry the id.
@@ -1643,6 +1649,7 @@ fn preview_and_name_agree_and_a_whole_topic_or_a_root_is_refused_with_its_node()
 }
 
 #[test]
+// r[verify req-dag-13] A signed op replays to the same partition.
 fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
     // REQ-DAG-13: the op this device applies must be replayable from its signed
     // form alone, or a mirror would derive a different partition.
@@ -1664,14 +1671,10 @@ fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
     .expect("name");
 
     let applied = core.cache().space_state(SPACE).expect("state");
-    // Replay the stored signed log into a cache holding the same nodes.
-    let mut replayed = SpaceCache::open_in_memory().expect("cache");
-    replayed
-        .register_space(SpaceConfig {
-            space_id: SPACE,
-            visibility: SpaceVisibility::PublicSigned,
-        })
-        .expect("register");
+    // A *fresh* engine holding the same nodes, with no naming ops applied: only
+    // the signed log can produce the partition, so replaying into the engine
+    // that already holds it would prove nothing.
+    let mut fresh = core_with(43);
     // Parents first: a `BTreeMap` walk would hit a child before its parent.
     let nodes: Vec<_> = core
         .cache()
@@ -1684,7 +1687,7 @@ fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
         let before = pending.len();
         let mut remaining = Vec::new();
         for wire in pending {
-            match replayed.ingest_node(&wire) {
+            match fresh.cache_mut().ingest_node(&wire) {
                 Ok(_) => {},
                 Err(CoreError::ParentMissing(_)) => remaining.push(wire),
                 Err(error) => panic!("ingest: {error:?}"),
@@ -1708,8 +1711,13 @@ fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
             canonical_decode(body).expect("a stored op is canonical"),
         ));
     }
-    core.replay(&log).expect("replay");
-    let replayed_state = core.cache().space_state(SPACE).expect("state");
+    // Nothing is named before the log is replayed.
+    assert!(
+        fresh.topics(SPACE).expect("topics").is_empty(),
+        "a fresh engine derives no topics from nodes alone"
+    );
+    fresh.replay(&log).expect("replay");
+    let replayed_state = fresh.cache().space_state(SPACE).expect("state");
     assert_eq!(
         applied.topics, replayed_state.topics,
         "a replayed log derives the same topic rows"

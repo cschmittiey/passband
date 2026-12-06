@@ -347,6 +347,13 @@ impl Core {
         &self.cache
     }
 
+    /// The underlying cache, mutably, for the few writes the engine does not
+    /// wrap (a test seeding a mirror, an archive import).
+    #[must_use]
+    pub fn cache_mut(&mut self) -> &mut SpaceCache {
+        &mut self.cache
+    }
+
     /// Registers a Space. Idempotent.
     ///
     /// # Errors
@@ -497,6 +504,7 @@ impl Core {
     /// to open a new topic. These are the Hub's rules, so checking them here
     /// refuses nothing a Hub would accept and spares the user a draft that
     /// would sit in the outbox until it was refused.
+    // r[impl req-dag-09] A reply naming the wrong topic is refused, not queued.
     fn check_post_target(
         &self,
         space: SpaceId,
@@ -584,9 +592,13 @@ impl Core {
         // shell showed and the outcome here cannot disagree (`REQ-DAG-07`).
         // `ingest_naming_op` below replays the signed op through this same path,
         // so there is exactly one implementation of each operation.
-        let touched = {
-            let mut probe = self.cache.space_state(space)?;
-            apply_naming(&mut probe, &op, ctx)?
+        let before = self.cache.space_state(space)?;
+        // `predicted` is the partition the checked op would produce. It is kept
+        // so the effect of the *signed* op can be compared with it below.
+        let (touched, predicted) = {
+            let mut probe = before.clone();
+            let touched = apply_naming(&mut probe, &op, ctx)?;
+            (touched, probe)
         };
 
         let mut record = passband_proto::SignedNamingOp {
@@ -609,6 +621,22 @@ impl Core {
         // replay. `AlreadyPresent`/`Skipped` both mean the partition already
         // reflects it, which is still the success the probe predicted.
         let _ = self.cache.ingest_naming_op(&record)?;
+        // `ingest_naming_op` only says the op was stored: an op the replay
+        // skipped reports `Skipped`, and replying `Applied` to one would be the
+        // silent divergence this path exists to prevent. So the resulting
+        // partition is compared with the one the check predicted, exactly
+        // (REQ-DAG-13). A legitimately effect-free op — renaming a topic to the
+        // slug it already has — predicts no change and stays a success.
+        let after = self.cache.space_state(space)?;
+        if after.topics != predicted.topics
+            || after.move_ledger != predicted.move_ledger
+            || after.merge_homes != predicted.merge_homes
+        {
+            return Err(CoreError::Corrupt(
+                "the signed naming op does not reproduce the partition it was checked against"
+                    .to_owned(),
+            ));
+        }
         Ok(touched)
     }
 
@@ -622,6 +650,7 @@ impl Core {
     ///
     /// # Errors
     /// [`CoreError::Sqlite`] on a failed read.
+    // r[impl req-dag-03] Leaves come from the one pure resolver, never stored.
     pub fn topic_leaves(&self, space: SpaceId, topic: TopicId) -> Result<Vec<NodeId>, CoreError> {
         Ok(self.cache.topic_leaves(space, topic)?.into_iter().collect())
     }

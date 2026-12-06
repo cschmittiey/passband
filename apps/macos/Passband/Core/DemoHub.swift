@@ -54,7 +54,10 @@ final class DemoHub: FfiTransport, @unchecked Sendable {
         throw FfiError.Transport(message: "the demo hub never asks for a frontier exchange")
     }
 
-    func submit(batch _: Data) throws -> FfiSubmitOutcome {
+    /// The demo hub cannot read the batch, so it ignores the Layer 2 request
+    /// field too. A real hub needs it (#92 item 1); this one only acknowledges
+    /// the ids it was told to expect.
+    func submit(batch _: Data, targetTopic _: FfiPostTarget?) throws -> FfiSubmitOutcome {
         try lock.withLock {
             guard online else { throw FfiError.Transport(message: "demo hub is offline") }
             guard !expected.isEmpty else {

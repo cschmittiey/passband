@@ -28,6 +28,17 @@ use crate::error::CoreError;
 /// Canonical CBOR of `target`, for the outbox column.
 #[must_use]
 pub fn encode(target: &PostTarget) -> Vec<u8> {
+    // `SignedNamingOp::validate` refuses a non-v7 `Name`/`CreateTopic` topic id
+    // on decode, so storing one would be the #94 shape again: a durable row that
+    // the read path cannot decode. Every caller here has already checked (the
+    // FFI path and the engine's `check_post_target`), and this assertion keeps
+    // the invariant local to the encoder.
+    let v7 = match target {
+        PostTarget::Topic(topic) => topic.is_v7(),
+        PostTarget::NewTopic { topic_id, .. } => topic_id.is_v7(),
+    };
+    debug_assert!(v7, "a target topic id must be UUIDv7");
+
     let mut e = Encoder::new(Vec::new());
     match target {
         PostTarget::Topic(topic) => {
@@ -128,6 +139,26 @@ mod tests {
             // Re-encoding the decoded value must be identical bytes: the outbox
             // compares stored rows, and a normalization would look like a change.
             assert_eq!(encode(&decode(&bytes).expect("decode")), bytes);
+        }
+    }
+
+    #[test]
+    fn a_target_round_trips_through_the_outbox_column() {
+        // The stored form is what a restart reads back, so it must survive
+        // SQLite byte-for-byte and re-encode identically.
+        let targets = [
+            PostTarget::Topic(topic(0x50)),
+            PostTarget::NewTopic {
+                topic_id: topic(0x51),
+                slug: "a-slug".to_owned(),
+                default_lens: LensKind::TopicStream,
+            },
+        ];
+        for target in targets {
+            let bytes = encode(&target);
+            let decoded = decode(&bytes).expect("decode");
+            assert_eq!(decoded, target);
+            assert_eq!(encode(&decoded), bytes, "the stored bytes are stable");
         }
     }
 
