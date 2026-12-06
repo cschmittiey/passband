@@ -1,0 +1,20 @@
+{
+  "canonical_url": "https://bsky.app/profile/ada.example/post/3test",
+  "provider": "Bluesky",
+  "author_name": "Ada",
+  "author_handle": "ada.example",
+  "title": "Ada on Bluesky",
+  "body_excerpt": null,
+  "media": [
+    {
+      "url": "https://cdn.bsky.app/dog.jpg",
+      "kind": "image",
+      "mime": null,
+      "width": 320,
+      "height": 200,
+      "thumbhash": null
+    }
+  ],
+  "published_at_ms": null,
+  "interactive_kind": null
+}

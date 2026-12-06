@@ -1,0 +1,20 @@
+{
+  "canonical_url": "https://github.com/passband/example/pull/2",
+  "provider": "GitHub",
+  "author_name": null,
+  "author_handle": null,
+  "title": "Support link previews by Ada",
+  "body_excerpt": "Plain cards from shared links.",
+  "media": [
+    {
+      "url": "https://opengraph.githubassets.com/hash/passband/example/pull/2",
+      "kind": "image",
+      "mime": null,
+      "width": 1200,
+      "height": 600,
+      "thumbhash": null
+    }
+  ],
+  "published_at_ms": null,
+  "interactive_kind": "pr_status"
+}

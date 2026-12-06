@@ -1,0 +1,20 @@
+{
+  "canonical_url": "https://www.instagram.com/reel/Y1/",
+  "provider": "Instagram",
+  "author_name": null,
+  "author_handle": "ada",
+  "title": "Ada on Instagram",
+  "body_excerpt": null,
+  "media": [
+    {
+      "url": "https://cdn.example/reel.mp4",
+      "kind": "video",
+      "mime": "video/mp4",
+      "width": null,
+      "height": null,
+      "thumbhash": null
+    }
+  ],
+  "published_at_ms": null,
+  "interactive_kind": null
+}

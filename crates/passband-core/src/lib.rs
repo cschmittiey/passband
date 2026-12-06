@@ -44,6 +44,7 @@ pub mod outbox;
 pub mod search;
 pub mod sync;
 pub mod transport;
+pub mod unfurl;
 pub mod wire;
 
 #[cfg(feature = "uniffi")]
