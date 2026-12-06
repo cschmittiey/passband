@@ -291,8 +291,11 @@ impl Core {
     /// - [`CoreError::UnknownSpace`] for an unregistered Space.
     /// - [`CoreError::E2eeSpace`] for an E2EE Space (those go through MLS).
     /// - [`CoreError::InvalidDraft`] for a target/kind mismatch, a duplicate
-    ///   parent, or a parent that is neither mirrored nor a queued draft.
+    ///   parent, a parent that is neither mirrored nor a queued draft, or any
+    ///   envelope the wire decoder would refuse (more than `MAX_PARENTS`, an
+    ///   encoded node above `MAX_NODE_BYTES`, ...).
     // r[impl req-syn-03] Optimistic render: one local write, no network wait.
+    // r[impl req-dag-09] No node is ever stored before it passed admission.
     pub fn enqueue(&mut self, draft: Draft) -> Result<PendingWrite, CoreError> {
         let space = draft.space_id;
         match self.cache.visibility(space)? {
@@ -359,6 +362,15 @@ impl Core {
             client_nonce,
             signature: Signature::Ed25519([0; 64]),
         };
+        // Validate with the decoder's own function, before anything is signed
+        // or written (#94). `Node::validate` is exactly what `Node::decode`
+        // calls, so the outbox can never hold a draft the wire refuses:
+        // `MAX_PARENTS`, a duplicate parent, a negative timestamp, or an
+        // annotation whose parents/target disagree. Doing it before signing
+        // also keeps a refused draft away from the device key.
+        envelope
+            .validate()
+            .map_err(|error| CoreError::InvalidDraft(error.to_string()))?;
         // The signed digest is the content address, which excludes the
         // signature, so signing over the placeholder is signing the node.
         envelope.signature = self
@@ -369,6 +381,14 @@ impl Core {
             envelope,
             payload: Some(draft.payload.clone()),
         };
+        // `MAX_NODE_BYTES` bounds the encoded node, not the payload, and the
+        // decoder enforces it on the wire bytes (RFC 001 §2.5 rule 4). The
+        // signature's width is only known now (Ed25519 or hybrid), so the size
+        // check runs on the exact bytes the outbox would persist and every
+        // retry would resubmit — decoded by the same function a Hub and the
+        // cache's own read path use.
+        passband_proto::decode_wire_node(&canonical_cbor(&wire))
+            .map_err(|error| CoreError::InvalidDraft(error.to_string()))?;
         let write = PendingWrite::new(space, author, client_nonce, draft.parents).with_body(
             draft.kind,
             draft.target,

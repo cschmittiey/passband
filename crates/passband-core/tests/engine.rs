@@ -883,6 +883,80 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
 }
 
 #[test]
+fn an_over_limit_draft_is_refused_and_the_outbox_stays_usable() {
+    // #94: `enqueue` used to persist before validating, so a 17-parent draft
+    // became a durable row that `pending()`/`timeline()` could not decode:
+    // every later send and read failed until the database was deleted.
+    let hub = FakeHub::new(5_000);
+    seed_room(&hub, 20, topic(0x69));
+    let mut core = core_with(22);
+    core.sync(&hub).expect("sync");
+
+    let timeline = core.timeline(SPACE).expect("timeline before");
+    let parents: Vec<NodeId> = timeline
+        .iter()
+        .filter(|entry| !matches!(entry.status, EntryStatus::Refused(_)))
+        .take(passband_proto::MAX_PARENTS + 1)
+        .map(|entry| entry.node_id)
+        .collect();
+    assert_eq!(
+        parents.len(),
+        passband_proto::MAX_PARENTS + 1,
+        "the fixture needs one parent past the cap"
+    );
+
+    let refused = core.enqueue(Draft::text(SPACE, parents.clone(), "too many parents"));
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("too many parents")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        core.cache().outbox_len().expect("len"),
+        0,
+        "a refused draft must never reach the outbox"
+    );
+
+    // The outbox is still readable and still accepts valid drafts: the same
+    // reads and sends that the bad row used to break.
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 0);
+    assert_eq!(core.timeline(SPACE).expect("timeline after").len(), 20);
+    let before = core.enqueue(Draft::text(SPACE, vec![parents[0]], "still works"));
+    assert!(before.is_ok(), "{before:?}");
+    let reply = before.expect("valid send");
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 1);
+    assert_eq!(core.timeline(SPACE).expect("timeline").len(), 21);
+    core.enqueue(Draft::text(
+        SPACE,
+        vec![reply.node_id().expect("signed")],
+        "and a reply to the draft",
+    ))
+    .expect("a queued draft is a valid parent");
+
+    // The same class, one rule further: an encoded node above
+    // `MAX_NODE_BYTES` is a WireNode the decoder refuses, so it must not be
+    // stored either (RFC 001 §2.5 rule 4).
+    let huge = "x".repeat(passband_proto::MAX_NODE_BYTES);
+    let refused = core.enqueue(Draft::text(SPACE, vec![parents[0]], &huge));
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("MAX_NODE_BYTES")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(core.cache().outbox_len().expect("len"), 2);
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 2);
+    assert_eq!(
+        core.timeline(SPACE).expect("timeline").len(),
+        22,
+        "the rest of the outbox and mirror still read"
+    );
+}
+
+#[test]
 fn a_payload_whose_kind_disagrees_with_the_draft_is_refused() {
     let mut core = core_with(20);
     let mut draft = Draft::text(SPACE, vec![], "hi");
