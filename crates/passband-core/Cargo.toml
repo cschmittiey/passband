@@ -22,6 +22,10 @@ uniffi = ["dep:uniffi", "uniffi/bindgen"]
 
 [dependencies]
 getrandom = "0.3"
+# Canonical CBOR for the outbox's durable form of the Layer 2 request field
+# (`target_topic`, RFC 001 §2.4). There is no wire frame for it yet (#69), so
+# this crate owns the local encoding rather than inventing a protocol type.
+minicbor = { version = "2", features = ["std"] }
 passband-dag.workspace = true
 passband-proto.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }

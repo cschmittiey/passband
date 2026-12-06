@@ -20,6 +20,8 @@ use passband_proto::{
     Frame, NodeId, RefusalCode, SignedNamingOp, SpaceId, StreamCursor, TopicId, WireNode,
 };
 
+pub use passband_dag::PostTarget;
+
 /// The Hub's answer to "here is my cursor for this Space" (RFC 003 §2.3 step 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncReply {
@@ -82,6 +84,30 @@ pub enum SubmitOutcome {
     Refused(RefusalCode),
 }
 
+/// A signed node plus the Layer 2 request field that rides beside it.
+///
+/// A transport's `submit` sends both: `node` is what the Hub verifies and
+/// stores, `target` is how it seats it. A transport that drops `target`
+/// produces a reply a real Hub has to refuse (`UnattachedReply`) or place by
+/// guesswork, which is the bug #92 item 1 names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPost {
+    /// The signed wire node.
+    pub node: WireNode,
+    /// Where the node attaches (RFC 001 §2.4). `None` only for a detached
+    /// annotation, which is placed by its `target`'s home and names no topic.
+    pub target: Option<PostTarget>,
+}
+
+impl SignedPost {
+    /// A post with no Layer 2 request field (an annotation, or a caller that
+    /// has no topic to name).
+    #[must_use]
+    pub fn without_target(node: WireNode) -> Self {
+        Self { node, target: None }
+    }
+}
+
 /// A transport-level failure. The engine treats every variant as "try again
 /// later": nothing is dropped and nothing is acknowledged.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -117,11 +143,17 @@ pub trait HubTransport {
         request: &FrontierRequest,
     ) -> Result<FrontierReply, TransportError>;
 
-    /// Submits one signed node and waits for the Hub's verdict.
+    /// Submits one signed node (and the Layer 2 request field that seats it)
+    /// and waits for the Hub's verdict.
+    ///
+    /// `post.target` is the `target_topic` of RFC 001 §2.4: an existing
+    /// `TopicId`, a `NewTopic { .. }` request for a root, or `None` for a
+    /// detached annotation. A transport must forward it; the node bytes never
+    /// carry it, so a Hub that sees only the node cannot place a reply.
     ///
     /// # Errors
     /// [`TransportError`] when the verdict never arrived. The node may or may
     /// not be durable; the outbox resubmits the identical bytes, and the Hub's
     /// `(space, author, client_nonce)` dedupe makes that safe.
-    fn submit(&self, node: &WireNode) -> Result<SubmitOutcome, TransportError>;
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError>;
 }

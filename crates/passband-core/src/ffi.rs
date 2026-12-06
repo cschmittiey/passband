@@ -17,14 +17,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use passband_proto::{
-    Frame, NodeId, PrincipalId, RefusalCode, Signature, SpaceId, SpaceVisibility, StreamCursor,
-    TopicId, WireNode, canonical_cbor, canonical_decode,
+    Frame, NamingOpKind, NodeId, NodeKind, PrincipalId, RefusalCode, Signature, SpaceId,
+    SpaceVisibility, StreamCursor, TopicId, canonical_cbor, canonical_decode,
 };
 
+use crate::PendingWrite;
 use crate::engine::{Core, Draft, EntryStatus, NodeSigner, SystemEnvironment, TimelineEntry};
 use crate::search::payload_text;
 use crate::transport::{
-    FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
+    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError,
 };
 use crate::{CoreError, SpaceConfig, wire};
 
@@ -92,8 +94,74 @@ fn node_of(bytes: &[u8]) -> Result<NodeId, FfiError> {
     array::<32>(bytes, "node id").map(NodeId)
 }
 
+fn node_ids(bytes: &[Vec<u8>]) -> Result<Vec<NodeId>, FfiError> {
+    bytes.iter().map(|id| node_of(id)).collect()
+}
+
 fn topic_of(bytes: &[u8]) -> Result<TopicId, FfiError> {
     array::<16>(bytes, "topic id").map(TopicId::from_bytes)
+}
+
+fn post_target_of(target: FfiPostTarget) -> Result<PostTarget, FfiError> {
+    Ok(match target {
+        FfiPostTarget::Topic { topic } => PostTarget::Topic(topic_of(&topic)?),
+        FfiPostTarget::NewTopic { topic, slug } => PostTarget::NewTopic {
+            topic_id: topic_of(&topic)?,
+            slug,
+            default_lens: crate::DEFAULT_LENS,
+        },
+    })
+}
+
+/// Reads back the row a just-queued draft renders as.
+///
+/// The draft is already durable in the outbox, so this cannot fail in a way the
+/// caller can act on; a missing row is a cache corruption.
+fn pending_entry(
+    core: &mut Core,
+    space: SpaceId,
+    write: &PendingWrite,
+) -> Result<FfiEntry, FfiError> {
+    let node_id = write.node_id().ok_or_else(|| FfiError::Core {
+        message: "queued draft carries no signed node".to_owned(),
+    })?;
+    core.pending(space)?
+        .into_iter()
+        .find(|entry| entry.node_id == node_id)
+        .map(FfiEntry::from)
+        .ok_or_else(|| FfiError::Core {
+            message: "queued draft is not visible".to_owned(),
+        })
+}
+
+/// The envelope limits a shell needs to stop the user before a send
+/// (RFC 001 §2.5 rules 1 and 4, issue #94).
+///
+/// They are functions rather than `const`s because UniFFI exports them as
+/// callable accessors; a shell that hard-coded 16 or 64 KiB would drift the day
+/// the protocol changed one.
+#[uniffi::export]
+impl PassbandCore {
+    /// Most parents a node may name (`MAX_PARENTS`, RFC 001 §2.5 rule 1).
+    ///
+    /// # Errors
+    /// Never; kept in `Result` so the generated binding is uniform.
+    pub fn max_parents(&self) -> Result<u32, FfiError> {
+        Ok(u32::try_from(passband_proto::MAX_PARENTS).unwrap_or(u32::MAX))
+    }
+
+    /// Largest encoded node the wire accepts (`MAX_NODE_BYTES`, RFC 001 §2.5
+    /// rule 4).
+    ///
+    /// This bounds the *whole* signed node, not the body: the envelope and the
+    /// signature count. A shell that wants a body cap should reserve room for
+    /// them rather than pass this straight to a text field.
+    ///
+    /// # Errors
+    /// Never; kept in `Result` so the generated binding is uniform.
+    pub fn max_node_bytes(&self) -> Result<u64, FfiError> {
+        Ok(u64::try_from(passband_proto::MAX_NODE_BYTES).unwrap_or(u64::MAX))
+    }
 }
 
 /// A Hub stream position.
@@ -180,6 +248,41 @@ pub enum FfiSubmitOutcome {
     },
 }
 
+/// Where a submitted node attaches (RFC 001 §2.4).
+///
+/// This rides beside the signed node — it is not part of the `NodeId`, so a Hub
+/// must enforce its rules against it. A shell that drops it produces a reply a
+/// real Hub refuses as `UnattachedReply` or places by guesswork.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPostTarget {
+    /// Continue an existing topic. 16-byte topic id.
+    Topic {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+    /// Open a new top-level topic with this root (only a root may do this).
+    NewTopic {
+        /// 16-byte, UUIDv7 topic id.
+        topic: Vec<u8>,
+        /// Human-readable slug; must not collide in the Space.
+        slug: String,
+    },
+}
+
+impl From<PostTarget> for FfiPostTarget {
+    fn from(target: PostTarget) -> Self {
+        match target {
+            PostTarget::Topic(topic) => Self::Topic {
+                topic: topic.as_bytes().to_vec(),
+            },
+            PostTarget::NewTopic { topic_id, slug, .. } => Self::NewTopic {
+                topic: topic_id.as_bytes().to_vec(),
+                slug,
+            },
+        }
+    }
+}
+
 /// The Hub connection, implemented by the shell.
 #[uniffi::export(with_foreign)]
 pub trait FfiTransport: Send + Sync {
@@ -203,13 +306,23 @@ pub trait FfiTransport: Send + Sync {
         client_leaves: Vec<FfiLeaf>,
     ) -> Result<FfiFrontierReply, FfiError>;
 
-    /// Sends one frame batch holding a single signed `Node` frame and returns
-    /// the Hub's verdict.
+    /// Sends one frame batch holding a single signed `Node` frame, plus the
+    /// Layer 2 request field that seats it, and returns the Hub's verdict.
+    ///
+    /// `target_topic` is the `target_topic` of RFC 001 §2.4: an existing topic,
+    /// a request to open a new one for a root, or `nil` for a detached
+    /// annotation. It is *not* in `batch` — the node bytes never carry it — so a
+    /// transport must forward it however its own protocol does, or a real Hub
+    /// cannot place the reply.
     ///
     /// # Errors
     /// [`FfiError::Transport`] when the verdict never arrived; the engine will
     /// resubmit the same bytes later.
-    fn submit(&self, batch: Vec<u8>) -> Result<FfiSubmitOutcome, FfiError>;
+    fn submit(
+        &self,
+        batch: Vec<u8>,
+        target_topic: Option<FfiPostTarget>,
+    ) -> Result<FfiSubmitOutcome, FfiError>;
 }
 
 /// The device key, implemented by the shell over its keystore.
@@ -324,9 +437,10 @@ impl HubTransport for TransportAdapter<'_> {
         })
     }
 
-    fn submit(&self, node: &WireNode) -> Result<SubmitOutcome, TransportError> {
-        let batch = wire::encode_batch(&[Frame::Node(node.clone())]);
-        match self.0.submit(batch).map_err(unavailable)? {
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+        let batch = wire::encode_batch(&[Frame::Node(post.node.clone())]);
+        let target = post.target.clone().map(FfiPostTarget::from);
+        match self.0.submit(batch, target).map_err(unavailable)? {
             FfiSubmitOutcome::Accepted { node_id, seq } => Ok(SubmitOutcome::Accepted {
                 node_id: node_of(&node_id).map_err(malformed)?,
                 seq,
@@ -369,11 +483,151 @@ pub enum FfiStatus {
         /// Failed attempts so far.
         attempts: u32,
     },
-    /// Refused by the Hub; `refusal` is canonical CBOR.
+    /// Refused by the Hub, with the reason already decoded.
+    ///
+    /// A shell has no CBOR codec by design (AGENTS.md rule 2), so the reason
+    /// crosses as a typed record rather than as opaque bytes: "Refused by hub"
+    /// is not something to show a person when the reason is "the topic has a
+    /// frontier, name the parents".
     Refused {
-        /// Canonical CBOR of the `RefusalCode`.
-        refusal: Vec<u8>,
+        /// The decoded `RefusalCode`.
+        refusal: FfiRefusal,
     },
+}
+
+/// A refusal, decoded from the wire `RefusalCode` (RFC 001 §3.5).
+///
+/// Every variant carries the ids a UI needs to act on it, so a shell switches on
+/// structure instead of parsing a string. The match in `From<RefusalCode>` is
+/// exhaustive on purpose: `passband-proto` is in the same workspace, so a new
+/// `RefusalCode` fails this build with the variant named rather than reaching a
+/// shell as "some refusal".
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRefusal {
+    /// The carve would take every node the topic owns; offer Rename instead.
+    WholeTopic {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+    /// A requested carve top dropped out: `node` is the in-topic reply that
+    /// stranded it (RFC 001 §3.4).
+    StrandedReply {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+        /// 32-byte node id of the reply that stranded the top.
+        node: Vec<u8>,
+    },
+    /// The carve's closure does not form one run with a single root.
+    DisconnectedRun,
+    /// A `Post` named a `target_topic` that owns none of its parents.
+    UnattachedReply {
+        /// The parents' home, when they share exactly one. 16 bytes.
+        suggested_topic: Option<Vec<u8>>,
+    },
+    /// A reply with empty parents was posted into a topic that has a frontier
+    /// (RFC 001 §2.5 rule 2 / §2.4).
+    EmptyParentsOnNonEmptyTopic {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+    /// `Unname` was called on a top-level topic.
+    TopLevelTopic {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+    /// Another topic in the Space already holds this slug.
+    DuplicateSlug {
+        /// The colliding slug.
+        slug: String,
+    },
+    /// A `tops` entry or parent is not in the Space's DAG.
+    UnknownNode {
+        /// 32-byte node id.
+        node: Vec<u8>,
+    },
+    /// A `target_topic`, `Move` destination, or naming subject does not exist.
+    UnknownTopic {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+    /// The carve `tops` are owned by more than one topic.
+    TopsSpanTopics,
+    /// `Preview`, `Name`, or `Move` was called with no `tops`.
+    EmptyTops,
+    /// A carve's run root is itself a parentless root, so `Name` would create a
+    /// topic `Unname` can never dissolve (RFC 001 §3.1, §3.3).
+    ParentlessRoot {
+        /// 32-byte node id.
+        node: Vec<u8>,
+    },
+    /// `authored_at_ms` is outside the Hub's window.
+    ClockSkew {
+        /// The Hub's clock at refusal.
+        hub_now_ms: i64,
+    },
+    /// `(space, author, nonce)` already holds a different node.
+    NonceReuse {
+        /// 32-byte id of the node already stored.
+        existing: Vec<u8>,
+    },
+    /// The actor lacks a capability the operation needs.
+    PermissionDenied {
+        /// The `Capability` discriminant (`passband_proto::Capability`).
+        capability: u16,
+    },
+    /// A proposal was refused for a proposal-specific reason.
+    Proposal {
+        /// `ProposalRefusal` discriminant.
+        reason: u8,
+    },
+}
+
+impl From<RefusalCode> for FfiRefusal {
+    fn from(code: RefusalCode) -> Self {
+        match code {
+            RefusalCode::WholeTopic { topic_id } => Self::WholeTopic {
+                topic: topic_id.as_bytes().to_vec(),
+            },
+            RefusalCode::StrandedReply { topic_id, node_id } => Self::StrandedReply {
+                topic: topic_id.as_bytes().to_vec(),
+                node: node_id.0.to_vec(),
+            },
+            RefusalCode::DisconnectedRun => Self::DisconnectedRun,
+            RefusalCode::UnattachedReply { suggested_topic } => Self::UnattachedReply {
+                suggested_topic: suggested_topic.map(|topic| topic.as_bytes().to_vec()),
+            },
+            RefusalCode::EmptyParentsOnNonEmptyTopic { topic_id } => {
+                Self::EmptyParentsOnNonEmptyTopic {
+                    topic: topic_id.as_bytes().to_vec(),
+                }
+            },
+            RefusalCode::TopLevelTopic { topic_id } => Self::TopLevelTopic {
+                topic: topic_id.as_bytes().to_vec(),
+            },
+            RefusalCode::DuplicateSlug { slug } => Self::DuplicateSlug { slug },
+            RefusalCode::UnknownNode { node_id } => Self::UnknownNode {
+                node: node_id.0.to_vec(),
+            },
+            RefusalCode::UnknownTopic { topic_id } => Self::UnknownTopic {
+                topic: topic_id.as_bytes().to_vec(),
+            },
+            RefusalCode::TopsSpanTopics => Self::TopsSpanTopics,
+            RefusalCode::EmptyTops => Self::EmptyTops,
+            RefusalCode::ParentlessRoot { node_id } => Self::ParentlessRoot {
+                node: node_id.0.to_vec(),
+            },
+            RefusalCode::ClockSkew { hub_now_ms } => Self::ClockSkew { hub_now_ms },
+            RefusalCode::NonceReuse { existing } => Self::NonceReuse {
+                existing: existing.0.to_vec(),
+            },
+            RefusalCode::PermissionDenied { capability } => Self::PermissionDenied {
+                capability: capability as u16,
+            },
+            RefusalCode::Proposal(reason) => Self::Proposal {
+                reason: reason as u8,
+            },
+        }
+    }
 }
 
 /// One renderable row.
@@ -387,27 +641,66 @@ pub struct FfiEntry {
     pub authored_at_ms: i64,
     /// `NodeKind` discriminant.
     pub kind: u16,
-    /// Body text, when the payload is text.
+    /// Nodes this row replies to, in the signer's order (RFC 001 §2.4).
+    ///
+    /// Empty for a root and for a detached annotation. This is what lets a row
+    /// show what it answers, and a merge show its parents.
+    pub parents: Vec<Vec<u8>>,
+    /// Body text, when the payload decodes as text.
     pub text: Option<String>,
+    /// Whether a body is actually stored, as opposed to purged.
+    ///
+    /// `text == nil` covers three different situations — a purged payload
+    /// (`REQ-DAG-12`), an empty body, and a kind this build cannot render — and
+    /// a row must not claim "Payload purged" for all three.
+    pub payload_present: bool,
+    /// Partial quotes carried by this body, in the order the signer wrote them
+    /// (RFC 001 §2.2). Empty when there are none.
+    pub quotes: Vec<FfiPartialQuote>,
     /// Delivery state.
     pub status: FfiStatus,
 }
 
+/// A partial quote: a UTF-8 byte span of another node's body.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPartialQuote {
+    /// 32-byte id of the quoted node.
+    pub node: Vec<u8>,
+    /// Start of the quoted span, in UTF-8 bytes of the quoted body.
+    pub start: u32,
+    /// End of the quoted span (exclusive), in UTF-8 bytes.
+    pub end: u32,
+}
+
 impl From<TimelineEntry> for FfiEntry {
     fn from(entry: TimelineEntry) -> Self {
+        let text = entry.payload.as_deref().and_then(payload_text);
         Self {
             node_id: entry.node_id.0.to_vec(),
             author: entry.author.0.to_vec(),
             authored_at_ms: entry.authored_at_ms,
             kind: entry.kind as u16,
-            text: entry.payload.as_deref().and_then(payload_text),
+            parents: entry.parents.iter().map(|id| id.0.to_vec()).collect(),
+            text,
+            payload_present: entry.payload.is_some(),
+            quotes: entry.quotes.iter().map(FfiPartialQuote::from).collect(),
             status: match entry.status {
                 EntryStatus::Confirmed => FfiStatus::Confirmed,
                 EntryStatus::Pending { attempts } => FfiStatus::Pending { attempts },
                 EntryStatus::Refused(code) => FfiStatus::Refused {
-                    refusal: canonical_cbor(&code),
+                    refusal: code.into(),
                 },
             },
+        }
+    }
+}
+
+impl From<&passband_proto::PartialQuote> for FfiPartialQuote {
+    fn from(quote: &passband_proto::PartialQuote) -> Self {
+        Self {
+            node: quote.target.0.to_vec(),
+            start: quote.start_utf8,
+            end: quote.end_utf8,
         }
     }
 }
@@ -441,6 +734,139 @@ pub struct FfiSyncReport {
     pub nodes: u64,
     /// Naming ops newly applied.
     pub naming_ops: u64,
+}
+
+/// One topic, as a shell labels it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTopic {
+    /// 16-byte topic id.
+    pub topic_id: Vec<u8>,
+    /// Human-readable slug.
+    pub slug: String,
+}
+
+/// The result of a carve preview (`Preview`, RFC 001 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCarvePreview {
+    /// The carve would succeed; this is the exact plan `Name` would apply.
+    Plan {
+        /// 16-byte topic the run currently lives in.
+        home: Vec<u8>,
+        /// 32-byte id of the run's root.
+        run_root: Vec<u8>,
+        /// 32-byte ids of every node travelling with the run.
+        nodes: Vec<Vec<u8>>,
+    },
+    /// The carve is refused, with the reason to show inline.
+    Refused {
+        /// The decoded refusal.
+        refusal: FfiRefusal,
+    },
+}
+
+/// One naming operation a shell can request (RFC 001 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiNamingOp {
+    /// Carve `tops` into a brand-new topic.
+    Name {
+        /// 16-byte, UUIDv7 topic id the actor chose.
+        topic: Vec<u8>,
+        /// 32-byte node ids of the carve's tips.
+        tops: Vec<Vec<u8>>,
+        /// Slug for the new topic.
+        slug: String,
+    },
+    /// Relocate the run defined by `tops` into an existing topic.
+    Move {
+        /// 32-byte node ids of the carve's tips.
+        tops: Vec<Vec<u8>>,
+        /// 16-byte destination topic id.
+        destination: Vec<u8>,
+    },
+    /// Update a topic's slug. Structurally unable to change its extent.
+    Rename {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+        /// The new slug.
+        slug: String,
+    },
+    /// Dissolve a carved topic back into the topics its runs came from.
+    Unname {
+        /// 16-byte topic id.
+        topic: Vec<u8>,
+    },
+}
+
+impl FfiNamingOp {
+    /// Validates the ids before anything is applied.
+    ///
+    /// The conversion below cannot report a wrong-width id, so this is the
+    /// checked path the exported method takes; a malformed id is an input error,
+    /// never a refusal.
+    fn checked(self) -> Result<NamingOpKind, FfiError> {
+        match &self {
+            Self::Name { topic, tops, .. } => {
+                topic_of(topic)?;
+                node_ids(tops)?;
+            },
+            Self::Move { tops, destination } => {
+                node_ids(tops)?;
+                topic_of(destination)?;
+            },
+            Self::Rename { topic, .. } | Self::Unname { topic } => {
+                topic_of(topic)?;
+            },
+        }
+        Ok(self.into())
+    }
+}
+
+impl From<FfiNamingOp> for NamingOpKind {
+    fn from(op: FfiNamingOp) -> Self {
+        match op {
+            FfiNamingOp::Name { topic, tops, slug } => Self::Name {
+                topic_id: TopicId::from_bytes(topic_array(&topic)),
+                tops: tops.iter().map(|id| node_array(id)).collect(),
+                slug,
+                default_lens: crate::DEFAULT_LENS,
+            },
+            FfiNamingOp::Move { tops, destination } => Self::Move {
+                tops: tops.iter().map(|id| node_array(id)).collect(),
+                dest_topic: TopicId::from_bytes(topic_array(&destination)),
+            },
+            FfiNamingOp::Rename { topic, slug } => Self::Rename {
+                topic_id: TopicId::from_bytes(topic_array(&topic)),
+                slug,
+            },
+            FfiNamingOp::Unname { topic } => Self::Unname {
+                topic_id: TopicId::from_bytes(topic_array(&topic)),
+            },
+        }
+    }
+}
+
+fn topic_array(bytes: &[u8]) -> [u8; 16] {
+    bytes.try_into().expect("checked by FfiNamingOp::checked")
+}
+
+fn node_array(bytes: &[u8]) -> NodeId {
+    NodeId(bytes.try_into().expect("checked by FfiNamingOp::checked"))
+}
+
+/// What a naming operation did, or why it was refused.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiNamingOutcome {
+    /// Applied. `topic` is the topic the operation created or landed on, when
+    /// it has one (`Unname` has none).
+    Applied {
+        /// 16-byte topic id the operation landed on, if any.
+        topic: Option<Vec<u8>>,
+    },
+    /// Refused; nothing changed (`REQ-DAG-08`).
+    Refused {
+        /// The decoded refusal, with the offending node when there is one.
+        refusal: FfiRefusal,
+    },
 }
 
 /// The engine, as a shell holds it.
@@ -521,31 +947,132 @@ impl PassbandCore {
 
     /// Signs and queues a text message; the returned row renders immediately.
     ///
+    /// `target_topic` is the `target_topic` of RFC 001 §2.4 and is what makes
+    /// the send placeable on a real Hub: an existing topic for a reply, a
+    /// `NewTopic` request for a root (the only way to open one), or `nil` for a
+    /// draft that deliberately names no topic.
+    ///
+    /// `quotes` attaches partial-text quotes (RFC 001 §2.2): each names another
+    /// node and a UTF-8 byte span of its body. Empty for a plain message.
+    ///
     /// # Errors
-    /// [`FfiError`] for malformed ids or a refused draft.
+    /// [`FfiError`] for malformed ids, a draft the wire would refuse, or a
+    /// `target_topic` the partition does not allow.
     pub fn enqueue_text(
         &self,
         space: Vec<u8>,
         parents: Vec<Vec<u8>>,
         body: String,
+        target_topic: Option<FfiPostTarget>,
+        quotes: Vec<FfiPartialQuote>,
     ) -> Result<FfiEntry, FfiError> {
         let space_id = space_of(&space)?;
-        let parents = parents
-            .iter()
-            .map(|id| node_of(id))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut core = self.core()?;
-        let write = core.enqueue(Draft::text(space_id, parents, &body))?;
-        let node_id = write.node_id().ok_or_else(|| FfiError::Core {
-            message: "queued draft carries no signed node".to_owned(),
-        })?;
-        core.pending(space_id)?
+        let parents = node_ids(&parents)?;
+        let quotes = quotes
             .into_iter()
-            .find(|entry| entry.node_id == node_id)
-            .map(FfiEntry::from)
-            .ok_or_else(|| FfiError::Core {
-                message: "queued draft is not visible".to_owned(),
+            .map(|quote| {
+                Ok(passband_proto::PartialQuote {
+                    target: node_of(&quote.node)?,
+                    start_utf8: quote.start,
+                    end_utf8: quote.end,
+                })
             })
+            .collect::<Result<Vec<_>, FfiError>>()?;
+        let mut draft = Draft::text_quoting(space_id, parents, &body, quotes);
+        if let Some(target) = target_topic {
+            draft = draft.with_target_topic(post_target_of(target)?);
+        }
+        let mut core = self.core()?;
+
+        let write = core.enqueue(draft)?;
+        pending_entry(&mut core, space_id, &write)
+    }
+
+    /// Signs and queues a detached annotation (`Edit`, `Redact`, `Reaction`, or
+    /// `Vote`) against `target` (RFC 001 §2.3, `REQ-DAG-11`).
+    ///
+    /// `payload` is canonical CBOR of the matching `NodePayload`. The typed
+    /// helpers below encode it for a shell that does not want to.
+    ///
+    /// # Errors
+    /// [`FfiError`] for a malformed id, a non-annotation kind, a missing or
+    /// annotation target, or a refused draft.
+    pub fn enqueue_annotation(
+        &self,
+        space: Vec<u8>,
+        kind: u16,
+        target: Vec<u8>,
+        payload: Vec<u8>,
+    ) -> Result<FfiEntry, FfiError> {
+        let space_id = space_of(&space)?;
+        let kind =
+            NodeKind::from_u16(kind).ok_or_else(|| invalid(format!("unknown node kind {kind}")))?;
+        let target = node_of(&target)?;
+        let mut core = self.core()?;
+        let write = core.enqueue_annotation(space_id, kind, target, payload)?;
+        pending_entry(&mut core, space_id, &write)
+    }
+
+    /// Queues a tapback reaction toggle on `target` (RFC 001 §2.3).
+    ///
+    /// `emote` is the Unicode emoji or shortcode as text; `remove` toggles it
+    /// off. Encoding is core's job, so a shell never writes CBOR.
+    ///
+    /// # Errors
+    /// As [`PassbandCore::enqueue_annotation`].
+    pub fn enqueue_reaction(
+        &self,
+        space: Vec<u8>,
+        target: Vec<u8>,
+        emote: String,
+        remove: bool,
+    ) -> Result<FfiEntry, FfiError> {
+        let payload = canonical_cbor(&passband_proto::NodePayload::Reaction(
+            passband_proto::ReactionPayload {
+                emote_ref: passband_proto::EmoteRef::Unicode { value: emote },
+                placement: None,
+                remove,
+            },
+        ));
+        self.enqueue_annotation(space, NodeKind::Reaction as u16, target, payload)
+    }
+
+    /// Queues a `Redact` of `target` (RFC 001 §2.3).
+    ///
+    /// # Errors
+    /// As [`PassbandCore::enqueue_annotation`].
+    pub fn enqueue_redact(
+        &self,
+        space: Vec<u8>,
+        target: Vec<u8>,
+        reason: Option<String>,
+    ) -> Result<FfiEntry, FfiError> {
+        let payload = canonical_cbor(&passband_proto::NodePayload::Redact(
+            passband_proto::RedactPayload { reason },
+        ));
+        self.enqueue_annotation(space, NodeKind::Redact as u16, target, payload)
+    }
+
+    /// Queues an `Edit` of `target` with a new message `body` (RFC 001 §2.3).
+    ///
+    /// # Errors
+    /// As [`PassbandCore::enqueue_annotation`].
+    pub fn enqueue_edit(
+        &self,
+        space: Vec<u8>,
+        target: Vec<u8>,
+        body: String,
+    ) -> Result<FfiEntry, FfiError> {
+        let payload = canonical_cbor(&passband_proto::NodePayload::Edit(
+            passband_proto::EditPayload::Message(passband_proto::MessagePayload {
+                body,
+                quotes: Vec::new(),
+                cross_posts: Vec::new(),
+                attachments: Vec::new(),
+                emote_refs: Vec::new(),
+            }),
+        ));
+        self.enqueue_annotation(space, NodeKind::Edit as u16, target, payload)
     }
 
     /// Confirmed rows in causal order, then queued drafts.
@@ -562,7 +1089,69 @@ impl PassbandCore {
             .collect())
     }
 
-    /// Node ids of one topic, parents first (RFC 001 §4.2).
+    /// The carve plan `Name` would apply for `tops`, or the refusal to show
+    /// (RFC 001 §3.3, `REQ-DAG-07`).
+    ///
+    /// Read-only: this is exactly the solver `Name` runs, so a UI can render the
+    /// preview and the refusal it would get and cannot disagree with the commit
+    /// that follows.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id or a bad cache.
+    pub fn preview_carve(
+        &self,
+        space: Vec<u8>,
+        tops: Vec<Vec<u8>>,
+    ) -> Result<FfiCarvePreview, FfiError> {
+        let space_id = space_of(&space)?;
+        let tops = node_ids(&tops)?;
+        let state = self.core()?.cache().space_state(space_id)?;
+        Ok(match passband_dag::carve::preview(&state, &tops) {
+            Ok(plan) => FfiCarvePreview::Plan {
+                home: plan.home.as_bytes().to_vec(),
+                run_root: plan.run_root.0.to_vec(),
+                nodes: plan.nodes.iter().map(|id| id.0.to_vec()).collect(),
+            },
+            Err(refusal) => FfiCarvePreview::Refused {
+                refusal: refusal.into(),
+            },
+        })
+    }
+
+    /// Applies one naming operation to the local mirror (RFC 001 §3.3).
+    ///
+    /// The operation is checked with the same pure function `Name`/`Move`/
+    /// `Rename`/`Unname` use, so a refusal is the exact `RefusalCode` (with the
+    /// offending `NodeId` where the code carries one) and changes nothing
+    /// (`REQ-DAG-08`). An accepted operation is signed and stored through the
+    /// same replay path a synced naming op takes (`REQ-DAG-13`).
+    ///
+    /// This is a **local** apply: the Hub has no live naming-op admission yet
+    /// (#78), so a shell must treat the result as this device's derived
+    /// partition, not as a Hub-confirmed one.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id, a bad cache, or a signer failure.
+    pub fn apply_naming_op(
+        &self,
+        space: Vec<u8>,
+        op: FfiNamingOp,
+    ) -> Result<FfiNamingOutcome, FfiError> {
+        let space_id = space_of(&space)?;
+        let op = op.checked()?;
+        let mut core = self.core()?;
+        match core.apply_naming_op(space_id, op) {
+            Ok(topic) => Ok(FfiNamingOutcome::Applied {
+                topic: topic.map(|topic| topic.as_bytes().to_vec()),
+            }),
+            Err(CoreError::Refused(code)) => Ok(FfiNamingOutcome::Refused {
+                refusal: code.into(),
+            }),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// Nodes homed in `topic`, parents first (RFC 001 §4.2).
     ///
     /// # Errors
     /// [`FfiError`] on malformed ids or a bad cache.
@@ -573,6 +1162,38 @@ impl PassbandCore {
             .linear_stream(space_id, topic_id)?
             .into_iter()
             .map(|id| id.0.to_vec())
+            .collect())
+    }
+
+    /// The frontier of one topic: the leaves a next message must name
+    /// (`REQ-DAG-03`, RFC 001 §2.5).
+    ///
+    /// # Errors
+    /// [`FfiError`] on malformed ids or a bad cache.
+    pub fn topic_leaves(&self, space: Vec<u8>, topic: Vec<u8>) -> Result<Vec<Vec<u8>>, FfiError> {
+        let (space_id, topic_id) = (space_of(&space)?, topic_of(&topic)?);
+        Ok(self
+            .core()?
+            .topic_leaves(space_id, topic_id)?
+            .into_iter()
+            .map(|id| id.0.to_vec())
+            .collect())
+    }
+
+    /// Every named topic of a Space, in id order.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id or a bad cache.
+    pub fn topics(&self, space: Vec<u8>) -> Result<Vec<FfiTopic>, FfiError> {
+        let space_id = space_of(&space)?;
+        Ok(self
+            .core()?
+            .topics(space_id)?
+            .into_iter()
+            .map(|(topic_id, slug)| FfiTopic {
+                topic_id: topic_id.as_bytes().to_vec(),
+                slug,
+            })
             .collect())
     }
 

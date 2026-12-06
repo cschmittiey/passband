@@ -43,6 +43,7 @@ pub mod ffi;
 pub mod outbox;
 pub mod search;
 pub mod sync;
+pub mod target;
 pub mod transport;
 pub mod wire;
 
@@ -58,7 +59,8 @@ pub use outbox::PendingWrite;
 pub use search::SearchHit;
 pub use sync::{FrameLog, SyncOutcome};
 pub use transport::{
-    FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
+    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError,
 };
 
 /// Space metadata the cache needs before it may store anything.
