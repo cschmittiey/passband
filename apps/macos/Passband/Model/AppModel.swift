@@ -375,8 +375,10 @@ final class AppModel {
     /// 001 §2.5 refuses empty parents once a topic has a frontier
     /// (`EmptyParentsOnNonEmptyTopic`), so it attaches to the newest row core
     /// will accept as a parent (mirrored or queued, never refused). Only the
-    /// first message in an empty room is a root. Frontier-exact tips need
-    /// core's topic leaves over the FFI (#92); until then this names one tip.
+    /// first message in an empty room is a root. `CoreClient.topicLeaves` can
+    /// name the exact frontier now that #97 landed it, but this shell has no
+    /// topic selection until the Structure inspector (M1-13c), so it names one
+    /// tip — which is always a legal (if narrower) parent set.
     static func parents(replyingTo replies: ReplySet, after timeline: [FfiEntry]) -> [Data] {
         if !replies.isEmpty {
             return replies.parentIDs

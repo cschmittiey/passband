@@ -27,20 +27,28 @@ enum DeckVerb: String, CaseIterable, Identifiable {
         }
     }
 
-    /// What passband-core has to hand the app first. Empty means the deck may
-    /// offer the verb for real; anything here is shown verbatim as the reason
-    /// it cannot act yet. Never a fake action.
+    /// What is still missing, or `nil` when the deck can really run the verb.
+    ///
+    /// Never a fake action: a verb with a reason here does nothing when chosen.
+    /// Each reason has to name the system that actually lacks the piece, not
+    /// whichever gap is convenient — claiming core cannot carve would be as
+    /// dishonest as offering a carve that does nothing.
     var missing: String? {
         switch self {
-        case .carve, .move:
-            "Needs core's Preview solver and the naming ops over the FFI (#92). The app must not "
-                + "re-implement carve solving, so this stays unavailable until they land."
+        case .carve:
+            "passband-core can preview and apply a carve now, but this deck has no selection or "
+                + "Preview surface yet, so choosing it would do nothing. That flow is M1-13c."
+        case .move:
+            "A move needs a selected run and a destination topic. The engine path landed with "
+                + "`preview_carve` and the naming ops, but the selection and Preview surface is "
+                + "M1-13c, so this would do nothing yet."
         case .crystallize:
-            "Needs core to enqueue a Crystallize node with citations (#92). The FFI only queues text "
-                + "messages today, so the deck will not pretend to crystallize."
+            "passband-core cannot enqueue a Crystallize node with citations yet (#92, other kinds). "
+                + "The FFI only queues text messages and annotations, so the deck will not pretend "
+                + "to crystallize."
         case .propose:
-            "Needs core to enqueue a Proposal and read the caller's capabilities (#92). Until then "
-                + "the deck cannot tell whether a proposal is even possible."
+            "passband-core cannot enqueue a Proposal or report the caller's capabilities yet (#92, "
+                + "other kinds). Until then the deck cannot tell whether a proposal is even possible."
         }
     }
 

@@ -308,8 +308,88 @@ final class UnreadTests: XCTestCase {
         XCTAssertFalse(hasDivider(quiet.streamItems))
     }
 
-    // MARK: Display modes
+    /// Core's `timeline` appends this device's queued drafts *after* the
+    /// mirrored nodes, so the last row of a room can be an unconfirmed draft.
+    /// Pointing the read cursor there would silently mark every peer message
+    /// sorted before it as already read. The cursor must name the last
+    /// confirmed row.
+    func testQueuedDraftDoesNotBecomeTheReadCursor() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        let design = try XCTUnwrap(world.rooms.first { $0.name == "design-review" })
 
+        // Start in `design` so `general` is not the room being visited yet.
+        let model = try await makeModel(world: world, hub: hub)
+        model.selectRoom(design.id)
+        let designTip = try XCTUnwrap(model.rowsByRoom[design.id]?.last)
+        XCTAssertEqual(model.readState.cursor(for: design.id), designTip.id)
+
+        // Queue a draft in `general` through a second handle on the same store
+        // and never flush it: core keeps it as a pending outbox row, and
+        // `timeline` sorts it after every mirrored node.
+        let mine = try CoreClient(databaseURL: database, signer: world.me)
+        let generalTip = try XCTUnwrap(model.rowsByRoom[general.id]?.last)
+        let draft = try await mine.enqueueText(
+            space: general.id, parents: [generalTip.id], body: "still in the outbox"
+        )
+
+        // Reload with `design` still selected, so nothing marks `general` read.
+        await model.reloadAll()
+        XCTAssertEqual(model.readState.cursor(for: general.id), generalTip.id, "reload alone reads nothing")
+
+        let rows = try XCTUnwrap(model.rowsByRoom[general.id])
+        XCTAssertEqual(rows.last?.id, draft.nodeId, "the queued draft really is the last row")
+        XCTAssertEqual(rows.last?.delivery, .inOutbox, "and it is not confirmed")
+
+        // Now arrive. The boundary must be the last row someone actually
+        // confirmed — never this device's own unsent draft.
+        model.selectRoom(general.id)
+        XCTAssertEqual(
+            model.readState.cursor(for: general.id), generalTip.id,
+            "an unsent draft is not something anyone has read"
+        )
+        XCTAssertNotEqual(model.readState.cursor(for: general.id), draft.nodeId)
+    }
+
+    /// A message that lands while the room is open is marked read, but the
+    /// boundary it created is still recorded — otherwise the `New · N` divider
+    /// the user is looking at would silently vanish on the next refresh, which
+    /// is the opposite of what a read boundary is for.
+    func testArrivalInAnOpenRoomStillDrawsItsBoundary() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+
+        // Open the room and read it. Nothing is waiting, so no boundary.
+        let model = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(model.selectedRoomID, general.id)
+        XCTAssertFalse(hasDivider(model.streamItems))
+        let readUpTo = try XCTUnwrap(model.readState.cursor(for: general.id))
+
+        // Ada writes while `general` is the room on screen.
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let entry = try await outside.enqueueText(
+            space: general.id, parents: [readUpTo], body: "arrived while you watched"
+        )
+        let deliveryHub = DemoHub()
+        deliveryHub.expect([entry.nodeId])
+        _ = try await outside.flush(via: deliveryHub, expecting: [entry.nodeId])
+
+        // The refresh that picks it up is what a live room does continuously.
+        await model.reloadAll()
+
+        // It is read (the room is open), and the boundary is still drawn.
+        XCTAssertEqual(model.unread(general.id).unread, 0, "a room on screen is read")
+        XCTAssertEqual(model.readState.cursor(for: general.id), entry.nodeId, "the cursor caught up")
+        guard let divider = model.streamItems.first(where: isDivider),
+              case let .newDivider(count, _) = divider
+        else { return XCTFail("the arrival's boundary must still be drawn") }
+        XCTAssertEqual(count, 1, "exactly the one message that landed")
+    }
+
+    // MARK: Display modes
     func testDMsCountAsMentionsAndMentionCountSurvivesOff() async throws {
         let other = Data(repeating: 0x22, count: 32)
         let people = PeopleDirectory(me: try DemoSigner(name: "You"), others: [try DemoSigner(name: "Ada")])
@@ -317,7 +397,8 @@ final class UnreadTests: XCTestCase {
             StreamRow(
                 entry: FfiEntry(
                     nodeId: Data([UInt8(index + 1)] + [UInt8](repeating: 0, count: 31)),
-                    author: other, authoredAtMs: Int64(index), kind: 0, text: "hi", status: .confirmed
+                    author: other, authoredAtMs: Int64(index), kind: 0, parents: [],
+                    text: "hi", payloadPresent: true, quotes: [], status: .confirmed
                 ),
                 people: people, sending: false
             )
@@ -449,9 +530,13 @@ final class UnreadTests: XCTestCase {
         model.deck.query = "car"
         XCTAssertEqual(model.deckItems.count, 1)
         let carve = try XCTUnwrap(model.deckItems.first)
-        XCTAssertFalse(carve.isAvailable, "core has no Preview solver over the FFI yet")
+        XCTAssertFalse(carve.isAvailable, "the app has no selection surface for it yet")
         XCTAssertEqual(carve.detail, DeckVerb.carve.missing)
-        XCTAssertTrue(carve.detail.contains("#92"), "the reason names the gap")
+        XCTAssertTrue(carve.detail.contains("M1-13c"), "the reason names what it waits on")
+        XCTAssertFalse(
+            carve.detail.contains("#92"),
+            "core previews and applies carves now (#97); blaming core would be false"
+        )
 
         // An unavailable verb runs nothing and leaves the deck open.
         XCTAssertFalse(model.runHighlightedDeckItem())
@@ -489,17 +574,29 @@ final class UnreadTests: XCTestCase {
     }
 
     /// Every command a person can type is a verb `passband-core` would run for
-    /// an agent too; the deck never invents an action core does not have.
+    /// an agent too; the deck never invents an action core does not have, and
+    /// never blames core for a gap that is the app's own.
     func testEveryVerbNamesItsGap() {
         XCTAssertEqual(
             DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"],
             "the deck's verb set is the one ui-direction §2 fixes"
         )
+        // Core gained `preview_carve` and the naming ops (#97), so carve and
+        // move must no longer blame core. Their reason is the app's missing
+        // selection surface, which is M1-13c.
+        for verb in [DeckVerb.carve, .move] {
+            let reason = try! XCTUnwrap(verb.missing)
+            XCTAssertFalse(reason.contains("#92"), "\(verb.rawValue) no longer waits on core")
+            XCTAssertTrue(reason.contains("M1-13c"), "\(verb.rawValue) waits on the app's own flow")
+        }
+        for verb in [DeckVerb.crystallize, .propose] {
+            let reason = try! XCTUnwrap(verb.missing)
+            XCTAssertTrue(reason.contains("#92"), "\(verb.rawValue) names the core gap it waits on")
+        }
         for verb in DeckVerb.allCases {
             XCTAssertEqual(verb.isAvailable, verb.missing == nil, "\(verb.rawValue)")
             if let missing = verb.missing {
                 XCTAssertFalse(missing.isEmpty)
-                XCTAssertTrue(missing.contains("#92"), "\(verb.rawValue) must name where the gap lives")
             }
         }
     }

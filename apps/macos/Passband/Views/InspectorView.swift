@@ -142,10 +142,14 @@ private struct StructurePane: View {
             }
         }
         InspectorSection(title: "Carve") {
-            Text("Carve, move and crystallize arrive with the Structure inspector. They run core's Preview solver first, and core does not expose it to the app yet.")
-                .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "passband-core can preview and apply carves and naming ops now, but this app has no "
+                    + "selection mode or Preview surface yet. That is the next build (M1-13c), and "
+                    + "carve solving stays in core — the app never re-derives it."
+            )
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(Roles.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

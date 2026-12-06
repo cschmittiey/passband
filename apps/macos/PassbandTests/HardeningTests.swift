@@ -152,4 +152,30 @@ final class HardeningTests: XCTestCase {
             }
         }
     }
+
+    /// The `New · N` divider and the Catch-up card border are rules drawn *on*
+    /// the canvas, so they are judged against the canvas, not against a card.
+    ///
+    /// In light appearance the token separator is Apple's deliberately subtle
+    /// rule (1.4:1 against white) and that is the design system's choice, not
+    /// this build's to change. Dark appearance is the bug this guards: the
+    /// elevated-surface gray that `Roles.separator` resolves to there lands at
+    /// 1.19:1 on `surfaceDark`, so the boundary row — the entire point of the
+    /// divider — disappeared. `Roles.hairline` uses the separator gray in both.
+    func testHairlineIsVisibleOnTheCanvas() {
+        // Dark is where the old token failed, so it carries the real threshold.
+        let dark = contrast(Roles.hairline, on: Roles.canvas, dark: true)
+        XCTAssertGreaterThanOrEqual(
+            dark, 3, "the New · N divider in dark is \(String(format: "%.2f", dark)):1"
+        )
+        XCTAssertLessThan(
+            contrast(Roles.separator, on: Roles.canvas, dark: true), 2,
+            "Roles.separator is an elevated-surface gray; reusing it for a rule hides the divider"
+        )
+        // Light stays a subtle rule, but it must not vanish either.
+        let light = contrast(Roles.hairline, on: Roles.canvas, dark: false)
+        XCTAssertGreaterThanOrEqual(
+            light, 1.4, "the New · N divider in light is \(String(format: "%.2f", light)):1"
+        )
+    }
 }
