@@ -11,13 +11,18 @@
 //! What is here:
 //!
 //! * [`SpaceCache`] — the SQLite mirror, migrations, causal reads, search.
-//! * [`Outbox`] — crash-safe, idempotent optimistic writes (RFC 003 §2.3).
+//! * [`outbox`] — crash-safe, idempotent optimistic writes (RFC 003 §2.3).
 //! * [`sync::apply_log`] — replay of a recorded frame log with exactness
 //!   guarantees (`REQ-SYN-02`).
+//! * [`Core`] — the engine a shell drives: signs and queues drafts, renders
+//!   them before the Hub answers, flushes the outbox, and runs the delta /
+//!   frontier-diff sync loop over a [`transport::HubTransport`].
+//! * [`wire`] — the client half of the Hub's zstd frame-batch codec.
+//! * `ffi` (feature `uniffi`) — the generated Swift/Kotlin surface.
 //!
-//! What is not here yet: the Hub transport (QUIC/WS session, M1-07), and the
-//! UniFFI/wasm bindings. Those land in M1-10b; shipping a binding that exposes a
-//! transport-less core would be a stub, and a stub is worse than an absence.
+//! What is not here yet: a concrete QUIC/WebSocket client (the transport is a
+//! trait a shell or a later crate implements) and the `wasm-bindgen` shim
+//! (`rusqlite`'s bundled SQLite does not build for `wasm32-unknown-unknown`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -26,19 +31,35 @@ use passband_dag::ownership::{Ownership, resolve};
 use passband_dag::state::{NodeHeader, SpaceState};
 use passband_dag::{Dag, replay};
 use passband_proto::{
-    LensKind, MoveEntry, Node, NodeId, SignedNamingOp, SpaceId, SpaceVisibility, Topic, TopicId,
+    LensKind, MoveEntry, Node, NodeId, SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor,
+    Topic, TopicId,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub mod engine;
 pub mod error;
+#[cfg(feature = "uniffi")]
+pub mod ffi;
 pub mod outbox;
 pub mod search;
 pub mod sync;
+pub mod transport;
+pub mod wire;
 
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!("passband_core");
+
+pub use engine::{
+    Ack, Core, Draft, EntryStatus, Environment, FlushReport, NodeSigner, SpaceSync, SyncPath,
+    SyncResult, SystemEnvironment, TimelineEntry,
+};
 pub use error::CoreError;
 pub use outbox::PendingWrite;
 pub use search::SearchHit;
 pub use sync::{FrameLog, SyncOutcome};
+pub use transport::{
+    FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
+};
 
 /// Space metadata the cache needs before it may store anything.
 ///
@@ -74,6 +95,29 @@ pub struct Layer2Snapshot {
     pub merge_homes: BTreeMap<NodeId, NodeId>,
     /// Move ledger rows, oldest first.
     pub move_ledger: Vec<MoveEntry>,
+}
+
+/// Everything the cache holds for one Space, as stored bytes.
+///
+/// Two caches with equal snapshots hold byte-identical DAG, Layer 2, and search
+/// rows; this is what `REQ-SYN-02`'s "byte-identical local state" compares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheSnapshot {
+    /// `(node_id, envelope CBOR, payload)` sorted by id.
+    pub nodes: Vec<(NodeId, Vec<u8>, Option<Vec<u8>>)>,
+    /// `(op_id, canonical CBOR)` sorted by id.
+    pub naming_ops: Vec<([u8; 32], Vec<u8>)>,
+    /// Persisted Layer 2 rows.
+    pub layer2: Layer2Snapshot,
+    /// `(node_id, body)` rows of the FTS index, sorted by id.
+    pub fts: Vec<(NodeId, String)>,
+    /// `(topic_id, stored body)` rows of the layer 2 table, sorted by id.
+    ///
+    /// These are compared as bytes because `REQ-SYN-02` is about the stored
+    /// state, not just the derived one: a row whose bytes depend on whether
+    /// nodes arrived before or after a naming op would break byte-identity
+    /// between a continuously synced client and a replayed one.
+    pub topic_rows: Vec<(TopicId, Vec<u8>)>,
 }
 
 /// A SQLite-backed local mirror of one or more Spaces.
@@ -124,12 +168,255 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
     pub fn register_space(&self, cfg: SpaceConfig) -> Result<(), CoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO spaces (space_id, visibility) VALUES (?1, ?2)
              ON CONFLICT(space_id) DO UPDATE SET visibility = excluded.visibility",
             params![cfg.space_id.0.as_slice(), cfg.visibility as u8],
         )?;
+        if cfg.visibility == SpaceVisibility::E2eePrivate {
+            // A Space that becomes end-to-end encrypted must not keep the
+            // plaintext it was mirrored with, nor its search index: the rule
+            // is that an E2EE body is never stored server-side *or* indexed
+            // as public text (AGENTS.md rule 3). The signed envelopes stay,
+            // because the DAG shape and the audit trail do.
+            tx.execute(
+                "UPDATE nodes SET payload = NULL WHERE space_id = ?1 AND payload IS NOT NULL",
+                params![cfg.space_id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM nodes_fts WHERE space_id = ?1",
+                params![cfg.space_id.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Runs `f` as one atomic unit: every write inside commits together, or
+    /// none does.
+    ///
+    /// A sync pass applies hundreds of frames; committing each one separately
+    /// costs an fsync per frame on a phone, and a crash halfway would leave a
+    /// prefix applied with the cursor still behind it. One savepoint fixes
+    /// both. Nested calls nest.
+    ///
+    /// # Errors
+    /// Whatever `f` returns (after rolling back), or [`CoreError::Sqlite`].
+    pub fn atomically<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.conn.execute_batch("SAVEPOINT passband_batch")?;
+        match f(self) {
+            Ok(value) => {
+                self.conn.execute_batch("RELEASE passband_batch")?;
+                Ok(value)
+            },
+            Err(error) => {
+                self.conn
+                    .execute_batch("ROLLBACK TO passband_batch; RELEASE passband_batch")?;
+                Err(error)
+            },
+        }
+    }
+
+    /// Every registered Space, in id order.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn spaces(&self) -> Result<Vec<SpaceConfig>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT space_id, visibility FROM spaces ORDER BY space_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, raw) = row?;
+            let visibility = u8::try_from(raw)
+                .ok()
+                .and_then(SpaceVisibility::from_discriminant)
+                .ok_or_else(|| CoreError::Corrupt("space visibility out of range".to_owned()))?;
+            out.push(SpaceConfig {
+                space_id: SpaceId(id_of(&id)?.0),
+                visibility,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The last Hub cursor this cache fully applied for a Space.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn cursor(&self, space: SpaceId) -> Result<Option<StreamCursor>, CoreError> {
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT epoch, seq FROM sync_cursors WHERE space_id = ?1",
+                params![space.0.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(epoch, seq)| StreamCursor {
+            // Stored as the two's-complement bit pattern; SQLite has no u64.
+            epoch: epoch as u64,
+            seq: seq as u64,
+        }))
+    }
+
+    /// Records that every frame up to `cursor` is applied.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    pub fn set_cursor(&self, space: SpaceId, cursor: StreamCursor) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO sync_cursors (space_id, epoch, seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT(space_id) DO UPDATE SET epoch = excluded.epoch, seq = excluded.seq",
+            params![space.0.as_slice(), cursor.epoch as i64, cursor.seq as i64,],
+        )?;
+        Ok(())
+    }
+
+    /// One cached node with its payload, or `None`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
+    pub fn node(
+        &self,
+        space: SpaceId,
+        node: NodeId,
+    ) -> Result<Option<passband_proto::WireNode>, CoreError> {
+        let row: Option<(Vec<u8>, Option<Vec<u8>>)> = self
+            .conn
+            .query_row(
+                "SELECT envelope, payload FROM nodes WHERE space_id = ?1 AND node_id = ?2",
+                params![space.0.as_slice(), node.0.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((envelope, payload)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(passband_proto::WireNode {
+            envelope: passband_proto::decode_node(&envelope)?,
+            payload,
+        }))
+    }
+
+    /// Every stored row for a Space, for exact state comparison.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn snapshot(&self, space: SpaceId) -> Result<CacheSnapshot, CoreError> {
+        let key = space.0.as_slice();
+        let mut nodes = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, envelope, payload FROM nodes WHERE space_id = ?1 ORDER BY node_id",
+        )?;
+        let rows = stmt.query_map(params![key], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, envelope, payload) = row?;
+            nodes.push((id_of(&id)?, envelope, payload));
+        }
+        let mut naming_ops = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT op_id, body FROM naming_ops WHERE space_id = ?1 ORDER BY op_id")?;
+        let rows = stmt.query_map(params![key], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (id, body) = row?;
+            naming_ops.push((id_of(&id)?.0, body));
+        }
+        let mut fts = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT node_id, body FROM nodes_fts WHERE space_id = ?1 ORDER BY node_id")?;
+        let rows = stmt.query_map(params![key], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, body) = row?;
+            fts.push((id_of(&id)?, body));
+        }
+        let mut topic_rows = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT topic_id, body FROM topics WHERE space_id = ?1 ORDER BY topic_id")?;
+        let rows = stmt.query_map(params![key], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (id, body) = row?;
+            let id: [u8; 16] = id
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::Corrupt("topic id is not 16 bytes".to_owned()))?;
+            topic_rows.push((TopicId::from_bytes(id), body));
+        }
+        Ok(CacheSnapshot {
+            nodes,
+            naming_ops,
+            layer2: self.layer2(space)?,
+            fts,
+            topic_rows,
+        })
+    }
+
+    /// Stores the payload (and FTS row) of a node that is only known by its
+    /// header, returning [`Ingest::AlreadyPresent`] otherwise.
+    fn upgrade_payload(
+        &mut self,
+        space: SpaceId,
+        node_id: NodeId,
+        node: &passband_proto::WireNode,
+        visibility: SpaceVisibility,
+    ) -> Result<Ingest, CoreError> {
+        let Some(payload) = node.payload.as_deref() else {
+            return Ok(Ingest::AlreadyPresent);
+        };
+        let stored: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM nodes WHERE space_id = ?1 AND node_id = ?2",
+                params![space.0.as_slice(), node_id.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.is_some_and(|payload| payload.is_some()) {
+            return Ok(Ingest::AlreadyPresent);
+        }
+        let body = match visibility {
+            SpaceVisibility::E2eePrivate => None,
+            _ => search::payload_text(payload),
+        };
+        let tx = self.conn.savepoint()?;
+        tx.execute(
+            "UPDATE nodes SET payload = ?3 WHERE space_id = ?1 AND node_id = ?2",
+            params![space.0.as_slice(), node_id.0.as_slice(), payload],
+        )?;
+        if let Some(text) = body {
+            tx.execute(
+                "DELETE FROM nodes_fts WHERE node_id = ?1 AND space_id = ?2",
+                params![node_id.0.as_slice(), space.0.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT INTO nodes_fts (node_id, space_id, body) VALUES (?1, ?2, ?3)",
+                params![node_id.0.as_slice(), space.0.as_slice(), text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Ingest::Inserted)
     }
 
     /// Visibility of a Space, or `None` when this cache has never seen it.
@@ -174,7 +461,13 @@ impl SpaceCache {
         };
         let node_id = passband_proto::node_id(&node.envelope);
         if self.has_node(space, node_id)? {
-            return Ok(Ingest::AlreadyPresent);
+            // A purged node arrives as a header with `payload: None`, and a
+            // NodeId does not cover the payload, so the same id can show up
+            // again carrying its body (a re-fetch, or a replay of an archive
+            // that holds both). Storing "whichever came first" would make the
+            // bytes depend on arrival order (REQ-SYN-02), so upgrade a
+            // header-only row when the body finally appears.
+            return self.upgrade_payload(space, node_id, node, visibility);
         }
         self.check_nonce(space, node)?;
         self.check_parents(space, &node.envelope.parents)?;
@@ -186,7 +479,7 @@ impl SpaceCache {
             _ => node.payload.as_deref().and_then(search::payload_text),
         };
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
             "INSERT INTO nodes (
                 space_id, node_id, author_id, device_seq, kind, target_id,
@@ -229,8 +522,17 @@ impl SpaceCache {
         if self.visibility(op.space_id)?.is_none() {
             return Err(CoreError::UnknownSpace(op.space_id));
         }
-        if self.has_naming_op(op.space_id, *op.op_id)? {
-            return Ok(Ingest::AlreadyPresent);
+        if let Some(applied) = self.naming_op_applied(op.space_id, *op.op_id)? {
+            // Stored: already applied is a duplicate; stored-but-not-applied
+            // is an op that arrived before its node and gets another chance.
+            if applied {
+                return Ok(Ingest::AlreadyPresent);
+            }
+            return Ok(if self.replay_naming_log(op.space_id)? > 0 {
+                Ingest::Inserted
+            } else {
+                Ingest::Skipped
+            });
         }
         let mut log = self.naming_ops(op.space_id)?;
         let mut state = self.space_state(op.space_id)?;
@@ -238,13 +540,14 @@ impl SpaceCache {
         let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
         let applied = report.applied.contains(&op.op_id);
 
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.savepoint()?;
         tx.execute(
-            "INSERT INTO naming_ops (space_id, op_id, body) VALUES (?1, ?2, ?3)",
+            "INSERT INTO naming_ops (space_id, op_id, body, applied) VALUES (?1, ?2, ?3, ?4)",
             params![
                 op.space_id.0.as_slice(),
                 op.op_id.as_slice(),
                 passband_proto::canonical_cbor(op),
+                i64::from(applied),
             ],
         )?;
         if applied {
@@ -258,15 +561,23 @@ impl SpaceCache {
         })
     }
 
-    /// Reads the persisted Layer 2 rows for a Space.
+    /// The Layer 2 rows for a Space, with every topic's `leaves` derived from
+    /// the current partition.
+    ///
+    /// `leaves` is a pure function of the nodes and the partition
+    /// (`REQ-DAG-03`), so the cache never stores it: a stored copy would only
+    /// be refreshed when a naming op applied, and its bytes would then depend
+    /// on whether nodes arrived before or after that op — exactly the
+    /// arrival-order dependence `REQ-SYN-02` forbids.
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn layer2(&self, space: SpaceId) -> Result<Layer2Snapshot, CoreError> {
+        let state = self.space_state(space)?;
         Ok(Layer2Snapshot {
-            topics: read_topics(&self.conn, space)?,
-            merge_homes: read_merge_homes(&self.conn, space)?,
-            move_ledger: read_move_ledger(&self.conn, space)?,
+            topics: state.topics,
+            merge_homes: state.merge_homes,
+            move_ledger: state.move_ledger,
         })
     }
 
@@ -330,11 +641,60 @@ impl SpaceCache {
         for header in self.headers(space)? {
             state.nodes.insert(header.node_id, header);
         }
-        let snapshot = self.layer2(space)?;
-        state.topics = snapshot.topics;
-        state.merge_homes = snapshot.merge_homes;
-        state.move_ledger = snapshot.move_ledger;
+        state.topics = read_topics(&self.conn, space)?;
+        state.merge_homes = read_merge_homes(&self.conn, space)?;
+        state.move_ledger = read_move_ledger(&self.conn, space)?;
+        // Stored topics carry no leaves (see `layer2`); derive them with the
+        // same pure resolver a Hub uses.
+        let ownership = resolve(&state);
+        let leaves: Vec<(TopicId, BTreeSet<NodeId>)> = state
+            .topics
+            .keys()
+            .map(|id| {
+                (
+                    *id,
+                    passband_dag::ownership::leaves_for(&ownership, *id, &state),
+                )
+            })
+            .collect();
+        for (id, set) in leaves {
+            if let Some(topic) = state.topics.get_mut(&id) {
+                topic.leaves = set.into();
+            }
+        }
         Ok(state)
+    }
+
+    /// Every cached node of a Space with its payload, keyed by id.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
+    pub fn nodes(
+        &self,
+        space: SpaceId,
+    ) -> Result<BTreeMap<NodeId, passband_proto::WireNode>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT node_id, envelope, payload FROM nodes WHERE space_id = ?1")?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (id, envelope, payload) = row?;
+            out.insert(
+                id_of(&id)?,
+                passband_proto::WireNode {
+                    envelope: passband_proto::decode_node(&envelope)?,
+                    payload,
+                },
+            );
+        }
+        Ok(out)
     }
 
     /// Queues an optimistic draft, returning `true` when it was newly queued.
@@ -372,6 +732,30 @@ impl SpaceCache {
         nonce: [u8; 16],
     ) -> Result<Option<u32>, CoreError> {
         outbox::record_attempt(&self.conn, space, author, nonce)
+    }
+
+    /// Marks a queued draft as refused by the Hub, returning `true` when a row
+    /// was updated. Refused drafts stay visible and are never resubmitted.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    pub fn refuse(
+        &self,
+        space: SpaceId,
+        author: passband_proto::PrincipalId,
+        nonce: [u8; 16],
+        code: &passband_proto::RefusalCode,
+    ) -> Result<bool, CoreError> {
+        outbox::refuse(&self.conn, space, author, nonce, code)
+    }
+
+    /// Applies stored naming ops whose node has since arrived, returning
+    /// `true` when anything changed.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on a failed replay or write.
+    pub fn retry_unapplied_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        self.replay_naming_log(space)
     }
 
     /// Drops an acknowledged draft, returning `true` when a row was removed.
@@ -465,6 +849,87 @@ impl SpaceCache {
         Ok(out)
     }
 
+    /// `Some(true)` when the op is stored and applied, `Some(false)` when it is
+    /// stored but its node had not arrived yet, `None` when it is new.
+    fn naming_op_applied(
+        &self,
+        space: SpaceId,
+        op_id: [u8; 32],
+    ) -> Result<Option<bool>, CoreError> {
+        let row: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT applied FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
+                params![space.0.as_slice(), op_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|applied| applied != 0))
+    }
+
+    /// Replays the whole naming log and rewrites Layer 2 if any stored op can
+    /// now apply.
+    ///
+    /// An op is stored before its effect (a crash-free archive, a frontier
+    /// diff that sent the log first), so an op that arrived ahead of its node
+    /// must not be lost. Replay is idempotent by `op_id`, so re-running the
+    /// log costs one pass and converges.
+    ///
+    /// How many ops are stored but not yet reflected in Layer 2.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn unapplied_op_count(&self, space: SpaceId) -> Result<u64, CoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND applied = 0",
+            params![space.0.as_slice()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
+    }
+
+    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        let log = self.naming_ops(space)?;
+        let waiting = self.unapplied_ops(space)?;
+        let mut state = self.space_state(space)?;
+        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        let applied: Vec<[u8; 32]> = waiting
+            .iter()
+            .filter(|id| report.applied.contains(*id))
+            .copied()
+            .collect();
+        if applied.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        write_layer2(&tx, space, &state)?;
+        for op_id in &applied {
+            tx.execute(
+                "UPDATE naming_ops SET applied = 1 WHERE space_id = ?1 AND op_id = ?2",
+                params![space.0.as_slice(), op_id.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(u64::try_from(applied.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Op ids stored but not yet reflected in the layer 2 tables.
+    fn unapplied_ops(&self, space: SpaceId) -> Result<Vec<[u8; 32]>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id FROM naming_ops WHERE space_id = ?1 AND applied = 0 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id: [u8; 32] = row?
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::Corrupt("op id is not 32 bytes".to_owned()))?;
+            out.push(id);
+        }
+        Ok(out)
+    }
+
     fn naming_ops(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, CoreError> {
         let mut stmt = self
             .conn
@@ -483,18 +948,6 @@ impl SpaceCache {
             .query_row(
                 "SELECT 1 FROM nodes WHERE space_id = ?1 AND node_id = ?2",
                 params![space.0.as_slice(), node.0.as_slice()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-    }
-
-    fn has_naming_op(&self, space: SpaceId, op_id: [u8; 32]) -> Result<bool, CoreError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT 1 FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
-                params![space.0.as_slice(), op_id.as_slice()],
                 |_| Ok(()),
             )
             .optional()?
@@ -555,7 +1008,7 @@ fn id_of(bytes: &[u8]) -> Result<NodeId, CoreError> {
 }
 
 fn write_layer2(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Savepoint<'_>,
     space: SpaceId,
     state: &SpaceState,
 ) -> Result<(), CoreError> {
@@ -566,12 +1019,15 @@ fn write_layer2(
         )?;
     }
     for (topic_id, topic) in &state.topics {
+        // `leaves` is derived on read, never stored (see `SpaceCache::layer2`).
+        let mut stored = topic.clone();
+        stored.leaves = BTreeSet::new().into();
         tx.execute(
             "INSERT INTO topics (space_id, topic_id, body) VALUES (?1, ?2, ?3)",
             params![
                 space.0.as_slice(),
                 topic_id.as_bytes().as_slice(),
-                passband_proto::canonical_cbor(topic),
+                passband_proto::canonical_cbor(&stored),
             ],
         )?;
     }
@@ -654,10 +1110,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             UNIQUE (space_id, author_id, client_nonce)
         );
 
+        -- `applied` is 0 while an op is stored but its effect is not in the
+        -- layer 2 tables: it arrived before the node it names. Such an op is
+        -- retried, never silently forgotten.
         CREATE TABLE IF NOT EXISTS naming_ops (
-            space_id BLOB NOT NULL REFERENCES spaces (space_id),
-            op_id    BLOB NOT NULL CHECK (length(op_id) = 32),
-            body     BLOB NOT NULL,
+            space_id BLOB    NOT NULL REFERENCES spaces (space_id),
+            op_id    BLOB    NOT NULL CHECK (length(op_id) = 32),
+            body     BLOB    NOT NULL,
+            applied  INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (space_id, op_id)
         );
 
@@ -676,6 +1136,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             PRIMARY KEY (space_id, node_id)
         );
 
+        -- Last fully applied Hub cursor per Space (RFC 003 §2.3). u64s are
+        -- stored as their two's-complement bit pattern.
+        CREATE TABLE IF NOT EXISTS sync_cursors (
+            space_id BLOB    PRIMARY KEY REFERENCES spaces (space_id),
+            epoch    INTEGER NOT NULL,
+            seq      INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS move_ledger (
             space_id BLOB NOT NULL REFERENCES spaces (space_id),
             body     BLOB NOT NULL
@@ -690,6 +1158,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
         COMMIT;
         ",
     )?;
+    // A cache created before `naming_ops.applied` existed keeps its rows and
+    // treats every stored op as applied, which is what it was.
+    let present: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('naming_ops') WHERE name = 'applied'")?
+        .exists([])?;
+    if !present {
+        conn.execute_batch("ALTER TABLE naming_ops ADD COLUMN applied INTEGER NOT NULL DEFAULT 1")?;
+    }
     Ok(())
 }
 

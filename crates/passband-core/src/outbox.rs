@@ -9,7 +9,9 @@
 //!   retry either finds the queued row or is rejected as a nonce reuse. The Hub
 //!   dedupes on the same key, which is what makes the retry safe on its side too.
 
-use passband_proto::{NodeId, NodeKind, PrincipalId, SpaceId, canonical_cbor};
+use passband_proto::{
+    NodeId, NodeKind, PrincipalId, RefusalCode, SpaceId, WireNode, canonical_cbor, canonical_decode,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::CoreError;
@@ -35,6 +37,16 @@ pub struct PendingWrite {
     pub payload: Vec<u8>,
     /// Client-asserted authoring time.
     pub authored_at_ms: i64,
+    /// The signed node, fixed at enqueue time. Every retry submits these exact
+    /// bytes, so a resubmission after a crash can only ever be the *same*
+    /// `NodeId` (never a re-signed sibling the Hub would refuse as
+    /// `NonceReuse`). `None` for a bare draft queued through
+    /// [`crate::SpaceCache::enqueue`] without a signer.
+    pub wire: Option<WireNode>,
+    /// The Hub's refusal, once it refused this write. A refused row is kept so a
+    /// shell can show "not sent" instead of silently dropping the message, and
+    /// it is never resubmitted.
+    pub refusal: Option<RefusalCode>,
 }
 
 impl PendingWrite {
@@ -56,6 +68,8 @@ impl PendingWrite {
             target: None,
             payload: Vec::new(),
             authored_at_ms: 0,
+            wire: None,
+            refusal: None,
         }
     }
 
@@ -73,6 +87,14 @@ impl PendingWrite {
         self.payload = payload;
         self.authored_at_ms = authored_at_ms;
         self
+    }
+
+    /// Content address of the signed node, when this write carries one.
+    #[must_use]
+    pub fn node_id(&self) -> Option<NodeId> {
+        self.wire
+            .as_ref()
+            .map(|wire| passband_proto::node_id(&wire.envelope))
     }
 
     /// Dedupe key: `(space_id, author, client_nonce)` (RFC 003 §2.3).
@@ -99,10 +121,24 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CoreError> {
             authored_at_ms INTEGER NOT NULL,
             payload      BLOB    NOT NULL,
             attempts     INTEGER NOT NULL DEFAULT 0,
+            -- Canonical CBOR of the signed WireNode, written once at enqueue.
+            wire         BLOB,
+            -- Canonical CBOR of the Hub's RefusalCode, once refused.
+            refusal      BLOB,
             UNIQUE (space_id, author_id, client_nonce)
         );
         ",
     )?;
+    // Files created before the signed outbox existed get the two columns
+    // added in place; `CREATE TABLE IF NOT EXISTS` alone would leave them out.
+    for column in ["wire", "refusal"] {
+        let present: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = ?1")?
+            .exists(params![column])?;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE outbox ADD COLUMN {column} BLOB"))?;
+        }
+    }
     Ok(())
 }
 
@@ -114,8 +150,8 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
     let changed = conn.execute(
         "INSERT OR IGNORE INTO outbox (
             space_id, author_id, client_nonce, kind, target_id, parents,
-            authored_at_ms, payload
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            authored_at_ms, payload, wire
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             write.space_id.0.as_slice(),
             write.author.0.as_slice(),
@@ -125,6 +161,7 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
             canonical_cbor(&write.parents),
             write.authored_at_ms,
             write.payload,
+            write.wire.as_ref().map(canonical_cbor),
         ],
     )?;
     Ok(changed == 1)
@@ -134,7 +171,7 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
 pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT space_id, author_id, client_nonce, kind, target_id, parents,
-                authored_at_ms, payload, attempts
+                authored_at_ms, payload, attempts, wire, refusal
          FROM outbox ORDER BY ord",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -148,11 +185,25 @@ pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError>
             row.get::<_, i64>(6)?,
             row.get::<_, Vec<u8>>(7)?,
             row.get::<_, i64>(8)?,
+            row.get::<_, Option<Vec<u8>>>(9)?,
+            row.get::<_, Option<Vec<u8>>>(10)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (space, author, nonce, kind, target, parents, authored_at_ms, payload, attempts) = row?;
+        let (
+            space,
+            author,
+            nonce,
+            kind,
+            target,
+            parents,
+            authored_at_ms,
+            payload,
+            attempts,
+            wire,
+            refusal,
+        ) = row?;
         out.push(PendingWrite {
             space_id: space_of(&space)?,
             author: principal_of(&author)?,
@@ -168,6 +219,8 @@ pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError>
             payload,
             attempts: u32::try_from(attempts)
                 .map_err(|_| CoreError::Corrupt("negative attempt count".to_owned()))?,
+            wire: wire.as_deref().map(canonical_decode).transpose()?,
+            refusal: refusal.as_deref().map(canonical_decode).transpose()?,
         });
     }
     Ok(out)
@@ -196,6 +249,27 @@ pub(crate) fn record_attempt(
     Ok(attempts
         .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .filter(|_| attempts.is_some()))
+}
+
+/// Marks a write as refused by the Hub. It stays visible, and is never retried.
+pub(crate) fn refuse(
+    conn: &Connection,
+    space: SpaceId,
+    author: PrincipalId,
+    nonce: [u8; 16],
+    code: &RefusalCode,
+) -> Result<bool, CoreError> {
+    let changed = conn.execute(
+        "UPDATE outbox SET refusal = ?4
+         WHERE space_id = ?1 AND author_id = ?2 AND client_nonce = ?3",
+        params![
+            space.0.as_slice(),
+            author.0.as_slice(),
+            nonce.as_slice(),
+            canonical_cbor(code),
+        ],
+    )?;
+    Ok(changed == 1)
 }
 
 /// Drops an acknowledged write, returning `true` when a row was removed.

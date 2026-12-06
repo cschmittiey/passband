@@ -5,7 +5,9 @@
 #   1. scripts/check-licenses.sh
 #   2. cargo fmt --all -- --check
 #   3. cargo clippy --workspace --all-targets -- -D warnings
+#      (+ passband-core with --features uniffi)
 #   4. cargo test --workspace
+#      (+ the UniFFI bindgen / Swift smoke test)
 #   5. tracey query validate        (skipped with a hint when tracey is absent)
 #
 # Optional conformance sweep: PASSBAND_CHECK_ALL_SWEEP=1 runs
@@ -28,8 +30,15 @@ cargo fmt --all -- --check
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 
+# The UniFFI surface only compiles with the feature on.
+step "cargo clippy -p passband-core --all-targets --features uniffi -- -D warnings"
+cargo clippy -p passband-core --all-targets --features uniffi -- -D warnings
+
 step "cargo test --workspace"
 cargo test --workspace
+
+step "cargo test -p passband-core --features uniffi --test uniffi_bindings"
+cargo test -p passband-core --features uniffi --test uniffi_bindings
 
 # Spec traceability is a merge gate in CI (`spec-coverage` job). Locally it is
 # advisory: a contributor without tracey installed still gets a clean run, but
