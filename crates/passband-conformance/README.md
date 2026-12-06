@@ -6,14 +6,11 @@ intent.
 
 ```
 crates/passband-conformance
-├── src/lib.rs          invariant checks shared by callers and tests
-└── tests/dag_sweep.rs  the DAG naming invariant sweep (REQ-DAG-05) — lands with M1-03
+├── src/lib.rs            invariant checks shared by callers and tests
+├── src/dag_sweep.rs      the sweep engine: op generator + per-step invariant checks
+├── tests/dag_sweep.rs    the gate (REQ-DAG-05) + the mutant-resolver proofs
+└── tests/ed25519_zip215.rs  shared ZIP 215 vectors against passband-crypto (REQ-CRY-07)
 ```
-
-> **Status:** the sweep harness is being built under M1-03 (#3); `tests/dag_sweep.rs`
-> is not on `main` yet, so `PASSBAND_SWEEP_DEPTH` currently selects nothing. The
-> CI wiring and the commands below are in place and correct, and start doing work
-> the moment that file lands.
 
 ## `dag_sweep` — the DAG naming invariant sweep
 
@@ -30,6 +27,7 @@ crates/passband-conformance
 | `REQ-DAG-06` | `Name`→`Unname` and `Move`→reverse `Move` restore the partition and leave zero stale ledger entries. |
 | `REQ-DAG-07` | `Preview(tops)` agrees with `Name(tops)` on both carved node set and refusal code. |
 | `REQ-DAG-08` | A refusal leaves state byte-identical. |
+| `REQ-DAG-11` | No annotation appears in any topic's `origins`, and every annotation has a home — so it rides its `target`'s topic through `Name`, `Move` and `Unname`. |
 
 Refusals are legitimate outcomes. The sweep asserts *invariants*, not that every
 op succeeds — but a refused op must not mutate state.
@@ -41,7 +39,9 @@ replays.
 
 ## Running it
 
-These are the exact commands CI runs. Copy them verbatim.
+CI sets `PASSBAND_SWEEP_DEPTH` in the job env and then runs
+`cargo test -p passband-conformance`; these one-liners are the same thing and
+are the commands this README's numbers were measured with.
 
 ```shell
 # Every PR: depth 5.
@@ -67,8 +67,14 @@ there too — at the **default depth of 5**.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PASSBAND_SWEEP_DEPTH` | `5` | Op-sequence depth. Every PR uses 5; nightly CI uses 6. |
-| `PASSBAND_SWEEP_SEED` | derived per sequence | RNG seed for sampled sequences. Pin it to replay a failure deterministically. |
+| `PASSBAND_SWEEP_SEED` | unset → the four gate seeds | Set it to run **one** stream instead of the gate. Pin it to replay a failure deterministically. |
 | `PASSBAND_CHECK_ALL_SWEEP` | `0` | Set to `1` to make `./scripts/check-all.sh` run the depth-5 sweep. |
+
+The gate runs four fixed seeds — `0x5eed0001`, `0x5eed0002`, `0x5eed0003`,
+`0x5eed0004` — so one lucky stream cannot carry the claim and one unlucky RNG
+cannot make CI flaky. Setting `PASSBAND_SWEEP_SEED` replaces that set with the
+single seed, which is why it is the replay knob: a failure report names the exact
+seed that produced it.
 
 ### Replaying a failing sequence
 
@@ -82,7 +88,10 @@ PASSBAND_SWEEP_DEPTH=5 PASSBAND_SWEEP_SEED=<seed from the failure> \
 ```
 
 The same seed and depth always reproduce the same sequence, so a reported
-failure is a bug report and a regression test at the same time.
+failure is a bug report and a regression test at the same time. A replay is a
+single stream, not the gate: `PASSBAND_SWEEP_DEPTH=5 PASSBAND_SWEEP_SEED=2532067340`
+ran one stream (`seed 0x96ec480c`, 229 operations) instead of the four gate
+seeds, with the other tests still green.
 
 ## CI wiring
 
@@ -94,43 +103,62 @@ env:
   PASSBAND_SWEEP_DEPTH: ${{ github.event_name == 'schedule' && '6' || '5' }}
 ```
 
-The job carries an explicit `timeout-minutes` so a runaway sweep fails fast
-instead of occupying a runner. The `cargo test` job (`cargo test --workspace`,
-which also runs the sweep at depth 5) is bounded for the same reason.
+The job carries an explicit `timeout-minutes: 10` so a runaway sweep fails fast
+instead of occupying a runner for the six-hour default. The `cargo test` job
+(`cargo test --workspace`, which also runs the sweep at the default depth) has
+`timeout-minutes: 20` for the same reason. Neither budget is close to being
+needed — see the measurements below — they exist so a *hang* is a fast red
+check, not a silent runner-hour.
 
 ### Measured runtime
 
-Wall time on a 12-core Apple silicon Mac (M3 Pro), Rust 1.97.1, measured on
-`main` at `1663cfd`:
+Wall time on a 12-core Apple silicon Mac (M3 Pro), Rust 1.100.1, measured on
+`main` @ `31feb73` (sweep landed as `8bad822`, depth-6 harness fix as `71a0a1b`).
+`time` is the shell builtin around the whole `cargo` invocation; "test" is the
+`tests/dag_sweep.rs` binary's own reported time.
 
-| Command | Cold (after `cargo clean`) | Warm |
-| --- | --- | --- |
-| `cargo test -p passband-conformance` | 3.16s | 2.62s |
-| `PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance` | 9.83s (whole workspace) | 0.07s |
-| `cargo test --workspace` | 9.83s | 9.79s |
+| Command | Cold (`CARGO_TARGET_DIR` empty) | Warm, `real` | Test binary |
+| --- | --- | --- | --- |
+| `PASSBAND_SWEEP_DEPTH=5 cargo test -p passband-conformance` | 11.39s | 0.51–0.52s | 0.34–0.37s |
+| `PASSBAND_SWEEP_DEPTH=6 cargo test -p passband-conformance` | 15.44s | 0.54–0.56s | 0.36–0.43s |
+| `cargo test -p passband-conformance` (default = depth 5) | 11.21s | 0.52s | 0.34–0.37s |
+| `cargo test --workspace` (sweep included at depth 5) | 159.10s | 97.35s | — |
 
-> **These numbers describe the crate as it exists today, not a depth-5 sweep.**
-> `tests/dag_sweep.rs` is not on `main` yet, so the depth-5 command currently
-> runs only the six unit tests in `src/lib.rs` and finishes in 0.07s — the env
-> var is inert until the sweep lands. The depth-5 sweep wall time gets recorded
-> here once there is a harness to time; quoting 0.07s as "depth-5 runtime" would
-> be measuring an empty test list.
+The sweep itself, `-- --nocapture` at depth 5 over the four gate seeds
+(`0x5eed0001..=0x5eed0004`): 509/301/461/533 steps, **1804 operations inspected,
+0 violations, 25.04/12.50/18.42/24.04 ms** of sweep wall time — 80.0 ms in
+total. Depth 6 over the same seeds: 1989/1109/1685/1685 steps, **6468 operations,
+0 violations, 113.34/60.10/93.64/92.27 ms** — 359.4 ms in total, i.e. 4.5× depth
+5, well inside "well under a second" territory.
 
-The conformance crate's dependency closure is `passband-proto` + `passband-dag`
-only — std-only, no third-party crates — so a cold CI build is small. That is what
-the `conformance` job's `timeout-minutes: 10` is sized against: it covers a cold
-compile plus the sweep with well over two orders of magnitude of headroom, while
-still failing a runaway depth-5 or depth-6 run long before the runner's default
-six-hour limit.
+So the depth-5 PR gate costs **~0.5s of wall clock warm** and **~11s cold**,
+comfortably under the ~60s target. Depth 6 adds 279.4 ms of sweep time over
+depth 5 (359.4 ms vs 80.0 ms) — still a fraction of a second, so it shares the
+same 10-minute job budget rather than needing a night-specific one.
 
-> **Revisit when the sweep lands:** depth 6 is not a small increment over depth 5 —
-> the same branching factor applied one level deeper can be several times the work.
-> The 10-minute budget was chosen against a *cold build of an empty test list*, so
-> it is a bound on the build, not a measured bound on depth 6. Once
-> `tests/dag_sweep.rs` exists, time both depths and re-tune this number (and split
-> the nightly into its own job with a larger budget if depth 6 outstrips it). Until
-> then the timeout is deliberately generous rather than tight — it still catches a
-> hang, which is the failure mode that matters.
+#### Sizing the `timeout-minutes`
+
+The `conformance` job's bound is dominated by the cold compile, not the sweep.
+The crate's *library* closure is tiny — `passband-proto` + `passband-dag` and 8
+third-party crates (`blake3`, `minicbor`, `uuid`, `arrayvec`,
+`constant_time_eq`, `cfg-if`, `getrandom`, `libc`) — but the test target reaches
+`passband-crypto` through a dev-dependency (for the ZIP 215 vectors), which drags
+in OpenMLS + RustCrypto: a clean `CARGO_TARGET_DIR` emits **177 `Compiling`
+lines for third-party crates (156 distinct, plus per-target and
+per-version duplicates) in 11.3s** on
+12 M3 Pro cores. A GitHub runner is slower — call it 3–4× — so a cold
+`conformance` job lands near 45s, and the sweep adds under half a second on top.
+
+`timeout-minutes: 10` on the `conformance` job is therefore ~13× the measured
+cold path. It is loose on purpose: it exists to kill a hang (the failure mode
+that matters) without being a flaky wall-clock assertion on slow runners.
+Depth 6 needs no extra budget — measured at 359.4 ms of sweep time, it is not
+the variable.
+
+The `cargo test` job's `timeout-minutes: 20` covers the whole workspace, which
+cold emitted **389 `Compiling` lines (381 third-party, 346 distinct) in 159.1s**
+here and is warm at 97.4s; 20 minutes is ~2× the cold path on a machine several
+times faster than a runner.
 
 ## Scope
 
