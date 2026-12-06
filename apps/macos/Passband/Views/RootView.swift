@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The Quiet Instrument shell: tuned rail, full-width center lens, and one
@@ -25,9 +26,27 @@ struct RootView: View {
         // accent, so purple can stay reserved for encryption.
         .tint(Roles.accent)
         .onExitCommand { model.popTransientLayer() }
+        .sheet(isPresented: $model.deckPresented) {
+            CommandDeckView(model: model)
+        }
+        // The Dock badge follows the global unread mode (ui-direction §1.2).
+        .onChange(of: model.dockBadge) { _, badge in
+            NSApp.dockTile.badgeLabel = badge
+        }
+        .onAppear {
+            NSApp.dockTile.badgeLabel = model.dockBadge
+        }
         .toolbar {
             ToolbarItem(placement: .status) {
                 DemoHubBadge(model: model)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.openDeck()
+                } label: {
+                    Label("Command Deck", systemImage: "command")
+                }
+                .help("Command Deck (⌘K): rooms and the carve, move, crystallize, propose verbs")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {

@@ -50,7 +50,10 @@ final class HardeningTests: XCTestCase {
         let world = try DemoWorld()
         let hub = DemoHub(online: false)
         let client = try CoreClient(databaseURL: directory.appendingPathComponent("core.sqlite"), signer: world.me)
-        let model = AppModel(client: client, hub: hub, people: world.people, rooms: world.rooms)
+        let model = AppModel(
+            client: client, hub: hub, people: world.people, rooms: world.rooms,
+            readStore: ReadStateStore(url: directory.appendingPathComponent("read-state.json"))
+        )
         await model.load()
 
         model.draft = "only once"

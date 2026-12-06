@@ -29,9 +29,85 @@ final class SnapshotTests: XCTestCase {
         try await world.seed(databaseURL: database, hub: hub)
         hub.setOnline(hubOnline)
         let client = try CoreClient(databaseURL: database, signer: world.me)
-        let model = AppModel(client: client, hub: hub, people: world.people, rooms: world.rooms)
+        let model = AppModel(
+            client: client, hub: hub, people: world.people, rooms: world.rooms,
+            readStore: ReadStateStore(url: directory.appendingPathComponent("read-state.json"))
+        )
         await model.load()
         return model
+    }
+
+    /// Seeds the demo world and opens it once, so the read position is where
+    /// the first launch left it, then writes `count` messages from Ada into
+    /// `roomName` and opens a second model — a relaunch arriving to news.
+    private func seededModel(withBacklog count: Int, in roomName: String) async throws -> AppModel {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("passband-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let database = directory.appendingPathComponent("core.sqlite")
+        let readState = directory.appendingPathComponent("read-state.json")
+        let world = try DemoWorld()
+        let hub = DemoHub()
+        try await world.seed(databaseURL: database, hub: hub)
+
+        // First launch: nothing here is news yet.
+        let firstLaunch = AppModel(
+            client: try CoreClient(databaseURL: database, signer: world.me), hub: hub,
+            people: world.people, rooms: world.rooms, readStore: ReadStateStore(url: readState)
+        )
+        await firstLaunch.load()
+
+        let room = try XCTUnwrap(world.rooms.first { $0.name == roomName })
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: room.id).last
+        var parent = try XCTUnwrap(latest).nodeId
+        var ids: [Data] = []
+        for index in 1 ... count {
+            let entry = try await outside.enqueueText(
+                space: room.id, parents: [parent], body: "Written while you were away (\(index))."
+            )
+            parent = entry.nodeId
+            ids.append(entry.nodeId)
+        }
+        let deliveryHub = DemoHub()
+        deliveryHub.expect(ids)
+        _ = try await outside.flush(via: deliveryHub, expecting: ids)
+
+        let model = AppModel(
+            client: try CoreClient(databaseURL: database, signer: world.me), hub: DemoHub(),
+            people: world.people, rooms: world.rooms, readStore: ReadStateStore(url: readState)
+        )
+        await model.load()
+        return model
+    }
+
+    /// Renders any view, for surfaces that live in their own window (a sheet).
+    private func renderView<Content: View>(_ view: Content, named name: String, dark: Bool = false,
+                                          size: NSSize = NSSize(width: 1180, height: 720),
+                                          into dir: URL) throws {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered, defer: false
+        )
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.title = "Passband"
+        let host = NSHostingView(rootView: view)
+        window.contentView = host
+        window.orderFrontRegardless()
+        for _ in 0 ..< 20 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        host.layoutSubtreeIfNeeded()
+        let frame = window.contentView?.superview ?? host
+        guard let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else {
+            return XCTFail("no bitmap for \(name)")
+        }
+        frame.cacheDisplay(in: frame.bounds, to: rep)
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try png.write(to: dir.appendingPathComponent("\(name).png"))
+        window.orderOut(nil)
     }
 
     private func render(_ model: AppModel, named name: String, dark: Bool = false, into dir: URL) throws {
@@ -89,5 +165,77 @@ final class SnapshotTests: XCTestCase {
         encrypted.selectRoom(encrypted.rooms.first { $0.section == .direct }?.id)
         encrypted.inspectorPresented = true
         try render(encrypted, named: "5-e2ee-dm-label-not-yet", into: dir)
+
+        // M1-13b: the arrival boundary, the Catch-up card and the Attention pane.
+        let arriving = try await seededModel(withBacklog: 4, in: "general")
+        arriving.inspectorMode = .attention
+        arriving.inspectorPresented = true
+        try render(arriving, named: "6-attention-inspector-catch-up", into: dir)
+        try render(arriving, named: "6b-attention-inspector-dark", dark: true, into: dir)
+
+        // The four rail marks. The rail itself is a sidebar material and comes
+        // out black offscreen (see the README), so the marks are rendered on
+        // their own with the same view the rail draws.
+        try renderView(
+            UnreadModesSnapshot(), named: "7-unread-modes",
+            size: NSSize(width: 420, height: 220), into: dir
+        )
+
+        // The Command Deck is a sheet; render it on its own so the picture is
+        // legible, then the same deck filtered to a verb with no engine path.
+        let deck = try await seededModel()
+        deck.openDeck()
+        try renderView(
+            CommandDeckView(model: deck), named: "8-command-deck",
+            size: NSSize(width: 560, height: 600), into: dir
+        )
+        let verbs = try await seededModel()
+        verbs.openDeck()
+        verbs.deck.query = "c"
+        try renderView(
+            CommandDeckView(model: verbs), named: "9-command-deck-verb-unavailable",
+            size: NSSize(width: 560, height: 600), into: dir
+        )
+    }
+}
+
+/// The four unread marks side by side, exactly as a rail row draws them.
+///
+/// The real rail is a sidebar material and renders black in an offscreen
+/// capture, so this sheet is the only way a reviewer sees the marks.
+private struct UnreadModesSnapshot: View {
+    private struct Case: Identifiable {
+        let mode: String
+        let presentation: UnreadPresentation
+        var id: String { mode }
+    }
+
+    private let cases = [
+        Case(mode: "Counts · 7 unread", presentation: .count(7)),
+        Case(mode: "Dots", presentation: .dot),
+        Case(mode: "Rhythm · unavailable", presentation: .rhythmUnavailable(reason: RhythmAvailability.reason)),
+        Case(mode: "Off", presentation: .none),
+        Case(mode: "Always count mentions", presentation: .count(2)),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            Text("Unread display")
+                .themeFont(Theme.TypeScale.titleBar)
+                .foregroundStyle(Roles.ink)
+            ForEach(cases) { item in
+                HStack(spacing: Theme.Spacing.sm) {
+                    Text(item.mode)
+                        .themeFont(Theme.TypeScale.bodyMd)
+                        .foregroundStyle(Roles.ink)
+                        .frame(width: 190, alignment: .leading)
+                    UnreadIndicator(presentation: item.presentation)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(Theme.Spacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Roles.canvas)
     }
 }
