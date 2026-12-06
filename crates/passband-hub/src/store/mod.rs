@@ -19,6 +19,7 @@
 //! allowed to create test databases (the Compose role works).
 
 mod governance;
+mod keylog;
 mod modlog;
 mod naming;
 mod private;
@@ -35,7 +36,10 @@ use thiserror::Error;
 
 use crate::StreamCursor;
 
-pub use naming::{NamingPlan, PostPlan, RefChanges, VerifiedNamingOp};
+pub use keylog::KeyLogDevices;
+pub use naming::{
+    Layer2Allowance, NamingPlan, PostPlan, RefChanges, SeededNaming, VerifiedNamingOp,
+};
 pub use private::{EncryptedBlob, MlsAppendAck, MlsCommit, MlsEnvelope};
 pub use public::{AppendAck, PurgeReason, StoredNode, VerifiedNode};
 pub use sync::{BoardTopic, FrontierSnapshot};
@@ -115,6 +119,14 @@ pub enum StoreError {
     /// is deposed for the Space (RFC 003 §1.3, `REQ-SYN-09`).
     #[error("deposed: the current governance head {head} does not name this Hub")]
     Deposed { head: NodeId },
+    /// Two key-log entries claim the same `(principal, log_seq)` with different
+    /// bytes. Arrival order is not evidence about which one the principal
+    /// signed, so the conflict is surfaced rather than resolved (#61).
+    #[error("key log for {principal} forks at log_seq {log_seq}")]
+    KeyLogFork {
+        principal: PrincipalId,
+        log_seq: u64,
+    },
 }
 
 impl HubStore {

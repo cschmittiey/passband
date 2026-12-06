@@ -30,6 +30,7 @@ pub mod proposals;
 pub mod pump;
 pub mod quic;
 pub mod ratelimit;
+pub mod seed;
 pub mod server;
 pub mod session;
 pub mod source_git;

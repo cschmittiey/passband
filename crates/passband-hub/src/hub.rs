@@ -38,11 +38,51 @@ use crate::fanout::{Fanout, GuestGate, admit_guest_stream};
 use crate::pump::CapacityPermit;
 pub use crate::pump::FrameService;
 use crate::ratelimit::AttemptLimiter;
+use crate::seed::{
+    BlobSink, GrantAdmission, HubMode, ImportOutcome, NoBlobs, TargetAuthor, accept_import,
+};
 use crate::session::{DeliveryStream, GuestDenial, Reaction, Session, SessionHost};
 use crate::store::{HubStore, SignatureVerifier, StoreError, VerifiedNode};
-use crate::sync::{SyncDirective, plan_sync};
+use crate::sync::{SyncDirective, accept_heal_push, plan_sync};
 use crate::writer::SpaceWriter;
 use crate::{DEFAULT_DELTA_WINDOW, StreamCursor};
+
+/// Where a `HealPush`/`ImportSeed` gets its live-write admission, its authorship
+/// index and its blob storage (RFC 003 §1.4, `REQ-SYN-10`).
+///
+/// A trait, not the store, because the membership tables (`capability_grants`,
+/// handles, operator attestations) do not exist in this schema yet — that is
+/// #78's slice. Until they do, [`NoAdmissions`] is the default: a Hub with no
+/// grant view refuses every healed object rather than merging objects nobody is
+/// known to be allowed to write.
+pub trait SeedSource: Send + Sync {
+    /// Today's grants for `space`, or `None` when this Hub holds no membership
+    /// view for it (which refuses).
+    fn grants(&self, space: SpaceId) -> Option<&crate::agents::GrantBook>;
+
+    /// The authorship index the `Edit`/`Redact` rules resolve targets through
+    /// (RFC 001 §2.3), or `None` when this Hub cannot answer.
+    fn authors(&self, space: SpaceId) -> Option<&dyn TargetAuthor>;
+
+    /// Where recovered blob bytes go. The default keeps nothing.
+    fn blobs(&self) -> &dyn BlobSink {
+        &NoBlobs
+    }
+}
+
+/// A Hub with no membership view: refuses every healed object.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoAdmissions;
+
+impl SeedSource for NoAdmissions {
+    fn grants(&self, _space: SpaceId) -> Option<&crate::agents::GrantBook> {
+        None
+    }
+
+    fn authors(&self, _space: SpaceId) -> Option<&dyn TargetAuthor> {
+        None
+    }
+}
 
 /// Hub configuration for live sessions. Everything is passed in, so a test can
 /// run several Hubs side by side.
@@ -116,6 +156,8 @@ pub struct LiveHub {
     nonces: NonceStore,
     writers: Arc<Mutex<BTreeMap<SpaceId, Arc<SpaceWriter>>>>,
     devices: Arc<dyn DeviceResolver>,
+    seeds: Arc<dyn SeedSource>,
+    mode: HubMode,
 }
 
 impl LiveHub {
@@ -138,6 +180,8 @@ impl LiveHub {
             nonces: NonceStore::default(),
             writers: Arc::default(),
             devices,
+            seeds: Arc::new(NoAdmissions),
+            mode: HubMode::Live,
         }
     }
 
@@ -150,6 +194,28 @@ impl LiveHub {
         devices: StaticDevices,
     ) -> Self {
         Self::new(store, fanout, config, Arc::new(devices))
+    }
+
+    /// Plugs in the membership view a `HealPush`/`ImportSeed` is admitted
+    /// against. Without one every healed object is refused.
+    #[must_use]
+    pub fn with_seeds(mut self, seeds: Arc<dyn SeedSource>) -> Self {
+        self.seeds = seeds;
+        self
+    }
+
+    /// Puts the Hub in `mode` (RFC 003 §1.4: a replacement Hub starts in
+    /// `ImportSeed` and only then becomes `Live`).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: HubMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The mode this Hub is in.
+    #[must_use]
+    pub const fn mode(&self) -> HubMode {
+        self.mode
     }
 
     /// The store this Hub writes to.
@@ -227,7 +293,6 @@ impl LiveHub {
     }
 
     /// Builds the Layer 2 write set a live Post has to commit with its node.
-    ///
     /// The node's placement is derived by the pure engine from the Space's
     /// current state, so the result carries both the cursor it was derived at and
     /// the ref changes; `append_post` refuses it if the Space moved meanwhile.
@@ -253,6 +318,99 @@ impl LiveHub {
         )
         .map_err(RefusalCode::from)?;
         Ok((base, admission.refs))
+    }
+
+    /// Merges one `HealPush`: Layer 1 plus the Layer 2 log it carries.
+    ///
+    /// The two halves are separate because they answer different questions. The
+    /// push's nodes are merged first through the ordinary admission path; the
+    /// naming ops are then replayed against the *complete* log
+    /// ([`HubStore::seed_naming`]), because a `CreateTopic` names a root and
+    /// replay refuses a root it cannot see. Packing them differently would make
+    /// the outcome depend on the order the client happened to build the arrays in.
+    async fn heal(&self, session: &Session, push: &passband_proto::HealPush) -> Reaction {
+        let space = push
+            .nodes
+            .first()
+            .map(|wire| wire.envelope.space_id)
+            .or_else(|| push.naming_ops.first().map(|op| op.space_id));
+        let Some(space) = space else {
+            // An empty push asks for nothing; answering with nothing is right.
+            return Reaction::default();
+        };
+        if !session.reads(space) {
+            return Reaction::refuse(RefusalCode::PermissionDenied {
+                capability: passband_proto::Capability::Invite,
+            });
+        }
+        let (Some(grants), Some(authors)) = (self.seeds.grants(space), self.seeds.authors(space))
+        else {
+            return Reaction::refuse(RefusalCode::PermissionDenied {
+                capability: passband_proto::Capability::Post,
+            });
+        };
+        let admission = GrantAdmission::new(grants, authors, now_ms());
+        let ack = match accept_heal_push(
+            &self.store,
+            space,
+            &DeviceSignatures(self.devices.clone()),
+            &admission,
+            push,
+        )
+        .await
+        {
+            Ok(ack) => ack,
+            Err(error) => return refusal(error),
+        };
+        // Reconcile Layer 2 whenever anything was merged, not only when the push
+        // carried naming ops: a cache of replies heals into a Space whose topics
+        // already exist, and those nodes still have to be placed (REQ-DAG-03).
+        if (!ack.accepted.is_empty() || !ack.naming_ops.is_empty())
+            && let Err(error) = self.store.seed_naming(space, &ack.naming_ops).await
+        {
+            return refusal(error);
+        }
+        if !ack.accepted.is_empty() || !ack.naming_ops.is_empty() {
+            // Only after the commit, so the reader cannot see a segment that is
+            // not durable yet.
+            self.notify_reader(space);
+        }
+        if ack.accepted.is_empty() && ack.naming_ops.is_empty() {
+            // A per-object verdict has no frame in v1 (issue #69); a wholly
+            // refused push is a `Refusal`, and silence would be the dishonest
+            // option.
+            return Reaction::refuse(RefusalCode::DisconnectedRun);
+        }
+        Reaction::default()
+    }
+
+    /// Applies one `ImportSeed`'s Layer 2 and wakes the Space's reader.
+    ///
+    /// The seeded nodes are already durable by the time this runs; what is left is
+    /// the naming log, which [`HubStore::seed_naming`] replays into the partition.
+    /// A client on the stream then receives the recovered history as ordinary
+    /// frames, which is what makes a resurrection indistinguishable from a
+    /// reconnect.
+    async fn imported(&self, space: SpaceId, outcome: ImportOutcome) -> Reaction {
+        if (!outcome.history.accepted.is_empty() || !outcome.history.naming_ops.is_empty())
+            && let Err(error) = self
+                .store
+                .seed_naming(space, &outcome.history.naming_ops)
+                .await
+        {
+            return refusal(error);
+        }
+        if !outcome.history.accepted.is_empty() || !outcome.history.naming_ops.is_empty() {
+            self.notify_reader(space);
+        }
+        if outcome.is_clean() {
+            Reaction::default()
+        } else {
+            // Some objects were refused. v1 has no per-object seed ack, so the
+            // frame is refused and the seeder can name what failed from the Hub's
+            // log; claiming success would be worse.
+            Reaction::refuse(RefusalCode::DisconnectedRun)
+        }
     }
 }
 
@@ -338,6 +496,13 @@ impl FrameService for LiveHub {
         match frame {
             Frame::Node(wire) => {
                 let space = wire.envelope.space_id;
+                if !self.mode.accepts_writes() {
+                    // Resurrection is not authorship: a Hub in seed mode takes
+                    // history, and a live Post is new history (RFC 003 §1.4).
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::Post,
+                    });
+                }
                 if !session.reads(space) {
                     // A write into a Space this session never subscribed to is
                     // not a write this session may make.
@@ -404,11 +569,62 @@ impl FrameService for LiveHub {
                 frames: Vec::new(),
                 close: Some(crate::session::CloseReason::ProtocolViolation),
             },
-            // Layer 2 live writes need a plan from the pure engine's replay, and
-            // seeding uploads are #68. Refusing is honest; accepting and then
-            // dropping would not be.
-            Frame::NamingOp(_) | Frame::HealPush(_) | Frame::ImportSeed(_) => {
-                Reaction::refuse(RefusalCode::DisconnectedRun)
+            // A live write needs a plan from the pure engine's replay and an
+            // admission the Hub does not have yet (#78). Refusing is honest;
+            // accepting and then dropping would not be. In seed mode even a
+            // future implementation must refuse: history is uploaded, not
+            // authored.
+            Frame::NamingOp(_) if !self.mode.accepts_writes() => {
+                Reaction::refuse(RefusalCode::PermissionDenied {
+                    capability: passband_proto::Capability::NameTopic,
+                })
+            },
+            Frame::NamingOp(_) => Reaction::refuse(RefusalCode::DisconnectedRun),
+            Frame::HealPush(push) => self.heal(session, &push).await,
+            Frame::ImportSeed(seed) => {
+                if !self.mode.accepts_import() {
+                    // A live Hub never resurrects itself: accepting seeded history
+                    // outside seed mode would let any member rewrite the past.
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::ManageCapabilities,
+                    });
+                }
+                let space = seed
+                    .nodes
+                    .iter()
+                    .chain(seed.governance_nodes.iter())
+                    .map(|wire| wire.envelope.space_id)
+                    .chain(seed.naming_ops.iter().map(|op| op.space_id))
+                    .find(|space| session.reads(*space));
+                let Some(space) = space else {
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::Invite,
+                    });
+                };
+                let Some(grants) = self.seeds.grants(space) else {
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::ManageCapabilities,
+                    });
+                };
+                let Some(authors) = self.seeds.authors(space) else {
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::Post,
+                    });
+                };
+                let admission = GrantAdmission::new(grants, authors, now_ms());
+                match accept_import(
+                    &self.store,
+                    space,
+                    &DeviceSignatures(self.devices.clone()),
+                    &admission,
+                    &seed,
+                    self.seeds.blobs(),
+                )
+                .await
+                {
+                    Ok(outcome) => self.imported(space, outcome).await,
+                    Err(error) => refusal(error),
+                }
             },
             _ => Reaction::default(),
         }
