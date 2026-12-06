@@ -32,7 +32,7 @@ is `tools/uniffi-bindgen`, a tiny crate pinned to the exact `uniffi` release
 The app stores its database in `~/Library/Application Support/Passband/Demo/`.
 Delete that folder to start over; set `PASSBAND_DATA_DIR` to use another one.
 
-## What this build is (M1-13a)
+## What this build is (M1-13a and M1-13b)
 
 The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 
@@ -49,12 +49,30 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   topic that already has a frontier.
 - **Replyable system events.** Rows of `NodeKind::SystemEvent` render compact
   but keep every action a message has.
+- **Unread display** (ui-direction §1.2). Counts by default, with global
+  **Counts / Dots / Rhythm / Off** in the Attention inspector and a per-room
+  override beside it; "Always count mentions" keeps a number for mentions
+  (a DM counts as a mention) even when the room is on Dots or Off. The Dock
+  badge follows the global mode. Counts are computed on this device from rows
+  core already returned; nothing is summarised or sent anywhere.
+- **`New · N` divider and the Catch-up card.** Launching into a room with
+  something new draws the boundary once, between the rows last read and the
+  first new one; three or more arrivals also offer a card with the on-device
+  author counts, **Jump to the new messages** and **Mark read**. Both say the
+  position is device-local (ui-direction §3.6) because the shared Saved Vault
+  cursors are M2 (RFC 008 §5).
 - **One inspector, closed by default**, switching between Structure, Context
-  (node id, author, kind, delivery, custody, hub) and Attention.
+  (node id, author, kind, delivery, custody, hub) and Attention (unread mode,
+  mentions, per-room override, read position).
+- **`⌘K` Command Deck.** A room navigator plus the typed verbs `carve`,
+  `move`, `crystallize`, `propose`, the same vocabulary `passband-mcp` gives an
+  agent (RFC 005 §5). A verb passband-core cannot run yet is listed with the
+  reason and does nothing when chosen — no fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
-  `⌥↑`/`⌥↓` cycle rooms, `⌥⌘I` toggles the inspector, `Esc` pops the
-  innermost layer (reply, then inspector, then selection). `⇧Return` adds a
-  newline at the end of the draft, not at the caret, for now.
+  `⌥↑`/`⌥↓` cycle rooms, `⌘K` opens the Command Deck, `⌥⌘I` toggles the
+  inspector, `Esc` pops the innermost layer (deck, reply, inspector, then
+  selection). `⇧Return` adds a newline at the end of the draft, not at the
+  caret, for now.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
 
@@ -77,6 +95,19 @@ The opening conversation is written through core exactly like a typed
 message: each person's own core handle signs and queues it, and the demo hub
 acknowledges it.
 
+### The read position
+
+The read cursor and the display policy live in `read-state.json` beside
+`core.sqlite` in the data directory, not in `passband-core`: the FFI has no
+read cursor yet (#92), and ui-direction §3.6 asks for a local-only cursor in
+SQLite until the Saved Vault cursors ship in M2. The file is written
+atomically, and a missing, corrupt or unknown entry degrades to the defaults
+(Counts, no override) rather than throwing the state away. A fresh install
+adopts the newest row of every room it finds, so the seeded conversation is
+history rather than a badge; a room seen for the first time later counts from
+its first message. Arriving in a room marks it read and keeps that boundary
+for the visit only, so nothing is badged for a room you are looking at.
+
 ### Not in this build, and why
 
 | Feature | Waits on |
@@ -89,7 +120,10 @@ acknowledges it.
 | Typed refusal reasons | refusals cross as CBOR bytes; the app has no codec, by design |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
-| Unread modes, `⌘K` | M1-13b |
+| Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI; the app will not compute liveness from timestamps |
+| Mention detection inside a room | nothing on the wire says which message mentions you; DMs count as mentions |
+| Running `carve` / `move` / `crystallize` / `propose` from the deck | the verbs are listed and explain themselves, but core cannot run them over the FFI yet (#92) |
+| Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
 These are core-side gaps, collected in #92 rather than patched from the app.
 
@@ -128,7 +162,14 @@ TEST_RUNNER_PASSBAND_SNAPSHOT_DIR=/tmp/passband-snaps \
 ```
 
 Offscreen capture cannot see window-server materials, so the Liquid Glass
-sidebar comes out black in these images; the live window draws it.
+sidebar comes out black in these images; the live window draws it. That is why
+the four unread marks are also rendered on their own
+(`7-unread-modes.png`): the rail row that draws them is a sidebar material and
+would come out black.
+
+Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
+shell, and `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
+inspector and the Command Deck.
 
 ## Where it is going (the rest of M1-13)
 

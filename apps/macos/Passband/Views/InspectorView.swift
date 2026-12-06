@@ -20,7 +20,7 @@ struct InspectorView: View {
                     switch model.inspectorMode {
                     case .structure: StructurePane(model: model)
                     case .context: ContextPane(model: model)
-                    case .attention: AttentionPane()
+                    case .attention: AttentionPane(model: model)
                     }
                 }
                 .padding(.horizontal, Theme.Spacing.lg)
@@ -151,12 +151,132 @@ private struct StructurePane: View {
 }
 
 private struct AttentionPane: View {
+    let model: AppModel
+
     var body: some View {
         InspectorSection(title: "Unread") {
-            Text("Counts, Dots, Rhythm and Off arrive with the local read cursor.")
+            Picker("Show", selection: Binding(
+                get: { model.readState.mode },
+                set: { model.setGlobalMode($0) }
+            )) {
+                ForEach(UnreadMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(model.readState.mode.explanation)
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Toggle(isOn: Binding(
+                get: { model.readState.alwaysCountMentions },
+                set: { model.setAlwaysCountMentions($0) }
+            )) {
+                Text("Always count mentions")
+                    .themeFont(Theme.TypeScale.bodyMd)
+            }
+            .toggleStyle(.switch)
+            Text(
+                "A mention keeps its number even when the room shows dots or nothing. "
+                    + "Direct messages count as mentions."
+            )
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(Roles.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "Nothing on the wire says which message mentions you yet (#92), so inside a room the "
+                    + "count is unread messages, not mentions."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
         }
+
+        InspectorSection(title: "This room") {
+            if let room = model.selectedRoom {
+                RoomOverridePicker(model: model, room: room)
+            } else {
+                Text("Select a room to give it its own setting.")
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+            }
+        }
+
+        InspectorSection(title: "Read position") {
+            ReadPositionFacts(model: model)
+        }
+    }
+}
+
+/// The per-room override ui-direction §2 puts in the Attention pane.
+private struct RoomOverridePicker: View {
+    let model: AppModel
+    let room: Room
+
+    var body: some View {
+        let override = model.readState.overrideMode(for: room.id)
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Picker("This room", selection: Binding(
+                get: { override ?? model.readState.mode },
+                set: { model.setMode($0, for: room.id) }
+            )) {
+                ForEach(UnreadMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            Text(
+                override == nil
+                    ? "@\(room.name) follows the global setting (\(model.readState.mode.title))."
+                    : "@\(room.name) is set to \(override?.title ?? "") instead of the global setting."
+            )
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(Roles.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            if override != nil {
+                Button("Follow the global setting") {
+                    model.setMode(nil, for: room.id)
+                }
+                .buttonStyle(.link)
+                .themeFont(Theme.TypeScale.bodySm)
+            }
+        }
+    }
+}
+
+private struct ReadPositionFacts: View {
+    let model: AppModel
+
+    var body: some View {
+        if let room = model.selectedRoom {
+            // Agree with the divider: a room read on arrival still has a
+            // boundary for this visit, and saying "nothing new" beside a
+            // "New · 4" divider would read as a broken count.
+            let waiting = model.dividerBoundary(for: room.id)?.count ?? model.unread(room.id).unread
+            Fact(
+                label: "Waiting here",
+                value: waiting == 0 ? "Nothing new" : "\(waiting) from other people"
+            )
+            Fact(
+                label: "Last read",
+                value: boundaryText(room: room)
+            )
+            Text("This position is kept on this device only. Shared multi-device read cursors arrive with the Saved Vault (RFC 008 §5).")
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func boundaryText(room: Room) -> String {
+        guard let cursor = model.readState.cursor(for: room.id),
+              let row = model.rowsByRoom[room.id]?.first(where: { $0.id == cursor })
+        else {
+            return model.unread(room.id).unread > 0
+                ? "Not placed: this device does not hold the last message read here"
+                : "Nothing read here yet"
+        }
+        return "\(row.authorName) · \(row.authoredAt.formatted(date: .abbreviated, time: .shortened))"
     }
 }

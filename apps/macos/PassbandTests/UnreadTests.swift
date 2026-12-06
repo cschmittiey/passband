@@ -1,0 +1,533 @@
+@testable import Passband
+import XCTest
+
+/// Unread display, the arrival boundary and the Command Deck.
+///
+/// Everything runs against a real `passband-core` database in a temp dir, like
+/// `AppModelTests`: the read position is this device's, but what it counts is
+/// core's timeline.
+@MainActor
+final class UnreadTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("passband-unread-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private var database: URL { directory.appendingPathComponent("core.sqlite") }
+    private var readStateURL: URL { directory.appendingPathComponent("read-state.json") }
+
+    private func makeModel(
+        world: DemoWorld, hub: DemoHub, readState: URL? = nil
+    ) async throws -> AppModel {
+        let client = try CoreClient(databaseURL: database, signer: world.me)
+        let model = AppModel(
+            client: client, hub: hub, people: world.people, rooms: world.rooms,
+            readStore: ReadStateStore(url: readState ?? readStateURL)
+        )
+        await model.load()
+        return model
+    }
+
+    private func seededWorld() throws -> (DemoWorld, DemoHub) {
+        (try DemoWorld(), DemoHub())
+    }
+
+    // MARK: The read cursor
+
+    /// A fresh install reads what is already there: the opening conversation is
+    /// history, not news.
+    func testFirstLaunchStartsRead() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let model = try await makeModel(world: world, hub: hub)
+
+        XCTAssertEqual(model.totalUnread, 0)
+        XCTAssertNil(model.dividerBoundary(for: try XCTUnwrap(model.selectedRoomID)))
+        XCTAssertFalse(hasDivider(model.streamItems))
+    }
+
+    /// Someone else writes while the app is closed. After a relaunch the rail
+    /// counts it and the divider sits at the exact boundary the old session
+    /// left — the acceptance criterion for issue #13.
+    func testNewDividerLandsAfterRelaunch() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+
+        let first = try await makeModel(world: world, hub: hub)
+        let readBeforeRelaunch = first.rows.count
+        XCTAssertEqual(readBeforeRelaunch, 5)
+
+        // Two lines arrive from someone else while the app is not running.
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: general.id).last
+        let tip = try XCTUnwrap(latest)
+        var newIDs: [Data] = []
+        for text in ["came in later", "and this one too"] {
+            let entry = try await outside.enqueueText(space: general.id, parents: [tip.nodeId], body: text)
+            newIDs.append(entry.nodeId)
+        }
+        let deliveryHub = DemoHub()
+        deliveryHub.expect(newIDs)
+        _ = try await outside.flush(via: deliveryHub, expecting: newIDs)
+
+        // The relaunched app opens `general`, so it draws the arrival it found.
+        let relaunched = try await makeModel(world: world, hub: DemoHub())
+        XCTAssertEqual(relaunched.streamItems.count, readBeforeRelaunch + newIDs.count + 1)
+
+        guard let dividerIndex = relaunched.streamItems.firstIndex(where: isDivider),
+              case let .newDivider(count, lost) = relaunched.streamItems[dividerIndex]
+        else { return XCTFail("no New · N divider after relaunch") }
+        XCTAssertEqual(count, 2)
+        XCTAssertFalse(lost, "the boundary node is still in the store")
+
+        // The divider sits between the rows read before the restart and the
+        // first new one, not at the top of the room.
+        let before = relaunched.streamItems[..<dividerIndex].compactMap { rowID($0) }
+        let after = relaunched.streamItems[(dividerIndex + 1)...].compactMap { rowID($0) }
+        XCTAssertEqual(before.count, readBeforeRelaunch)
+        // Two messages authored in the same millisecond are ordered by core's
+        // causal tie-break (#92), so compare the set, not the order.
+        XCTAssertEqual(Set(after), Set(newIDs))
+        XCTAssertTrue(newIDs.contains(try XCTUnwrap(relaunched.jumpTarget(for: general.id))))
+    }
+
+    /// Launching into a room with new messages draws the divider; coming back
+    /// to it later, with nothing new since, does not.
+    func testDividerIsDrawnOnLaunchThenClearsOnTheNextVisit() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        let design = try XCTUnwrap(world.rooms.first { $0.name == "design-review" })
+        _ = try await makeModel(world: world, hub: hub)
+
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: general.id).last
+        let entry = try await outside.enqueueText(
+            space: general.id, parents: [try XCTUnwrap(latest).nodeId], body: "one more"
+        )
+        let deliveryHub = DemoHub()
+        deliveryHub.expect([entry.nodeId])
+        _ = try await outside.flush(via: deliveryHub, expecting: [entry.nodeId])
+
+        // The model opens `general`, so the arrival is drawn and then read.
+        let model = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(model.selectedRoomID, general.id)
+        XCTAssertTrue(hasDivider(model.streamItems), "the launch visit draws the boundary it found")
+        XCTAssertEqual(model.unread(general.id).unread, 0)
+        guard let divider = model.streamItems.first(where: isDivider),
+              case let .newDivider(count, _) = divider
+        else { return XCTFail("no divider") }
+        XCTAssertEqual(count, 1)
+
+        // The rail's selection binding and `selectRoom` both report the change
+        // for one click; a second arrival in the same room must not mark it
+        // read again and drop the divider it just drew.
+        model.roomSelectionDidChange()
+        XCTAssertTrue(hasDivider(model.streamItems), "the second report is the same visit")
+
+        // Leaving ends the visit: nothing new arrived, so returning is quiet.
+        model.selectRoom(design.id)
+        XCTAssertNil(model.dividerBoundary(for: general.id))
+        model.selectRoom(general.id)
+        XCTAssertFalse(hasDivider(model.streamItems), "a read room draws no boundary")
+    }
+
+    /// A boundary the local timeline no longer holds must say so instead of
+    /// hiding traffic behind a lost position.
+    ///
+    /// The lost cursor is on the room the app does not open, so the count is
+    /// visible in the rail before the visit reads it.
+    func testLostBoundaryCountsEverythingAndSaysWhy() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        let design = try XCTUnwrap(world.rooms.first { $0.name == "design-review" })
+
+        var state = ReadState()
+        state.didSeedCursors = true
+        state.setCursor(Data(repeating: 0xAB, count: 32), for: design.id)
+        try JSONEncoder().encode(state).write(to: readStateURL)
+
+        let model = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(model.selectedRoomID, general.id)
+        let summary = model.unread(design.id)
+        XCTAssertEqual(summary.unread, 2, "every row not mine counts")
+        XCTAssertTrue(summary.boundaryLost, "the cursor names a node this store does not hold")
+        XCTAssertEqual(model.presentation(for: design), .count(2))
+
+        model.selectRoom(design.id)
+        guard let divider = model.streamItems.first(where: isDivider),
+              case let .newDivider(count, lost) = divider
+        else { return XCTFail("no divider for a lost boundary") }
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(lost, "the divider says the position is lost")
+        // Unplaceable means the top: no row above it claims to be read.
+        guard let index = model.streamItems.firstIndex(where: isDivider) else { return XCTFail() }
+        XCTAssertEqual(index, 0, "the divider sits above every row when the position is lost")
+        XCTAssertFalse(model.streamItems[..<index].contains { rowID($0) != nil })
+    }
+
+    /// "Mark read" on the Catch-up card dismisses the card and the divider
+    /// without leaving the room.
+    func testMarkReadDismissesTheCard() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        _ = try await makeModel(world: world, hub: hub)
+
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: general.id).last
+        var parent = try XCTUnwrap(latest).nodeId
+        var ids: [Data] = []
+        for text in ["a", "b", "c"] {
+            let entry = try await outside.enqueueText(space: general.id, parents: [parent], body: text)
+            parent = entry.nodeId
+            ids.append(entry.nodeId)
+        }
+        let deliveryHub = DemoHub()
+        deliveryHub.expect(ids)
+        _ = try await outside.flush(via: deliveryHub, expecting: ids)
+
+        // The relaunched app arrives in `general` with three waiting.
+        let model = try await makeModel(world: world, hub: hub)
+        guard let card = model.streamItems.first, case let .catchUp(summary) = card else {
+            return XCTFail("the Catch-up card comes first")
+        }
+        XCTAssertEqual(summary.count, 3)
+        XCTAssertEqual(summary.authorLine, "Ada 3")
+        XCTAssertTrue(hasDivider(model.streamItems))
+
+        model.dismissArrival(general.id)
+        XCTAssertFalse(model.streamItems.contains { if case .catchUp = $0 { true } else { false } })
+        XCTAssertFalse(hasDivider(model.streamItems))
+        XCTAssertEqual(model.unread(general.id).unread, 0)
+        XCTAssertEqual(model.selectedRoomID, general.id, "Mark read does not navigate away")
+    }
+
+    /// Two messages is a glance, not a gap: the Catch-up card waits until
+    /// `UnreadPolicy.catchUpThreshold`, while the divider always draws.
+    func testCatchUpCardNeedsALargeGap() async throws {
+        let people = PeopleDirectory(me: try DemoSigner(name: "You"), others: [try DemoSigner(name: "Ada")])
+        let other = try DemoSigner(name: "Ada").principal
+        func rows(_ count: Int) -> [StreamRow] {
+            (0 ..< count).map { index in
+                StreamRow(
+                    entry: FfiEntry(
+                        nodeId: Data([UInt8(index + 1)] + [UInt8](repeating: 0, count: 31)),
+                        author: other, authoredAtMs: Int64(index), kind: 0, text: "row \(index)",
+                        status: .confirmed
+                    ),
+                    people: people, sending: false
+                )
+            }
+        }
+        XCTAssertEqual(UnreadSummary.compute(rows: rows(2), lastRead: nil, isDirect: false).unread, 2)
+        XCTAssertEqual(UnreadSummary.compute(rows: rows(3), lastRead: nil, isDirect: false).unread, 3)
+        XCTAssertEqual(UnreadPolicy.catchUpThreshold, 3, "the card starts at a real gap, not two messages")
+    }
+
+    func testOwnMessagesAreNotUnread() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let model = try await makeModel(world: world, hub: hub)
+
+        model.draft = "mine, obviously"
+        await model.send()
+        XCTAssertEqual(model.unread(try XCTUnwrap(model.selectedRoomID)).unread, 0)
+        XCTAssertEqual(model.totalUnread, 0)
+    }
+
+    /// Reading a room advances the cursor on disk, so the next launch counts
+    /// from there instead of replaying everything the visit already showed.
+    func testReadCursorAdvanceSurvivesRelaunch() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        let design = try XCTUnwrap(world.rooms.first { $0.name == "design-review" })
+        _ = try await makeModel(world: world, hub: hub)
+
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: general.id).last
+        let entry = try await outside.enqueueText(
+            space: general.id, parents: [try XCTUnwrap(latest).nodeId], body: "read on the next visit"
+        )
+        let deliveryHub = DemoHub()
+        deliveryHub.expect([entry.nodeId])
+        _ = try await outside.flush(via: deliveryHub, expecting: [entry.nodeId])
+
+        // Second launch: `general` has one waiting, and arriving reads it.
+        let reading = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(reading.selectedRoomID, general.id)
+        XCTAssertEqual(reading.readState.cursor(for: general.id), entry.nodeId, "the cursor moved to it")
+        XCTAssertEqual(reading.readState.cursor(for: design.id), reading.rowsByRoom[design.id]?.last?.id)
+
+        // Third launch: nothing new, and specifically not the message already read.
+        let quiet = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(quiet.unread(general.id).unread, 0, "the advance was persisted")
+        XCTAssertEqual(quiet.totalUnread, 0)
+        XCTAssertNil(quiet.dividerBoundary(for: general.id))
+        XCTAssertFalse(hasDivider(quiet.streamItems))
+    }
+
+    // MARK: Display modes
+
+    func testDMsCountAsMentionsAndMentionCountSurvivesOff() async throws {
+        let other = Data(repeating: 0x22, count: 32)
+        let people = PeopleDirectory(me: try DemoSigner(name: "You"), others: [try DemoSigner(name: "Ada")])
+        let rows = (0 ..< 2).map { index in
+            StreamRow(
+                entry: FfiEntry(
+                    nodeId: Data([UInt8(index + 1)] + [UInt8](repeating: 0, count: 31)),
+                    author: other, authoredAtMs: Int64(index), kind: 0, text: "hi", status: .confirmed
+                ),
+                people: people, sending: false
+            )
+        }
+        let direct = UnreadSummary.compute(rows: rows, lastRead: nil, isDirect: true)
+        XCTAssertEqual(direct.unread, 2)
+        XCTAssertEqual(direct.mentions, 2, "a DM counts as a mention")
+
+        // A room's messages are not mentions: nothing on the wire says so (#92).
+        let room = UnreadSummary.compute(rows: rows, lastRead: nil, isDirect: false)
+        XCTAssertEqual(room.mentions, 0)
+
+        var policy = UnreadPolicy()
+        policy.alwaysCountMentions = true
+        XCTAssertEqual(policy.presentation(for: direct, mode: .dots), .count(2))
+        XCTAssertEqual(policy.presentation(for: direct, mode: .off), .count(2))
+        XCTAssertEqual(policy.presentation(for: direct, mode: .rhythm), .count(2))
+
+        policy.alwaysCountMentions = false
+        XCTAssertEqual(policy.presentation(for: direct, mode: .dots), .dot)
+        XCTAssertEqual(policy.presentation(for: direct, mode: .off), .none)
+        guard case let .rhythmUnavailable(reason) = policy.presentation(for: direct, mode: .rhythm) else {
+            return XCTFail("Rhythm without its inputs must say so, not draw a fake sparkline")
+        }
+        XCTAssertEqual(reason, RhythmAvailability.reason)
+    }
+
+    /// Counts is the default, all four modes switch live, and a room override
+    /// wins over the global setting without touching the others.
+    func testModesSwitchLiveAndOverridePerRoom() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        let design = try XCTUnwrap(world.rooms.first { $0.name == "design-review" })
+        _ = try await makeModel(world: world, hub: hub)
+
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        var ids: [Data] = []
+        for room in [general, design] {
+            let latest = try await outside.timeline(space: room.id).last
+            let tip = try XCTUnwrap(latest)
+            ids.append(try await outside.enqueueText(space: room.id, parents: [tip.nodeId], body: "new").nodeId)
+        }
+        let deliveryHub = DemoHub()
+        deliveryHub.expect(ids)
+        _ = try await outside.flush(via: deliveryHub, expecting: ids)
+
+        let model = try await makeModel(world: world, hub: hub)
+        XCTAssertEqual(model.readState.mode, .counts, "counts are the default")
+        // The app opens `general`, so its single arrival was read on the way in;
+        // `design-review` is untouched and still counts.
+        XCTAssertEqual(model.unread(general.id).unread, 0)
+        XCTAssertEqual(model.unread(design.id).unread, 1)
+        XCTAssertEqual(model.presentation(for: design), .count(1))
+
+        for mode in UnreadMode.allCases {
+            model.setGlobalMode(mode)
+            XCTAssertEqual(model.readState.mode, mode)
+            switch mode {
+            case .counts: XCTAssertEqual(model.presentation(for: design), .count(1))
+            case .dots: XCTAssertEqual(model.presentation(for: design), .dot)
+            case .off: XCTAssertEqual(model.presentation(for: design), .none)
+            case .rhythm:
+                guard case .rhythmUnavailable = model.presentation(for: design) else {
+                    return XCTFail("Rhythm must report its missing inputs")
+                }
+            }
+        }
+
+        model.setGlobalMode(.counts)
+        model.setMode(.off, for: design.id)
+        XCTAssertEqual(model.presentation(for: design), .none, "the override wins for its room")
+        XCTAssertEqual(model.presentation(for: general), .none, "and only its room has one")
+        XCTAssertEqual(ReadStateStore(url: readStateURL).state.overrideMode(for: design.id), .off)
+
+        // Clear the override: it follows the global again, while the other
+        // room's absence of an override is untouched.
+        model.setMode(nil, for: design.id)
+        XCTAssertEqual(model.presentation(for: design), .count(1), "clearing follows the global again")
+        XCTAssertNil(ReadStateStore(url: readStateURL).state.overrideMode(for: design.id))
+        XCTAssertNil(model.readState.overrideMode(for: general.id))
+    }
+
+    func testDockBadgeFollowsTheGlobalMode() async throws {
+        let policy = UnreadPolicy(globalMode: .counts, alwaysCountMentions: false, overrides: [:])
+        XCTAssertEqual(policy.dockBadge(unread: 4, mentions: 0), "4")
+        var dots = policy
+        dots.globalMode = .dots
+        XCTAssertEqual(dots.dockBadge(unread: 4, mentions: 0), "•")
+        var off = policy
+        off.globalMode = .off
+        XCTAssertNil(off.dockBadge(unread: 4, mentions: 0))
+        off.alwaysCountMentions = true
+        XCTAssertEqual(off.dockBadge(unread: 4, mentions: 1), "1", "mentions still count when a room is Off")
+        XCTAssertNil(off.dockBadge(unread: 0, mentions: 0))
+    }
+
+    private func isDivider(_ item: StreamItem) -> Bool {
+        if case .newDivider = item { return true }
+        return false
+    }
+
+    private func hasDivider(_ items: [StreamItem]) -> Bool {
+        items.contains(where: isDivider)
+    }
+
+    private func rowID(_ item: StreamItem) -> Data? {
+        if case let .row(row) = item { return row.id }
+        return nil
+    }
+
+    // MARK: Command Deck
+
+    func testDeckOffersRoomsAndTheAgentVerbs() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let model = try await makeModel(world: world, hub: hub)
+
+        model.openDeck()
+        XCTAssertTrue(model.deckPresented)
+        let all = model.deckItems
+        XCTAssertEqual(all.filter { if case .room = $0.kind { return true } else { return false } }.count, world.rooms.count)
+        let verbs = all.compactMap { item -> DeckVerb? in
+            if case let .verb(verb) = item.kind { return verb } else { return nil }
+        }
+        XCTAssertEqual(verbs, [.carve, .move, .crystallize, .propose], "the exact MCP verb set")
+
+        model.deck.query = "car"
+        XCTAssertEqual(model.deckItems.count, 1)
+        let carve = try XCTUnwrap(model.deckItems.first)
+        XCTAssertFalse(carve.isAvailable, "core has no Preview solver over the FFI yet")
+        XCTAssertEqual(carve.detail, DeckVerb.carve.missing)
+        XCTAssertTrue(carve.detail.contains("#92"), "the reason names the gap")
+
+        // An unavailable verb runs nothing and leaves the deck open.
+        XCTAssertFalse(model.runHighlightedDeckItem())
+        XCTAssertTrue(model.deckPresented)
+
+        model.deck.query = "des"
+        XCTAssertEqual(model.deckItems.first?.title, "design-review")
+        XCTAssertTrue(model.runHighlightedDeckItem())
+        XCTAssertFalse(model.deckPresented)
+        XCTAssertEqual(model.selectedRoom?.name, "design-review")
+    }
+
+    func testDeckKeyboardNavigationAndEscape() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let model = try await makeModel(world: world, hub: hub)
+
+        model.openDeck()
+        XCTAssertEqual(model.deck.highlighted, 0)
+        model.moveDeckHighlight(by: 1)
+        XCTAssertEqual(model.deck.highlighted, 1)
+        model.moveDeckHighlight(by: -5)
+        XCTAssertEqual(model.deck.highlighted, 0, "the highlight clamps at the top")
+        for _ in 0 ..< 100 {
+            model.moveDeckHighlight(by: 1)
+        }
+        XCTAssertEqual(model.deck.highlighted, model.deckItems.count - 1)
+
+        // Esc closes the deck before anything else.
+        model.inspectorPresented = true
+        XCTAssertTrue(model.popTransientLayer())
+        XCTAssertFalse(model.deckPresented)
+        XCTAssertTrue(model.inspectorPresented)
+        XCTAssertEqual(model.deck.query, "", "reopening starts from an empty query")
+    }
+
+    /// Every command a person can type is a verb `passband-core` would run for
+    /// an agent too; the deck never invents an action core does not have.
+    func testEveryVerbNamesItsGap() {
+        for verb in DeckVerb.allCases {
+            XCTAssertNotEqual(verb.rawValue, verb.rawValue.uppercased())
+            XCTAssertEqual(verb.isAvailable, verb.missing == nil)
+            if let missing = verb.missing {
+                XCTAssertFalse(missing.isEmpty)
+                XCTAssertTrue(missing.contains("#92"), "\(verb.rawValue) must name where the gap lives")
+            }
+        }
+    }
+
+    // MARK: Read state file
+
+    func testReadStateIsLenientAndAtomic() throws {
+        let store = ReadStateStore(url: readStateURL)
+        XCTAssertEqual(store.state, ReadState(), "no file yet means the defaults")
+
+        var state = ReadState()
+        state.mode = .rhythm
+        state.alwaysCountMentions = true
+        let room = Data(repeating: 0x01, count: 32)
+        let node = Data(repeating: 0x02, count: 32)
+        state.setCursor(node, for: room)
+        state.setOverrideMode(.dots, for: room)
+        XCTAssertNil(store.save(state))
+
+        let reloaded = ReadStateStore(url: readStateURL).state
+        XCTAssertEqual(reloaded.mode, .rhythm)
+        XCTAssertTrue(reloaded.alwaysCountMentions)
+        XCTAssertEqual(reloaded.cursor(for: room), node)
+        XCTAssertEqual(reloaded.overrideMode(for: room), .dots)
+
+        // Garbage on disk leaves the defaults instead of throwing.
+        try Data("not json at all".utf8).write(to: readStateURL)
+        XCTAssertEqual(ReadStateStore(url: readStateURL).state, ReadState())
+
+        // An unknown mode in an otherwise valid file falls back per field.
+        try Data(#"{"version":1,"mode":"sideways","alwaysCountMentions":true}"#.utf8)
+            .write(to: readStateURL)
+        let partial = ReadStateStore(url: readStateURL).state
+        XCTAssertEqual(partial.mode, .counts)
+        XCTAssertTrue(partial.alwaysCountMentions)
+
+        // A malformed id is dropped, not guessed: an odd-length or non-hex key
+        // never becomes a cursor for some other room, and the entries that do
+        // parse are kept.
+        let goodSpace = Data(repeating: 0x11, count: 32)
+        let damagedJSON = "{\"version\":1,\"lastRead\":{"
+            + "\"abc\":\"zzzz\","           // odd-length space id
+            + "\"not-hex\":\"0011\","       // a space id that is not hex
+            + "\"1122\":\"0011\","          // too short to be a 32-byte id
+            + "\"\"\":\"0011\"}}"
+        try Data(damagedJSON.utf8).write(to: readStateURL)
+        let damaged = ReadStateStore(url: readStateURL).state
+        XCTAssertTrue(damaged.lastRead.isEmpty, "every key in that file is unusable")
+        XCTAssertNil(Data(idHex: String(repeating: "1", count: 63)), "63 characters is not an id")
+        XCTAssertNil(Data(idHex: String(repeating: "z", count: 64)), "not hex")
+        XCTAssertEqual(Data(idHex: goodSpace.hex), goodSpace)
+        XCTAssertNil(Data(hex: "abc"), "odd length")
+        XCTAssertNil(Data(hex: "zz"), "not hex")
+        XCTAssertNil(Data(hex: "0g"), "not hex")
+        XCTAssertEqual(Data(hex: "00ff"), Data([0x00, 0xFF]))
+        XCTAssertEqual(Data(hex: "00FF"), Data([0x00, 0xFF]), "uppercase is accepted")
+        XCTAssertEqual(
+            Data(hex: goodSpace.hex), goodSpace, "and the ids this app writes round-trip"
+        )
+    }
+}

@@ -140,7 +140,10 @@ final class AppBootstrap {
                 try await Self.seedStaged(world: world, hub: hub, into: database)
             }
             let client = try CoreClient(databaseURL: database, signer: world.me)
-            let model = AppModel(client: client, hub: hub, people: world.people, rooms: world.rooms)
+            let readStore = ReadStateStore(url: directory.appendingPathComponent("read-state.json"))
+            let model = AppModel(
+                client: client, hub: hub, people: world.people, rooms: world.rooms, readStore: readStore
+            )
             await model.load()
             phase = .ready(model)
         } catch {
