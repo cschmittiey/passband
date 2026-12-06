@@ -245,8 +245,13 @@ pub fn leaves_for(ownership: &Ownership, topic: TopicId, space: &SpaceState) -> 
 /// `origins` is preserved (it is the input to the pass, not its output);
 /// `leaves` is recomputed so `REQ-DAG-03` holds by construction after any
 /// mutation.
+///
+/// A healed node set arrives without a naming op to hang the placement off —
+/// replaying an already-applied log changes nothing — so a Hub that merges nodes
+/// from a client cache calls this to place them. It is the same pass a live write
+/// runs, not a second definition of ownership (AGENTS.md rule 2).
 // r[impl req-dag-03]
-pub(crate) fn rebalance(space: &mut SpaceState) {
+pub fn rebalance(space: &mut SpaceState) {
     let ownership = resolve(space);
     let ids: Vec<TopicId> = space.topics.keys().copied().collect();
     for topic_id in ids {

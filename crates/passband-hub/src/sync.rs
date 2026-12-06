@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use passband_proto::{
-    Frame, HealPush, NodeId, RefusalCode, SignedNamingOp, SpaceId, TopicId, WireNode,
-    canonical_cbor,
+    Frame, HealPush, NodeId, NodeKind, PrincipalId, RefusalCode, SignedNamingOp, SpaceId, TopicId,
+    WireNode, canonical_cbor,
 };
 
 use crate::store::{HubStore, SignatureVerifier, StoreError, VerifiedNamingOp, VerifiedNode};
@@ -96,8 +96,8 @@ pub struct FrontierReply {
 }
 
 /// Bidirectional frontier diff (RFC 003 §1.4, §2.3).
-// r[related req-syn-10] Detects tail loss in both directions; Layer 2 seeding
-// of a wiped Hub is not implemented yet (see HealAck::deferred_naming_ops).
+// r[related req-syn-10] Detects tail loss in both directions; the seeding half
+// lives in `accept_heal_push` + `seed_naming`.
 pub async fn frontier_diff(
     store: &HubStore,
     space: SpaceId,
@@ -144,6 +144,11 @@ pub enum HealRejection {
     Refused(RefusalCode),
     /// A field the store cannot represent (e.g. an out-of-range timestamp).
     Unrepresentable,
+    /// A governance node. Governance is authorized by detached steward approvals
+    /// counted against the prior keyset (RFC 002 §4), which a per-node merge
+    /// cannot decide; `ImportSeed` walks the whole chain instead. Merging one
+    /// here would store a keyset nobody ratified.
+    GovernanceNode,
 }
 
 /// Live-write admission applied to every pushed node before it is stored:
@@ -151,20 +156,47 @@ pub enum HealRejection {
 /// may Edit it", and any other check a live `Post` gets. Signature and
 /// payload checks are done by the store and are not repeated here.
 pub trait NodeAdmission {
-    fn admit(&self, space: SpaceId, node: &WireNode) -> Result<(), RefusalCode>;
+    /// Checks one pushed node.
+    ///
+    /// `target_author` is the author of the node's `target` when the push
+    /// itself carried that target and it already merged. The update path passes
+    /// it so a target that arrived in the same `HealPush` — the usual shape of
+    /// an `Edit` travelling with the message it edits — is judged by its real
+    /// author instead of falling back to "target unknown". An implementation
+    /// that holds a fuller authorship index may ignore it; one that does not
+    /// must not treat it as weaker evidence than its own index.
+    fn admit(
+        &self,
+        space: SpaceId,
+        node: &WireNode,
+        target_author: Option<PrincipalId>,
+    ) -> Result<(), RefusalCode>;
+
+    /// The same check for a naming op. A `HealPush` merges Layer 2 too, so a
+    /// pushed `Rename` is a write somebody has to be allowed to make. The
+    /// default refuses, so an admission that only knows about nodes does not
+    /// silently authorize naming.
+    fn admit_naming(&self, space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
+        let _ = (space, op);
+        Err(RefusalCode::PermissionDenied {
+            capability: passband_proto::Capability::NameTopic,
+        })
+    }
 }
 
 /// Per-object result of a `HealPush`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Default)]
 pub struct HealAck {
     /// Newly merged or already-present (idempotent) nodes.
     pub accepted: Vec<NodeId>,
     pub rejected: Vec<(NodeId, HealRejection)>,
-    /// Naming ops whose signature verified but which were not applied:
-    /// merging Layer 2 into a live or seeded Hub needs the pure `passband-dag`
-    /// replay wired to the store (tracked as a follow-up). Forged ones are in
-    /// `rejected_naming_ops`, never here.
-    pub deferred_naming_ops: Vec<[u8; 32]>,
+    /// Naming ops whose signature, space and live-write admission all passed,
+    /// with their canonical bytes bound so the caller can persist them exactly as
+    /// signed. Merging them into Layer 2 is [`crate::store::HubStore::seed_naming`]'s
+    /// job: replaying a log needs the node set, and this function only merges
+    /// Layer 1. Forged or unauthorized ones are in `rejected_naming_ops`, never
+    /// here.
+    pub naming_ops: Vec<VerifiedNamingOp>,
     pub rejected_naming_ops: Vec<([u8; 32], HealRejection)>,
 }
 
@@ -174,8 +206,13 @@ pub struct HealAck {
 /// parent existence. Merge is idempotent
 /// by content hash, and input order does not matter: nodes are admitted once
 /// every parent is present.
-// r[related req-syn-10] Layer 1 merge with per-object verdicts; naming ops are
-// verified but deferred, so the Layer 2 half of the requirement is not met.
+///
+/// Naming ops are checked the same way — space, canonical bytes, actor
+/// signature, live-write admission — and returned verified in
+/// [`HealAck::naming_ops`]. Applying them is a separate step because replay is
+/// order-independent over the *whole* log and needs the node set this call has
+/// just completed.
+// r[impl req-syn-10]
 pub async fn accept_heal_push(
     store: &HubStore,
     space: SpaceId,
@@ -229,6 +266,11 @@ pub async fn accept_heal_push(
             .collect();
         store.known_nodes(space, &refs).await?
     };
+    // Authors of nodes this pass verified and merged. Kept apart from the push's
+    // raw envelopes: a forged copy shares the genuine `NodeId`, so an unverified
+    // envelope's `author` would let an attacker nominate itself as a target's
+    // author and then "edit" a message it does not own.
+    let mut merged_authors: BTreeMap<NodeId, PrincipalId> = BTreeMap::new();
     loop {
         let ready: Vec<NodeId> = pending
             .keys()
@@ -247,20 +289,42 @@ pub async fn accept_heal_push(
                     Err(other) => return Err(other),
                     // A second valid encoding of a merged node is a duplicate.
                     Ok(_) if merged => Ok(()),
-                    Ok(verified) => match admission.admit(space, verified.wire()) {
-                        Err(code) => Err(HealRejection::Refused(code)),
-                        Ok(()) => match store.append_node(space, &verified).await {
-                            Ok(_) => Ok(()),
-                            Err(StoreError::NonceReuse { existing }) => {
-                                Err(HealRejection::NonceReuse { existing })
+                    Ok(verified) if verified.wire().envelope.kind == NodeKind::Governance => {
+                        Err(HealRejection::GovernanceNode)
+                    },
+                    Ok(verified) => {
+                        let author = verified.wire().envelope.author;
+                        let target_author = verified
+                            .wire()
+                            .envelope
+                            .target
+                            .and_then(|target| merged_authors.get(&target).copied());
+                        let outcome = match admission.admit(space, verified.wire(), target_author) {
+                            Err(code) => Err(HealRejection::Refused(code)),
+                            Ok(()) => match store.append_node(space, &verified).await {
+                                Ok(_) => Ok(()),
+                                Err(StoreError::NonceReuse { existing }) => {
+                                    Err(HealRejection::NonceReuse { existing })
+                                },
+                                Err(StoreError::WrongVisibility) => {
+                                    Err(HealRejection::WrongVisibility)
+                                },
+                                Err(StoreError::UnknownNode(node_id)) => {
+                                    Err(HealRejection::MissingParent { node_id })
+                                },
+                                Err(StoreError::TimestampRange) => {
+                                    Err(HealRejection::Unrepresentable)
+                                },
+                                Err(other) => return Err(other),
                             },
-                            Err(StoreError::WrongVisibility) => Err(HealRejection::WrongVisibility),
-                            Err(StoreError::UnknownNode(node_id)) => {
-                                Err(HealRejection::MissingParent { node_id })
-                            },
-                            Err(StoreError::TimestampRange) => Err(HealRejection::Unrepresentable),
-                            Err(other) => return Err(other),
-                        },
+                        };
+                        if outcome.is_ok() {
+                            // The `NodeId` covers the author field, so a node
+                            // whose signature verified carries an author nobody
+                            // else can claim under that ID.
+                            merged_authors.insert(id, author);
+                        }
+                        outcome
                     },
                 };
                 match verdict {
@@ -299,8 +363,20 @@ pub async fn accept_heal_push(
                 Err(other) => return Err(other),
             }
         };
+        let verdict = verdict.and_then(|()| {
+            admission
+                .admit_naming(space, op)
+                .map_err(HealRejection::Refused)
+        });
         match verdict {
-            Ok(()) => ack.deferred_naming_ops.push(*op.op_id),
+            Ok(()) => {
+                // Verified afresh so the returned value owns its canonical
+                // bytes: the caller persists exactly what the actor signed.
+                match VerifiedNamingOp::verify(&bytes, verifier) {
+                    Ok(verified) => ack.naming_ops.push(verified),
+                    Err(error) => return Err(error),
+                }
+            },
             Err(reason) => ack.rejected_naming_ops.push((*op.op_id, reason)),
         }
     }

@@ -4,11 +4,11 @@
 //! (RFC 003 §2.3). Every read here resolves the stored event index back into
 //! the signed objects a client verifies; nothing is re-signed or synthesized.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use passband_proto::{
-    Frame, NodeId, NodeKind, SignedNamingOp, SpaceId, SpaceVisibility, TopicId, WireNode,
-    canonical_decode, decode_node,
+    Frame, NodeId, NodeKind, PrincipalId, SignedNamingOp, SpaceId, SpaceVisibility, TopicId,
+    WireNode, canonical_decode, decode_node,
 };
 
 use super::{EventKind, HubStore, StoreError, cursor_from_row, id_from_row, read_seq};
@@ -151,6 +151,39 @@ impl HubStore {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(id_from_row).collect()
+    }
+
+    /// Authors of the nodes among `candidates` this Space has stored.
+    ///
+    /// The authorship evidence the `Edit`/`Redact` rule needs for targets that
+    /// arrived in an earlier push (RFC 001 §2.3). A target the Space does not
+    /// hold is absent from the map, which is what tells the admission to leave
+    /// the verdict to the merge's `MissingParent` check instead.
+    pub async fn node_authors(
+        &self,
+        space: SpaceId,
+        candidates: &[NodeId],
+    ) -> Result<BTreeMap<NodeId, PrincipalId>, StoreError> {
+        let ids: Vec<Vec<u8>> = candidates.iter().map(|id| id.0.to_vec()).collect();
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT node_id, author_id FROM dag_nodes WHERE space_id = $1 AND node_id = ANY($2::bytea[])",
+        )
+        .bind(space.0.as_slice())
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(node, author)| {
+                Ok((
+                    id_from_row(node)?,
+                    PrincipalId(
+                        author
+                            .try_into()
+                            .map_err(|_| StoreError::InvalidRow("node author"))?,
+                    ),
+                ))
+            })
+            .collect()
     }
 
     /// Everything a frontier diff needs, read from one `REPEATABLE READ`
@@ -317,119 +350,8 @@ impl HubStore {
             .pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
-        let cursor: Option<(i64, i64)> =
-            sqlx::query_as("SELECT current_epoch, current_seq FROM spaces WHERE space_id = $1")
-                .bind(space.0.as_slice())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let (epoch, seq) = cursor.ok_or(StoreError::UnknownSpace(space))?;
-        let _ = cursor_from_row(epoch, seq)?;
-
-        // Headers in stream order; `dag_edges` is the authority for parents.
-        let headers: Vec<HeaderRow> = sqlx::query_as(
-            "SELECT node_id, kind, target_id,
-                    (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint
-             FROM dag_nodes WHERE space_id = $1 ORDER BY seq",
-        )
-        .bind(space.0.as_slice())
-        .fetch_all(&mut *tx)
-        .await?;
-        let edges: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-            "SELECT e.child_id, e.parent_id FROM dag_edges e
-             JOIN dag_nodes n ON n.node_id = e.child_id AND n.space_id = $1
-             ORDER BY e.child_id, e.ord",
-        )
-        .bind(space.0.as_slice())
-        .fetch_all(&mut *tx)
-        .await?;
-        // `default_lens` round-trips as the stored string; the proto type is
-        // rebuilt from it without re-deriving a slug or a hash.
-        let topics: Vec<TopicRow> = sqlx::query_as(
-            "SELECT topic_id, slug, default_lens, original_origin FROM topics
-             WHERE space_id = $1 ORDER BY topic_id",
-        )
-        .bind(space.0.as_slice())
-        .fetch_all(&mut *tx)
-        .await?;
-        let origins: Vec<RefRow> = sqlx::query_as(
-            "SELECT o.topic_id, o.node_id FROM topic_origins o JOIN topics t USING (topic_id)
-             WHERE t.space_id = $1",
-        )
-        .bind(space.0.as_slice())
-        .fetch_all(&mut *tx)
-        .await?;
-        let leaves: Vec<RefRow> = sqlx::query_as(
-            "SELECT l.topic_id, l.node_id FROM topic_leaves l JOIN topics t USING (topic_id)
-             WHERE t.space_id = $1",
-        )
-        .bind(space.0.as_slice())
-        .fetch_all(&mut *tx)
-        .await?;
-        let merge_homes: Vec<(Vec<u8>, Vec<u8>)> =
-            sqlx::query_as("SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1")
-                .bind(space.0.as_slice())
-                .fetch_all(&mut *tx)
-                .await?;
+        let state = load_state(&mut tx, space).await?;
         tx.commit().await?;
-
-        let mut parents: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
-        for (child, parent) in edges {
-            parents
-                .entry(id_from_row(child)?)
-                .or_default()
-                .push(id_from_row(parent)?);
-        }
-        let mut state = passband_dag::SpaceState::new();
-        for (id, kind, target, authored_at_ms) in headers {
-            let id = id_from_row(id)?;
-            let kind = u16::try_from(kind)
-                .ok()
-                .and_then(NodeKind::from_u16)
-                .ok_or(StoreError::InvalidRow("node kind"))?;
-            state.nodes.insert(
-                id,
-                passband_dag::NodeHeader {
-                    node_id: id,
-                    parents: parents.remove(&id).unwrap_or_default(),
-                    kind,
-                    target: target.map(id_from_row).transpose()?,
-                    authored_at_ms,
-                },
-            );
-        }
-
-        let mut rows: std::collections::BTreeMap<TopicId, passband_proto::Topic> =
-            Default::default();
-        for (id, slug, lens, origin) in topics {
-            let topic_id = TopicId::from_bytes(*id.as_bytes());
-            rows.insert(
-                topic_id,
-                passband_proto::Topic {
-                    topic_id,
-                    slug,
-                    default_lens: lens_from_stored(&lens)?,
-                    origins: passband_proto::SortedSet::new(),
-                    leaves: passband_proto::SortedSet::new(),
-                    original_origin: id_from_row(origin)?,
-                },
-            );
-        }
-        for (id, node) in origins {
-            if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
-                row.origins.insert(id_from_row(node)?);
-            }
-        }
-        for (id, node) in leaves {
-            if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
-                row.leaves.insert(id_from_row(node)?);
-            }
-        }
-        state.topics = rows;
-        for (node, parent) in merge_homes {
-            state
-                .merge_homes
-                .insert(id_from_row(node)?, id_from_row(parent)?);
-        }
         Ok(state)
     }
 
@@ -468,6 +390,180 @@ fn lens_from_stored(stored: &str) -> Result<passband_proto::LensKind, StoreError
                 .map_err(|_| StoreError::InvalidRow("custom topic lens"))?;
             Ok(LensKind::Custom(bytes))
         },
+    }
+}
+
+/// Rebuilds a [`passband_dag::SpaceState`] inside the caller's transaction.
+///
+/// Shared by the read-only snapshot ([`HubStore::space_state`]) and by the
+/// seeding writer, which must read the state it is about to extend *under the
+/// same lock* it writes with — otherwise a concurrent commit could slip between
+/// the two and the diff would be computed against a stale partition.
+pub(crate) async fn load_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: SpaceId,
+) -> Result<passband_dag::SpaceState, StoreError> {
+    let cursor: Option<(i64, i64)> =
+        sqlx::query_as("SELECT current_epoch, current_seq FROM spaces WHERE space_id = $1")
+            .bind(space.0.as_slice())
+            .fetch_optional(&mut **tx)
+            .await?;
+    let (epoch, seq) = cursor.ok_or(StoreError::UnknownSpace(space))?;
+    let _ = cursor_from_row(epoch, seq)?;
+
+    // Headers in stream order; `dag_edges` is the authority for parents.
+    let headers: Vec<HeaderRow> = sqlx::query_as(
+        "SELECT node_id, kind, target_id,
+                (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint
+         FROM dag_nodes WHERE space_id = $1 ORDER BY seq",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let edges: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT e.child_id, e.parent_id FROM dag_edges e
+         JOIN dag_nodes n ON n.node_id = e.child_id AND n.space_id = $1
+         ORDER BY e.child_id, e.ord",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    // `default_lens` round-trips as the stored string; the proto type is
+    // rebuilt from it without re-deriving a slug or a hash.
+    let topics: Vec<TopicRow> = sqlx::query_as(
+        "SELECT topic_id, slug, default_lens, original_origin FROM topics
+         WHERE space_id = $1 ORDER BY topic_id",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let origins: Vec<RefRow> = sqlx::query_as(
+        "SELECT o.topic_id, o.node_id FROM topic_origins o JOIN topics t USING (topic_id)
+         WHERE t.space_id = $1",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let leaves: Vec<RefRow> = sqlx::query_as(
+        "SELECT l.topic_id, l.node_id FROM topic_leaves l JOIN topics t USING (topic_id)
+         WHERE t.space_id = $1",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let merge_homes: Vec<(Vec<u8>, Vec<u8>)> =
+        sqlx::query_as("SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1")
+            .bind(space.0.as_slice())
+            .fetch_all(&mut **tx)
+            .await?;
+    let move_ledger: Vec<LedgerRow> = sqlx::query_as(
+        "SELECT run_root, from_topic, to_topic, from_seat, to_seat, node_ids, actor_id,
+                (EXTRACT(EPOCH FROM moved_at) * 1000)::bigint AS moved_at_ms
+         FROM move_ledger WHERE space_id = $1 ORDER BY run_root",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut parents: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
+    for (child, parent) in edges {
+        parents
+            .entry(id_from_row(child)?)
+            .or_default()
+            .push(id_from_row(parent)?);
+    }
+    let mut state = passband_dag::SpaceState::new();
+    for (id, kind, target, authored_at_ms) in headers {
+        let id = id_from_row(id)?;
+        let kind = u16::try_from(kind)
+            .ok()
+            .and_then(NodeKind::from_u16)
+            .ok_or(StoreError::InvalidRow("node kind"))?;
+        state.nodes.insert(
+            id,
+            passband_dag::NodeHeader {
+                node_id: id,
+                parents: parents.remove(&id).unwrap_or_default(),
+                kind,
+                target: target.map(id_from_row).transpose()?,
+                authored_at_ms,
+            },
+        );
+    }
+
+    let mut rows: std::collections::BTreeMap<TopicId, passband_proto::Topic> = Default::default();
+    for (id, slug, lens, origin) in topics {
+        let topic_id = TopicId::from_bytes(*id.as_bytes());
+        rows.insert(
+            topic_id,
+            passband_proto::Topic {
+                topic_id,
+                slug,
+                default_lens: lens_from_stored(&lens)?,
+                origins: passband_proto::SortedSet::new(),
+                leaves: passband_proto::SortedSet::new(),
+                original_origin: id_from_row(origin)?,
+            },
+        );
+    }
+    for (id, node) in origins {
+        if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
+            row.origins.insert(id_from_row(node)?);
+        }
+    }
+    for (id, node) in leaves {
+        if let Some(row) = rows.get_mut(&TopicId::from_bytes(*id.as_bytes())) {
+            row.leaves.insert(id_from_row(node)?);
+        }
+    }
+    state.topics = rows;
+    for (node, parent) in merge_homes {
+        state
+            .merge_homes
+            .insert(id_from_row(node)?, id_from_row(parent)?);
+    }
+    state.move_ledger = move_ledger
+        .into_iter()
+        .map(LedgerRow::into_entry)
+        .collect::<Result<_, _>>()?;
+    Ok(state)
+}
+
+/// One `move_ledger` row.
+#[derive(sqlx::FromRow)]
+struct LedgerRow {
+    run_root: Vec<u8>,
+    from_topic: sqlx::types::Uuid,
+    to_topic: sqlx::types::Uuid,
+    from_seat: Option<Vec<u8>>,
+    to_seat: Option<Vec<u8>>,
+    node_ids: Vec<Vec<u8>>,
+    actor_id: Vec<u8>,
+    moved_at_ms: i64,
+}
+
+impl LedgerRow {
+    /// Rebuilds the wire form. `moved_at` is read as milliseconds since the
+    /// epoch in SQL so no timezone conversion can shift it.
+    fn into_entry(self) -> Result<passband_proto::MoveEntry, StoreError> {
+        Ok(passband_proto::MoveEntry {
+            run_root: id_from_row(self.run_root)?,
+            from_topic: TopicId::from_bytes(*self.from_topic.as_bytes()),
+            to_topic: TopicId::from_bytes(*self.to_topic.as_bytes()),
+            from_seat: self.from_seat.map(id_from_row).transpose()?,
+            to_seat: self.to_seat.map(id_from_row).transpose()?,
+            node_ids: self
+                .node_ids
+                .into_iter()
+                .map(id_from_row)
+                .collect::<Result<_, _>>()?,
+            actor: passband_proto::PrincipalId(
+                self.actor_id
+                    .try_into()
+                    .map_err(|_| StoreError::InvalidRow("move ledger actor"))?,
+            ),
+            moved_at_ms: self.moved_at_ms,
+        })
     }
 }
 

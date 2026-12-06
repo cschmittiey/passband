@@ -2,16 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use passband_dag::SpaceState;
 use passband_proto::{
     LensKind, MoveEntry, NamingOpKind, NodeId, SignedNamingOp, SpaceId, Topic, TopicId,
-    canonical_decode, encode_hex,
+    canonical_cbor, canonical_decode, encode_hex,
 };
 
 use crate::StreamCursor;
 
 use super::{
     EventKind, HubStore, SignatureVerifier, SpaceWrite, StoreError, VerifiedNode, id_from_row,
-    read_seq, timestamp,
+    read_seq, sync::load_state, timestamp,
 };
 
 /// A Layer 2 write set, produced by the caller from the pure DAG result. A
@@ -22,6 +23,257 @@ pub struct RefChanges {
     pub topics: BTreeMap<TopicId, Option<Topic>>,
     pub merge_homes: BTreeMap<NodeId, Option<NodeId>>,
     pub move_ledger: BTreeMap<NodeId, Option<MoveEntry>>,
+}
+
+impl RefChanges {
+    /// Whether this write set changes nothing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.topics.is_empty() && self.merge_homes.is_empty() && self.move_ledger.is_empty()
+    }
+
+    /// The difference between two replay results, as a write set.
+    ///
+    /// The one place the Hub decides *which* rows the pure engine says changed,
+    /// so a seeded write and a live write can never disagree about what a Layer 2
+    /// delta is. `move_ledger` is keyed by `run_root` because RFC 003 §3.1 keeps
+    /// `(space_id, run_root)` unique.
+    ///
+    /// Only rows that actually differ appear, which is what makes re-running a
+    /// seed upload idempotent: replaying a log the Hub already holds produces no
+    /// diff, so nothing is written.
+    #[must_use]
+    pub fn diff(before: &SpaceState, after: &SpaceState) -> Self {
+        let mut refs = Self::default();
+        for (id, topic) in &after.topics {
+            if before.topics.get(id) != Some(topic) {
+                refs.topics.insert(*id, Some(topic.clone()));
+            }
+        }
+        for id in before.topics.keys() {
+            if !after.topics.contains_key(id) {
+                refs.topics.insert(*id, None);
+            }
+        }
+        for (node, parent) in &after.merge_homes {
+            if before.merge_homes.get(node) != Some(parent) {
+                refs.merge_homes.insert(*node, Some(*parent));
+            }
+        }
+        for node in before.merge_homes.keys() {
+            if !after.merge_homes.contains_key(node) {
+                refs.merge_homes.insert(*node, None);
+            }
+        }
+        let before_rows: BTreeMap<NodeId, &MoveEntry> = before
+            .move_ledger
+            .iter()
+            .map(|entry| (entry.run_root, entry))
+            .collect();
+        let after_rows: BTreeMap<NodeId, &MoveEntry> = after
+            .move_ledger
+            .iter()
+            .map(|entry| (entry.run_root, entry))
+            .collect();
+        for (root, entry) in &after_rows {
+            if before_rows.get(root) != Some(entry) {
+                refs.move_ledger.insert(*root, Some((*entry).clone()));
+            }
+        }
+        for root in before_rows.keys() {
+            if !after_rows.contains_key(root) {
+                refs.move_ledger.insert(*root, None);
+            }
+        }
+        refs
+    }
+}
+
+/// What one write may create, re-label, remove, or restructure in Layer 2.
+///
+/// Derived from the **verified signed ops the write commits with**, never from
+/// the write set itself. That distinction is the whole point: a ref plan can
+/// carry any row, so a plan that no signed op justifies is a plan that could
+/// rename a topic nobody renamed. A live Post is the one exception and gets
+/// [`Self::post`], because a Post's placement is derived from the engine rather
+/// than from a naming op (RFC 001 §3.3).
+#[derive(Debug, Default)]
+pub struct Layer2Allowance {
+    /// Topics this write may insert (justified by `CreateTopic`/`Name`).
+    new_topics: BTreeSet<TopicId>,
+    /// Topics whose slug this write may change (justified by `Rename`).
+    renamed: BTreeSet<TopicId>,
+    /// Topics this write may delete (justified by `Unname`).
+    removed: BTreeSet<TopicId>,
+    /// Whether `merge_homes` and `move_ledger` rows may change. A carve or a
+    /// Post is the only thing that writes them.
+    structural: bool,
+    /// Slug, lens and (when the op pins it) origin each `CreateTopic`/`Name`
+    /// asked for, so a seeded insert is checked against its own signed bytes.
+    created: BTreeMap<TopicId, (String, LensKind, Option<NodeId>)>,
+    /// Slug each `Rename` asked for.
+    rename_slugs: BTreeMap<TopicId, String>,
+}
+
+impl Layer2Allowance {
+    /// The rights one verified naming op carries.
+    #[must_use]
+    pub fn from_op(op: &SignedNamingOp) -> Self {
+        Self::from_ops(std::iter::once(op))
+    }
+
+    /// The rights a whole verified op log carries.
+    #[must_use]
+    pub fn from_ops<'a>(ops: impl IntoIterator<Item = &'a SignedNamingOp>) -> Self {
+        let mut allowance = Self::default();
+        for op in ops {
+            match &op.op {
+                NamingOpKind::CreateTopic {
+                    topic_id,
+                    root,
+                    slug,
+                    default_lens,
+                } => {
+                    allowance.new_topics.insert(*topic_id);
+                    allowance
+                        .created
+                        .insert(*topic_id, (slug.clone(), *default_lens, Some(*root)));
+                },
+                NamingOpKind::Name {
+                    topic_id,
+                    slug,
+                    default_lens,
+                    ..
+                } => {
+                    allowance.new_topics.insert(*topic_id);
+                    // A `Name` seats the carve's run root, which the operation
+                    // itself does not carry; the solver is the only thing that
+                    // knows it, so the origin is only checked structurally.
+                    allowance
+                        .created
+                        .insert(*topic_id, (slug.clone(), *default_lens, None));
+                    allowance.structural = true;
+                },
+                NamingOpKind::Rename { topic_id, slug } => {
+                    allowance.renamed.insert(*topic_id);
+                    allowance.rename_slugs.insert(*topic_id, slug.clone());
+                },
+                NamingOpKind::Unname { topic_id } => {
+                    allowance.removed.insert(*topic_id);
+                    allowance.structural = true;
+                },
+                NamingOpKind::Move { .. } => allowance.structural = true,
+            }
+        }
+        allowance
+    }
+
+    /// The rights a live `Post` carries: it seats one node, so it may open the
+    /// one topic its signed `CreateTopic` names, move a frontier, and record a
+    /// split parent — and nothing else.
+    #[must_use]
+    pub fn post(create_topic: Option<&SignedNamingOp>) -> Self {
+        let mut allowance = Self {
+            structural: true,
+            ..Self::default()
+        };
+        if let Some(op) = create_topic {
+            let rights = Self::from_op(op);
+            allowance.new_topics = rights.new_topics;
+            allowance.created = rights.created;
+        }
+        allowance
+    }
+
+    /// Refuses a write set these ops do not justify.
+    ///
+    /// `existing` is the set of topics the Space already had, because "may this
+    /// row be inserted" and "may this row's slug change" are different questions
+    /// and only the caller knows which rows are new. Checked before any row is
+    /// touched, so a rejected plan leaves Layer 2 byte-identical (RFC 001 §3.5).
+    ///
+    /// Public so a seeding caller (and its tests) can validate a diff before
+    /// opening the write transaction; the writer calls the same body.
+    ///
+    /// An existing topic's slug is *not* compared here: `apply_refs` matches the
+    /// carried row against the stored one, so a slug this write does not claim to
+    /// change has to equal what is already in the database. What this adds is the
+    /// converse — a slug this write does claim to change must carry the signed
+    /// `Rename`'s exact bytes.
+    pub fn assert_justified(
+        &self,
+        refs: &RefChanges,
+        existing: &BTreeSet<TopicId>,
+    ) -> Result<(), StoreError> {
+        for (id, topic) in &refs.topics {
+            let Some(topic) = topic else {
+                if !self.removed.contains(id) {
+                    return Err(StoreError::InvalidPlan(
+                        "no signed Unname justifies removing this topic",
+                    ));
+                }
+                continue;
+            };
+            if existing.contains(id) {
+                if let Some(slug) = self.rename_slugs.get(id)
+                    && topic.slug != *slug
+                {
+                    return Err(StoreError::InvalidPlan(
+                        "slug differs from the signed Rename",
+                    ));
+                }
+                continue;
+            }
+            let Some((slug, lens, root)) = self.created.get(id) else {
+                return Err(StoreError::InvalidPlan(
+                    "no signed CreateTopic or Name justifies this topic",
+                ));
+            };
+            // The end state of a seeded topic is *after* every op that touches
+            // it, so a `Rename` in the same log wins over the slug its
+            // `CreateTopic` opened with.
+            let slug = self.rename_slugs.get(id).unwrap_or(slug);
+            if topic.slug != *slug || topic.default_lens != *lens {
+                return Err(StoreError::InvalidPlan(
+                    "topic metadata differs from signed operation",
+                ));
+            }
+            if root.is_some_and(|root| topic.original_origin != root) {
+                return Err(StoreError::InvalidPlan(
+                    "CreateTopic must name its topic's original origin",
+                ));
+            }
+        }
+        if (!refs.merge_homes.is_empty() || !refs.move_ledger.is_empty()) && !self.structural {
+            return Err(StoreError::InvalidPlan(
+                "no carve or Post justifies split-parent or move-ledger changes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the slug `topic` carries is exactly the one a signed `Rename`
+    /// asked for. Used by the writer, which has to know whether a carried slug is
+    /// a change it may make or a value it must match.
+    fn slug_may_change(&self, id: &TopicId, slug: &str) -> bool {
+        self.rename_slugs.get(id).is_some_and(|want| want == slug)
+    }
+
+    /// Topics these ops may insert.
+    fn new_topics(&self) -> &BTreeSet<TopicId> {
+        &self.new_topics
+    }
+}
+
+/// What one seeded Layer 2 write did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeededNaming {
+    /// Op ids newly appended to the Space stream, in append order.
+    pub appended: Vec<[u8; 32]>,
+    /// Whether the Layer 2 rows changed.
+    pub refs_written: bool,
+    /// The Space cursor after the write.
+    pub cursor: StreamCursor,
 }
 
 /// An admitted naming result paired with the exact signed command and the
@@ -40,18 +292,23 @@ pub struct NamingPlan {
 pub struct PostPlan<'a> {
     pub base: StreamCursor,
     pub refs: &'a RefChanges,
-    pub create_topic: Option<&'a VerifiedNamingOp<'a>>,
+    pub create_topic: Option<&'a VerifiedNamingOp>,
 }
 
 /// A naming command with the actor's signature checked. Authorization and the
 /// result of replaying the command are still the caller's responsibility.
-pub struct VerifiedNamingOp<'a> {
+///
+/// Owns its canonical bytes: a `HealPush` verifies ops it built from a decoded
+/// frame, and a seed keeps them past the frame's lifetime, so borrowing would
+/// force every caller to hold a buffer alive for the whole write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedNamingOp {
     op: SignedNamingOp,
-    cbor: &'a [u8],
+    cbor: Vec<u8>,
 }
 
-impl<'a> VerifiedNamingOp<'a> {
-    pub fn verify(cbor: &'a [u8], verifier: &impl SignatureVerifier) -> Result<Self, StoreError> {
+impl VerifiedNamingOp {
+    pub fn verify(cbor: &[u8], verifier: &impl SignatureVerifier) -> Result<Self, StoreError> {
         let op: SignedNamingOp = canonical_decode(cbor)?;
         if !verifier.verify(
             op.actor,
@@ -62,11 +319,27 @@ impl<'a> VerifiedNamingOp<'a> {
         ) {
             return Err(StoreError::UnverifiedSignature);
         }
-        Ok(Self { op, cbor })
+        Ok(Self {
+            op,
+            cbor: cbor.to_vec(),
+        })
+    }
+
+    /// Checks the actor's signature over the canonical bytes of `op`.
+    pub fn verified(
+        op: &SignedNamingOp,
+        verifier: &impl SignatureVerifier,
+    ) -> Result<Self, StoreError> {
+        Self::verify(&canonical_cbor(op), verifier)
     }
 
     pub fn record(&self) -> &SignedNamingOp {
         &self.op
+    }
+
+    /// The exact bytes the actor signed.
+    pub fn cbor(&self) -> &[u8] {
+        &self.cbor
     }
 }
 
@@ -79,13 +352,18 @@ impl HubStore {
     /// the plan cursor or applying any changes. The first signed bytes stay
     /// intact even if the retry has a different valid signature. The caller
     /// remains responsible for authorization.
+    ///
+    /// The plan's write set is checked against [`Layer2Allowance::from_op`], so
+    /// a plan can only touch the rows its own signed op justifies: a `Rename`
+    /// cannot carry a new topic, an `Unname` cannot carry a slug change, and no
+    /// op but a carve or `Move` can rewrite `merge_homes`/`move_ledger`.
     // r[related req-dag-13] Durable log only; the pure engine owns replay.
     // r[related req-dag-10+2] Store the plan's merge homes; the pure engine computes them.
     pub async fn apply_naming(
         &self,
         space: SpaceId,
         plan: &NamingPlan,
-        signed: &VerifiedNamingOp<'_>,
+        signed: &VerifiedNamingOp,
     ) -> Result<u64, StoreError> {
         if space != signed.op.space_id {
             return Err(StoreError::WrongSpace);
@@ -102,55 +380,133 @@ impl HubStore {
             return read_seq(seq);
         }
         write.require_cursor(plan.base)?;
+        // Everything below is a check or a write justified by `signed`, so the
+        // allowance is built from it alone.
+        let allowance = Layer2Allowance::from_op(&signed.op);
+        if matches!(signed.op.op, NamingOpKind::Rename { .. }) && !plan.refs.is_empty() {
+            return Err(StoreError::InvalidPlan("Rename changes only the slug"));
+        }
+        if let NamingOpKind::Unname { topic_id } = &signed.op.op
+            && !matches!(plan.refs.topics.get(topic_id), Some(None))
+        {
+            return Err(StoreError::InvalidPlan("Unname must remove its subject"));
+        }
+        let existing = write.topic_ids().await?;
+        allowance.assert_justified(&plan.refs, &existing)?;
         let seq = write.next_seq().await?;
-        match &signed.op.op {
-            NamingOpKind::CreateTopic {
-                topic_id,
-                root,
-                slug,
-                default_lens,
-            } => {
-                plan.refs
-                    .check_new_topic(*topic_id, Some(*root), slug, *default_lens)?;
-                write.apply_refs(&plan.refs, Some(*topic_id)).await?;
-            },
-            NamingOpKind::Name {
-                topic_id,
-                slug,
-                default_lens,
-                ..
-            } => {
-                plan.refs
-                    .check_new_topic(*topic_id, None, slug, *default_lens)?;
-                write.apply_refs(&plan.refs, Some(*topic_id)).await?;
-            },
-            NamingOpKind::Rename { topic_id, slug } => {
-                if !plan.refs.is_empty() {
-                    return Err(StoreError::InvalidPlan("Rename changes only the slug"));
-                }
-                let result = sqlx::query(
-                    "UPDATE topics SET slug = $3 WHERE space_id = $1 AND topic_id = $2",
-                )
-                .bind(space.0.as_slice())
-                .bind(topic_id.0)
-                .bind(slug)
-                .execute(&mut *write.tx)
-                .await?;
-                if result.rows_affected() != 1 {
-                    return Err(StoreError::UnknownTopic(*topic_id));
-                }
-            },
-            NamingOpKind::Unname { topic_id } => {
-                if !matches!(plan.refs.topics.get(topic_id), Some(None)) {
-                    return Err(StoreError::InvalidPlan("Unname must remove its subject"));
-                }
-                write.apply_refs(&plan.refs, None).await?;
-            },
-            NamingOpKind::Move { .. } => write.apply_refs(&plan.refs, None).await?,
+        write.apply_refs(&plan.refs, &allowance).await?;
+        if let NamingOpKind::Rename { topic_id, slug } = &signed.op.op
+            && !plan.refs.topics.contains_key(topic_id)
+        {
+            // A `Rename` may travel as a bare slug change: renaming alters
+            // neither extent nor frontiers, so there is no topic row to carry.
+            let result =
+                sqlx::query("UPDATE topics SET slug = $3 WHERE space_id = $1 AND topic_id = $2")
+                    .bind(space.0.as_slice())
+                    .bind(topic_id.0)
+                    .bind(slug)
+                    .execute(&mut *write.tx)
+                    .await?;
+            if result.rows_affected() != 1 {
+                return Err(StoreError::UnknownTopic(*topic_id));
+            }
         }
         write.naming_event(seq, signed).await?;
         write.tx.commit().await?;
         read_seq(seq)
+    }
+
+    /// Merges a verified naming-op log into a Space by replaying it, without
+    /// trusting anything the caller says about the resulting partition.
+    ///
+    /// This is the seeding half of `REQ-SYN-10` and the only naming writer that
+    /// derives its own plan. It runs under the Space write lock and:
+    ///
+    /// 1. reads the ops the Space already holds plus the Layer 2 rows they
+    ///    produced,
+    /// 2. drops ops whose `op_id` is already in the stream (so uploading the same
+    ///    cache twice appends nothing and writes nothing),
+    /// 3. replays the complete log — stored prefix plus the new suffix — through
+    ///    [`passband_dag::replay`], which is order-independent by construction,
+    /// 4. diffs the result against the stored rows and writes only the
+    ///    difference,
+    /// 5. appends each newly accepted op as its own `space_events` row with its
+    ///    original signed bytes.
+    ///
+    /// Replaying the **whole** log rather than just the new ops is deliberate:
+    /// `replay` orders by `prev_op_id` and timestamp across the log, so an op
+    /// that causally precedes an already-stored one would apply in the wrong
+    /// place if it were folded in alone. Replaying everything makes the stored
+    /// Layer 2 a function of the stored log, which is exactly what a Mirror is
+    /// told to do (RFC 003 §1.2) and what makes a resurrection comparable to the
+    /// Hub that died.
+    ///
+    /// # Errors
+    /// Unknown Space, an op for another Space, an unrepresentable row, or a diff
+    /// the ops do not justify ([`StoreError::InvalidPlan`]).
+    // r[impl req-syn-10]
+    pub async fn seed_naming(
+        &self,
+        space: SpaceId,
+        ops: &[VerifiedNamingOp],
+    ) -> Result<SeededNaming, StoreError> {
+        let mut write = self.write_space(space).await?;
+        write.require_visibility(false)?;
+        // r[impl req-syn-09]
+        write.require_active().await?;
+        for op in ops {
+            if op.op.space_id != space {
+                return Err(StoreError::WrongSpace);
+            }
+        }
+        let before = load_state(&mut write.tx, space).await?;
+        let stored = load_naming_log(&mut write.tx, space).await?;
+        let stored_ids: BTreeSet<[u8; 32]> = stored.iter().map(|op| *op.op_id).collect();
+        let mut fresh: Vec<&VerifiedNamingOp> = Vec::new();
+        let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for op in ops {
+            let id = *op.op.op_id;
+            if stored_ids.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            fresh.push(op);
+        }
+        let mut log = stored;
+        log.extend(fresh.iter().map(|op| op.op.clone()));
+        let mut after = before.clone();
+        passband_dag::replay(&mut after, &log)
+            .map_err(|_| StoreError::InvalidPlan("naming log cannot be ordered"))?;
+        // Replaying an already-applied log is a no-op, which is what makes a
+        // re-upload idempotent — but a healed node set arrives with no naming op
+        // of its own, so the frontier would never learn about it. Recomputing the
+        // partition after the replay places those nodes through the same pass a
+        // live write uses (REQ-DAG-03), and an unchanged state still yields an
+        // empty diff.
+        passband_dag::ownership::rebalance(&mut after);
+        // An op that no longer satisfies its preconditions is skipped inside the
+        // replay (RFC 001 §3.6). Its bytes are still part of the signed history,
+        // so they are appended; the Layer 2 rows it cannot produce are simply
+        // absent from the diff, and the allowance check below refuses anything a
+        // signed op does not justify.
+        let refs = RefChanges::diff(&before, &after);
+        let allowance = Layer2Allowance::from_ops(fresh.iter().map(|op| &op.op));
+        let existing: BTreeSet<TopicId> = before.topics.keys().copied().collect();
+        allowance.assert_justified(&refs, &existing)?;
+        let mut seeded = SeededNaming::default();
+        if !refs.is_empty() {
+            write.apply_refs(&refs, &allowance).await?;
+            seeded.refs_written = true;
+        }
+        let mut last_seq = None;
+        for op in &fresh {
+            let seq = write.next_seq().await?;
+            write.naming_event(seq, op).await?;
+            last_seq = Some(read_seq(seq)?);
+            seeded.appended.push(*op.op.op_id);
+        }
+        seeded.cursor = StreamCursor::new(write.cursor.epoch, last_seq.unwrap_or(write.cursor.seq));
+        write.tx.commit().await?;
+        Ok(seeded)
     }
 
     /// Returns the persisted frontier, distinguishing an empty topic from an
@@ -170,31 +526,6 @@ impl HubStore {
 }
 
 impl RefChanges {
-    fn is_empty(&self) -> bool {
-        self.topics.is_empty() && self.merge_homes.is_empty() && self.move_ledger.is_empty()
-    }
-
-    fn check_new_topic(
-        &self,
-        id: TopicId,
-        root: Option<NodeId>,
-        slug: &str,
-        lens: LensKind,
-    ) -> Result<(), StoreError> {
-        match self.topics.get(&id) {
-            Some(Some(topic))
-                if topic.slug == slug
-                    && topic.default_lens == lens
-                    && root.is_none_or(|root| topic.original_origin == root) =>
-            {
-                Ok(())
-            },
-            _ => Err(StoreError::InvalidPlan(
-                "topic metadata differs from signed operation",
-            )),
-        }
-    }
-
     fn referenced_nodes(&self) -> BTreeSet<NodeId> {
         let mut refs = BTreeSet::new();
         for topic in self.topics.values().flatten() {
@@ -218,6 +549,20 @@ impl RefChanges {
 }
 
 impl SpaceWrite {
+    /// The topics this Space already has, so a write set can be checked for
+    /// "is this row new" without re-reading the whole state.
+    async fn topic_ids(&mut self) -> Result<BTreeSet<TopicId>, StoreError> {
+        let rows: Vec<sqlx::types::Uuid> =
+            sqlx::query_scalar("SELECT topic_id FROM topics WHERE space_id = $1")
+                .bind(self.id.0.as_slice())
+                .fetch_all(&mut *self.tx)
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|id| TopicId::from_bytes(*id.as_bytes()))
+            .collect())
+    }
+
     async fn naming_seq(&mut self, op_id: &[u8; 32]) -> Result<Option<i64>, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT seq FROM space_events WHERE space_id = $1 AND naming_op_id = $2",
@@ -228,10 +573,10 @@ impl SpaceWrite {
         .await?)
     }
 
-    async fn naming_event(
+    pub(super) async fn naming_event(
         &mut self,
         seq: i64,
-        signed: &VerifiedNamingOp<'_>,
+        signed: &VerifiedNamingOp,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO space_events (space_id, seq, event_kind, naming_op_id, payload_cbor)
@@ -241,7 +586,7 @@ impl SpaceWrite {
         .bind(seq)
         .bind(EventKind::Naming as i16)
         .bind(signed.op.op_id.as_slice())
-        .bind(signed.cbor)
+        .bind(signed.cbor())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -270,17 +615,12 @@ impl SpaceWrite {
                 "Post must update topic refs without deleting topics or changing the move ledger",
             ));
         }
+        let allowance = Layer2Allowance::post(plan.create_topic.map(VerifiedNamingOp::record));
         if let Some(signed) = plan.create_topic {
             if signed.op.space_id != self.id {
                 return Err(StoreError::WrongSpace);
             }
-            let NamingOpKind::CreateTopic {
-                topic_id,
-                root,
-                slug,
-                default_lens,
-            } = &signed.op.op
-            else {
+            let NamingOpKind::CreateTopic { root, .. } = &signed.op.op else {
                 return Err(StoreError::InvalidPlan(
                     "Post requires CreateTopic to open a topic",
                 ));
@@ -290,13 +630,16 @@ impl SpaceWrite {
                     "CreateTopic must name the new parentless root",
                 ));
             }
-            plan.refs
-                .check_new_topic(*topic_id, Some(*root), slug, *default_lens)?;
-            self.apply_refs(plan.refs, Some(*topic_id)).await?;
+        }
+        // The allowance is derived from the signed CreateTopic (if any), so a
+        // Post can only open the one topic it was admitted with and never
+        // removes a topic or renames one.
+        let existing = self.topic_ids().await?;
+        allowance.assert_justified(plan.refs, &existing)?;
+        self.apply_refs(plan.refs, &allowance).await?;
+        if let Some(signed) = plan.create_topic {
             let seq = self.next_seq().await?;
             self.naming_event(seq, signed).await?;
-        } else {
-            self.apply_refs(plan.refs, None).await?;
         }
         Ok(())
     }
@@ -304,7 +647,7 @@ impl SpaceWrite {
     async fn apply_refs(
         &mut self,
         refs: &RefChanges,
-        new_topic: Option<TopicId>,
+        allowance: &Layer2Allowance,
     ) -> Result<(), StoreError> {
         let space = self.id.0.as_slice();
         let nodes = node_ids(refs.referenced_nodes().iter());
@@ -350,22 +693,43 @@ impl SpaceWrite {
                 LensKind::Custom(hash) => format!("custom:{}", encode_hex(&hash)),
                 kind => kind.as_str().to_owned(),
             };
-            // Only the topic named by a verified CreateTopic/Name can be new.
-            if new_topic == Some(*id) {
+            // Only a topic the caller's signed ops justify may be new.
+            if allowance.new_topics().contains(id) {
                 sqlx::query("INSERT INTO topics (topic_id, space_id, slug, default_lens, original_origin) VALUES ($1, $2, $3, $4, $5)")
                     .bind(id.0).bind(space).bind(&topic.slug).bind(lens).bind(topic.original_origin.0.as_slice())
                     .execute(&mut *self.tx).await?;
             } else {
-                // Ref plans cannot smuggle a rename or lens change alongside
-                // the signed operation. Existing metadata must match the DB.
-                let same: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM topics WHERE topic_id = $1 AND space_id = $2 AND slug = $3 AND default_lens = $4 AND original_origin = $5)",
-                ).bind(id.0).bind(space).bind(&topic.slug).bind(lens).bind(topic.original_origin.0.as_slice())
+                // Ref plans cannot smuggle a lens or origin change alongside the
+                // signed operation: those are not Layer 2 ops at all. A slug may
+                // change only where the write carries a signed `Rename` for it.
+                let mut same: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM topics WHERE topic_id = $1 AND space_id = $2 AND default_lens = $3 AND original_origin = $4)",
+                ).bind(id.0).bind(space).bind(lens).bind(topic.original_origin.0.as_slice())
                     .fetch_one(&mut *self.tx).await?;
+                if same && !allowance.slug_may_change(id, &topic.slug) {
+                    let stored: String = sqlx::query_scalar(
+                        "SELECT slug FROM topics WHERE topic_id = $1 AND space_id = $2",
+                    )
+                    .bind(id.0)
+                    .bind(space)
+                    .fetch_one(&mut *self.tx)
+                    .await?;
+                    same = stored == topic.slug;
+                }
                 if !same {
                     return Err(StoreError::InvalidPlan(
                         "existing topic metadata differs from the ref plan",
                     ));
+                }
+                if allowance.slug_may_change(id, &topic.slug) {
+                    sqlx::query(
+                        "UPDATE topics SET slug = $3 WHERE topic_id = $1 AND space_id = $2",
+                    )
+                    .bind(id.0)
+                    .bind(space)
+                    .bind(&topic.slug)
+                    .execute(&mut *self.tx)
+                    .await?;
                 }
             }
             replace_topic_refs(&mut self.tx, topic).await?;
@@ -415,6 +779,27 @@ impl SpaceWrite {
 
 fn node_ids<'a>(ids: impl Iterator<Item = &'a NodeId>) -> Vec<Vec<u8>> {
     ids.map(|id| id.0.to_vec()).collect()
+}
+
+/// The Space's stored `SignedNamingOp` log, in stream order.
+///
+/// Read inside the caller's transaction so the seeder replays exactly the log it
+/// is about to extend, under the same lock.
+async fn load_naming_log(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: SpaceId,
+) -> Result<Vec<SignedNamingOp>, StoreError> {
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT payload_cbor FROM space_events
+         WHERE space_id = $1 AND event_kind = $2 ORDER BY seq",
+    )
+    .bind(space.0.as_slice())
+    .bind(EventKind::Naming as i16)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter()
+        .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
+        .collect()
 }
 
 async fn replace_topic_refs(

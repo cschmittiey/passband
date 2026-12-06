@@ -1118,13 +1118,203 @@ async fn live_post_commits_node_and_frontier_together(pool: PgPool) {
     );
 }
 
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn a_naming_plan_can_only_write_what_its_own_op_justifies(pool: PgPool) {
+    // `apply_naming` is the live naming path; the seeding path has its own test.
+    // The write set is checked against the signed op that commits with it, so a
+    // plan cannot smuggle a row the op never named — the shape of a bug that would
+    // let one principal's `Rename` move another topic, or an `Unname` rename one.
+    use passband_hub::store::{NamingPlan, RefChanges, VerifiedNamingOp};
+    use passband_proto::{LensKind, NamingOpKind, SignedNamingOp, Topic, TopicId};
+
+    fn topic(n: u8) -> TopicId {
+        TopicId::from_bytes([0, 0, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, n])
+    }
+    fn sign(op: NamingOpKind) -> SignedNamingOp {
+        let mut record = SignedNamingOp {
+            op_id: [0; 32].into(),
+            space_id: SPACE,
+            actor: AUTHOR,
+            device_seq: u32::MAX,
+            prev_op_id: None,
+            authored_at_ms: 1_700_000_000_000,
+            op,
+            proposal_ref: None,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        let digest = record.compute_op_id();
+        record.op_id = digest.into();
+        record.signature = Signature::Ed25519(
+            key()
+                .sign(&[b"passband:v1:naming-op".as_slice(), &digest].concat())
+                .to_bytes(),
+        );
+        record
+    }
+
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let root = submit(&store, SPACE, &message(SPACE, 1, vec![], "root"))
+        .await
+        .unwrap()
+        .node_id;
+    let create = sign(NamingOpKind::CreateTopic {
+        topic_id: topic(1),
+        root,
+        slug: "general".into(),
+        default_lens: LensKind::Stream,
+    });
+    let created = Topic {
+        topic_id: topic(1),
+        slug: "general".into(),
+        default_lens: LensKind::Stream,
+        original_origin: root,
+        origins: [root].into(),
+        leaves: [root].into(),
+    };
+    let create_plan = NamingPlan {
+        base: store.space_cursor(SPACE).await.unwrap(),
+        op_id: create.op_id.into(),
+        refs: RefChanges {
+            topics: [(topic(1), Some(created.clone()))].into(),
+            ..Default::default()
+        },
+    };
+    let verified = VerifiedNamingOp::verify(&canonical_cbor(&create), &FixtureVerifier).unwrap();
+    store
+        .apply_naming(SPACE, &create_plan, &verified)
+        .await
+        .unwrap();
+
+    // A `Rename` that also inserts a second topic the op never named.
+    let rename = sign(NamingOpKind::Rename {
+        topic_id: topic(1),
+        slug: "renamed".into(),
+    });
+    let smuggled = NamingPlan {
+        base: store.space_cursor(SPACE).await.unwrap(),
+        op_id: rename.op_id.into(),
+        refs: RefChanges {
+            topics: [(
+                topic(2),
+                Some(Topic {
+                    topic_id: topic(2),
+                    slug: "smuggled".into(),
+                    default_lens: LensKind::Stream,
+                    original_origin: root,
+                    origins: [root].into(),
+                    leaves: [root].into(),
+                }),
+            )]
+            .into(),
+            ..Default::default()
+        },
+    };
+    let rename_verified =
+        VerifiedNamingOp::verify(&canonical_cbor(&rename), &FixtureVerifier).unwrap();
+    assert!(
+        matches!(
+            store.apply_naming(SPACE, &smuggled, &rename_verified).await,
+            Err(StoreError::InvalidPlan(_))
+        ),
+        "a Rename cannot create a topic"
+    );
+
+    // And a `Rename` that changes a topic it did not name.
+    let other = NamingPlan {
+        base: store.space_cursor(SPACE).await.unwrap(),
+        op_id: rename.op_id.into(),
+        refs: RefChanges {
+            topics: [(
+                topic(1),
+                Some(Topic {
+                    slug: "not-the-signed-slug".into(),
+                    ..created.clone()
+                }),
+            )]
+            .into(),
+            ..Default::default()
+        },
+    };
+    assert!(
+        matches!(
+            store.apply_naming(SPACE, &other, &rename_verified).await,
+            Err(StoreError::InvalidPlan(_))
+        ),
+        "a Rename cannot write a slug other than the one it signed"
+    );
+    // A `CreateTopic` plan that also deletes a topic the op never unnamed is the
+    // rule only this check can enforce: `apply_refs` deletes whatever the set
+    // says, so without the allowance a second signed op could dissolve a topic by
+    // quietly carrying an extra `None` row.
+    let delete = sign(NamingOpKind::CreateTopic {
+        topic_id: topic(3),
+        root,
+        slug: "elsewhere".into(),
+        default_lens: LensKind::Stream,
+    });
+    let delete_plan = NamingPlan {
+        base: store.space_cursor(SPACE).await.unwrap(),
+        op_id: delete.op_id.into(),
+        refs: RefChanges {
+            topics: [
+                (topic(1), None),
+                (
+                    topic(3),
+                    Some(Topic {
+                        topic_id: topic(3),
+                        slug: "elsewhere".into(),
+                        default_lens: LensKind::Stream,
+                        original_origin: root,
+                        origins: [root].into(),
+                        leaves: [root].into(),
+                    }),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    };
+    let delete_verified =
+        VerifiedNamingOp::verify(&canonical_cbor(&delete), &FixtureVerifier).unwrap();
+    assert!(
+        matches!(
+            store
+                .apply_naming(SPACE, &delete_plan, &delete_verified)
+                .await,
+            Err(StoreError::InvalidPlan(_))
+        ),
+        "a CreateTopic cannot also dissolve a topic with no signed Unname"
+    );
+
+    // None of the refusals wrote anything, so the topic keeps its original slug
+    // and there is still exactly one topic.
+    let slug: String = sqlx::query_scalar("SELECT slug FROM topics WHERE topic_id = $1")
+        .bind(topic(1).0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(slug, "general");
+    let topics: i64 = sqlx::query_scalar("SELECT count(*) FROM topics")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(topics, 1);
+}
+
 #[sqlx::test(migrations = false)]
 async fn migration_twice_only_applies_once(pool: PgPool) {
     let store = HubStore::new(pool.clone());
     store.migrate().await.unwrap();
     let first = installed_migrations(&pool).await;
-    // 0001 hub schema, 0002 append-only modlog, 0003 MLS delivery.
-    assert_eq!(first.len(), 3);
+    // 0001 hub schema, 0002 append-only modlog (M1-09), 0003 MLS delivery,
+    // 0004 principal key log (RFC 002 §2.5.3, needed so a seeded Hub can
+    // resolve author devices).
+    assert_eq!(first.len(), 4);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 
@@ -1149,6 +1339,7 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
             "mls_messages",
             "modlog",
             "move_ledger",
+            "principal_key_log",
             "principals",
             "space_events",
             "spaces",
