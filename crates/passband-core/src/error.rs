@@ -47,4 +47,25 @@ pub enum CoreError {
     /// cannot order.
     #[error("cache is corrupt: {0}")]
     Corrupt(String),
+
+    /// The Hub could not be reached, or answered outside the protocol. Nothing
+    /// acknowledged before the failure is lost; retry the same call later.
+    #[error("transport: {0}")]
+    Transport(#[from] crate::transport::TransportError),
+
+    /// A draft targeted an E2EE Space. Those bodies are MLS application
+    /// messages (`passband-crypto`), never public signed nodes, so the public
+    /// outbox refuses them instead of leaking plaintext to a Hub
+    /// (AGENTS.md rule 3).
+    #[error("space {0} is end-to-end encrypted; drafts go through MLS, not the public outbox")]
+    E2eeSpace(SpaceId),
+
+    /// The device signer could not sign; nothing was queued.
+    #[error("signer: {0}")]
+    Signer(String),
+
+    /// A draft is malformed before it is ever signed (for example, an
+    /// annotation without a target).
+    #[error("invalid draft: {0}")]
+    InvalidDraft(String),
 }

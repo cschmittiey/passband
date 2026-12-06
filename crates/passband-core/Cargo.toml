@@ -8,16 +8,35 @@ rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[lib]
+# `lib` for Rust callers; `cdylib` (Android, desktop, bindgen) and
+# `staticlib` (iOS XCFramework) for the UniFFI shells.
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[features]
+# The generated Swift/Kotlin surface (RFC 000 §3). Off by default so Rust
+# callers do not compile the FFI scaffolding. `bindgen` is included so
+# `cargo test --features uniffi` can generate and smoke-test the Swift
+# bindings from the built library.
+uniffi = ["dep:uniffi", "uniffi/bindgen"]
+
 [dependencies]
+getrandom = "0.3"
 passband-dag.workspace = true
 passband-proto.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 thiserror = "2"
+# Optional; MPL-2.0 (file-level copyleft, compatible with linking from an
+# Apache-2.0 OR MIT crate). Only compiled with `--features uniffi`.
+uniffi = { version = "0.33", optional = true }
+# Frame batches over 512 B arrive zstd-compressed (RFC 003 §2.2).
+zstd = "0.13"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 minicbor = "2"
+passband-conformance.workspace = true
 passband-dag.workspace = true
 tempfile = "3.27.0"

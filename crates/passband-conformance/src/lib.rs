@@ -157,6 +157,82 @@ pub mod link_budget {
 
     /// Typical real-time frame budget: one 100 ms tick at [`LINK_BPS`].
     pub const TICK_BUDGET_BYTES: usize = (LINK_BPS / 8 / 10) as usize;
+    /// Simulated uplink capacity in bits per second (`REQ-SYN-03`).
+    pub const UPLINK_BPS: u64 = 512_000;
+    /// TCP maximum segment size the loss-based model assumes.
+    pub const MSS_BYTES: u64 = 1_460;
+
+    /// The congestion controller a timed run assumed. `REQ-SYN-03` requires
+    /// the harness to record it, because the budget only holds for one of
+    /// them (RFC 003 §6, budget note).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CongestionController {
+        /// A rate-based controller (BBR-style) that keeps the pipe full and
+        /// loses only the dropped packets' share of capacity.
+        RateBased,
+        /// A loss-based controller (Reno/CUBIC), capped by the Mathis et al.
+        /// steady-state bound `MSS / RTT / sqrt(p)` (constant `C = 1`, the
+        /// conservative figure the RFC 003 budget note uses).
+        LossBased,
+    }
+
+    /// A byte-level model of the `REQ-SYN-03` cell link.
+    ///
+    /// This is a transfer-time model, not a packet simulator: each exchange
+    /// costs one RTT plus its bytes at the controller's goodput in each
+    /// direction. It is enough to time a sync loop against the budget without
+    /// sleeping, and it is explicit about which controller it assumed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LinkModel {
+        /// Downlink capacity in bits per second.
+        pub down_bps: u64,
+        /// Uplink capacity in bits per second.
+        pub up_bps: u64,
+        /// Round-trip time in milliseconds.
+        pub rtt_ms: u64,
+        /// Random packet loss, in percent.
+        pub loss_percent: u8,
+        /// Controller assumed for goodput.
+        pub controller: CongestionController,
+    }
+
+    impl LinkModel {
+        /// The `REQ-SYN-03` profile: 1 Mbps / 512 kbps / 150 ms / 2 %.
+        #[must_use]
+        pub const fn cell(controller: CongestionController) -> Self {
+            Self {
+                down_bps: LINK_BPS,
+                up_bps: UPLINK_BPS,
+                rtt_ms: RTT_MS,
+                loss_percent: LOSS_PERCENT,
+                controller,
+            }
+        }
+
+        /// Sustained goodput in bytes per second over a link of `bps`.
+        #[must_use]
+        pub fn goodput_bytes_per_s(&self, bps: u64) -> f64 {
+            let line = bps as f64 / 8.0;
+            let loss = f64::from(self.loss_percent) / 100.0;
+            match self.controller {
+                CongestionController::RateBased => line * (1.0 - loss),
+                CongestionController::LossBased => {
+                    let rtt_s = self.rtt_ms as f64 / 1_000.0;
+                    let mathis = MSS_BYTES as f64 / rtt_s / loss.sqrt();
+                    line.min(mathis)
+                },
+            }
+        }
+
+        /// Milliseconds one request/response exchange takes: one RTT plus
+        /// serialization in each direction.
+        #[must_use]
+        pub fn exchange_ms(&self, up_bytes: usize, down_bytes: usize) -> f64 {
+            self.rtt_ms as f64
+                + up_bytes as f64 * 1_000.0 / self.goodput_bytes_per_s(self.up_bps)
+                + down_bytes as f64 * 1_000.0 / self.goodput_bytes_per_s(self.down_bps)
+        }
+    }
 }
 
 #[cfg(test)]

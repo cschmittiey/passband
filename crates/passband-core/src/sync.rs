@@ -10,6 +10,8 @@
 //! Nothing here talks to a network. A transport decodes frames, and hands the
 //! ordered result in; the sync loop and the tests share this exact code path.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use passband_proto::{Frame, NodeId, SpaceId, StreamCursor, WireNode};
 
 use crate::error::CoreError;
@@ -79,7 +81,19 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
     };
     for frame in &log.frames {
         match frame {
-            Frame::Node(wire) => count(cache.ingest_node(wire)?, &mut outcome),
+            Frame::Node(wire) => {
+                // Same rule as for naming ops below: `ingest_node` writes into
+                // whichever Space the envelope names, so a mis-routed node
+                // would otherwise land silently in another registered Space.
+                if let Some(space) = log.space
+                    && wire.envelope.space_id != space
+                {
+                    return Err(CoreError::Corrupt(
+                        "node belongs to another Space".to_owned(),
+                    ));
+                }
+                count(cache.ingest_node(wire)?, &mut outcome);
+            },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
                     && op.space_id != space
@@ -151,65 +165,67 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
             _ => rest.push(frame.clone()),
         }
     }
-    // Causal order inside the batch is the whole job here, so a parent that is
-    // also in the batch must be emitted first. Parents already in the cache are
-    // satisfied already, but they must NOT put a child ahead of a sibling parent
-    // that is only in this batch — so the ready set starts from nodes whose
-    // in-batch parents are all emitted, and the cache is consulted only to tell
-    // "missing" apart from "already satisfied".
-    let in_batch: std::collections::BTreeSet<NodeId> = headers.iter().map(|(id, _)| *id).collect();
-    let mut ordered: Vec<NodeId> = Vec::with_capacity(headers.len());
-    let mut remaining = headers;
+    // Kahn's algorithm over the in-batch edges. Parents already in the cache
+    // are satisfied up front; a parent in neither place is missing. The ready
+    // set is ordered by id so the output is deterministic.
+    //
+    // (A round-based "emit whatever is ready, repeat" loop is quadratic on a
+    // reply chain, the most common shape there is: 1,000 messages cost a
+    // million parent checks.)
     let space = frames.iter().find_map(|f| match f {
         Frame::Node(w) => Some(w.envelope.space_id),
         Frame::NamingOp(op) => Some(op.space_id),
         _ => None,
     });
-    let cached = match space {
-        Some(space) => cache
-            .cached_node_ids(space)?
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
-        None => std::collections::BTreeSet::new(),
+    let cached: BTreeSet<NodeId> = match space {
+        Some(space) => cache.cached_node_ids(space)?.into_iter().collect(),
+        None => BTreeSet::new(),
     };
-    let mut emitted: std::collections::BTreeSet<NodeId> = std::collections::BTreeSet::new();
-    while !remaining.is_empty() {
-        let before = remaining.len();
-        let mut ready: Vec<NodeId> = Vec::new();
-        remaining.retain(|(id, parents)| {
-            let satisfied = parents.iter().all(|p| {
-                // An in-batch parent must be emitted first; anything else is
-                // either already cached or genuinely missing.
-                if in_batch.contains(p) {
-                    emitted.contains(p)
-                } else {
-                    cached.contains(p)
-                }
-            });
-            if satisfied {
-                ready.push(*id);
-                false
-            } else {
-                true
-            }
-        });
-        ready.sort();
-        for id in ready {
-            emitted.insert(id);
-            ordered.push(id);
+    let in_batch: BTreeSet<NodeId> = headers.iter().map(|(id, _)| *id).collect();
+    let mut waiting: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut ready: BTreeSet<NodeId> = BTreeSet::new();
+    let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+    for (id, parents) in &headers {
+        // A node repeated in one batch is one node; counting its edges twice
+        // would leave its children waiting forever.
+        if !seen.insert(*id) {
+            continue;
         }
-        if remaining.len() == before {
-            let missing = remaining
-                .iter()
-                .flat_map(|(_, parents)| parents.iter().copied())
-                .find(|p| !cached.contains(p));
-            return Err(match missing {
-                Some(parent) => CoreError::ParentMissing(parent),
-                None => CoreError::Corrupt("frame batch contains a parent cycle".to_owned()),
-            });
+        let mut pending = 0;
+        for parent in parents {
+            if in_batch.contains(parent) {
+                pending += 1;
+                children.entry(*parent).or_default().push(*id);
+            } else if !cached.contains(parent) {
+                return Err(CoreError::ParentMissing(*parent));
+            }
+        }
+        if pending == 0 {
+            ready.insert(*id);
+        } else {
+            waiting.insert(*id, pending);
         }
     }
-    let mut by_id: std::collections::BTreeMap<NodeId, Frame> = std::collections::BTreeMap::new();
+    let mut ordered: Vec<NodeId> = Vec::with_capacity(headers.len());
+    while let Some(id) = ready.pop_first() {
+        ordered.push(id);
+        for child in children.remove(&id).unwrap_or_default() {
+            if let Some(count) = waiting.get_mut(&child) {
+                *count -= 1;
+                if *count == 0 {
+                    waiting.remove(&child);
+                    ready.insert(child);
+                }
+            }
+        }
+    }
+    if !waiting.is_empty() {
+        return Err(CoreError::Corrupt(
+            "frame batch contains a parent cycle".to_owned(),
+        ));
+    }
+    let mut by_id: BTreeMap<NodeId, Frame> = BTreeMap::new();
     for frame in frames {
         if let Frame::Node(wire) = frame {
             by_id.insert(passband_proto::node_id(&wire.envelope), frame.clone());

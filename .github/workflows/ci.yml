@@ -108,6 +108,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - run: cargo test --workspace
+      - name: REQ-SYN-03 timed budgets (optimized client build)
+        # Wall-clock budgets describe the shipped client, so they are gated on
+        # an optimized build; the debug run above only reports them.
+        run: cargo test --release -p passband-core --test engine -- --nocapture cell_link_budget fifty_milliseconds
 
   conformance:
     name: conformance sweep
