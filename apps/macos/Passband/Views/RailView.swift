@@ -86,7 +86,7 @@ struct UnreadIndicator: View {
         case .dot:
             Circle()
                 .fill(Roles.inkSecondary)
-                .frame(width: Theme.Spacing.sm, height: Theme.Spacing.sm)
+                .frame(width: Layout.unreadDot, height: Layout.unreadDot)
                 .accessibilityHidden(true)
         case let .rhythmUnavailable(reason):
             RhythmSlotUnavailable(reason: reason)
@@ -105,11 +105,11 @@ private struct RhythmSlotUnavailable: View {
 
     var body: some View {
         Path { path in
-            path.move(to: CGPoint(x: 0, y: Theme.Spacing.sm / 2))
-            path.addLine(to: CGPoint(x: Theme.Spacing.xl, y: Theme.Spacing.sm / 2))
+            path.move(to: CGPoint(x: 0, y: Layout.unreadDot / 2))
+            path.addLine(to: CGPoint(x: Layout.rhythmSlotWidth, y: Layout.unreadDot / 2))
         }
         .stroke(Roles.inkTertiary, lineWidth: 1)
-        .frame(width: Theme.Spacing.xl, height: Theme.Spacing.sm)
+        .frame(width: Layout.rhythmSlotWidth, height: Layout.unreadDot)
         .help(reason)
         .accessibilityLabel("Activity rhythm unavailable")
     }

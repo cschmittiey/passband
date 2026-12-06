@@ -165,7 +165,7 @@ private struct AttentionPane: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            Text(model.readState.mode.explanation)
+            Text(model.readState.mode == .rhythm ? RhythmAvailability.reason : model.readState.mode.explanation)
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -186,7 +186,9 @@ private struct AttentionPane: View {
             .fixedSize(horizontal: false, vertical: true)
             Text(
                 "Nothing on the wire says which message mentions you yet (#92), so inside a room the "
-                    + "count is unread messages, not mentions."
+                    + "count is unread messages, not mentions. Direct messages are all encrypted and "
+                    + "do not open in this build, so no mention number appears yet — the rule is in "
+                    + "place for when they do (M1-13e)."
             )
             .themeFont(Theme.TypeScale.caption)
             .foregroundStyle(Roles.inkTertiary)

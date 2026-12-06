@@ -52,7 +52,10 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 - **Unread display** (ui-direction §1.2). Counts by default, with global
   **Counts / Dots / Rhythm / Off** in the Attention inspector and a per-room
   override beside it; "Always count mentions" keeps a number for mentions
-  (a DM counts as a mention) even when the room is on Dots or Off. The Dock
+  even when the room is on Dots or Off. (Every DM is end-to-end encrypted and
+  does not open in this build, so the DM half of the rule is implemented but
+  cannot show a number yet; inside a room no mention number exists either,
+  because no field on the wire says which message mentions you.) The Dock
   badge follows the global mode. Counts are computed on this device from rows
   core already returned; nothing is summarised or sent anywhere.
 - **`New · N` divider and the Catch-up card.** Launching into a room with
@@ -121,8 +124,10 @@ for the visit only, so nothing is badged for a room you are looking at.
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
 | Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI; the app will not compute liveness from timestamps |
-| Mention detection inside a room | nothing on the wire says which message mentions you; DMs count as mentions |
+| Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
+| DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
 | Running `carve` / `move` / `crystallize` / `propose` from the deck | the verbs are listed and explain themselves, but core cannot run them over the FFI yet (#92) |
+| `move` and `crystallize` as MCP tools | RFC 005 §5's tool list has `preview_carve` and `submit_proposal` but neither of these; the deck keeps ui-direction §2's names |
 | Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
 These are core-side gaps, collected in #92 rather than patched from the app.
@@ -163,7 +168,7 @@ TEST_RUNNER_PASSBAND_SNAPSHOT_DIR=/tmp/passband-snaps \
 
 Offscreen capture cannot see window-server materials, so the Liquid Glass
 sidebar comes out black in these images; the live window draws it. That is why
-the four unread marks are also rendered on their own
+the four unread modes, plus the mentions number, are also rendered on their own
 (`7-unread-modes.png`): the rail row that draws them is a sidebar material and
 would come out black.
 

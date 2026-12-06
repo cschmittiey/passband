@@ -43,7 +43,10 @@ struct CommandDeckView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                                DeckRow(item: item, isHighlighted: index == model.deck.highlighted)
+                                DeckRow(
+                                    item: item,
+                                    isHighlighted: index == model.deck.clampedHighlight(count: items.count)
+                                )
                                     .id(item.id)
                                     .contentShape(Rectangle())
                                     .onTapGesture {
@@ -59,13 +62,13 @@ struct CommandDeckView: View {
                         proxy.scrollTo(items[index].id)
                     }
                 }
-                .frame(maxHeight: 420)
+                .frame(maxHeight: Layout.deckMaxListHeight)
             }
 
             Divider()
             DeckFooter()
         }
-        .frame(width: 560)
+        .frame(width: Layout.deckWidth)
         .background(Roles.card)
         .onAppear { queryFocused = true }
         // ↑/↓ move the highlight; the deck owns the keyboard while it is up.
@@ -75,6 +78,12 @@ struct CommandDeckView: View {
         }
         .onKeyPress(.upArrow) {
             model.moveDeckHighlight(by: -1)
+            return .handled
+        }
+        // The sheet is its own window, so the root view's Esc handler cannot
+        // fire; the deck has to close (and reset) itself.
+        .onKeyPress(.escape) {
+            model.closeDeck()
             return .handled
         }
         .accessibilityElement(children: .contain)

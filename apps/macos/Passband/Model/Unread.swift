@@ -25,7 +25,7 @@ enum UnreadMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .counts: "A number for each room with something new."
         case .dots: "One dot, no number."
-        case .rhythm: "An activity sparkline instead of a number."
+        case .rhythm: "An activity sparkline instead of a number — when core can supply the inputs."
         case .off: "Nothing in the rail. The read boundary and Catch up stay in this pane."
         }
     }
@@ -56,11 +56,13 @@ struct AuthorCount: Equatable {
 struct UnreadSummary: Equatable {
     /// Rows from other people after the cursor.
     var unread = 0
-    /// A direct message counts as a mention (ui-direction §1.2). There is no
-    /// mention field on the wire yet, so nothing inside a room counts (#92).
+    /// A direct message counts as a mention (ui-direction §1.2). Nothing inside
+    /// a room counts, because no field on the wire says which message mentions
+    /// you (#92). The DM half needs E2EE rooms to open (M1-13e): every `.direct`
+    /// room in this build is E2EE and has no stream, so the shipped app shows
+    /// no mention numbers yet even though the rule is implemented here.
     var mentions = 0
     var firstUnreadID: Data?
-    var newestID: Data?
     /// The cursor named a node this room no longer holds, so the boundary
     /// cannot be placed. Everything not mine reads as new and the divider
     /// says why, rather than hiding traffic behind a lost position.
@@ -75,7 +77,6 @@ struct UnreadSummary: Equatable {
     static func compute(rows: [StreamRow], lastRead: Data?, isDirect: Bool) -> UnreadSummary {
         var summary = UnreadSummary()
         summary.isDirect = isDirect
-        summary.newestID = rows.last?.id
         var start = 0
         if let lastRead {
             if let index = rows.firstIndex(where: { $0.id == lastRead }) {
@@ -195,6 +196,7 @@ struct ReadState: Equatable {
 
 extension ReadState: Codable {
     private struct Raw: Decodable {
+        var version: Int?
         var mode: String?
         var alwaysCountMentions: Bool?
         var overrides: [String: String]?
@@ -216,6 +218,13 @@ extension ReadState: Codable {
     /// that is not JSON at all leaves the defaults in place.
     init(from decoder: Decoder) throws {
         let raw = try Raw(from: decoder)
+        // A version this build does not know is not parsed with these rules: a
+        // newer file would be misread. Leaving the defaults is the lenient,
+        // non-destructive answer (nothing is deleted; the next save rewrites).
+        guard raw.version == nil || raw.version == Self.version else {
+            self = ReadState()
+            return
+        }
         mode = raw.mode.flatMap(UnreadMode.init(rawValue:)) ?? .counts
         alwaysCountMentions = raw.alwaysCountMentions ?? false
         overrides = (raw.overrides ?? [:]).reduce(into: [:]) { out, entry in
@@ -230,9 +239,12 @@ extension ReadState: Codable {
         didSeedCursors = raw.didSeedCursors ?? !lastRead.isEmpty
     }
 
+    /// The one schema this build reads and writes.
+    static let version = 1
+
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(1, forKey: .version)
+        try container.encode(Self.version, forKey: .version)
         try container.encode(mode.rawValue, forKey: .mode)
         try container.encode(alwaysCountMentions, forKey: .alwaysCountMentions)
         try container.encode(didSeedCursors, forKey: .didSeedCursors)
@@ -333,7 +345,9 @@ struct CatchUpSummary: Equatable {
 /// What the Stream lens draws, in order. Built here rather than in the view so
 /// the read boundary is testable without rendering anything.
 enum StreamItem: Identifiable, Equatable {
-    case catchUp(CatchUpSummary)
+    /// The gap card, with the room it belongs to so its buttons act on that
+    /// room rather than on whatever is selected when they are pressed.
+    case catchUp(CatchUpSummary, room: Data)
     case newDivider(count: Int, boundaryLost: Bool)
     case row(StreamRow)
 

@@ -48,6 +48,9 @@ final class AppModel {
     private(set) var readState: ReadState
     private var unreadByRoom: [Data: UnreadSummary] = [:]
     private var isLoading = false
+    /// Rooms whose timeline could not be read during `load`. A non-zero count
+    /// stops the first-launch cursor seeding from claiming the store is read.
+    private var loadFailures = 0
 
     init(client: CoreClient, hub: DemoHub, people: PeopleDirectory, rooms: [Room], readStore: ReadStateStore) {
         self.client = client
@@ -86,6 +89,7 @@ final class AppModel {
         } catch {
             report(error)
         }
+        loadFailures = 0
         await reloadAll()
         adoptFirstCursors()
         // Opening the app lands in a room, so that is a visit too.
@@ -100,9 +104,13 @@ final class AppModel {
     /// that arrive later get no cursor and count from their first message.
     private func adoptFirstCursors() {
         guard !readState.didSeedCursors else { return }
-        for space in countableRooms {
-            guard readState.cursor(for: space) == nil,
-                  let newest = rowsByRoom[space]?.last?.id else { continue }
+        // Claiming the install is seeded is a promise that everything already
+        // in the store has been marked read. A load that failed halfway (an
+        // unreadable room) must not persist that promise, or the next launch
+        // would badge the seeded history as new.
+        guard loadFailures == 0 else { return }
+        for space in countableRooms where readState.cursor(for: space) == nil {
+            guard let newest = rowsByRoom[space]?.last?.id else { continue }
             readState.setCursor(newest, for: space)
             recomputeUnread(space)
         }
@@ -121,38 +129,38 @@ final class AppModel {
             entriesByRoom[space] = try await client.timeline(space: space)
             rebuildRows(space)
         } catch {
+            if isLoading { loadFailures += 1 }
             report(error)
         }
     }
 
     /// Rebuilds one room's rows and its unread summary.
     ///
-    /// The summary is always computed against the *cursor*, which
-    /// `arriveIn`/`markRead` move to the newest row. That is why a room being
-    /// watched does not keep a count: arriving marks read, so anything that
-    /// lands afterwards is read a moment later, and the `New · N` divider and
-    /// the Catch-up card come from the boundary captured on arrival.
+    /// A room on screen is being read, so rows that land while it is open are
+    /// marked read — but their boundary is recorded first, exactly as on
+    /// arrival, so nothing is silently swallowed: the `New · N` divider (and
+    /// the Catch-up card, past the threshold) still appears where they landed.
+    /// A reload with nothing new leaves the visit's existing boundary alone
+    /// instead of clearing it.
     private func rebuildRows(_ space: Data) {
         rowsByRoom[space] = (entriesByRoom[space] ?? []).map {
             StreamRow(entry: $0, people: people, sending: sendingIDs.contains($0.nodeId))
         }
         recomputeUnread(space)
-        if space == selectedRoomID, !isLoading {
+        let waiting = unread(space)
+        if space == selectedRoomID, !isLoading, waiting.unread > 0 {
+            arrivals[space] = waiting
             markRead(space)
         }
     }
 
     // MARK: Unread (ui-direction §1.2, §3.6)
 
-    /// Rows seen when this room was opened, so the `New · N` divider and the
-    /// Catch-up card stay on screen for the visit that had something new.
-    /// Dropped when the selection moves elsewhere: it describes arrival, not
-    /// a permanent bookmark. The read cursor itself is persisted.
-    private struct Arrival: Equatable {
-        let summary: UnreadSummary
-    }
-
-    private var arrivals: [Data: Arrival] = [:]
+    /// What this visit found, so the `New · N` divider and the Catch-up card
+    /// stay on screen for the visit that had something new. Dropped when the
+    /// selection moves elsewhere: it describes arrival, not a permanent
+    /// bookmark. The read cursor itself is persisted.
+    private var arrivals: [Data: UnreadSummary] = [:]
     /// The room the current visit belongs to, so one visit is one arrival.
     private var arrivedRoom: Data?
 
@@ -199,7 +207,7 @@ final class AppModel {
     private func arriveIn(_ room: Data) {
         let summary = unread(room)
         if summary.unread > 0 {
-            arrivals[room] = Arrival(summary: summary)
+            arrivals[room] = summary
         } else {
             arrivals.removeValue(forKey: room)
         }
@@ -208,15 +216,29 @@ final class AppModel {
 
     /// Moves this device's cursor to the newest row of a room.
     ///
-    /// The newest row of any author is the boundary: rows after it cannot
-    /// exist, and the rows this device authored are read by definition, so a
-    /// later message from someone else is the first new one.
+    /// It is the last *confirmed* row, not simply the last row. Core's
+    /// `timeline` returns mirrored nodes in causal order and then appends the
+    /// outbox's queued and refused rows, so the final row can be this device's
+    /// own pending draft — pointing the cursor there would make everything
+    /// sorted before it (including a peer's message) look already read. A
+    /// message authored later still sorts after it, so "everything after the
+    /// cursor is new" holds. An empty room with only a queued draft has no
+    /// confirmed row to point at, so it keeps the cursor it had.
     func markRead(_ room: Data) {
-        guard let newest = rowsByRoom[room]?.last?.id else { return }
+        guard let newest = Self.lastConfirmed(in: entriesByRoom[room] ?? []) else { return }
         guard readState.cursor(for: room) != newest else { return }
         readState.setCursor(newest, for: room)
         recomputeUnread(room)
         persistReadState()
+    }
+
+    /// The newest row core has actually mirrored. `nil` until something is
+    /// confirmed, in which case there is nothing to have read.
+    static func lastConfirmed(in entries: [FfiEntry]) -> Data? {
+        entries.last { entry in
+            if case .confirmed = entry.status { return true }
+            return false
+        }?.nodeId
     }
 
     /// The Catch-up card's "Mark read": dismisses the card and the divider
@@ -226,16 +248,15 @@ final class AppModel {
         markRead(room)
     }
 
-    /// Cursor for the divider, or `nil` when this visit started at the newest
-    /// row. The persisted cursor is used when there is no live arrival, so a
-    /// relaunch keeps the boundary it last recorded.
+    /// The boundary this visit found, or `nil` when it found nothing new.
+    ///
+    /// Only the live arrival counts: `markRead` moves the cursor to the
+    /// boundary as it is captured, so a room that has been visited reads as
+    /// zero and a persisted cursor can never describe a gap that was already
+    /// read. A relaunch draws the boundary it *finds*, not the one it left.
     func dividerBoundary(for room: Data) -> (firstUnread: Data?, count: Int, boundaryLost: Bool)? {
-        if let arrival = arrivals[room], arrival.summary.unread > 0 {
-            return (arrival.summary.firstUnreadID, arrival.summary.unread, arrival.summary.boundaryLost)
-        }
-        let persisted = unread(room)
-        guard persisted.unread > 0 else { return nil }
-        return (persisted.firstUnreadID, persisted.unread, persisted.boundaryLost)
+        guard let arrival = arrivals[room], arrival.unread > 0 else { return nil }
+        return (arrival.firstUnreadID, arrival.unread, arrival.boundaryLost)
     }
 
     /// The Stream lens's items: an optional Catch-up card, the `New · N`
@@ -246,8 +267,8 @@ final class AppModel {
         guard let room = selectedRoomID else { return [] }
         var out: [StreamItem] = []
         let arrival = arrivals[room]
-        if let arrival, arrival.summary.unread >= UnreadPolicy.catchUpThreshold {
-            out.append(.catchUp(CatchUpSummary(summary: arrival.summary)))
+        if let arrival, arrival.unread >= UnreadPolicy.catchUpThreshold {
+            out.append(.catchUp(CatchUpSummary(summary: arrival), room: room))
         }
         guard let boundary = dividerBoundary(for: room),
               let split = splitIndex(for: boundary, in: rows)
@@ -449,7 +470,8 @@ final class AppModel {
     // MARK: Command Deck (⌘K, ui-direction §2)
 
     var deckItems: [CommandItem] {
-        deck.items(rooms: rooms) { [unowned self] room in self.unread(room).unread }
+        let unreadByRoom = self.unreadByRoom
+        return deck.items(rooms: rooms) { unreadByRoom[$0]?.unread ?? 0 }
     }
 
     func openDeck() {
@@ -471,8 +493,9 @@ final class AppModel {
     @discardableResult
     func runHighlightedDeckItem() -> Bool {
         let items = deckItems
-        guard items.indices.contains(deck.highlighted) else { return false }
-        switch items[deck.highlighted].kind {
+        let index = deck.clampedHighlight(count: items.count)
+        guard items.indices.contains(index) else { return false }
+        switch items[index].kind {
         case let .room(id):
             selectRoom(id)
             closeDeck()

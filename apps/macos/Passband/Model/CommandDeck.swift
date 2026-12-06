@@ -2,10 +2,12 @@ import Foundation
 
 /// A verb in the Command Deck.
 ///
-/// ui-direction §2 and issue #13: the deck's typed verbs are the same set an
-/// agent reaches through MCP (`passband-mcp`, RFC 005 §5), so the vocabulary a
-/// person types is the vocabulary an agent calls. Each one is a DAG
-/// transformation that `passband-core` owns; the app never solves it itself
+/// ui-direction §2 fixes these four names and asks that they line up with what
+/// an agent can do, so a person and an agent share a vocabulary. How close that
+/// is today, per RFC 005 §5's MCP tool list: `carve` is `preview_carve`,
+/// `propose` is `submit_proposal`, and `move`/`crystallize` have no MCP tool
+/// yet — that gap belongs to `passband-mcp`, not this deck. Each verb is a DAG
+/// transformation `passband-core` owns; the app never solves one itself
 /// (AGENTS.md rule 2).
 enum DeckVerb: String, CaseIterable, Identifiable {
     case carve
@@ -69,7 +71,12 @@ struct CommandItem: Identifiable, Equatable {
 /// The `⌘K` Command Deck's state: a query, the items it matches, and which one
 /// is highlighted. Pure and testable; the view only draws it.
 struct CommandDeck: Equatable {
-    var query = ""
+    /// Typing narrows the list, so the highlight returns to the top; otherwise
+    /// it can point past the end and Return would silently do nothing.
+    var query = "" {
+        didSet { if query != oldValue { highlighted = 0 } }
+    }
+
     var highlighted = 0
 
     /// Rooms matching the query, then verbs matching it. A query that starts
@@ -114,6 +121,13 @@ struct CommandDeck: Equatable {
             return
         }
         highlighted = min(max(highlighted + offset, 0), count - 1)
+    }
+
+    /// What the deck should highlight for a list of `count` items, clamped so
+    /// a stale index can never swallow Return.
+    func clampedHighlight(count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(max(highlighted, 0), count - 1)
     }
 
     mutating func reset() {

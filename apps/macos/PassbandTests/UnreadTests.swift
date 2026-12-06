@@ -201,9 +201,10 @@ final class UnreadTests: XCTestCase {
 
         // The relaunched app arrives in `general` with three waiting.
         let model = try await makeModel(world: world, hub: hub)
-        guard let card = model.streamItems.first, case let .catchUp(summary) = card else {
+        guard let card = model.streamItems.first, case let .catchUp(summary, cardRoom) = card else {
             return XCTFail("the Catch-up card comes first")
         }
+        XCTAssertEqual(cardRoom, general.id, "the card names the room it belongs to")
         XCTAssertEqual(summary.count, 3)
         XCTAssertEqual(summary.authorLine, "Ada 3")
         XCTAssertTrue(hasDivider(model.streamItems))
@@ -215,26 +216,52 @@ final class UnreadTests: XCTestCase {
         XCTAssertEqual(model.selectedRoomID, general.id, "Mark read does not navigate away")
     }
 
-    /// Two messages is a glance, not a gap: the Catch-up card waits until
-    /// `UnreadPolicy.catchUpThreshold`, while the divider always draws.
+    /// Two messages is a glance, not a gap: no Catch-up card, but the divider
+    /// still draws. Three arrivals is the gap the card exists for.
     func testCatchUpCardNeedsALargeGap() async throws {
-        let people = PeopleDirectory(me: try DemoSigner(name: "You"), others: [try DemoSigner(name: "Ada")])
-        let other = try DemoSigner(name: "Ada").principal
-        func rows(_ count: Int) -> [StreamRow] {
-            (0 ..< count).map { index in
-                StreamRow(
-                    entry: FfiEntry(
-                        nodeId: Data([UInt8(index + 1)] + [UInt8](repeating: 0, count: 31)),
-                        author: other, authoredAtMs: Int64(index), kind: 0, text: "row \(index)",
-                        status: .confirmed
-                    ),
-                    people: people, sending: false
-                )
-            }
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let general = try XCTUnwrap(world.rooms.first { $0.name == "general" })
+        _ = try await makeModel(world: world, hub: hub)
+
+        let ada = try DemoSigner(name: "Ada")
+        let outside = try CoreClient(databaseURL: database, signer: ada)
+        let latest = try await outside.timeline(space: general.id).last
+        var parent = try XCTUnwrap(latest).nodeId
+        var ids: [Data] = []
+        for text in ["one", "two"] {
+            let entry = try await outside.enqueueText(space: general.id, parents: [parent], body: text)
+            parent = entry.nodeId
+            ids.append(entry.nodeId)
         }
-        XCTAssertEqual(UnreadSummary.compute(rows: rows(2), lastRead: nil, isDirect: false).unread, 2)
-        XCTAssertEqual(UnreadSummary.compute(rows: rows(3), lastRead: nil, isDirect: false).unread, 3)
-        XCTAssertEqual(UnreadPolicy.catchUpThreshold, 3, "the card starts at a real gap, not two messages")
+        let deliveryHub = DemoHub()
+        deliveryHub.expect(ids)
+        _ = try await outside.flush(via: deliveryHub, expecting: ids)
+
+        let small = try await makeModel(world: world, hub: hub)
+        XCTAssertFalse(
+            small.streamItems.contains { if case .catchUp = $0 { true } else { false } },
+            "two arrivals do not warrant a card"
+        )
+        XCTAssertTrue(hasDivider(small.streamItems), "but the boundary is still drawn")
+
+        // The second visit read those two. Three more arrive while the app is
+        // closed: that is the gap the card exists for.
+        var later: [Data] = []
+        for text in ["three", "four", "five"] {
+            let entry = try await outside.enqueueText(space: general.id, parents: [parent], body: text)
+            parent = entry.nodeId
+            later.append(entry.nodeId)
+        }
+        let secondHub = DemoHub()
+        secondHub.expect(later)
+        _ = try await outside.flush(via: secondHub, expecting: later)
+        let large = try await makeModel(world: world, hub: hub)
+        guard let card = large.streamItems.first, case let .catchUp(summary, _) = card else {
+            return XCTFail("three arrivals offer the Catch-up card")
+        }
+        XCTAssertEqual(summary.count, 3)
+        XCTAssertEqual(UnreadPolicy.catchUpThreshold, 3, "the threshold is where the card starts")
     }
 
     func testOwnMessagesAreNotUnread() async throws {
@@ -464,14 +491,35 @@ final class UnreadTests: XCTestCase {
     /// Every command a person can type is a verb `passband-core` would run for
     /// an agent too; the deck never invents an action core does not have.
     func testEveryVerbNamesItsGap() {
+        XCTAssertEqual(
+            DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"],
+            "the deck's verb set is the one ui-direction §2 fixes"
+        )
         for verb in DeckVerb.allCases {
-            XCTAssertNotEqual(verb.rawValue, verb.rawValue.uppercased())
-            XCTAssertEqual(verb.isAvailable, verb.missing == nil)
+            XCTAssertEqual(verb.isAvailable, verb.missing == nil, "\(verb.rawValue)")
             if let missing = verb.missing {
                 XCTAssertFalse(missing.isEmpty)
                 XCTAssertTrue(missing.contains("#92"), "\(verb.rawValue) must name where the gap lives")
             }
         }
+    }
+
+    /// A deck whose highlight points past the end still runs the last item, so
+    /// narrowing the query can never swallow Return.
+    func testDeckHighlightClampsAfterTheQueryNarrows() async throws {
+        let (world, hub) = try seededWorld()
+        try await world.seed(databaseURL: database, hub: hub)
+        let model = try await makeModel(world: world, hub: hub)
+
+        model.openDeck()
+        for _ in 0 ..< 100 { model.moveDeckHighlight(by: 1) }
+        XCTAssertEqual(model.deck.highlighted, model.deckItems.count - 1)
+
+        model.deck.query = "des"
+        XCTAssertEqual(model.deck.highlighted, 0, "typing starts the highlight again")
+        model.deck.highlighted = 40
+        XCTAssertTrue(model.runHighlightedDeckItem(), "an out-of-range highlight still runs something")
+        XCTAssertEqual(model.selectedRoom?.name, "design-review")
     }
 
     // MARK: Read state file
@@ -505,6 +553,10 @@ final class UnreadTests: XCTestCase {
         let partial = ReadStateStore(url: readStateURL).state
         XCTAssertEqual(partial.mode, .counts)
         XCTAssertTrue(partial.alwaysCountMentions)
+
+        // A version this build does not know is not parsed with these rules.
+        try Data(#"{"version":99,"mode":"off","alwaysCountMentions":true}"#.utf8).write(to: readStateURL)
+        XCTAssertEqual(ReadStateStore(url: readStateURL).state, ReadState(), "an unknown schema is not guessed")
 
         // A malformed id is dropped, not guessed: an odd-length or non-hex key
         // never becomes a cursor for some other room, and the entries that do

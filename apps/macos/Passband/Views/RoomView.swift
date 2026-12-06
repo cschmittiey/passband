@@ -136,9 +136,9 @@ struct StreamView: View {
     @ViewBuilder
     private func itemView(_ item: StreamItem, proxy: ScrollViewProxy) -> some View {
         switch item {
-        case let .catchUp(summary):
-            CatchUpCard(summary: summary, model: model) {
-                if let target = model.jumpTarget(for: model.selectedRoomID ?? Data()) {
+        case let .catchUp(summary, room):
+            CatchUpCard(summary: summary, room: room, model: model) {
+                if let target = model.jumpTarget(for: room) {
                     proxy.scrollTo(target, anchor: .top)
                 }
             }
@@ -190,7 +190,7 @@ struct NewDivider: View {
 
     private var line: some View {
         Rectangle()
-            .fill(Roles.separator)
+            .fill(Roles.hairline)
             .frame(height: 1)
             .accessibilityHidden(true)
     }
@@ -209,6 +209,9 @@ struct NewDivider: View {
 /// has no model and will not invent a summary of what was said.
 struct CatchUpCard: View {
     let summary: CatchUpSummary
+    /// The room the card was built for, so Mark read acts on it even if the
+    /// selection moved between the draw and the click.
+    let room: Data
     let model: AppModel
     let jump: () -> Void
 
@@ -236,11 +239,7 @@ struct CatchUpCard: View {
             .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: Theme.Spacing.sm) {
                 Button("Jump to the new messages", action: jump)
-                Button("Mark read") {
-                    if let room = model.selectedRoomID {
-                        model.dismissArrival(room)
-                    }
-                }
+                Button("Mark read") { model.dismissArrival(room) }
             }
             .buttonStyle(.link)
             .themeFont(Theme.TypeScale.bodySm)
@@ -249,7 +248,7 @@ struct CatchUpCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Roles.card))
         .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.md).strokeBorder(Roles.separator, lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: Theme.Radius.md).strokeBorder(Roles.hairline, lineWidth: 0.5)
         )
         .padding(.vertical, Theme.Spacing.sm)
         .accessibilityElement(children: .contain)
