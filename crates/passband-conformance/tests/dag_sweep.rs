@@ -666,9 +666,10 @@ fn sweep_detects_broken_resolve() {
     // the offending sequence verbatim.
     let rendered = report.render_failure(DEPTH, SEED);
     let mut expected = vec![
-        format!("PASSBAND_SWEEP_SEED={SEED}"),
-        format!("PASSBAND_SWEEP_DEPTH={DEPTH}"),
-        "cargo test -p passband-conformance --test dag_sweep".to_owned(),
+        format!(
+            "  PASSBAND_SWEEP_DEPTH={DEPTH} PASSBAND_SWEEP_SEED={SEED} \
+             cargo test -p passband-conformance --test dag_sweep -- --nocapture\n"
+        ),
         "REQ-DAG-04".to_owned(),
     ];
     for (position, op) in merge_violation.sequence.iter().enumerate() {

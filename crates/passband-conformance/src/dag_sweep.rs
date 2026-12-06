@@ -201,8 +201,8 @@ impl SweepReport {
     pub fn render_failure(&self, depth: u8, seed: u64) -> String {
         let mut out = format!(
             "dag_sweep found {} violation(s) in {} steps at depth {depth}, seed {seed}.\n\
-             Replay with:\n  PASSBAND_SWEEP_DEPTH={depth} PASSBAND_SWEEP_SEED={seed} \\\n\
-             \n    cargo test -p passband-conformance --test dag_sweep -- --nocapture\n",
+             Replay with:\n  PASSBAND_SWEEP_DEPTH={depth} PASSBAND_SWEEP_SEED={seed} \
+             cargo test -p passband-conformance --test dag_sweep -- --nocapture\n",
             self.violations.len(),
             self.steps
         );
@@ -410,7 +410,7 @@ impl Sweeper {
                 let expected = carve::preview(space, tops);
                 let topic_id = self.mint_topic_id();
                 let actual = ops::name(space, tops, slug, LensKind::Stream, ctx, topic_id);
-                self.check_preview_parity(tops, &expected, &actual);
+                self.check_preview_parity(space, tops, &expected, &actual);
                 actual.map(Outcome::Named)
             },
             Op::Move { tops, dest } => {
@@ -431,16 +431,34 @@ impl Sweeper {
     /// `REQ-DAG-07`: `Preview(tops)` must agree with `Name(tops)` — same carved
     /// node set, same refusal code — on the same graph state.
     ///
-    /// This is checked on the state the two actually run against, inside the
-    /// same step, so there is no second derivation to drift out of sync.
+    /// `expected` comes from the pre-op state; `space` is Name's post-state.
+    /// Check actual topology ownership, not the plan that the writer consumed.
     fn check_preview_parity(
         &mut self,
+        space: &SpaceState,
         tops: &[NodeId],
         expected: &Result<carve::CarvePlan, RefusalCode>,
         actual: &Result<TopicId, RefusalCode>,
     ) {
         match (expected, actual) {
-            (Ok(_), Ok(_)) | (Err(_), Err(_)) if codes_agree(expected, actual) => {},
+            (Ok(plan), Ok(topic)) => {
+                let actual_nodes = (self.resolver)(space).members(*topic);
+                if actual_nodes != plan.nodes {
+                    let missing: Vec<_> = plan.nodes.difference(&actual_nodes).copied().collect();
+                    let unexpected: Vec<_> =
+                        actual_nodes.difference(&plan.nodes).copied().collect();
+                    self.violate(
+                        "REQ-DAG-07",
+                        format!(
+                            "Name(tops=[{}]) disagrees with Preview: missing [{}], unexpected [{}]",
+                            join_ids(tops),
+                            join_ids(&missing),
+                            join_ids(&unexpected)
+                        ),
+                    );
+                }
+            },
+            (Err(want), Err(got)) if want == got => {},
             (Ok(_), Err(got)) => self.violate(
                 "REQ-DAG-07",
                 format!(
@@ -462,7 +480,6 @@ impl Sweeper {
                     join_ids(tops)
                 ),
             ),
-            (Ok(_), Ok(_)) => {},
         }
     }
 
@@ -1213,18 +1230,6 @@ fn run_members(space: &SpaceState, root: NodeId) -> BTreeSet<NodeId> {
     members
 }
 
-/// Whether `Preview` and `Name` returned the same refusal code.
-fn codes_agree(
-    expected: &Result<carve::CarvePlan, RefusalCode>,
-    actual: &Result<TopicId, RefusalCode>,
-) -> bool {
-    match (expected, actual) {
-        (Ok(_), Ok(_)) => true,
-        (Err(want), Err(got)) => want == got,
-        _ => false,
-    }
-}
-
 /// Keeps at most [`MAX_BRANCH`] candidates: the first of each operation kind the
 /// pool offers, then deterministic picks to fill the remaining slots.
 fn select_bounded(pool: &[Op], rng: &mut Rng) -> Vec<Op> {
@@ -1398,4 +1403,63 @@ fn topic_edges(
         }
     }
     (emptied, non_empty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // r[verify req-dag-07]
+    #[test]
+    fn sweep_detects_a_successful_name_with_the_wrong_carve_set() {
+        let root = NodeId::from_bytes([1; 32]);
+        let reply = NodeId::from_bytes([2; 32]);
+        let room = ops::new_topic_id(1, [1; 10]);
+        let mut space = SpaceState::new();
+        ops::post(
+            &mut space,
+            NodeHeader::topology(root, vec![], NodeKind::Message, 1),
+            PostTarget::NewTopic {
+                topic_id: room,
+                slug: "room".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("create room");
+        ops::post(
+            &mut space,
+            NodeHeader::topology(reply, vec![root], NodeKind::Message, 2),
+            PostTarget::Topic(room),
+        )
+        .expect("post reply");
+        let name = Op::Name {
+            tops: vec![reply],
+            slug: "thread".to_owned(),
+        };
+        let mut baseline = Sweeper::new(1, ownership::resolve);
+        let mut carved = space.clone();
+        assert!(matches!(
+            baseline.apply(&mut carved, &name),
+            Ok(Outcome::Named(_))
+        ));
+        assert!(baseline.violations.is_empty());
+
+        // Pretend Name also moved the unselected room root. Both ops still
+        // succeed, so comparing just their result variants cannot catch this.
+        fn includes_unselected_root(space: &SpaceState) -> Ownership {
+            let mut resolved = ownership::resolve(space);
+            let root = NodeId::from_bytes([1; 32]);
+            let reply = NodeId::from_bytes([2; 32]);
+            resolved.home.insert(root, resolved.home[&reply]);
+            resolved
+        }
+        let mut mutant = Sweeper::new(1, includes_unselected_root);
+        assert!(matches!(
+            mutant.apply(&mut space, &name),
+            Ok(Outcome::Named(_))
+        ));
+        assert_eq!(mutant.violations.len(), 1);
+        assert_eq!(mutant.violations[0].requirement, "REQ-DAG-07");
+        assert!(mutant.violations[0].detail.contains(&root.to_string()));
+    }
 }
