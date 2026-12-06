@@ -28,10 +28,15 @@ pub struct SearchHit {
 
 /// Extracts indexable text from a payload, or `None` when it is not text.
 ///
-/// A payload is a canonical CBOR string for every text-ish node kind in
-/// M1 (`Message`, `Post`, `Edit`, `Redact`, `SystemEvent`). Anything else —
-/// media references, proposal blobs, MLS ciphertext — is deliberately not
-/// indexed: keyword search over binary is noise, not recall.
+/// A payload is canonical CBOR of a `NodePayload` (RFC 001 §2.2) for every
+/// text-ish node kind in M1 (`Message`, `Post`, `Edit`, `SystemEvent`).
+/// Anything else — media references, proposal blobs, MLS ciphertext — is
+/// deliberately not indexed: keyword search over binary is noise, not recall.
+///
+/// A `SystemEvent` has no body, but it still carries meaning, so it renders as a
+/// short human-readable line (see [`system_event_text`]). Without that a join
+/// notice is a row with nothing in it — the state the macOS shell shipped with
+/// before #92.
 #[must_use]
 pub fn payload_text(payload: &[u8]) -> Option<String> {
     // RFC 001 §2.2: `payload` is canonical CBOR of a `NodePayload`, which is a
@@ -46,12 +51,56 @@ pub fn payload_text(payload: &[u8]) -> Option<String> {
         Ok(passband_proto::NodePayload::Edit(passband_proto::EditPayload::Post(post))) => {
             format!("{} {}", post.title, post.body)
         },
+        Ok(passband_proto::NodePayload::SystemEvent(event)) => system_event_text(&event),
         _ => return None,
     };
     if text.trim().is_empty() {
         None
     } else {
         Some(text)
+    }
+}
+
+/// A one-line human rendering of a room lifecycle event (RFC 001 §2.3).
+///
+/// This lives in core so every shell shows the same words for the same event;
+/// a per-platform sentence would drift. Principal ids are shortened to a stable
+/// 8-hex prefix because the full 64-hex is unreadable inline — a shell with a
+/// people directory should prefer its own display name and use this as the
+/// fallback.
+#[must_use]
+pub fn system_event_text(event: &passband_proto::SystemEventPayload) -> String {
+    use passband_proto::SystemEventPayload as Event;
+    let who = |principal: &passband_proto::PrincipalId| -> String {
+        format!("{}…", passband_proto::encode_hex(&principal.0[..4]))
+    };
+    match event {
+        Event::Joined { principal } => format!("{} joined", who(principal)),
+        Event::Left { principal } => format!("{} left", who(principal)),
+        Event::Kicked { principal, reason } => {
+            with_reason(format!("{} was removed", who(principal)), reason.as_deref())
+        },
+        Event::Banned { principal, reason } => {
+            with_reason(format!("{} was banned", who(principal)), reason.as_deref())
+        },
+        Event::Muted { principal, reason } => {
+            with_reason(format!("{} was muted", who(principal)), reason.as_deref())
+        },
+        Event::CapabilityChanged { .. } => "permissions changed".to_owned(),
+        Event::ModRemoved { reason, .. } => {
+            with_reason("a message was removed".to_owned(), Some(reason))
+        },
+        Event::HistoryRequested { .. } => "history was requested".to_owned(),
+        Event::VoiceStarted { .. } => "a voice call started".to_owned(),
+        Event::VoiceEnded { .. } => "the voice call ended".to_owned(),
+        Event::TopicEvent { summary, .. } => summary.clone(),
+    }
+}
+
+fn with_reason(base: String, reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!("{base}: {reason}"),
+        None => base,
     }
 }
 

@@ -18,7 +18,8 @@ final class StreamRowTests: XCTestCase {
     ) -> FfiEntry {
         FfiEntry(
             nodeId: Data(repeating: id, count: 32), author: author ?? ada.principal,
-            authoredAtMs: 1_700_000_000_000, kind: kind, text: text, status: status
+            authoredAtMs: 1_700_000_000_000, kind: kind, parents: [],
+            text: text, payloadPresent: text != nil, quotes: [], status: status
         )
     }
 
@@ -27,7 +28,7 @@ final class StreamRowTests: XCTestCase {
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 0), sending: false), .inOutbox)
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 0), sending: true), .sending)
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 2), sending: false), .retrying(attempts: 2))
-        XCTAssertEqual(DeliveryState(status: .refused(refusal: Data([0x01])), sending: false), .refused)
+        XCTAssertEqual(DeliveryState(status: .refused(refusal: .disconnectedRun), sending: false), .refused)
         // A confirmed row never claims to be sending, even mid-flush.
         XCTAssertEqual(DeliveryState(status: .confirmed, sending: true), .hubAccepted)
         XCTAssertEqual(DeliveryState.inOutbox.label, "In outbox")
@@ -97,7 +98,7 @@ final class StreamRowTests: XCTestCase {
 
         let older = entry(id: 1)
         let newest = entry(status: .pending(attempts: 0), id: 2)
-        let refused = entry(status: .refused(refusal: Data([0x01])), id: 3)
+        let refused = entry(status: .refused(refusal: .wholeTopic(topic: Data(repeating: 1, count: 16))), id: 3)
         XCTAssertEqual(
             AppModel.parents(replyingTo: ReplySet(), after: [older, newest]), [newest.nodeId],
             "a queued row is a valid parent"

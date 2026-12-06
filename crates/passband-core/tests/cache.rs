@@ -11,7 +11,7 @@ use common::{SPACE, create_topic_op, header, id, node, topic};
 use passband_core::{CoreError, Ingest, SpaceCache, SpaceConfig};
 use passband_dag::ownership;
 use passband_dag::state::SpaceState;
-use passband_proto::{NodeId, NodeKind, SpaceVisibility};
+use passband_proto::{NodeId, NodeKind, Signature, SpaceVisibility, WireNode};
 
 fn cache() -> SpaceCache {
     let cache = SpaceCache::open_in_memory().expect("in-memory cache");
@@ -120,6 +120,70 @@ fn linear_stream_puts_every_parent_before_its_child_across_a_merge() {
     }
     assert!(position(id(&a)) < position(id(&b)));
     assert!(position(id(&a)) < position(id(&c)));
+}
+
+#[test]
+fn linear_stream_orders_ready_siblings_by_authored_time_not_by_hash() {
+    // #92: siblings used to come out in `NodeId` hash order, so a reply to an
+    // older message could render above newer ones. RFC 001 §4.2 only requires
+    // parents-first, so the tie-break is `(authored_at_ms, NodeId)`.
+    let mut cache = cache();
+    let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
+    // Two siblings under the same root. Pick nonces/ids so that hash order
+    // disagrees with authoring order: the newer one must sort first by id.
+    let mut candidates: Vec<WireNode> = (2..12)
+        .map(|nonce| node(vec![id(&root)], NodeKind::Message, nonce, "sibling", 0))
+        .collect();
+    for (index, wire) in candidates.iter_mut().enumerate() {
+        wire.envelope.authored_at_ms = 1_100 + i64::try_from(index).expect("small");
+        // Re-sign over the real time so the fixture is a node a Hub would store.
+        wire.envelope.signature = Signature::Ed25519([u8::try_from(index + 1).expect("small"); 64]);
+    }
+    cache.ingest_node(&root).expect("root");
+    let mut siblings: Vec<(NodeId, i64)> = Vec::new();
+    for wire in &candidates {
+        cache.ingest_node(wire).expect("sibling");
+        siblings.push((id(wire), wire.envelope.authored_at_ms));
+    }
+    siblings.sort_by_key(|(id, at)| (*at, *id));
+    let mut by_hash = siblings.clone();
+    by_hash.sort_by_key(|(id, _)| *id);
+    assert_ne!(
+        siblings.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        by_hash.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "the fixture needs hash order to disagree with authoring order"
+    );
+
+    let order = cache.linear_stream(SPACE).expect("stream");
+    assert_eq!(order[0], id(&root), "the root still comes first");
+    assert_eq!(
+        order[1..].to_vec(),
+        siblings.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        "ready siblings render in authored order"
+    );
+}
+
+#[test]
+fn linear_stream_places_a_late_authored_reply_after_its_parent_not_before() {
+    // Causality beats time: a reply stamped *earlier* than its parent (a
+    // skewed clock, an import) must still follow it.
+    let mut cache = cache();
+    let parent = node(vec![], NodeKind::Message, 1, "parent", 5_000);
+    let reply = node(vec![id(&parent)], NodeKind::Message, 2, "reply", 1_000);
+    let other = node(vec![], NodeKind::Message, 3, "another room root", 2_000);
+    for wire in [&parent, &reply, &other] {
+        cache.ingest_node(wire).expect("ingest");
+    }
+    let order = cache.linear_stream(SPACE).expect("stream");
+    let position = |target: NodeId| order.iter().position(|n| *n == target).expect("present");
+    assert!(
+        position(id(&parent)) < position(id(&reply)),
+        "a parent always precedes its child: {order:?}"
+    );
+    assert!(
+        position(id(&other)) < position(id(&reply)),
+        "the older root is out before the newer reply to a later parent"
+    );
 }
 
 #[test]

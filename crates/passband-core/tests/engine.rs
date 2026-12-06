@@ -18,17 +18,18 @@ use common::{SPACE, naming_op, topic};
 use passband_conformance::link_budget::{CongestionController, LinkModel};
 use passband_core::sync::FrameLog;
 use passband_core::transport::{
-    FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
+    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError,
 };
 use passband_core::{
-    Core, CoreError, Draft, EntryStatus, Environment, NodeSigner, PendingWrite, SpaceConfig,
-    SyncPath, sync, wire,
+    Core, CoreError, Draft, EntryStatus, Environment, NodeSigner, PendingWrite, SpaceCache,
+    SpaceConfig, SyncPath, sync, wire,
 };
 use passband_proto::{
     Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
-    PROTOCOL_VERSION, PrincipalId, RefusalCode, Signature, SignedNamingOp, SpaceId,
-    SpaceVisibility, StreamCursor, Topic, TopicId, WireNode, canonical_cbor, canonical_decode,
-    node_id, payload_digest,
+    PROTOCOL_VERSION, PrincipalId, ReactionPayload, RedactPayload, RefusalCode, Signature,
+    SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor, Topic, TopicId, WireNode,
+    canonical_cbor, canonical_decode, node_id, payload_digest,
 };
 
 const ME: PrincipalId = PrincipalId([0x44; 32]);
@@ -172,6 +173,10 @@ struct HubState {
     by_nonce: BTreeMap<(PrincipalId, [u8; 16]), NodeId>,
     /// Every submitted node, as received, in call order.
     submissions: Vec<Vec<u8>>,
+    /// The Layer 2 request field each submission carried, in the same order
+    /// (RFC 001 §2.4). A real Hub needs it to place the node; a test asserts a
+    /// transport did not drop it.
+    targets: Vec<Option<PostTarget>>,
     /// Commit the Nth submission, then fail the call (a crash mid-flush).
     fail_after_commit: Option<usize>,
     /// Acknowledge every submission with this id instead of the real one.
@@ -361,10 +366,11 @@ impl HubTransport for FakeHub {
         })
     }
 
-    fn submit(&self, node: &WireNode) -> Result<SubmitOutcome, TransportError> {
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
         let mut state = self.state.borrow_mut();
-        state.submissions.push(canonical_cbor(node));
-        let outcome = Self::admit(&mut state, node);
+        state.submissions.push(canonical_cbor(&post.node));
+        state.targets.push(post.target.clone());
+        let outcome = Self::admit(&mut state, &post.node);
         if let Some(lie) = state.lie_with {
             return Ok(SubmitOutcome::Accepted {
                 node_id: lie,
@@ -479,10 +485,10 @@ impl HubTransport for Throttled<'_> {
         })
     }
 
-    fn submit(&self, node: &WireNode) -> Result<SubmitOutcome, TransportError> {
-        let up = wire::encode_batch(&[Frame::Node(node.clone())]).len();
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+        let up = wire::encode_batch(&[Frame::Node(post.node.clone())]).len();
         self.charge(up, 48);
-        self.inner.submit(node)
+        self.inner.submit(post)
     }
 }
 
@@ -883,6 +889,81 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
 }
 
 #[test]
+// r[verify req-dag-09] An admission violation is refused, never stored.
+fn an_over_limit_draft_is_refused_and_the_outbox_stays_usable() {
+    // #94: `enqueue` used to persist before validating, so a 17-parent draft
+    // became a durable row that `pending()`/`timeline()` could not decode:
+    // every later send and read failed until the database was deleted.
+    let hub = FakeHub::new(5_000);
+    seed_room(&hub, 20, topic(0x69));
+    let mut core = core_with(22);
+    core.sync(&hub).expect("sync");
+
+    let timeline = core.timeline(SPACE).expect("timeline before");
+    let parents: Vec<NodeId> = timeline
+        .iter()
+        .filter(|entry| !matches!(entry.status, EntryStatus::Refused(_)))
+        .take(passband_proto::MAX_PARENTS + 1)
+        .map(|entry| entry.node_id)
+        .collect();
+    assert_eq!(
+        parents.len(),
+        passband_proto::MAX_PARENTS + 1,
+        "the fixture needs one parent past the cap"
+    );
+
+    let refused = core.enqueue(Draft::text(SPACE, parents.clone(), "too many parents"));
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("too many parents")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        core.cache().outbox_len().expect("len"),
+        0,
+        "a refused draft must never reach the outbox"
+    );
+
+    // The outbox is still readable and still accepts valid drafts: the same
+    // reads and sends that the bad row used to break.
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 0);
+    assert_eq!(core.timeline(SPACE).expect("timeline after").len(), 20);
+    let before = core.enqueue(Draft::text(SPACE, vec![parents[0]], "still works"));
+    assert!(before.is_ok(), "{before:?}");
+    let reply = before.expect("valid send");
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 1);
+    assert_eq!(core.timeline(SPACE).expect("timeline").len(), 21);
+    core.enqueue(Draft::text(
+        SPACE,
+        vec![reply.node_id().expect("signed")],
+        "and a reply to the draft",
+    ))
+    .expect("a queued draft is a valid parent");
+
+    // The same class, one rule further: an encoded node above
+    // `MAX_NODE_BYTES` is a WireNode the decoder refuses, so it must not be
+    // stored either (RFC 001 §2.5 rule 4).
+    let huge = "x".repeat(passband_proto::MAX_NODE_BYTES);
+    let refused = core.enqueue(Draft::text(SPACE, vec![parents[0]], &huge));
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("MAX_NODE_BYTES")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(core.cache().outbox_len().expect("len"), 2);
+    assert_eq!(core.pending(SPACE).expect("pending").len(), 2);
+    assert_eq!(
+        core.timeline(SPACE).expect("timeline").len(),
+        22,
+        "the rest of the outbox and mirror still read"
+    );
+}
+
+#[test]
 fn a_payload_whose_kind_disagrees_with_the_draft_is_refused() {
     let mut core = core_with(20);
     let mut draft = Draft::text(SPACE, vec![], "hi");
@@ -1018,6 +1099,630 @@ fn a_cross_topic_merge_is_reported_not_silently_dropped() {
                 .contains(&merge)
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// #92: topic leaves, target_topic, quotes, parents, refusals, other kinds
+// ---------------------------------------------------------------------------
+
+/// A room with a root and one reply, in a known topic.
+fn one_room(hub: &FakeHub, topic_id: TopicId) -> (NodeId, NodeId) {
+    let root = hub.publish(&foreign(vec![], 0, "root"));
+    hub.publish_op(create_topic(topic_id, root, "general", 1_700_000_000_000));
+    let reply = hub.publish(&foreign(vec![root], 1, "the only reply"));
+    (root, reply)
+}
+
+#[test]
+// r[verify req-dag-03] The frontier is every leaf of the topic, derived.
+fn topic_leaves_is_the_frontier_and_a_send_continues_it_exactly() {
+    // RFC 001 §2.5: empty parents on a non-empty topic are refused, and the
+    // frontier a client must name is the topic's leaves. Before #92 the shell
+    // guessed "the newest row", which is one tip, not the frontier.
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x72);
+    let (root, reply) = one_room(&hub, general);
+    // Two independent children of the reply: the frontier is two leaves.
+    let left = hub.publish(&foreign(vec![reply], 2, "left branch"));
+    let right = hub.publish(&foreign(vec![reply], 3, "right branch"));
+    let mut core = core_with(31);
+    core.sync(&hub).expect("sync");
+
+    let mut leaves = core.topic_leaves(SPACE, general).expect("leaves");
+    leaves.sort();
+    let mut expected = vec![left, right];
+    expected.sort();
+    assert_eq!(leaves, expected, "the frontier is every leaf, not one tip");
+    assert!(!leaves.contains(&root) && !leaves.contains(&reply));
+
+    // Naming the frontier is accepted by the local §2.4 check...
+    let draft = Draft::text(SPACE, leaves.clone(), "continuing both branches").in_topic(general);
+    let write = core
+        .enqueue(draft)
+        .expect("the frontier is a legal parent set");
+
+    // ...and the Hub sees the target topic with the node, not just the node.
+    assert!(write.node_id().is_some());
+    let report = core.flush_outbox(&hub).expect("flush");
+    assert_eq!(report.acked.len(), 1);
+    let state = hub.state.borrow();
+    assert_eq!(
+        state.targets.last().cloned().expect("a submission"),
+        Some(PostTarget::Topic(general)),
+        "the target_topic must reach the transport, or a real Hub cannot place the reply"
+    );
+    drop(state);
+    // The merge joined both branches, so the frontier is the new node alone.
+    assert_eq!(
+        core.topic_leaves(SPACE, general).expect("leaves"),
+        vec![report.acked[0].node_id]
+    );
+}
+
+#[test]
+fn a_reply_that_names_another_topics_topic_is_refused_before_it_is_queued() {
+    // RFC 001 §2.4: `UnattachedReply`. A real Hub refuses this, so storing it
+    // would leave a draft that jams the outbox until it is refused (the #94
+    // shape, one rule along).
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x73);
+    let elsewhere = topic(0x74);
+    let (_, reply) = one_room(&hub, general);
+    let other_root = hub.publish(&foreign(vec![], 50_000, "another room"));
+    hub.publish_op(create_topic(
+        elsewhere,
+        other_root,
+        "elsewhere",
+        1_700_000_200_000,
+    ));
+    let mut core = core_with(32);
+    core.sync(&hub).expect("sync");
+
+    let refused = core.enqueue(Draft::text(SPACE, vec![reply], "wrong room").in_topic(elsewhere));
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("UnattachedReply")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(core.cache().outbox_len().expect("len"), 0);
+
+    // A reply may not open a topic either: only a root does that.
+    let refused = core.enqueue(
+        Draft::text(SPACE, vec![reply], "opening a room").with_target_topic(PostTarget::NewTopic {
+            topic_id: elsewhere,
+            slug: "nope".to_owned(),
+            default_lens: LensKind::Stream,
+        }),
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(CoreError::InvalidDraft(message)) if message.contains("must continue an existing topic")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(core.cache().outbox_len().expect("len"), 0);
+
+    // And the right topic is accepted — the check is not just "refuse replies".
+    core.enqueue(Draft::text(SPACE, vec![reply], "right room").in_topic(general))
+        .expect("the parents' own topic is legal");
+}
+
+#[test]
+fn a_queued_draft_remembers_its_target_topic_across_a_restart() {
+    // A draft queued offline is submitted after a restart, by which time the
+    // partition may have changed. Re-deriving the target would put the message
+    // in a different room than the user wrote it for, so it is stored.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("core.sqlite");
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x75);
+    let (_, reply) = one_room(&hub, general);
+    let mut core =
+        Core::open(&path, Arc::new(TestSigner(ME)), Arc::new(TestEnv::new(33))).expect("open");
+    core.register_space(SpaceConfig {
+        space_id: SPACE,
+        visibility: SpaceVisibility::PublicSigned,
+    })
+    .expect("register");
+    core.sync(&hub).expect("sync");
+    let new_topic = PostTarget::NewTopic {
+        topic_id: topic(0x76),
+        slug: "a-fresh-room".to_owned(),
+        default_lens: LensKind::Board,
+    };
+    let root_draft =
+        Draft::text(SPACE, vec![], "opening a board").with_target_topic(new_topic.clone());
+    let root = core.enqueue(root_draft).expect("root with a new topic");
+    core.enqueue(Draft::text(SPACE, vec![reply], "queued reply").in_topic(general))
+        .expect("reply");
+    drop(core);
+
+    let core =
+        Core::open(&path, Arc::new(TestSigner(ME)), Arc::new(TestEnv::new(34))).expect("reopen");
+    let queued = core.cache().outbox().expect("outbox");
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].target_topic.as_ref(), Some(&new_topic));
+    assert_eq!(
+        queued[1].target_topic,
+        Some(PostTarget::Topic(general)),
+        "the reply still names the room the user wrote it for"
+    );
+    assert_eq!(queued[0].key().2, root.client_nonce);
+}
+
+#[test]
+fn quotes_are_encoded_into_the_signed_payload_and_read_back_on_the_row() {
+    // RFC 001 §2.2: a partial quote is a node id plus a UTF-8 byte span. The
+    // span belongs to the *quoted* body, so the shell's selection offset goes
+    // straight through.
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x77);
+    let (root, _) = one_room(&hub, general);
+    let mut core = core_with(35);
+    core.sync(&hub).expect("sync");
+
+    let quote = passband_proto::PartialQuote {
+        target: root,
+        start_utf8: 0,
+        end_utf8: 4,
+    };
+    let write = core
+        .enqueue(
+            Draft::text_quoting(SPACE, vec![root], "yes, this part", vec![quote.clone()])
+                .in_topic(general),
+        )
+        .expect("enqueue a quote reply");
+    let entry = core
+        .pending(SPACE)
+        .expect("pending")
+        .into_iter()
+        .find(|entry| entry.node_id == write.node_id().expect("signed"))
+        .expect("the queued row");
+    assert_eq!(entry.quotes, vec![quote.clone()], "quotes ride the row");
+    assert_eq!(entry.parents, vec![root], "and so do the parents");
+
+    // The signed payload is what the signature covers: decode it back the way a
+    // Hub does, and the quote must be there.
+    let wire = write.wire.clone().expect("signed");
+    let decoded = canonical_decode::<NodePayload>(wire.payload.as_deref().expect("body"))
+        .expect("a Hub decodes the payload");
+    match decoded {
+        NodePayload::Message(message) => assert_eq!(message.quotes, vec![quote]),
+        other => panic!("wrong payload kind: {other:?}"),
+    }
+}
+
+#[test]
+fn a_plain_text_row_carries_its_parents_and_an_empty_quote_list() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x78);
+    let (root, reply) = one_room(&hub, general);
+    let mut core = core_with(36);
+    core.sync(&hub).expect("sync");
+    let timeline = core.timeline(SPACE).expect("timeline");
+    let root_row = timeline
+        .iter()
+        .find(|entry| entry.node_id == root)
+        .expect("root row");
+    assert!(root_row.parents.is_empty(), "a root names no parents");
+    assert!(root_row.quotes.is_empty());
+    let reply_row = timeline
+        .iter()
+        .find(|entry| entry.node_id == reply)
+        .expect("reply row");
+    assert_eq!(
+        reply_row.parents,
+        vec![root],
+        "a reply names what it answers"
+    );
+}
+
+#[test]
+// r[verify req-dag-11+2] An annotation has no parents and a real target.
+fn an_annotations_payload_kinds_are_queued_and_decoded_by_core() {
+    // #92 item 7: only text messages could be queued. A reaction, an edit and a
+    // redaction are detached annotations (RFC 001 §2.3, REQ-DAG-11).
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x79);
+    let (root, _) = one_room(&hub, general);
+    let mut core = core_with(37);
+    core.sync(&hub).expect("sync");
+
+    let reaction = core
+        .enqueue_annotation(
+            SPACE,
+            NodeKind::Reaction,
+            root,
+            canonical_cbor(&NodePayload::Reaction(ReactionPayload {
+                emote_ref: passband_proto::EmoteRef::Unicode {
+                    value: "🐶".to_owned(),
+                },
+                placement: None,
+                remove: false,
+            })),
+        )
+        .expect("a reaction");
+    let reaction_row = core
+        .pending(SPACE)
+        .expect("pending")
+        .into_iter()
+        .find(|entry| entry.node_id == reaction.node_id().expect("signed"))
+        .expect("the reaction row");
+    assert_eq!(reaction_row.kind, NodeKind::Reaction);
+    assert!(
+        reaction_row.parents.is_empty(),
+        "an annotation has no parent edges"
+    );
+
+    let redact = core
+        .enqueue_annotation(
+            SPACE,
+            NodeKind::Redact,
+            root,
+            canonical_cbor(&NodePayload::Redact(RedactPayload {
+                reason: Some("off topic".to_owned()),
+            })),
+        )
+        .expect("a redaction");
+    assert!(redact.node_id().is_some());
+    let edit = core
+        .enqueue_annotation(
+            SPACE,
+            NodeKind::Edit,
+            root,
+            canonical_cbor(&NodePayload::Edit(passband_proto::EditPayload::Message(
+                MessagePayload {
+                    body: "fixed".to_owned(),
+                    quotes: Vec::new(),
+                    cross_posts: Vec::new(),
+                    attachments: Vec::new(),
+                    emote_refs: Vec::new(),
+                },
+            ))),
+        )
+        .expect("an edit");
+    assert!(edit.node_id().is_some());
+    assert_eq!(core.cache().outbox_len().expect("len"), 3);
+
+    // Not an annotation, an unknown target, and a target that is itself an
+    // annotation are all refused rather than queued.
+    let refused = core.enqueue_annotation(SPACE, NodeKind::Message, root, Vec::new());
+    assert!(
+        matches!(refused, Err(CoreError::InvalidDraft(_))),
+        "{refused:?}"
+    );
+    let refused = core.enqueue_annotation(SPACE, NodeKind::Reaction, NodeId([9; 32]), Vec::new());
+    assert!(
+        matches!(refused, Err(CoreError::InvalidDraft(_))),
+        "{refused:?}"
+    );
+    let refused = core.enqueue_annotation(
+        SPACE,
+        NodeKind::Reaction,
+        reaction.node_id().expect("id"),
+        Vec::new(),
+    );
+    assert!(
+        matches!(refused, Err(CoreError::InvalidDraft(_))),
+        "{refused:?}"
+    );
+    assert_eq!(core.cache().outbox_len().expect("len"), 3);
+
+    // An edit is an annotation, so the Hub admits it; a redaction and a
+    // reaction too. The fake Hub checks kinds the way the store does.
+    let report = core.flush_outbox(&hub).expect("flush");
+    assert_eq!(report.acked.len(), 3);
+    assert!(report.refused.is_empty());
+}
+
+#[test]
+fn a_purged_payload_is_distinguishable_from_an_empty_one() {
+    // REQ-DAG-12 and #92 item 7: `text == nil` covered a purged body, an empty
+    // body and an undecodable one, so a row could not say "Payload purged".
+    // `payload_present` is the field that separates them: a purge is a stored
+    // row with no payload bytes, an empty body is stored bytes that decode to
+    // no text.
+    let root = foreign(vec![], 0, "root");
+    let empty = foreign(vec![node_id(&root.envelope)], 1, "");
+    let purged = foreign(vec![node_id(&root.envelope)], 2, "taken down");
+    let mut header_only = purged.clone();
+    header_only.payload = None;
+
+    let mut cache = SpaceCache::open_in_memory().expect("cache");
+    cache
+        .register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+    for wire in [&root, &empty, &header_only] {
+        cache.ingest_node(wire).expect("ingest");
+    }
+    let purged_row = cache
+        .node(SPACE, node_id(&header_only.envelope))
+        .expect("read")
+        .expect("row");
+    assert!(
+        purged_row.payload.is_none(),
+        "a purge is a stored envelope with no body: the row says so"
+    );
+    let empty_row = cache
+        .node(SPACE, node_id(&empty.envelope))
+        .expect("read")
+        .expect("row");
+    assert!(
+        empty_row.payload.is_some(),
+        "an empty body is still a present payload"
+    );
+    assert_eq!(
+        passband_core::search::payload_text(empty_row.payload.as_deref().expect("present")),
+        None,
+        "an empty body has no text, which is why `text` alone cannot say 'purged'"
+    );
+}
+
+#[test]
+fn a_system_event_has_a_display_string_not_an_empty_row() {
+    // #92 item 7: `payload_text` returned `None` for `SystemEvent`, so a join
+    // notice rendered as a blank row.
+    let payload = canonical_cbor(&NodePayload::SystemEvent(
+        passband_proto::SystemEventPayload::Joined {
+            principal: PrincipalId([0xAB; 32]),
+        },
+    ));
+    let text = passband_core::search::payload_text(&payload).expect("a system event has text");
+    assert!(text.contains("joined"), "{text}");
+    assert!(text.contains("abababab"), "the actor is named: {text}");
+    assert_eq!(
+        passband_core::search::system_event_text(&passband_proto::SystemEventPayload::TopicEvent {
+            topic_id: topic(1),
+            summary: "#general was carved out".to_owned(),
+        }),
+        "#general was carved out"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #92: carve preview and naming operations decode their refusals
+// ---------------------------------------------------------------------------
+
+/// A room whose stream is `root -> a -> b -> c`, with the topic created.
+fn seeded_stream(hub: &FakeHub, topic_id: TopicId, length: usize) -> Vec<NodeId> {
+    let root = hub.publish(&foreign(vec![], 0, "root"));
+    hub.publish_op(create_topic(topic_id, root, "general", 1_700_000_000_000));
+    let mut chain = vec![root];
+    for n in 1..length {
+        let parent = *chain.last().expect("root");
+        chain.push(hub.publish(&foreign(vec![parent], n as u64, "reply")));
+    }
+    chain
+}
+
+#[test]
+// r[verify req-dag-07] Preview and Name cannot disagree.
+// r[verify req-dag-08] A refusal leaves the partition byte-identical.
+// r[verify req-dag-06] Name then Unname restores the partition.
+fn preview_and_name_agree_and_a_whole_topic_or_a_root_is_refused_with_its_node() {
+    // REQ-DAG-07: Preview and Name must not disagree. The refusals #92 asks for
+    // are the ones a UI attaches inline, so they must carry the id.
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x7b);
+    let chain = seeded_stream(&hub, general, 4);
+    let mut core = core_with(40);
+    core.sync(&hub).expect("sync");
+
+    // A carve of the middle of the stream is a legal run.
+    let carve_topic = topic(0x7c);
+    let preview = passband_dag::carve::preview(
+        &core.cache().space_state(SPACE).expect("state"),
+        &[chain[1]],
+    )
+    .expect("a middle carve is legal");
+    assert_eq!(preview.home, general);
+    assert_eq!(preview.run_root, chain[1]);
+    assert_eq!(preview.nodes.len(), 3, "the run and everything below it");
+
+    let outcome = core
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: carve_topic,
+                tops: vec![chain[1]],
+                slug: "tangent".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name applies");
+    assert_eq!(outcome, Some(carve_topic));
+    // The carved nodes moved: the topic's own stream is the source root only.
+    assert_eq!(
+        core.linear_stream(SPACE, general).expect("source"),
+        vec![chain[0]],
+        "the run left the source topic"
+    );
+    assert_eq!(
+        core.linear_stream(SPACE, carve_topic).expect("carved"),
+        chain[1..].to_vec()
+    );
+    // And it is undone by Unname (REQ-DAG-06).
+    core.apply_naming_op(
+        SPACE,
+        NamingOpKind::Unname {
+            topic_id: carve_topic,
+        },
+    )
+    .expect("unname");
+    assert_eq!(core.linear_stream(SPACE, general).expect("restored"), chain);
+
+    // A carve that would take the whole topic: `WholeTopic`, with the topic id.
+    let whole = core.apply_naming_op(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(0x7d),
+            tops: vec![chain[0]],
+            slug: "everything".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    match whole {
+        Err(CoreError::Refused(RefusalCode::WholeTopic { topic_id })) => {
+            assert_eq!(topic_id, general);
+        },
+        other => panic!("expected WholeTopic, got {other:?}"),
+    }
+    // A refusal changes nothing (REQ-DAG-08).
+    assert_eq!(
+        core.linear_stream(SPACE, general).expect("unchanged"),
+        chain
+    );
+    assert_eq!(core.topics(SPACE).expect("topics").len(), 1);
+
+    // A carve whose run root is parentless: `ParentlessRoot`, with the node.
+    // A parentless root needs a home before it can be carved at all, so the
+    // fixture puts a second root into a topic of its own and moves it into
+    // `general` — which then holds two parentless roots and more than one run,
+    // so carving just the root is neither `WholeTopic` nor `UnknownNode`.
+    let side = hub.publish(&foreign(vec![], 9_000, "another root"));
+    let second = topic(0x7e);
+    hub.publish_op(create_topic(second, side, "second", 1_700_000_300_000));
+    let mut core2 = core_with(41);
+    core2.sync(&hub).expect("sync");
+    core2
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![side],
+                dest_topic: general,
+            },
+        )
+        .expect("move the second root into general");
+    let outcome = core2.apply_naming_op(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(0x7f),
+            tops: vec![side],
+            slug: "from-root".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    match outcome {
+        Err(CoreError::Refused(RefusalCode::ParentlessRoot { node_id })) => {
+            assert_eq!(node_id, side);
+        },
+        other => panic!("expected ParentlessRoot, got {other:?}"),
+    }
+    // Unname cannot dissolve a top-level topic either.
+    let outcome = core2.apply_naming_op(SPACE, NamingOpKind::Unname { topic_id: general });
+    match outcome {
+        Err(CoreError::Refused(RefusalCode::TopLevelTopic { topic_id })) => {
+            assert_eq!(topic_id, general);
+        },
+        other => panic!("expected TopLevelTopic, got {other:?}"),
+    }
+    // A duplicate slug is refused and names the slug.
+    let other_topic = topic(0x82);
+    core2
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: other_topic,
+                tops: vec![chain[1]],
+                slug: "tangent-again".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("a carved topic");
+    let outcome = core2.apply_naming_op(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: other_topic,
+            slug: "general".to_owned(),
+        },
+    );
+    match outcome {
+        Err(CoreError::Refused(RefusalCode::DuplicateSlug { slug })) => assert_eq!(slug, "general"),
+        other => panic!("expected DuplicateSlug, got {other:?}"),
+    }
+}
+
+#[test]
+// r[verify req-dag-13] A signed op replays to the same partition.
+fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
+    // REQ-DAG-13: the op this device applies must be replayable from its signed
+    // form alone, or a mirror would derive a different partition.
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x80);
+    let chain = seeded_stream(&hub, general, 3);
+    let mut core = core_with(42);
+    core.sync(&hub).expect("sync");
+    let carved = topic(0x81);
+    core.apply_naming_op(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: carved,
+            tops: vec![chain[1]],
+            slug: "tangent".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("name");
+
+    let applied = core.cache().space_state(SPACE).expect("state");
+    // A *fresh* engine holding the same nodes, with no naming ops applied: only
+    // the signed log can produce the partition, so replaying into the engine
+    // that already holds it would prove nothing.
+    let mut fresh = core_with(43);
+    // Parents first: a `BTreeMap` walk would hit a child before its parent.
+    let nodes: Vec<_> = core
+        .cache()
+        .nodes(SPACE)
+        .expect("nodes")
+        .into_values()
+        .collect();
+    let mut pending = nodes;
+    while !pending.is_empty() {
+        let before = pending.len();
+        let mut remaining = Vec::new();
+        for wire in pending {
+            match fresh.cache_mut().ingest_node(&wire) {
+                Ok(_) => {},
+                Err(CoreError::ParentMissing(_)) => remaining.push(wire),
+                Err(error) => panic!("ingest: {error:?}"),
+            }
+        }
+        assert!(
+            remaining.len() < before,
+            "no node could be ingested: the fixture has a cycle"
+        );
+        pending = remaining;
+    }
+    let mut log = FrameLog::new(SPACE);
+    for frame in hub.frames() {
+        log.push(frame);
+    }
+    // The cache's own naming log is what carries our applied op.
+    let snapshot = core.cache().snapshot(SPACE).expect("snapshot");
+    assert_eq!(snapshot.naming_ops.len(), 2, "CreateTopic + Name");
+    for (_, body) in &snapshot.naming_ops {
+        log.push(Frame::NamingOp(
+            canonical_decode(body).expect("a stored op is canonical"),
+        ));
+    }
+    // Nothing is named before the log is replayed.
+    assert!(
+        fresh.topics(SPACE).expect("topics").is_empty(),
+        "a fresh engine derives no topics from nodes alone"
+    );
+    fresh.replay(&log).expect("replay");
+    let replayed_state = fresh.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        applied.topics, replayed_state.topics,
+        "a replayed log derives the same topic rows"
+    );
+    assert_eq!(applied.move_ledger, replayed_state.move_ledger);
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 //!   retry either finds the queued row or is rejected as a nonce reuse. The Hub
 //!   dedupes on the same key, which is what makes the retry safe on its side too.
 
+use passband_dag::PostTarget;
 use passband_proto::{
     NodeId, NodeKind, PrincipalId, RefusalCode, SpaceId, WireNode, canonical_cbor, canonical_decode,
 };
@@ -33,6 +34,13 @@ pub struct PendingWrite {
     pub kind: NodeKind,
     /// Annotation target, `Some` for `Edit`/`Redact`/`Reaction`/`Vote`.
     pub target: Option<NodeId>,
+    /// The `target_topic` this draft must be submitted with (RFC 001 §2.4).
+    ///
+    /// Stored, not derived: a draft queued offline is submitted after a
+    /// restart, hours later, by which time the partition may have changed.
+    /// Re-deriving it then would submit the node into a different topic than
+    /// the one the user wrote it for.
+    pub target_topic: Option<PostTarget>,
     /// Body bytes as authored locally.
     pub payload: Vec<u8>,
     /// Client-asserted authoring time.
@@ -66,6 +74,7 @@ impl PendingWrite {
             attempts: 0,
             kind: NodeKind::Message,
             target: None,
+            target_topic: None,
             payload: Vec::new(),
             authored_at_ms: 0,
             wire: None,
@@ -118,6 +127,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CoreError> {
             kind         INTEGER NOT NULL CHECK (kind BETWEEN 0 AND 10),
             target_id    BLOB    CHECK (target_id IS NULL OR length(target_id) = 32),
             parents      BLOB    NOT NULL,
+            -- Canonical CBOR of the Layer 2 request field (RFC 001 §2.4),
+            -- `NULL` for a node that names no topic (a detached annotation).
+            target_topic BLOB,
             authored_at_ms INTEGER NOT NULL,
             payload      BLOB    NOT NULL,
             attempts     INTEGER NOT NULL DEFAULT 0,
@@ -131,7 +143,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), CoreError> {
     )?;
     // Files created before the signed outbox existed get the two columns
     // added in place; `CREATE TABLE IF NOT EXISTS` alone would leave them out.
-    for column in ["wire", "refusal"] {
+    for column in ["wire", "refusal", "target_topic"] {
         let present: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('outbox') WHERE name = ?1")?
             .exists(params![column])?;
@@ -150,8 +162,8 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
     let changed = conn.execute(
         "INSERT OR IGNORE INTO outbox (
             space_id, author_id, client_nonce, kind, target_id, parents,
-            authored_at_ms, payload, wire
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            target_topic, authored_at_ms, payload, wire
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             write.space_id.0.as_slice(),
             write.author.0.as_slice(),
@@ -159,6 +171,7 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
             write.kind as i64,
             write.target.map(|t| t.0.to_vec()),
             canonical_cbor(&write.parents),
+            write.target_topic.as_ref().map(crate::target::encode),
             write.authored_at_ms,
             write.payload,
             write.wire.as_ref().map(canonical_cbor),
@@ -171,7 +184,7 @@ pub(crate) fn enqueue(conn: &Connection, write: &PendingWrite) -> Result<bool, C
 pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT space_id, author_id, client_nonce, kind, target_id, parents,
-                authored_at_ms, payload, attempts, wire, refusal
+                authored_at_ms, payload, attempts, wire, refusal, target_topic
          FROM outbox ORDER BY ord",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -187,6 +200,7 @@ pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError>
             row.get::<_, i64>(8)?,
             row.get::<_, Option<Vec<u8>>>(9)?,
             row.get::<_, Option<Vec<u8>>>(10)?,
+            row.get::<_, Option<Vec<u8>>>(11)?,
         ))
     })?;
     let mut out = Vec::new();
@@ -203,6 +217,7 @@ pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError>
             attempts,
             wire,
             refusal,
+            target_topic,
         ) = row?;
         out.push(PendingWrite {
             space_id: space_of(&space)?,
@@ -215,6 +230,10 @@ pub(crate) fn pending(conn: &Connection) -> Result<Vec<PendingWrite>, CoreError>
             .ok_or_else(|| CoreError::Corrupt("outbox kind out of range".to_owned()))?,
             target: target.as_deref().map(node_of).transpose()?,
             parents: passband_proto::canonical_decode::<Vec<NodeId>>(&parents)?,
+            target_topic: target_topic
+                .as_deref()
+                .map(crate::target::decode)
+                .transpose()?,
             authored_at_ms,
             payload,
             attempts: u32::try_from(attempts)

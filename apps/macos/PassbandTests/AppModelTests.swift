@@ -101,7 +101,8 @@ final class AppModelTests: XCTestCase {
         let phantom = StreamRow(
             entry: FfiEntry(
                 nodeId: Data(repeating: 0x5A, count: 32), author: world.me.principal,
-                authoredAtMs: 0, kind: 0, text: "ghost", status: .confirmed
+                authoredAtMs: 0, kind: 0, parents: [], text: "ghost", payloadPresent: true,
+                quotes: [], status: .confirmed
             ),
             people: world.people, sending: false
         )

@@ -133,15 +133,37 @@ impl Dag {
     /// Deterministic causal order: every node appears after all of its parents.
     #[must_use]
     pub fn topological_order(&self) -> Vec<NodeId> {
+        self.topological_order_by(|id, _| *id)
+    }
+
+    /// Deterministic causal order with a caller-chosen tie-break among the
+    /// nodes that are ready at the same time.
+    ///
+    /// Causality is still absolute: a node is only eligible once every parent
+    /// has been emitted, so a later-authored child can never overtake its
+    /// parent. `key` only decides between nodes whose parents are all already
+    /// out — two siblings, or a reply racing a newer message. RFC 001 §4.2
+    /// requires parents-before-children and nothing stronger, so a caller may
+    /// pick any order it likes here and stay conformant; a chat stream passes
+    /// `(authored_at_ms, NodeId)` so a room reads in the order people wrote.
+    ///
+    /// The key also receives the node's parents, for callers whose ordering
+    /// depends on graph shape rather than a stored value.
+    #[must_use]
+    pub fn topological_order_by<K, F>(&self, key: F) -> Vec<NodeId>
+    where
+        K: Ord,
+        F: Fn(&NodeId, &[NodeId]) -> K,
+    {
         let mut remaining = self.parents.clone();
-        let mut ready: BTreeSet<NodeId> = remaining
+        let mut ready: BTreeSet<(K, NodeId)> = remaining
             .iter()
             .filter(|(_, parents)| parents.is_empty())
-            .map(|(id, _)| *id)
+            .map(|(id, parents)| (key(id, parents), *id))
             .collect();
         let mut order = Vec::with_capacity(remaining.len());
 
-        while let Some(next) = ready.pop_first() {
+        while let Some((_, next)) = ready.pop_first() {
             remaining.remove(&next);
             order.push(next);
             let mut unblocked = Vec::new();
@@ -155,7 +177,8 @@ impl Dag {
                     .iter()
                     .any(|parent| remaining.contains_key(parent));
                 if !still_blocked {
-                    ready.insert(id);
+                    let parents = &remaining[&id];
+                    ready.insert((key(&id, parents), id));
                 }
             }
         }
@@ -230,6 +253,47 @@ mod tests {
                 "{child:?} preceded its parent {parents:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_tie_break_reorders_siblings_but_never_a_parent() {
+        // Siblings the hash order would put out of order: 0x03 before 0x02.
+        let mut dag = Dag::new();
+        dag.insert(id(1), vec![]).expect("root");
+        dag.insert(id(3), vec![id(1)]).expect("right branch");
+        dag.insert(id(2), vec![id(1)]).expect("left branch");
+        dag.insert(id(4), vec![id(2), id(3)]).expect("merge");
+
+        // A key that mirrors a chat stream: authored_at_ms, then id. Node 2 is
+        // older than node 3, so it comes first even though its id sorts last.
+        let authored = |node: &NodeId| match node.0[0] {
+            1 => 1_000,
+            3 => 3_000,
+            _ => 2_000,
+        };
+        let order = dag.topological_order_by(|node, _| (authored(node), *node));
+        assert!(order.len() == 4);
+        assert!(
+            order.iter().position(|n| *n == id(2)) < order.iter().position(|n| *n == id(3)),
+            "the older sibling first: {order:?}"
+        );
+        // Causality still wins: no node moves ahead of a parent.
+        for (child, parents) in [
+            (id(2), id(1)),
+            (id(3), id(1)),
+            (id(4), id(2)),
+            (id(4), id(3)),
+        ] {
+            let parent_at = order.iter().position(|n| *n == parents).expect("parent");
+            let child_at = order.iter().position(|n| *n == child).expect("child");
+            assert!(
+                parent_at < child_at,
+                "{child:?} before its parent {parents:?}"
+            );
+        }
+        // A key that folds the parents in can distinguish merges from replies.
+        let merge_last = dag.topological_order_by(|node, parents| (parents.len(), *node));
+        assert_eq!(*merge_last.last().expect("something"), id(4));
     }
 
     #[test]

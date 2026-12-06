@@ -87,6 +87,21 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "func sync(",
         "func linearStream(",
         "func search(",
+        // The #92 surface: a shell needs each of these to exist, and the plan
+        // is for the Swift side to call them, not to reimplement them.
+        "func topicLeaves(",
+        "func previewCarve(",
+        "func applyNamingOp(",
+        "func enqueueAnnotation(",
+        "func enqueueReaction(",
+        "func enqueueRedact(",
+        "func enqueueEdit(",
+        "func maxParents(",
+        "func maxNodeBytes(",
+        "enum FfiRefusal",
+        "enum FfiPostTarget",
+        "enum FfiCarvePreview",
+        "struct FfiPartialQuote",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }
@@ -164,12 +179,16 @@ final class Signer: FfiSigner {
 final class Hub: FfiTransport {
     var accept = Data()
     var submitted = 0
+    var lastTarget: FfiPostTarget?
     func planSync(space: Data, cursor: FfiCursor?) throws -> FfiSyncReply { .upToDate }
     func frontier(space: Data, clientLeaves: [FfiLeaf]) throws -> FfiFrontierReply {
         throw FfiError.Transport(message: "unused")
     }
-    func submit(batch: Data) throws -> FfiSubmitOutcome {
+    func submit(batch: Data, targetTopic: FfiPostTarget?) throws -> FfiSubmitOutcome {
         submitted += 1
+        // The Layer 2 request field must reach the transport (#92 item 1); the
+        // smoke program asserts the topic it was handed is the one core named.
+        lastTarget = targetTopic
         return .accepted(nodeId: accept, seq: 1)
     }
 }
@@ -178,8 +197,16 @@ let path = CommandLine.arguments[1]
 let core = try PassbandCore.open(path: path, signer: Signer())
 let space = Data(repeating: 0x11, count: 32)
 try core.registerSpace(space: space, visibility: .publicSigned)
-let row = try core.enqueueText(space: space, parents: [], body: "hello from swift")
-print("pending=\(try core.outboxLen()) text=\(row.text ?? "")")
+print("limits=\(try core.maxParents())/\(try core.maxNodeBytes())")
+let row = try core.enqueueText(
+    space: space,
+    parents: [],
+    body: "hello from swift",
+    targetTopic: nil,
+    quotes: []
+)
+print("pending=\(try core.outboxLen()) text=\(row.text ?? "") present=\(row.payloadPresent)")
+print("parents=\(row.parents.count) quotes=\(row.quotes.count)")
 
 let hub = Hub()
 hub.accept = row.nodeId
