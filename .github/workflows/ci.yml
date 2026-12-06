@@ -69,6 +69,20 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+  macos-tokens:
+    name: macOS app design tokens
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Theme.swift must match a fresh export of docs/design-tokens.json, no
+      # other Swift file may hard-code a color or font size, and purple stays
+      # reserved for the encryption label (issue #13). Needs only python3 and
+      # grep. The xcodebuild build and XCTest suite need a macOS runner, which
+      # bills at 10x on a private repo, so they run locally for now
+      # (apps/macos/README.md).
+      - run: bash apps/macos/scripts/check-theme.sh
+
   clippy:
     name: cargo clippy
     runs-on: ubuntu-latest

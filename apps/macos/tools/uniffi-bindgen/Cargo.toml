@@ -1,0 +1,22 @@
+# The Swift binding generator for the macOS app.
+#
+# Kept outside the Cargo workspace (the empty `[workspace]` table below) so
+# the protocol crates never see an AGPL app tool in their dependency graph.
+# The `uniffi` version is pinned to exactly the one `passband-core` links:
+# the generator reads metadata the core library embeds, and the two must
+# agree on its format.
+[package]
+name = "passband-macos-uniffi-bindgen"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "=0.33.0", features = ["cli"] }
+
+[workspace]
