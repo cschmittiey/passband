@@ -1,0 +1,10 @@
+{
+  "type": "rich",
+  "version": "1.0",
+  "title": "A fallback title",
+  "author_name": "Ada",
+  "thumbnail_url": "https://cdn.bsky.app/dog.jpg",
+  "thumbnail_width": 320,
+  "thumbnail_height": 200,
+  "html": "<script>ignored()</script>"
+}

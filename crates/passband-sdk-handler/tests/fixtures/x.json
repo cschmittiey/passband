@@ -1,0 +1,20 @@
+{
+  "canonical_url": "https://x.com/ada/status/42",
+  "provider": "X",
+  "author_name": "Ada",
+  "author_handle": "ada",
+  "title": "Ada on X",
+  "body_excerpt": "Behold my very good dog.",
+  "media": [
+    {
+      "url": "https://video.twimg.com/dog.mp4",
+      "kind": "video",
+      "mime": "video/mp4",
+      "width": 1280,
+      "height": 720,
+      "thumbhash": null
+    }
+  ],
+  "published_at_ms": 1704067200000,
+  "interactive_kind": null
+}

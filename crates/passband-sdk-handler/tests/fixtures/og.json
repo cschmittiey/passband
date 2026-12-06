@@ -1,0 +1,28 @@
+{
+  "canonical_url": "https://studio.example/journal",
+  "provider": "Small Studio",
+  "author_name": null,
+  "author_handle": null,
+  "title": "Paint & Pixels",
+  "body_excerpt": "What we made this week.",
+  "media": [
+    {
+      "url": "https://studio.example/cover.webp",
+      "kind": "image",
+      "mime": null,
+      "width": 640,
+      "height": null,
+      "thumbhash": null
+    },
+    {
+      "url": "https://studio.example/second.png",
+      "kind": "image",
+      "mime": null,
+      "width": null,
+      "height": 120,
+      "thumbhash": null
+    }
+  ],
+  "published_at_ms": null,
+  "interactive_kind": null
+}

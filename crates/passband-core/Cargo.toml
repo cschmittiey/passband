@@ -24,6 +24,7 @@ uniffi = ["dep:uniffi", "uniffi/bindgen"]
 getrandom = "0.3"
 passband-dag.workspace = true
 passband-proto.workspace = true
+passband-sdk-handler.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 thiserror = "2"
 # Optional; MPL-2.0 (file-level copyleft, compatible with linking from an

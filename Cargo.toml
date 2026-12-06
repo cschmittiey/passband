@@ -25,7 +25,7 @@ passband-crypto = { path = "crates/passband-crypto" }
 passband-core = { path = "crates/passband-core" }
 passband-conformance = { path = "crates/passband-conformance" }
 passband-sdk-lens = { path = "crates/passband-sdk-lens" }
-passband-sdk-handler = { path = "crates/passband-sdk-handler" }
+passband-sdk-handler = { path = "crates/passband-sdk-handler", default-features = false }
 
 # The initial skeleton is deliberately std-only: every crate in this workspace
 # builds and tests offline with zero external dependencies. Crates that need
