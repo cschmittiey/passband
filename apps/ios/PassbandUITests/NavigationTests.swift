@@ -152,8 +152,14 @@ final class NavigationTests: XCTestCase {
     }
 
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, upward: Bool = true) {
-        for _ in 0..<3 where !element.isHittable {
-            if upward { app.swipeUp() } else { app.swipeDown() }
+        // A full-window swipe can begin on the composer or outside the
+        // centered stream on the Duo inner display or an iPad.
+        let stream = app.collectionViews.firstMatch
+        guard stream.waitForExistence(timeout: 5) else { return }
+        let upper = stream.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.29))
+        let lower = stream.coordinate(withNormalizedOffset: CGVector(dx: 0.48, dy: 0.66))
+        for _ in 0..<5 where !element.isHittable {
+            (upward ? lower : upper).press(forDuration: 0.05, thenDragTo: upward ? upper : lower)
         }
     }
 }
