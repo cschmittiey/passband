@@ -111,6 +111,13 @@ pub struct CacheSnapshot {
     pub layer2: Layer2Snapshot,
     /// `(node_id, body)` rows of the FTS index, sorted by id.
     pub fts: Vec<(NodeId, String)>,
+    /// `(topic_id, stored body)` rows of the layer 2 table, sorted by id.
+    ///
+    /// These are compared as bytes because `REQ-SYN-02` is about the stored
+    /// state, not just the derived one: a row whose bytes depend on whether
+    /// nodes arrived before or after a naming op would break byte-identity
+    /// between a continuously synced client and a replayed one.
+    pub topic_rows: Vec<(TopicId, Vec<u8>)>,
 }
 
 /// A SQLite-backed local mirror of one or more Spaces.
@@ -325,11 +332,27 @@ impl SpaceCache {
             let (id, body) = row?;
             fts.push((id_of(&id)?, body));
         }
+        let mut topic_rows = Vec::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT topic_id, body FROM topics WHERE space_id = ?1 ORDER BY topic_id")?;
+        let rows = stmt.query_map(params![key], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (id, body) = row?;
+            let id: [u8; 16] = id
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::Corrupt("topic id is not 16 bytes".to_owned()))?;
+            topic_rows.push((TopicId::from_bytes(id), body));
+        }
         Ok(CacheSnapshot {
             nodes,
             naming_ops,
             layer2: self.layer2(space)?,
             fts,
+            topic_rows,
         })
     }
 

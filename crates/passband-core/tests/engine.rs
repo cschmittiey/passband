@@ -20,12 +20,13 @@ use passband_core::transport::{
     FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
 };
 use passband_core::{
-    Core, CoreError, Draft, EntryStatus, Environment, NodeSigner, SpaceConfig, SyncPath, sync, wire,
+    Core, CoreError, Draft, EntryStatus, Environment, NodeSigner, PendingWrite, SpaceConfig,
+    SyncPath, sync, wire,
 };
 use passband_proto::{
     Frame, LensKind, NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId,
-    RefusalCode, Signature, SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor, TopicId,
-    WireNode, canonical_cbor, node_id, payload_digest,
+    RefusalCode, Signature, SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor, Topic, TopicId,
+    WireNode, canonical_cbor, canonical_decode, node_id, payload_digest,
 };
 
 const ME: PrincipalId = PrincipalId([0x44; 32]);
@@ -162,6 +163,10 @@ struct HubState {
     lie_with: Option<NodeId>,
     /// Drop the first frame of every delta batch.
     lossy_deltas: bool,
+    /// Accept even a node whose parents the Hub has never stored. A Hub does
+    /// not do this; it stands in for a client whose mirror is behind the write
+    /// it is acknowledging.
+    accept_orphans: bool,
 }
 
 struct FakeHub {
@@ -208,7 +213,7 @@ impl FakeHub {
             .envelope
             .parents
             .iter()
-            .find(|parent| !state.nodes.contains_key(parent))
+            .find(|parent| !state.accept_orphans && !state.nodes.contains_key(parent))
         {
             return SubmitOutcome::Refused(RefusalCode::UnknownNode { node_id: *parent });
         }
@@ -513,6 +518,21 @@ fn assert_same_state(a: &Core, b: &Core, topics: &[TopicId], label: &str) {
         left.fts.len(),
         right.fts.len()
     );
+    assert!(
+        left.topic_rows == right.topic_rows,
+        "{label}: stored topic rows differ ({} vs {})",
+        left.topic_rows.len(),
+        right.topic_rows.len()
+    );
+    // `leaves` is derived on read, never stored (`SpaceCache::layer2`): a
+    // stored copy would make these bytes depend on the order nodes arrived in.
+    for (topic_id, body) in &left.topic_rows {
+        let stored: Topic = canonical_decode(body).expect("stored topic");
+        assert!(
+            stored.leaves.is_empty(),
+            "{label}: topic {topic_id:?} stores leaves"
+        );
+    }
     assert!(left == right, "{label}: snapshots must be byte-identical");
     for topic_id in topics {
         assert_eq!(
@@ -881,6 +901,42 @@ fn a_crash_mid_flush_posts_every_draft_exactly_once_after_reopen() {
             .iter()
             .all(|e| e.status == EntryStatus::Confirmed)
     );
+}
+
+#[test]
+fn an_ack_is_mirrored_before_the_outbox_row_is_dropped() {
+    // The Hub acknowledges a node whose parent this mirror does not have: it
+    // lost a tail it already acknowledged. Mirroring must happen first, so
+    // happen first: dropping the row before the node is stored would lose the
+    // message from the outbox with nothing in its place.
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(14);
+    core.sync(&hub).expect("sync");
+    hub.state.borrow_mut().accept_orphans = true;
+
+    let orphan = foreign(vec![NodeId([7; 32])], 920, "a parent i never saw");
+    let write = PendingWrite::new(SPACE, ME, [0x5a; 16], orphan.envelope.parents.clone())
+        .with_body(orphan.envelope.kind, None, Vec::new(), 920);
+    let write = PendingWrite {
+        wire: Some(orphan),
+        ..write
+    };
+    assert!(core.cache().enqueue(&write).expect("queue"));
+
+    let error = core
+        .flush_outbox(&hub)
+        .expect_err("the mirror cannot store it");
+    assert!(
+        matches!(error, CoreError::ParentMissing(parent) if parent == NodeId([7; 32])),
+        "{error:?}"
+    );
+    let queued = core.cache().outbox().expect("outbox");
+    assert_eq!(
+        queued.len(),
+        1,
+        "the acknowledged row is still queued, not silently dropped"
+    );
+    assert_eq!(queued[0].key(), (SPACE, ME, [0x5a; 16]));
 }
 
 #[test]
