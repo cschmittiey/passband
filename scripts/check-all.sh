@@ -3,6 +3,7 @@
 #
 # Steps, in order, each failing fast:
 #   1. scripts/check-licenses.sh
+#      (+ apps/macos/scripts/check-theme.sh, the design-token gate)
 #   2. cargo fmt --all -- --check
 #   3. cargo clippy --workspace --all-targets -- -D warnings
 #      (+ passband-core with --features uniffi)
@@ -23,6 +24,9 @@ step() {
 
 step "license boundary"
 bash "$ROOT/scripts/check-licenses.sh"
+
+step "macOS app design tokens"
+bash "$ROOT/apps/macos/scripts/check-theme.sh"
 
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check

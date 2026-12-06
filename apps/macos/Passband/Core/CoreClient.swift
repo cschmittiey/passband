@@ -1,0 +1,79 @@
+import Foundation
+
+/// The app's handle on `passband-core`.
+///
+/// Every FFI call blocks, so they all run here, off the main actor, one at a
+/// time. The app owns no protocol logic: ids, signing, the outbox, ordering
+/// and refusals all come from core through the generated bindings.
+actor CoreClient {
+    private let core: PassbandCore
+
+    /// Ids this handle queued, in the order core stored them. Calls on this
+    /// actor run one at a time, so this is exactly the outbox insertion
+    /// order for this session's drafts.
+    private var enqueuedThisSession: [Data] = []
+
+    init(databaseURL: URL, signer: FfiSigner) throws {
+        core = try PassbandCore.open(path: databaseURL.path, signer: signer)
+    }
+
+    func register(space: Data, visibility: FfiVisibility) throws {
+        try core.registerSpace(space: space, visibility: visibility)
+    }
+
+    /// Confirmed rows in causal order, then queued drafts (core's order).
+    func timeline(space: Data) throws -> [FfiEntry] {
+        try core.timeline(space: space)
+    }
+
+    /// Signs and queues a text message; the returned row renders at once.
+    func enqueueText(space: Data, parents: [Data], body: String) throws -> FfiEntry {
+        let entry = try core.enqueueText(space: space, parents: parents, body: body)
+        enqueuedThisSession.append(entry.nodeId)
+        return entry
+    }
+
+    func outboxLength() throws -> UInt64 {
+        try core.outboxLen()
+    }
+
+    /// Submits every queued draft through the demo hub.
+    ///
+    /// The demo hub cannot read what it is handed, so it is told which ids
+    /// to acknowledge, in the order core's outbox submits them (insertion
+    /// order): drafts left from earlier sessions first, by authoring time,
+    /// then this session's drafts in the exact order they were queued. If
+    /// that guess is ever wrong (an earlier session's drafts written in the
+    /// same millisecond across rooms, or a clock that stepped back), core
+    /// refuses the acknowledgement and the row shows "Failed · retrying"
+    /// rather than a false success. A real Hub replaces all of this.
+    func flush(via hub: DemoHub, spaces: [Data]) throws -> FfiFlushReport {
+        var pending: [(at: Int64, index: Int, id: Data)] = []
+        for space in spaces {
+            for entry in try core.timeline(space: space) {
+                if case .pending = entry.status {
+                    pending.append((entry.authoredAtMs, pending.count, entry.nodeId))
+                }
+            }
+        }
+        let pendingIDs = Set(pending.map(\.id))
+        enqueuedThisSession.removeAll { !pendingIDs.contains($0) }
+        let thisSession = Set(enqueuedThisSession)
+        let earlier = pending
+            .filter { !thisSession.contains($0.id) }
+            .sorted { ($0.at, $0.index) < ($1.at, $1.index) }
+            .map(\.id)
+        return try flush(via: hub, expecting: earlier + enqueuedThisSession)
+    }
+
+    /// Flushes with an explicit acknowledgement order. If it does not match
+    /// what core submits, core refuses the acknowledgement and keeps the row.
+    func flush(via hub: DemoHub, expecting ids: [Data]) throws -> FfiFlushReport {
+        hub.expect(ids)
+        return try core.flushOutbox(transport: hub)
+    }
+
+    func sync(via hub: DemoHub) throws -> FfiSyncReport {
+        try core.sync(transport: hub)
+    }
+}

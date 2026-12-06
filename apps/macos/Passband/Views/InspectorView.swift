@@ -1,0 +1,162 @@
+import SwiftUI
+
+/// One contextual pane, one job at a time (ui-direction §2).
+struct InspectorView: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Picker("Inspector", selection: $model.inspectorMode) {
+                ForEach(InspectorMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(Theme.Spacing.lg)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+                    switch model.inspectorMode {
+                    case .structure: StructurePane(model: model)
+                    case .context: ContextPane(model: model)
+                    case .attention: AttentionPane()
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.bottom, Theme.Spacing.lg)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .background(Roles.card)
+    }
+}
+
+private struct InspectorSection<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(title.uppercased())
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+            content
+        }
+    }
+}
+
+private struct Fact: View {
+    let label: String
+    let value: String
+    var mono = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+            Text(label)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+            Text(value)
+                .themeFont(mono ? Theme.TypeScale.mono : Theme.TypeScale.bodyMd)
+                .foregroundStyle(Roles.ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct ContextPane: View {
+    let model: AppModel
+
+    var body: some View {
+        if let row = model.selectedRow {
+            InspectorSection(title: "Node") {
+                Fact(label: "Node ID", value: row.id.hex, mono: true)
+                Fact(label: "Kind", value: row.kindName)
+                Fact(label: "Author", value: "\(row.authorName) · \(row.author.shortHex)")
+                Fact(label: "Authored", value: row.authoredAt.formatted(date: .abbreviated, time: .standard))
+                Fact(label: "Delivery", value: row.delivery.label)
+            }
+        } else {
+            Text("Select a message to see its node.")
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+        }
+        if let room = model.selectedRoom, let visibility = room.visibility {
+            InspectorSection(title: "Room") {
+                EncryptionLabel(visibility: visibility)
+                Text(EncryptionLabel.custody(for: visibility))
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Fact(label: "Space ID", value: room.id.hex, mono: true)
+            }
+        }
+        InspectorSection(title: "Hub") {
+            HubToggle(model: model)
+        }
+    }
+}
+
+private struct HubToggle: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Toggle(isOn: Binding(
+                get: { model.hubOnline },
+                set: { online in Task { await model.setHubOnline(online) } }
+            )) {
+                Text("Demo hub · on this device")
+                    .themeFont(Theme.TypeScale.bodyMd)
+            }
+            .toggleStyle(.switch)
+            Text(
+                model.hubOnline
+                    ? "Accepting writes. It runs inside the app and verifies nothing; a real hub connection comes later."
+                    : "Offline. New messages wait in the outbox, signed, and go out when the hub returns."
+            )
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(model.hubOnline ? Roles.inkSecondary : Roles.warning)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct StructurePane: View {
+    let model: AppModel
+
+    var body: some View {
+        InspectorSection(title: "Reply") {
+            if model.replies.isEmpty {
+                Text("Not replying to anything. Option-click Reply on several messages to make one reply with several parents.")
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Fact(label: "Parents", value: "\(model.replies.targets.count)")
+                ForEach(model.replies.targets) { target in
+                    Fact(label: target.authorName, value: target.id.hex, mono: true)
+                }
+            }
+        }
+        InspectorSection(title: "Carve") {
+            Text("Carve, move and crystallize arrive with the Structure inspector. They run core's Preview solver first, and core does not expose it to the app yet.")
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct AttentionPane: View {
+    var body: some View {
+        InspectorSection(title: "Unread") {
+            Text("Counts, Dots, Rhythm and Off arrive with the local read cursor.")
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
