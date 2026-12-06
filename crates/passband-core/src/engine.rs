@@ -609,6 +609,35 @@ impl Core {
         }
     }
 
+    /// Applies a recorded frame log (an archive, a test capture, a peer's
+    /// export) through the same path a delta sync uses.
+    ///
+    /// The frames and, when the log carries one, its cursor commit in one
+    /// savepoint, exactly as in [`Core::sync_space`], so a replayed engine and
+    /// a synced engine hold the same rows (`REQ-SYN-02`).
+    ///
+    /// # Errors
+    /// [`CoreError::InvalidDraft`] when the log names no Space (a cursor
+    /// without a Space has nowhere to be recorded), [`CoreError::UnknownSpace`]
+    /// for an unregistered Space, and the errors of [`apply_log`].
+    pub fn replay(&mut self, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
+        let Some(space) = log.space else {
+            return Err(CoreError::InvalidDraft(
+                "a replayed log must name its Space".to_owned(),
+            ));
+        };
+        if self.cache.visibility(space)?.is_none() {
+            return Err(CoreError::UnknownSpace(space));
+        }
+        self.cache.atomically(|cache| {
+            let outcome = apply_log(cache, log)?;
+            if let Some(cursor) = &log.cursor {
+                cache.set_cursor(space, cursor.clone())?;
+            }
+            Ok(outcome)
+        })
+    }
+
     /// `(topic, leaf)` pairs for every named topic, from the pure resolver.
     fn client_leaves(&self, space: SpaceId) -> Result<Vec<(TopicId, NodeId)>, CoreError> {
         let state = self.cache.space_state(space)?;

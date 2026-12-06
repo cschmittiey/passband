@@ -612,26 +612,20 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
     assert_same_state(&continuous, &cold, &[general, side], "cold path");
 
     // And the recorded frame log, replayed verbatim into a fresh engine.
-    let fresh = core_with(6);
+    let mut fresh = core_with(6);
     let log = sync::FrameLog {
         space: Some(SPACE),
         frames: hub.frames(),
-        cursor: None,
+        cursor: Some(hub.cursor()),
     };
-    let mut cache = passband_core::SpaceCache::open_in_memory().expect("cache");
-    cache
-        .register_space(SpaceConfig {
-            space_id: SPACE,
-            visibility: SpaceVisibility::PublicSigned,
-        })
-        .expect("register");
-    sync::apply_log(&mut cache, &log).expect("replay");
+    let replayed = fresh.replay(&log).expect("replay");
+    assert_eq!(replayed.nodes, hub.node_count());
+    assert_same_state(&continuous, &fresh, &[general, side], "recorded log");
     assert_eq!(
-        continuous.cache().snapshot(SPACE).expect("a"),
-        cache.snapshot(SPACE).expect("b"),
-        "replaying the recorded log must rebuild byte-identical state"
+        fresh.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the log's cursor commits with its frames"
     );
-    drop(fresh);
 
     // Clients that synced before the epoch change reconcile once more, then
     // every client is current and still identical.
@@ -667,6 +661,34 @@ fn a_delta_batch_that_skips_a_frame_is_refused_and_changes_nothing() {
         "{error:?}"
     );
     assert_eq!(client.cache().snapshot(SPACE).expect("after"), before);
+    assert_eq!(client.cache().cursor(SPACE).expect("cursor"), cursor);
+}
+
+#[test]
+fn a_delta_batch_that_fails_halfway_rolls_back_every_frame_and_the_cursor() {
+    let hub = FakeHub::new(5_000);
+    let mut client = core_with(1);
+    let tip = seed_room(&hub, 5, topic(0x6b));
+    client.sync(&hub).expect("initial");
+    let before = client.cache().snapshot(SPACE).expect("snapshot");
+    let cursor = client.cache().cursor(SPACE).expect("cursor");
+
+    // A valid frame first, so a non-atomic apply would leave it behind, then
+    // one whose parent nobody has ever seen.
+    hub.publish(&foreign(vec![tip], 910, "this one is fine"));
+    let orphan = foreign(vec![NodeId([7; 32])], 911, "parent never existed");
+    hub.state.borrow_mut().log.push(Frame::Node(orphan));
+
+    let error = client.sync(&hub).expect_err("an orphan must not apply");
+    assert!(
+        matches!(error, CoreError::ParentMissing(parent) if parent == NodeId([7; 32])),
+        "{error:?}"
+    );
+    assert_eq!(
+        client.cache().snapshot(SPACE).expect("after"),
+        before,
+        "the valid frame ahead of the orphan must roll back too"
+    );
     assert_eq!(client.cache().cursor(SPACE).expect("cursor"), cursor);
 }
 
