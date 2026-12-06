@@ -124,6 +124,11 @@ Wall time on a 12-core Apple silicon Mac (M3 Pro), Rust 1.100.1, measured on
 | `cargo test -p passband-conformance` (default = depth 5) | 11.21s | 0.52s | 0.34–0.37s |
 | `cargo test --workspace` (sweep included at depth 5) | 159.10s | 97.35s | — |
 
+On a real `ubuntu-latest` runner (PR #87), the same work: `conformance sweep`
+compiled in 39.15s and finished the job in 1m01s; `cargo test` compiled in 2m06s
+and finished the job in 6m38s. So the runner is ~3.5× this machine on the
+conformance compile, and the sweep itself is a rounding error in both CI jobs.
+
 The sweep itself, `-- --nocapture` at depth 5 over the four gate seeds
 (`0x5eed0001..=0x5eed0004`): 509/301/461/533 steps, **1804 operations inspected,
 0 violations, 25.04/12.50/18.42/24.04 ms** of sweep wall time — 80.0 ms in
@@ -144,21 +149,28 @@ third-party crates (`blake3`, `minicbor`, `uuid`, `arrayvec`,
 `constant_time_eq`, `cfg-if`, `getrandom`, `libc`) — but the test target reaches
 `passband-crypto` through a dev-dependency (for the ZIP 215 vectors), which drags
 in OpenMLS + RustCrypto: a clean `CARGO_TARGET_DIR` emits **177 `Compiling`
-lines for third-party crates (156 distinct, plus per-target and
-per-version duplicates) in 11.3s** on
-12 M3 Pro cores. A GitHub runner is slower — call it 3–4× — so a cold
-`conformance` job lands near 45s, and the sweep adds under half a second on top.
+lines for third-party crates (156 distinct, plus per-target and per-version
+duplicates) in 11.3s** on 12 M3 Pro cores.
 
-`timeout-minutes: 10` on the `conformance` job is therefore ~13× the measured
-cold path. It is loose on purpose: it exists to kill a hang (the failure mode
-that matters) without being a flaky wall-clock assertion on slow runners.
-Depth 6 needs no extra budget — measured at 359.4 ms of sweep time, it is not
-the variable.
+Measured on a real `ubuntu-latest` runner (PR #87, run 47619172176), so this is
+not extrapolated:
 
-The `cargo test` job's `timeout-minutes: 20` covers the whole workspace, which
-cold emitted **389 `Compiling` lines (381 third-party, 346 distinct) in 159.1s**
-here and is warm at 97.4s; 20 minutes is ~2× the cold path on a machine several
-times faster than a runner.
+| Job | Compile | Job total | Budget |
+| --- | --- | --- | --- |
+| `conformance sweep` | 39.15s | 1m01s | 10 min |
+| `cargo test` (whole workspace) | 2m06s | 6m38s | 20 min |
+
+The `conformance` job's 10 minutes is therefore ~10× its real total and ~15× its
+compile. It is loose on purpose: it exists to kill a hang (the failure mode that
+matters) without being a flaky wall-clock assertion on a slow runner. Depth 6
+needs no extra budget — measured at 359.4 ms of sweep time, it is not the
+variable; the sweep is under 1% of the job.
+
+The `cargo test` job's 20 minutes is ~3× its real 6m38s. That job is a different
+shape — 389 `Compiling` lines (381 third-party, 346 distinct) in 2m06s, then six
+minutes of PostgreSQL-backed integration tests — so its budget is proportionally
+tighter than the conformance job's and deliberately so: 20 minutes catches a hang
+without letting a genuinely broken job sit for the six-hour default.
 
 ## Scope
 
