@@ -587,11 +587,24 @@ impl SpaceCache {
     /// A real topological sort over stored headers, so a flat reader still sees
     /// a merge's parents first — an `ORDER BY seq` would not.
     ///
+    /// Among the nodes that are ready at the same moment (siblings, a reply
+    /// against a newer message authored elsewhere) the tie-break is
+    /// `(authored_at_ms, NodeId)`, so a stream reads in the order people wrote
+    /// rather than in hash order. RFC 001 §4.2 only requires
+    /// parents-before-children, so this stays conformant and stays
+    /// deterministic: the key is entirely inside the signed envelope.
+    ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read, and [`CoreError::Corrupt`]
     /// when the cached headers contain a cycle or a missing parent.
     pub fn linear_stream(&self, space: SpaceId) -> Result<Vec<NodeId>, CoreError> {
-        self.dag(space).map(|dag| dag.topological_order())
+        let headers = self.headers(space)?;
+        let authored: BTreeMap<NodeId, i64> = headers
+            .iter()
+            .map(|header| (header.node_id, header.authored_at_ms))
+            .collect();
+        let dag = Self::dag_of(headers)?;
+        Ok(dag.topological_order_by(|id, _| (authored.get(id).copied().unwrap_or(0), *id)))
     }
 
     /// Full-text search over public, non-E2EE bodies (`REQ-ECO-09`).
@@ -783,9 +796,10 @@ impl SpaceCache {
         Ok(out)
     }
 
-    fn dag(&self, space: SpaceId) -> Result<Dag, CoreError> {
+    /// Builds the causal graph from already-read headers, so a caller that
+    /// needs both the rows and the graph shape reads the table once.
+    fn dag_of(mut pending: Vec<NodeHeader>) -> Result<Dag, CoreError> {
         let mut dag = Dag::new();
-        let mut pending = self.headers(space)?;
         pending.sort_by_key(|header| header.node_id);
         let mut stalled = false;
         loop {
