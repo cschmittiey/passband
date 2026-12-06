@@ -53,7 +53,7 @@ struct ResonancePage: View {
                 .accessibilityIdentifier("proposal-card")
             }
             PageSection(title: "History requests") {
-                Label("Unavailable without an encrypted connection.", systemImage: "clock.arrow.circlepath")
+                Label("History requests aren't available in this offline demo.", systemImage: "clock.arrow.circlepath")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             Divider().overlay(PhoneTheme.rule)
@@ -117,7 +117,7 @@ private struct RoomsRow: View {
     }
 
     private var unread: some View {
-        UnreadIndicator(rows: model.rows(room), unreadCount: model.unread(room).count, mode: model.preferences.mode(for: room))
+        UnreadIndicator(unreadCount: model.unread(room).count, mode: model.preferences.mode(for: room))
     }
 }
 
@@ -173,7 +173,7 @@ private struct PasskeyGate: View {
             PageColumn {
                 DemoTag()
                 PageSection(title: "A passkey is needed to reply") {
-                    Text("Passkey setup isn't connected in this demo. You can keep reading, and your saved post stays on this device.")
+                    Text("Passkey setup isn't connected in this demo. You can keep reading, and saved posts stay on this device.")
                         .accessibilityIdentifier("passkey-unavailable")
                 }
                 Button("Keep reading") { dismiss() }.buttonStyle(.bordered)
@@ -191,8 +191,8 @@ struct PrivatePage: View {
             PageSection(title: "End-to-end encrypted spaces") {
                 Text("Encrypted spaces aren't connected in this build.")
                     .foregroundStyle(.secondary).accessibilityIdentifier("encrypted-unavailable")
-                feature("Direct messages", icon: "bubble.left", detail: "Exchange messages with verified devices.")
-                feature("Saved Vault", icon: "archivebox", detail: "Sync bookmarks and reading state between your devices.")
+                feature("Direct messages", icon: "bubble.left", detail: "Private conversations aren't available in this demo.")
+                feature("Saved Vault", icon: "archivebox", detail: "You can save a post in Reader, but you can't sync it between devices in this demo.")
             }
             Text("No private contents are stored or shown by this demo.")
                 .font(.subheadline).foregroundStyle(.secondary)

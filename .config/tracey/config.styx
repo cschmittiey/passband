@@ -28,9 +28,8 @@ specs (
         test_include (apps/ios/PassbandTests/**/*.swift apps/ios/PassbandUITests/**/*.swift)
       }
       // Add other clients separately as their traceability references land.
-      // Tracey accepts a
-      // glob that matches nothing, but an impl with no files only reports
-      // every rule as uncovered, which is noise until the code exists:
+      // Tracey accepts a glob that matches nothing, but an impl with no files
+      // only reports every rule as uncovered, which is noise until the code exists:
       //
       //   {
       //     name web

@@ -52,7 +52,6 @@ struct DemoTag: View {
 }
 
 struct UnreadIndicator: View {
-    let rows: [RoomRow]
     let unreadCount: Int
     let mode: UnreadMode
     @ScaledMetric(relativeTo: .caption) private var unit: CGFloat = 5
@@ -70,34 +69,18 @@ struct UnreadIndicator: View {
                 case .dots:
                     Circle().frame(width: unit * 1.5, height: unit * 1.5)
                 case .rhythm:
-                    HStack(alignment: .bottom, spacing: 2) {
-                        ForEach(buckets.indices, id: \.self) { i in
-                            Capsule().frame(width: unit * 0.65, height: unit * CGFloat(1 + min(4, buckets[i])))
-                        }
-                    }
+                    // RFC 001 §4.1: don't invent liveness from locally cached timestamps.
+                    Image(systemName: "minus")
                 case .off: EmptyView()
                 }
             }
             .foregroundStyle(PhoneTheme.accent)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(unreadCount) unread")
+            .accessibilityLabel(mode == .rhythm ? "Room rhythm unavailable" : "\(unreadCount) unread")
             .accessibilityIdentifier("unread-indicator")
         }
     }
 
-    // Five local activity bins relative to the last sample message. These
-    // are not server-provided liveness or chronological recency claims.
-    private var buckets: [Int] {
-        let times = rows.filter { $0.delivery == .sample }.map(\.time)
-        guard let end = times.max() else { return [] }
-        let start = max(times.min() ?? end, end.addingTimeInterval(-3_600))
-        let width = max(1, end.timeIntervalSince(start) / 5)
-        var bins = Array(repeating: 0, count: 5)
-        for time in times where time >= start {
-            bins[min(4, Int(time.timeIntervalSince(start) / width))] += 1
-        }
-        return bins
-    }
 }
 
 struct AttentionSettings: View {
@@ -107,13 +90,17 @@ struct AttentionSettings: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Unread indicators") {
+                Section {
                     Picker("Default", selection: Binding(get: { preferences.global }, set: preferences.setGlobal)) {
                         ForEach(UnreadMode.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .accessibilityIdentifier("default-unread-mode")
                     forRoom(.fieldNotes)
                     forRoom(.workbench)
+                } header: {
+                    Text("Unread indicators")
+                } footer: {
+                    Text("Rhythm shows a placeholder until Core exposes room rhythm.")
                 }
                 Section {
                     Toggle("Show Agent badges in messages", isOn: Binding(get: { preferences.inlineAgents }, set: preferences.setInlineAgents))

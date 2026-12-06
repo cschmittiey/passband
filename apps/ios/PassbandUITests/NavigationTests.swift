@@ -69,14 +69,18 @@ final class NavigationTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["outbox-status"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Welcome from the simulator"].exists)
 
-        app.buttons["carve-selection"].tap()
+        let selection = app.buttons["carve-selection"]
+        guard selection.waitForExistence(timeout: 8), selection.isHittable else {
+            return XCTFail("Select must be reachable after queueing a draft")
+        }
+        selection.tap()
         let event = app.buttons["select-system-event"]
         reveal(event, in: app, upward: false)
         guard event.isHittable else { return XCTFail("No reachable carve event") }
         event.tap()
         app.buttons["carve-preview"].tap()
         XCTAssertTrue(app.staticTexts["3 nodes in the carve"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["carve-outbox-exclusion"].exists)
+        XCTAssertTrue(app.staticTexts["carve-outbox-exclusion"].waitForExistence(timeout: 5))
     }
 
     func testAgentBadgeIsOnProfileNotInline() {

@@ -4,7 +4,7 @@
 
 This is the first bootable iPhone and iPad slice of Passband. It's a native SwiftUI app with UIKit where text selection needs it. It uses the same generated `passband-core` UniFFI bindings and token export as the macOS app.
 
-It is an **offline demo**. Every page says so. The app opens a pre-built `passband-core` SQLite cache and never connects to a Hub. A draft you write is signed by Core and stays in the local outbox as `In outbox · Not sent`; nothing is acknowledged or delivered.
+It is an **offline demo**, labeled on each main tab. The app opens a pre-built `passband-core` SQLite cache and never connects to a Hub. A draft you write is signed by Core and stays in the local outbox as `In outbox · Not sent`; nothing is acknowledged or delivered.
 
 ## What works in this slice
 
@@ -12,9 +12,9 @@ It is an **offline demo**. Every page says so. The app opens a pre-built `passba
 | --- | --- |
 | Resonance (home tab) | See direct replies, a sample Proposal, and the history request state above ambient room rhythm. A direct reply opens the exact message in its room. |
 | Rooms | Open two sample rooms. Swipe or use the message menu to reply to messages and to the replyable `SystemEvent` join notice. Quote either a selection or a whole message; the selection uses a UIKit text view and is sent to Core as an exact UTF-8 byte span. |
-| Carve selection | Tap **Select**, choose messages, then **Preview**. The plan or refusal comes from Core's `preview_carve` solver. Nothing is named, moved, or changed. |
+| Carve selection | Tap the checklist beside the composer, choose starting messages, then tap **Preview**. The plan or refusal comes from Core's `preview_carve` solver. Nothing is named, moved, or changed. |
 | Proposals | The sample proposal sheet shows **Preview** first. After the solver result appears, **Approve** is shown disabled with the reason. |
-| Attention | Unread counts are on by default. Choose Counts, Dots, Rhythm, or Off globally and per room. **Mark read** stores exact message IDs on this device. |
+| Attention | Unread counts are on by default. Choose Counts, Dots, Rhythm, or Off globally and per room. Rhythm shows a placeholder until Core exposes topic rhythm. **Mark read** stores exact message IDs on this device. |
 | Labels | `Public · unencrypted`, `Private · hub-hosted`, and `Encrypted` with the purple lock. Purple is used only for the encryption label. |
 | Agents | The Agent badge is always on the sample agent's profile. Inline message badges are an opt-in setting, off by default. The profile states that no operator attestation was supplied. |
 | Reader / Discover | Guest mode can read the public sample board and save a bookmark on the device. Replying asks for a passkey and explains that passkey setup isn't connected. |
@@ -30,7 +30,7 @@ These need work below the shell first, and the app does not pretend otherwise:
 - passkey-first account creation and anonymous `Hello::Guest` sync (RFC 008 §4.1);
 - MLS DMs, history requests and bundles, and the Saved Vault on the FFI (#92 item 11).
 
-Tracking issue: #99.
+Tracking: [offline preview #99](https://github.com/cschmittiey/passband/issues/99) and [live iOS integration #102](https://github.com/cschmittiey/passband/issues/102).
 
 ## Build and test
 
@@ -57,7 +57,9 @@ The demo database lives in the app's Application Support folder (`Passband/Offli
 
 ## Layout and foldables
 
-The app lays out by available width, not device model or orientation. Content is held to a readable column of up to 680 pt, so it fits iPhone Duo's cover display and stays centered on the inner display and on iPad. Device-pose verification for this slice is recorded in the pull request.
+The app uses native adaptive tabs and lays out by available width, not device model or orientation. Content stays in a readable column up to 680 pt wide. The carve control lives beside the composer so it stays reachable when iPhone Duo's side toolbar disappears with the software keyboard open.
+
+In Xcode's Device Hub, select the iPhone Duo simulator and switch between **Closed**, **Partially Open**, and **Open** below the display. `simctl` can capture the active display but doesn't set the hinge: use `screenshot --display=1` for the cover or `screenshot --display=3` for the inner display. Verification here uses simulators, not physical foldables.
 
 ## Files
 

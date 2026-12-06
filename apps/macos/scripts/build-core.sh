@@ -59,12 +59,19 @@ fi
 # warns that they were built for a newer macOS.
 platform="${PLATFORM_NAME:-macosx}"
 case "$platform" in
-  macosx) export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}" ;;
-  iphoneos|iphonesimulator) export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}" ;;
+  macosx)
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
+    # The native C dependencies need the macOS headers even outside Xcode.
+    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+    export SDKROOT
+    ;;
+  iphoneos|iphonesimulator)
+    export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
+    # Let cc-rs choose each target's SDK, including macOS for host build scripts.
+    unset SDKROOT
+    ;;
   *) echo "error: unsupported platform '$platform'" >&2; exit 1 ;;
 esac
-# Do not inherit Xcode's simulator SDK for host build scripts or bindgen.
-unset SDKROOT
 
 triples=()
 archs=()

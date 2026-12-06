@@ -60,17 +60,6 @@ struct RoomPage: View {
             .frame(maxWidth: .infinity)
             .background(.regularMaterial)
         }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(selecting ? "Cancel" : "Select") {
-                    composerFocused = false
-                    selecting.toggle()
-                    tops.removeAll()
-                }
-                .accessibilityIdentifier("carve-selection")
-                .disabled(sending)
-            }
-        }
         .sheet(item: $sheet) { shown in
             switch shown {
             case .profile(let person): ProfileSheet(person: person)
@@ -212,6 +201,14 @@ struct RoomPage: View {
             }
             if let sendError { Text(sendError).font(.footnote) }
             HStack(alignment: .bottom, spacing: Theme.Spacing.xs) {
+                // The Duo's side toolbar can disappear while the software keyboard is up.
+                Button { setSelecting(true) } label: {
+                    Label("Select messages for a carve", systemImage: "checklist")
+                        .labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityIdentifier("carve-selection")
+                .disabled(sending)
                 TextField("Write an offline draft", text: $draft, axis: .vertical)
                     .lineLimit(1...3)
                     .focused($composerFocused)
@@ -235,17 +232,34 @@ struct RoomPage: View {
     private var selectionBar: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             Text("\(tops.count) selected · Choose where the carve starts").font(.subheadline)
-            Button("Preview") {
-                let ordered = rows.map(\.id).filter { tops.contains($0) }
-                sheet = .carve(CarveRequest(tops: ordered))
+            ViewThatFits(in: .horizontal) {
+                HStack { previewButton.fixedSize(); cancelSelectionButton.fixedSize() }
+                VStack(alignment: .leading) { previewButton; cancelSelectionButton }
             }
-            .accessibilityIdentifier("carve-preview")
-            .buttonStyle(.bordered)
-            .disabled(tops.isEmpty)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, Theme.Spacing.sm)
+    }
+
+    private var previewButton: some View {
+        Button("Preview") {
+            let ordered = rows.map(\.id).filter { tops.contains($0) }
+            sheet = .carve(CarveRequest(tops: ordered))
+        }
+        .accessibilityIdentifier("carve-preview")
+        .buttonStyle(.bordered)
+        .disabled(tops.isEmpty)
+    }
+
+    private var cancelSelectionButton: some View {
+        Button("Cancel selection") { setSelecting(false) }
+    }
+
+    private func setSelecting(_ enabled: Bool) {
+        composerFocused = false
+        tops.removeAll()
+        selecting = enabled
     }
 
     private func beginReply(_ row: RoomRow, quote: QuoteSelection? = nil) {
@@ -360,7 +374,6 @@ struct CarveResult: View {
                     }
                 }
             }
-            .accessibilityIdentifier("carve-plan")
         case .refused(let refusal):
             PageSection(title: "Can't carve this selection") {
                 Text(refusalText(refusal)).accessibilityIdentifier("carve-refusal")

@@ -79,7 +79,7 @@ struct PhoneRoot: View {
                 NavigationStack { PrivatePage() }
             }
         }
-        .tabViewStyle(.tabBarOnly)
+        .tabViewStyle(.sidebarAdaptable)
         .sheet(isPresented: $showAttention) { AttentionSettings(preferences: model.preferences) }
     }
 
