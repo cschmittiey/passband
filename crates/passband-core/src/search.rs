@@ -34,9 +34,24 @@ pub struct SearchHit {
 /// indexed: keyword search over binary is noise, not recall.
 #[must_use]
 pub fn payload_text(payload: &[u8]) -> Option<String> {
-    match passband_proto::canonical_decode::<String>(payload) {
-        Ok(text) if !text.trim().is_empty() => Some(text),
-        _ => None,
+    // RFC 001 §2.2: `payload` is canonical CBOR of a `NodePayload`, which is a
+    // `[tag, value]` array. A bare CBOR string here would index nothing and,
+    // worse, describe a node a Hub refuses at admission (M1-10 review).
+    let text = match passband_proto::canonical_decode::<passband_proto::NodePayload>(payload) {
+        Ok(passband_proto::NodePayload::Message(message)) => message.body,
+        Ok(passband_proto::NodePayload::Post(post)) => format!("{} {}", post.title, post.body),
+        Ok(passband_proto::NodePayload::Edit(passband_proto::EditPayload::Message(message))) => {
+            message.body
+        },
+        Ok(passband_proto::NodePayload::Edit(passband_proto::EditPayload::Post(post))) => {
+            format!("{} {}", post.title, post.body)
+        },
+        _ => return None,
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
     }
 }
 

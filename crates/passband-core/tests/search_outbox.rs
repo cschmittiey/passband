@@ -13,7 +13,7 @@ mod common;
 
 use common::{AUTHOR, SPACE, node};
 use passband_core::{PendingWrite, SpaceCache, SpaceConfig};
-use passband_proto::{NodeKind, SpaceVisibility, canonical_cbor};
+use passband_proto::{MessagePayload, NodeKind, NodePayload, SpaceVisibility, canonical_cbor};
 
 fn cache_with(visibility: SpaceVisibility) -> SpaceCache {
     let cache = SpaceCache::open_in_memory().expect("cache");
@@ -96,7 +96,13 @@ fn the_outbox_survives_a_restart_and_posts_exactly_once() {
     let write = PendingWrite::new(SPACE, AUTHOR, [0x0a; 16], vec![]).with_body(
         NodeKind::Message,
         None,
-        canonical_cbor(&"queued while offline"),
+        canonical_cbor(&NodePayload::Message(MessagePayload {
+            body: "queued while offline".to_owned(),
+            quotes: Vec::new(),
+            cross_posts: Vec::new(),
+            attachments: Vec::new(),
+            emote_refs: Vec::new(),
+        })),
         1_500,
     );
 
@@ -118,7 +124,16 @@ fn the_outbox_survives_a_restart_and_posts_exactly_once() {
     let pending = cache.outbox().expect("outbox");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].client_nonce, [0x0a; 16]);
-    assert_eq!(pending[0].payload, canonical_cbor(&"queued while offline"));
+    assert_eq!(
+        pending[0].payload,
+        canonical_cbor(&NodePayload::Message(MessagePayload {
+            body: "queued while offline".to_owned(),
+            quotes: Vec::new(),
+            cross_posts: Vec::new(),
+            attachments: Vec::new(),
+            emote_refs: Vec::new(),
+        }))
+    );
 
     // One failed attempt is recorded, then the ack drops the row exactly once.
     assert_eq!(

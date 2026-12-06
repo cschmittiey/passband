@@ -168,11 +168,28 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
     pub fn register_space(&self, cfg: SpaceConfig) -> Result<(), CoreError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO spaces (space_id, visibility) VALUES (?1, ?2)
              ON CONFLICT(space_id) DO UPDATE SET visibility = excluded.visibility",
             params![cfg.space_id.0.as_slice(), cfg.visibility as u8],
         )?;
+        if cfg.visibility == SpaceVisibility::E2eePrivate {
+            // A Space that becomes end-to-end encrypted must not keep the
+            // plaintext it was mirrored with, nor its search index: the rule
+            // is that an E2EE body is never stored server-side *or* indexed
+            // as public text (AGENTS.md rule 3). The signed envelopes stay,
+            // because the DAG shape and the audit trail do.
+            tx.execute(
+                "UPDATE nodes SET payload = NULL WHERE space_id = ?1 AND payload IS NOT NULL",
+                params![cfg.space_id.0.as_slice()],
+            )?;
+            tx.execute(
+                "DELETE FROM nodes_fts WHERE space_id = ?1",
+                params![cfg.space_id.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -356,6 +373,52 @@ impl SpaceCache {
         })
     }
 
+    /// Stores the payload (and FTS row) of a node that is only known by its
+    /// header, returning [`Ingest::AlreadyPresent`] otherwise.
+    fn upgrade_payload(
+        &mut self,
+        space: SpaceId,
+        node_id: NodeId,
+        node: &passband_proto::WireNode,
+        visibility: SpaceVisibility,
+    ) -> Result<Ingest, CoreError> {
+        let Some(payload) = node.payload.as_deref() else {
+            return Ok(Ingest::AlreadyPresent);
+        };
+        let stored: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM nodes WHERE space_id = ?1 AND node_id = ?2",
+                params![space.0.as_slice(), node_id.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.is_some_and(|payload| payload.is_some()) {
+            return Ok(Ingest::AlreadyPresent);
+        }
+        let body = match visibility {
+            SpaceVisibility::E2eePrivate => None,
+            _ => search::payload_text(payload),
+        };
+        let tx = self.conn.savepoint()?;
+        tx.execute(
+            "UPDATE nodes SET payload = ?3 WHERE space_id = ?1 AND node_id = ?2",
+            params![space.0.as_slice(), node_id.0.as_slice(), payload],
+        )?;
+        if let Some(text) = body {
+            tx.execute(
+                "DELETE FROM nodes_fts WHERE node_id = ?1 AND space_id = ?2",
+                params![node_id.0.as_slice(), space.0.as_slice()],
+            )?;
+            tx.execute(
+                "INSERT INTO nodes_fts (node_id, space_id, body) VALUES (?1, ?2, ?3)",
+                params![node_id.0.as_slice(), space.0.as_slice(), text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Ingest::Inserted)
+    }
+
     /// Visibility of a Space, or `None` when this cache has never seen it.
     ///
     /// # Errors
@@ -398,7 +461,13 @@ impl SpaceCache {
         };
         let node_id = passband_proto::node_id(&node.envelope);
         if self.has_node(space, node_id)? {
-            return Ok(Ingest::AlreadyPresent);
+            // A purged node arrives as a header with `payload: None`, and a
+            // NodeId does not cover the payload, so the same id can show up
+            // again carrying its body (a re-fetch, or a replay of an archive
+            // that holds both). Storing "whichever came first" would make the
+            // bytes depend on arrival order (REQ-SYN-02), so upgrade a
+            // header-only row when the body finally appears.
+            return self.upgrade_payload(space, node_id, node, visibility);
         }
         self.check_nonce(space, node)?;
         self.check_parents(space, &node.envelope.parents)?;
@@ -453,8 +522,17 @@ impl SpaceCache {
         if self.visibility(op.space_id)?.is_none() {
             return Err(CoreError::UnknownSpace(op.space_id));
         }
-        if self.has_naming_op(op.space_id, *op.op_id)? {
-            return Ok(Ingest::AlreadyPresent);
+        if let Some(applied) = self.naming_op_applied(op.space_id, *op.op_id)? {
+            // Stored: already applied is a duplicate; stored-but-not-applied
+            // is an op that arrived before its node and gets another chance.
+            if applied {
+                return Ok(Ingest::AlreadyPresent);
+            }
+            return Ok(if self.replay_naming_log(op.space_id)? > 0 {
+                Ingest::Inserted
+            } else {
+                Ingest::Skipped
+            });
         }
         let mut log = self.naming_ops(op.space_id)?;
         let mut state = self.space_state(op.space_id)?;
@@ -464,11 +542,12 @@ impl SpaceCache {
 
         let tx = self.conn.savepoint()?;
         tx.execute(
-            "INSERT INTO naming_ops (space_id, op_id, body) VALUES (?1, ?2, ?3)",
+            "INSERT INTO naming_ops (space_id, op_id, body, applied) VALUES (?1, ?2, ?3, ?4)",
             params![
                 op.space_id.0.as_slice(),
                 op.op_id.as_slice(),
                 passband_proto::canonical_cbor(op),
+                i64::from(applied),
             ],
         )?;
         if applied {
@@ -670,6 +749,15 @@ impl SpaceCache {
         outbox::refuse(&self.conn, space, author, nonce, code)
     }
 
+    /// Applies stored naming ops whose node has since arrived, returning
+    /// `true` when anything changed.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on a failed replay or write.
+    pub fn retry_unapplied_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        self.replay_naming_log(space)
+    }
+
     /// Drops an acknowledged draft, returning `true` when a row was removed.
     ///
     /// # Errors
@@ -757,6 +845,87 @@ impl SpaceCache {
                 target: target.as_deref().map(id_of).transpose()?,
                 authored_at_ms,
             });
+        }
+        Ok(out)
+    }
+
+    /// `Some(true)` when the op is stored and applied, `Some(false)` when it is
+    /// stored but its node had not arrived yet, `None` when it is new.
+    fn naming_op_applied(
+        &self,
+        space: SpaceId,
+        op_id: [u8; 32],
+    ) -> Result<Option<bool>, CoreError> {
+        let row: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT applied FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
+                params![space.0.as_slice(), op_id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|applied| applied != 0))
+    }
+
+    /// Replays the whole naming log and rewrites Layer 2 if any stored op can
+    /// now apply.
+    ///
+    /// An op is stored before its effect (a crash-free archive, a frontier
+    /// diff that sent the log first), so an op that arrived ahead of its node
+    /// must not be lost. Replay is idempotent by `op_id`, so re-running the
+    /// log costs one pass and converges.
+    ///
+    /// How many ops are stored but not yet reflected in Layer 2.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn unapplied_op_count(&self, space: SpaceId) -> Result<u64, CoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND applied = 0",
+            params![space.0.as_slice()],
+            |row| row.get(0),
+        )?;
+        u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
+    }
+
+    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        let log = self.naming_ops(space)?;
+        let waiting = self.unapplied_ops(space)?;
+        let mut state = self.space_state(space)?;
+        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        let applied: Vec<[u8; 32]> = waiting
+            .iter()
+            .filter(|id| report.applied.contains(*id))
+            .copied()
+            .collect();
+        if applied.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        write_layer2(&tx, space, &state)?;
+        for op_id in &applied {
+            tx.execute(
+                "UPDATE naming_ops SET applied = 1 WHERE space_id = ?1 AND op_id = ?2",
+                params![space.0.as_slice(), op_id.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(u64::try_from(applied.len()).unwrap_or(u64::MAX))
+    }
+
+    /// Op ids stored but not yet reflected in the layer 2 tables.
+    fn unapplied_ops(&self, space: SpaceId) -> Result<Vec<[u8; 32]>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT op_id FROM naming_ops WHERE space_id = ?1 AND applied = 0 ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id: [u8; 32] = row?
+                .as_slice()
+                .try_into()
+                .map_err(|_| CoreError::Corrupt("op id is not 32 bytes".to_owned()))?;
+            out.push(id);
         }
         Ok(out)
     }
@@ -953,10 +1122,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             UNIQUE (space_id, author_id, client_nonce)
         );
 
+        -- `applied` is 0 while an op is stored but its effect is not in the
+        -- layer 2 tables: it arrived before the node it names. Such an op is
+        -- retried, never silently forgotten.
         CREATE TABLE IF NOT EXISTS naming_ops (
-            space_id BLOB NOT NULL REFERENCES spaces (space_id),
-            op_id    BLOB NOT NULL CHECK (length(op_id) = 32),
-            body     BLOB NOT NULL,
+            space_id BLOB    NOT NULL REFERENCES spaces (space_id),
+            op_id    BLOB    NOT NULL CHECK (length(op_id) = 32),
+            body     BLOB    NOT NULL,
+            applied  INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (space_id, op_id)
         );
 
@@ -997,6 +1170,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
         COMMIT;
         ",
     )?;
+    // A cache created before `naming_ops.applied` existed keeps its rows and
+    // treats every stored op as applied, which is what it was.
+    let present: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('naming_ops') WHERE name = 'applied'")?
+        .exists([])?;
+    if !present {
+        conn.execute_batch("ALTER TABLE naming_ops ADD COLUMN applied INTEGER NOT NULL DEFAULT 1")?;
+    }
     Ok(())
 }
 

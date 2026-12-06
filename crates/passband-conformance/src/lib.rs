@@ -144,9 +144,14 @@ pub const fn payload_budget(budget_bytes: usize) -> usize {
 
 /// The 1 Mbps cell-link budget used by the link simulator (RFC 007 §4).
 ///
-/// Only the profile constants exist so far. The timed harness that would prove
-/// REQ-SYN-03 lands with M1-08, so this is `related`, not `impl`.
-// r[related req-syn-03]
+/// This module is the *model*: the profile constants plus [`LinkModel`], which
+/// `passband-core`'s `REQ-SYN-03` tests drive against a real engine. It is a
+/// transfer-time model (one RTT per request/response plus bytes at the
+/// controller's goodput), not a packet simulator, and it records which
+/// congestion controller it assumed because the budget only holds for one of
+/// them (RFC 003 §6 budget note).
+// r[related req-syn-03] The model, not the measurement: `impl`/`verify` live in
+// passband-core, which runs a real hydrate against it.
 pub mod link_budget {
     /// Simulated link capacity in bits per second.
     pub const LINK_BPS: u64 = 1_000_000;

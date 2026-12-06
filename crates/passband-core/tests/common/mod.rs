@@ -7,8 +7,9 @@
 use minicbor::bytes::ByteArray;
 use passband_dag::state::{NodeHeader, SpaceState};
 use passband_proto::{
-    LensKind, NamingOpKind, Node, NodeId, NodeKind, PrincipalId, Signature, SignedNamingOp,
-    SpaceId, TopicId, WireNode, canonical_cbor, node_id, payload_digest,
+    LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload, PostPayload,
+    PrincipalId, Signature, SignedNamingOp, SpaceId, TopicId, WireNode, canonical_cbor, node_id,
+    payload_digest,
 };
 
 pub const SPACE: SpaceId = SpaceId([0x11; 32]);
@@ -17,7 +18,30 @@ pub const AUTHOR: PrincipalId = PrincipalId([0x22; 32]);
 /// Builds a signed-shaped node. Signatures are structurally valid but not
 /// checked in this crate — the cache stores what a verifier already accepted.
 pub fn node(parents: Vec<NodeId>, kind: NodeKind, nonce: u8, body: &str, at_ms: i64) -> WireNode {
-    let payload = canonical_cbor(&body);
+    // RFC 001 §2.2: the payload is canonical CBOR of a `NodePayload`, never a
+    // bare string. A Hub decodes it and requires the variant to match the
+    // envelope kind, so a fixture with a bare string would model a node that
+    // could not exist.
+    let payload = match kind {
+        NodeKind::Post => canonical_cbor(&NodePayload::Post(PostPayload {
+            body: body.to_owned(),
+            quotes: Vec::new(),
+            cross_posts: Vec::new(),
+            attachments: Vec::new(),
+            emote_refs: Vec::new(),
+            title: "a post".to_owned(),
+            tags: Vec::new(),
+            summary: None,
+            source_commits: Vec::new(),
+        })),
+        _ => canonical_cbor(&NodePayload::Message(MessagePayload {
+            body: body.to_owned(),
+            quotes: Vec::new(),
+            cross_posts: Vec::new(),
+            attachments: Vec::new(),
+            emote_refs: Vec::new(),
+        })),
+    };
     WireNode {
         envelope: Node {
             version: passband_proto::PROTOCOL_VERSION,

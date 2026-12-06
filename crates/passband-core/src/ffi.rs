@@ -449,11 +449,36 @@ pub struct PassbandCore {
     core: Mutex<Core>,
 }
 
+/// How long a call waits for the engine before giving up. A genuine
+/// concurrent caller (a background sync, a UI read) gets through in
+/// microseconds; a foreign callback that calls back into the same engine
+/// while its own call is holding the lock never will, and a deadlock on a
+/// phone is unrecoverable while an error is not.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl PassbandCore {
     fn core(&self) -> Result<MutexGuard<'_, Core>, FfiError> {
-        self.core.lock().map_err(|_| FfiError::Core {
-            message: "the engine panicked earlier; reopen it".to_owned(),
-        })
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        loop {
+            match self.core.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(FfiError::Core {
+                        message: "the engine panicked earlier; reopen it".to_owned(),
+                    });
+                },
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(FfiError::Core {
+                            message: "the engine is busy: a transport or signer callback must not \
+                                      call back into the PassbandCore that invoked it"
+                                .to_owned(),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                },
+            }
+        }
     }
 }
 

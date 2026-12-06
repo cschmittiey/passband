@@ -126,6 +126,16 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             },
         }
     }
+    // An op that arrived ahead of the node it names was stored but not
+    // applied. The batch is fully in now, so give those ops their second
+    // chance rather than leaving a topic missing until the next op shows up.
+    if let Some(space) = log.space
+        && cache.unapplied_op_count(space)? > 0
+    {
+        let applied = usize::try_from(cache.retry_unapplied_ops(space)?).unwrap_or(usize::MAX);
+        outcome.naming_ops = outcome.naming_ops.saturating_add(applied);
+        outcome.skipped_ops = outcome.skipped_ops.saturating_sub(applied);
+    }
     Ok(outcome)
 }
 
@@ -228,7 +238,17 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
     let mut by_id: BTreeMap<NodeId, Frame> = BTreeMap::new();
     for frame in frames {
         if let Frame::Node(wire) = frame {
-            by_id.insert(passband_proto::node_id(&wire.envelope), frame.clone());
+            let id = passband_proto::node_id(&wire.envelope);
+            // One id can appear twice in a batch: a purged header and a copy
+            // that still carries its body. The body must win, or the batch's
+            // stored bytes would depend on frame order (REQ-SYN-02).
+            let keep_new = match by_id.get(&id) {
+                Some(Frame::Node(held)) => wire.payload.is_some() && held.payload.is_none(),
+                _ => true,
+            };
+            if keep_new {
+                by_id.insert(id, frame.clone());
+            }
         }
     }
     let mut out: Vec<Frame> = ordered

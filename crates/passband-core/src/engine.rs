@@ -41,6 +41,11 @@ use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError};
 use crate::{SpaceCache, SpaceConfig};
 
+/// How many frontier exchanges one sync may take before it gives up. A
+/// healthy Hub needs two (send what is missing, confirm nothing is), plus one
+/// per concurrent writer that lands during the exchange.
+const MAX_FRONTIER_ROUNDS: usize = 8;
+
 /// The device key that signs drafts.
 ///
 /// A shell implements this over its keystore (the Keychain on Apple
@@ -106,6 +111,10 @@ pub struct Draft {
 
 impl Draft {
     /// A plain text message.
+    ///
+    /// `payload` is canonical CBOR of `NodePayload::Message` (RFC 001 §2.2) —
+    /// not a bare string. A Hub decodes the payload as a `NodePayload` and
+    /// refuses the node when the variant does not match the envelope's kind.
     #[must_use]
     pub fn text(space_id: SpaceId, parents: Vec<NodeId>, body: &str) -> Self {
         Self {
@@ -113,7 +122,15 @@ impl Draft {
             kind: NodeKind::Message,
             parents,
             target: None,
-            payload: canonical_cbor(&body),
+            payload: canonical_cbor(&passband_proto::NodePayload::Message(
+                passband_proto::MessagePayload {
+                    body: body.to_owned(),
+                    quotes: Vec::new(),
+                    cross_posts: Vec::new(),
+                    attachments: Vec::new(),
+                    emote_refs: Vec::new(),
+                },
+            )),
         }
     }
 }
@@ -202,11 +219,16 @@ pub struct SpaceSync {
 /// Result of [`Core::sync`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SyncResult {
-    /// One entry per public Space, in id order.
+    /// Spaces that synced, in id order.
     pub spaces: Vec<SpaceSync>,
     /// E2EE Spaces have no Hub-visible DAG; their catch-up runs on the MLS
     /// ciphertext sequence in `passband-crypto` (RFC 003 §2.3), not here.
     pub skipped_e2ee: Vec<SpaceId>,
+    /// Spaces that failed, with the reason. One broken Space does not stop
+    /// the others: a Space that fails deterministically (a parent the Hub no
+    /// longer serves, an adapter bug) would otherwise starve every Space
+    /// behind it on every retry.
+    pub failures: Vec<(SpaceId, String)>,
 }
 
 /// The client engine.
@@ -307,6 +329,16 @@ impl Core {
                 )));
             }
         }
+        if let Ok(payload) =
+            passband_proto::canonical_decode::<passband_proto::NodePayload>(&draft.payload)
+            && payload.kind() != draft.kind
+        {
+            return Err(CoreError::InvalidDraft(format!(
+                "payload is a {:?} but the draft is a {:?}",
+                payload.kind(),
+                draft.kind
+            )));
+        }
         let payload_len = u32::try_from(draft.payload.len())
             .map_err(|_| CoreError::InvalidDraft("payload exceeds u32".to_owned()))?;
 
@@ -371,10 +403,12 @@ impl Core {
             };
             out.push(entry(id, wire, EntryStatus::Confirmed));
         }
+        let confirmed: std::collections::BTreeSet<NodeId> =
+            out.iter().map(|entry| entry.node_id).collect();
         for pending in self.pending(space)? {
             // Acknowledged but not yet dropped (a crash between the two
             // writes): the confirmed row already renders it.
-            if out.iter().rev().any(|e| e.node_id == pending.node_id) {
+            if confirmed.contains(&pending.node_id) {
                 continue;
             }
             out.push(pending);
@@ -424,6 +458,25 @@ impl Core {
             .collect())
     }
 
+    /// Nodes the local mirror cannot place in any topic, with the reason.
+    ///
+    /// The one that happens in practice is [`passband_dag::ownership::OwnershipDefect::SplitWithoutMergeHome`]:
+    /// a node whose parents span two topics is placed by the anchor the
+    /// posting client chose, and that choice is not on the wire (the Hub
+    /// stores it at post time; the sync contract carries naming ops only —
+    /// see #88). The engine reports the defect instead of guessing a
+    /// topic, so a shell can show an unplaced message rather than lose it.
+    ///
+    /// # Errors
+    /// [`CoreError`] from a failed cache read.
+    pub fn ownership_defects(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<passband_dag::ownership::OwnershipDefect>, CoreError> {
+        let state = self.cache.space_state(space)?;
+        Ok(passband_dag::ownership::resolve_with_defects(&state).defects)
+    }
+
     /// Full-text search over mirrored public bodies (`REQ-ECO-09`).
     ///
     /// # Errors
@@ -464,7 +517,14 @@ impl Core {
                     // leaves a row whose node is already mirrored: the
                     // timeline hides it, and the next flush resubmits the same
                     // bytes, which the Hub dedupes.
-                    self.cache.ingest_node(wire)?;
+                    if let Err(error) = self.cache.ingest_node(wire) {
+                        // The Hub holds it but the mirror cannot store it
+                        // yet: leave the row (the next flush retries the same
+                        // bytes), but count the failure so the shell shows
+                        // something instead of a silent stall.
+                        self.cache.record_attempt(space, author, nonce)?;
+                        return Err(error);
+                    }
                     self.cache.acknowledge(space, author, nonce)?;
                     report.acked.push(Ack {
                         space_id: space,
@@ -505,9 +565,10 @@ impl Core {
                 result.skipped_e2ee.push(cfg.space_id);
                 continue;
             }
-            result
-                .spaces
-                .push(self.sync_space(transport, cfg.space_id)?);
+            match self.sync_space(transport, cfg.space_id) {
+                Ok(synced) => result.spaces.push(synced),
+                Err(error) => result.failures.push((cfg.space_id, error.to_string())),
+            }
         }
         Ok(result)
     }
@@ -575,35 +636,75 @@ impl Core {
                 })
             },
             SyncReply::FrontierDiff { current } => {
-                let request = FrontierRequest {
-                    client_leaves: self.client_leaves(space)?,
-                };
-                let reply = transport.frontier(space, &request)?;
-                if reply.current.epoch != current.epoch || reply.current.seq < current.seq {
-                    return Err(protocol("frontier cursor is older than the plan's"));
+                // A frontier reply says what the Hub believes the client is
+                // missing. That belief can be wrong or truncated (a partial
+                // batch, a bug in a shell's adapter), and `apply_log` cannot
+                // tell a short batch from a complete one because the nodes it
+                // does contain apply cleanly. So the cursor is recorded only
+                // after an exchange comes back with nothing left to send; and
+                // a reply that keeps sending is a protocol error, not a sync.
+                let mut cursor = current;
+                let mut outcome = SyncOutcome::default();
+                let mut heal_candidates = Vec::new();
+                let mut rounds = 0;
+                loop {
+                    rounds += 1;
+                    let request = FrontierRequest {
+                        client_leaves: self.client_leaves(space)?,
+                    };
+                    let reply = transport.frontier(space, &request)?;
+                    if reply.current.epoch != cursor.epoch || reply.current.seq < cursor.seq {
+                        return Err(protocol("frontier cursor is older than the plan's"));
+                    }
+                    heal_candidates.extend(reply.missing_from_hub.iter().copied());
+                    let mut frames: Vec<Frame> = reply
+                        .missing_from_client
+                        .iter()
+                        .cloned()
+                        .map(Frame::Node)
+                        .collect();
+                    frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
+                    cursor = reply.current;
+                    if frames.is_empty() {
+                        break;
+                    }
+                    let log = FrameLog {
+                        space: Some(space),
+                        frames: causal_order(&self.cache, &frames)?,
+                        cursor: None,
+                    };
+                    let applied = self.cache.atomically(|cache| {
+                        let applied = apply_log(cache, &log)?;
+                        Ok(applied)
+                    })?;
+                    // A reply that inserts nothing new has nothing left to
+                    // teach us: the Hub re-sends the full naming log every
+                    // time, and it can legitimately keep offering nodes that
+                    // are outside the client's leaf closure (a post not yet
+                    // named into a topic) which we already mirror. "Nothing
+                    // new" — not "nothing sent" — is what ends the exchange,
+                    // otherwise the loop could never converge.
+                    let progress = applied.nodes + applied.naming_ops;
+                    let shrunk = applied.duplicates + applied.skipped_ops;
+                    merge_outcome(&mut outcome, applied);
+                    if progress == 0 && shrunk > 0 {
+                        break;
+                    }
+                    if rounds >= MAX_FRONTIER_ROUNDS {
+                        return Err(protocol(
+                            "the frontier diff never converged: the Hub keeps sending nodes it already sent",
+                        ));
+                    }
                 }
-                let mut frames: Vec<Frame> = reply
-                    .missing_from_client
-                    .into_iter()
-                    .map(Frame::Node)
-                    .collect();
-                frames.extend(reply.naming_ops.into_iter().map(Frame::NamingOp));
-                let log = FrameLog {
-                    space: Some(space),
-                    frames: causal_order(&self.cache, &frames)?,
-                    cursor: Some(reply.current.clone()),
-                };
-                let outcome = self.cache.atomically(|cache| {
-                    let outcome = apply_log(cache, &log)?;
-                    cache.set_cursor(space, reply.current.clone())?;
-                    Ok(outcome)
-                })?;
+                // Everything the Hub has is mirrored, so the cursor may move.
+                self.cache.set_cursor(space, cursor.clone())?;
+                outcome.cursor = Some(cursor.clone());
                 Ok(SpaceSync {
                     space_id: space,
                     path: SyncPath::FrontierDiff,
                     outcome,
-                    cursor: Some(reply.current),
-                    heal_candidates: reply.missing_from_hub,
+                    cursor: Some(cursor),
+                    heal_candidates,
                 })
             },
         }
@@ -629,8 +730,16 @@ impl Core {
         if self.cache.visibility(space)?.is_none() {
             return Err(CoreError::UnknownSpace(space));
         }
+        // Parents before children and nodes before the ops that name them:
+        // an archive's frame order is whatever the exporter wrote, and this is
+        // the same ordering the frontier path applies.
+        let frames = causal_order(&self.cache, &log.frames)?;
+        let log = FrameLog {
+            frames,
+            ..log.clone()
+        };
         self.cache.atomically(|cache| {
-            let outcome = apply_log(cache, log)?;
+            let outcome = apply_log(cache, &log)?;
             if let Some(cursor) = &log.cursor {
                 cache.set_cursor(space, cursor.clone())?;
             }
@@ -650,6 +759,15 @@ impl Core {
         }
         Ok(out)
     }
+}
+
+/// Adds one applied batch's counts to a sync's running totals.
+fn merge_outcome(total: &mut SyncOutcome, applied: SyncOutcome) {
+    total.nodes += applied.nodes;
+    total.duplicates += applied.duplicates;
+    total.naming_ops += applied.naming_ops;
+    total.skipped_ops += applied.skipped_ops;
+    total.cursor = applied.cursor;
 }
 
 fn protocol(message: &str) -> CoreError {

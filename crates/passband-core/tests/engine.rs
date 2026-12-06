@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use common::{SPACE, naming_op, topic};
 use passband_conformance::link_budget::{CongestionController, LinkModel};
+use passband_core::sync::FrameLog;
 use passband_core::transport::{
     FrontierReply, FrontierRequest, HubTransport, SubmitOutcome, SyncReply, TransportError,
 };
@@ -24,9 +25,10 @@ use passband_core::{
     SyncPath, sync, wire,
 };
 use passband_proto::{
-    Frame, LensKind, NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId,
-    RefusalCode, Signature, SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor, Topic, TopicId,
-    WireNode, canonical_cbor, canonical_decode, node_id, payload_digest,
+    Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
+    PROTOCOL_VERSION, PrincipalId, RefusalCode, Signature, SignedNamingOp, SpaceId,
+    SpaceVisibility, StreamCursor, Topic, TopicId, WireNode, canonical_cbor, canonical_decode,
+    node_id, payload_digest,
 };
 
 const ME: PrincipalId = PrincipalId([0x44; 32]);
@@ -106,9 +108,22 @@ fn core_with(seed: u64) -> Core {
     core
 }
 
+/// Canonical CBOR of `NodePayload::Message`, exactly what a Hub decodes
+/// (RFC 001 §2.2). A bare CBOR string here would make the fake Hub accept a
+/// node no real Hub stores.
+fn message_payload(body: &str) -> Vec<u8> {
+    canonical_cbor(&NodePayload::Message(MessagePayload {
+        body: body.to_owned(),
+        quotes: Vec::new(),
+        cross_posts: Vec::new(),
+        attachments: Vec::new(),
+        emote_refs: Vec::new(),
+    }))
+}
+
 /// A node by someone else, published straight into the Hub.
 fn foreign(parents: Vec<NodeId>, n: u64, body: &str) -> WireNode {
-    let payload = canonical_cbor(&body);
+    let payload = message_payload(body);
     let mut envelope = Node {
         version: PROTOCOL_VERSION,
         space_id: SPACE,
@@ -167,6 +182,9 @@ struct HubState {
     /// not do this; it stands in for a client whose mirror is behind the write
     /// it is acknowledging.
     accept_orphans: bool,
+    /// Send only this many missing nodes per frontier reply, so the engine
+    /// must notice the reply was short and ask again.
+    trim_frontier: Option<usize>,
 }
 
 struct FakeHub {
@@ -194,6 +212,15 @@ impl FakeHub {
 
     fn admit(state: &mut HubState, wire: &WireNode) -> SubmitOutcome {
         let id = node_id(&wire.envelope);
+        // The Hub decodes the payload as a `NodePayload` and requires the
+        // variant to match the envelope kind (store/public.rs). The fake must
+        // too, or it accepts nodes no Hub ever would.
+        if let Some(bytes) = wire.payload.as_deref() {
+            match canonical_decode::<NodePayload>(bytes) {
+                Ok(payload) if payload.kind() == wire.envelope.kind => {},
+                _ => return SubmitOutcome::Refused(RefusalCode::DisconnectedRun),
+            }
+        }
         if let Some(existing) = state
             .by_nonce
             .get(&(wire.envelope.author, wire.envelope.client_nonce))
@@ -254,7 +281,11 @@ impl HubTransport for FakeHub {
         space: SpaceId,
         cursor: Option<StreamCursor>,
     ) -> Result<SyncReply, TransportError> {
-        assert_eq!(space, SPACE);
+        if space != SPACE {
+            // Only SPACE is simulated; another registered Space is simply
+            // current, which is all the isolation test needs from it.
+            return Ok(SyncReply::UpToDate);
+        }
         let state = self.state.borrow();
         let current = StreamCursor {
             epoch: state.epoch,
@@ -284,7 +315,7 @@ impl HubTransport for FakeHub {
         request: &FrontierRequest,
     ) -> Result<FrontierReply, TransportError> {
         assert_eq!(space, SPACE);
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
         let leaves: BTreeSet<NodeId> = request.client_leaves.iter().map(|(_, id)| *id).collect();
         // Ancestor closure of the client's leaves, over Hub-known nodes.
         let mut closure = BTreeSet::new();
@@ -308,6 +339,14 @@ impl HubTransport for FakeHub {
                 Frame::NamingOp(op) => ops.push(op.clone()),
                 _ => {},
             }
+        }
+        // A short reply: the Hub sends only the first N nodes it owes, as a
+        // buggy or half-flushed batch would. It happens once, so a client that
+        // asks again converges; a client that trusts the first reply does not.
+        let mut state = state;
+        let trim = state.trim_frontier.take();
+        if let Some(n) = trim {
+            missing.truncate(n);
         }
         Ok(FrontierReply {
             missing_from_client: missing,
@@ -675,7 +714,9 @@ fn a_delta_batch_that_skips_a_frame_is_refused_and_changes_nothing() {
     hub.publish(&foreign(vec![], 901, "two"));
     hub.state.borrow_mut().lossy_deltas = true;
 
-    let error = client.sync(&hub).expect_err("a short batch must not apply");
+    let error = client
+        .sync_space(&hub, SPACE)
+        .expect_err("a short batch must not apply");
     assert!(
         matches!(&error, CoreError::Transport(TransportError::Protocol(m)) if m.contains("exactly")),
         "{error:?}"
@@ -699,7 +740,9 @@ fn a_delta_batch_that_fails_halfway_rolls_back_every_frame_and_the_cursor() {
     let orphan = foreign(vec![NodeId([7; 32])], 911, "parent never existed");
     hub.state.borrow_mut().log.push(Frame::Node(orphan));
 
-    let error = client.sync(&hub).expect_err("an orphan must not apply");
+    let error = client
+        .sync_space(&hub, SPACE)
+        .expect_err("an orphan must not apply");
     assert!(
         matches!(error, CoreError::ParentMissing(parent) if parent == NodeId([7; 32])),
         "{error:?}"
@@ -710,6 +753,273 @@ fn a_delta_batch_that_fails_halfway_rolls_back_every_frame_and_the_cursor() {
         "the valid frame ahead of the orphan must roll back too"
     );
     assert_eq!(client.cache().cursor(SPACE).expect("cursor"), cursor);
+}
+
+#[test]
+fn a_short_frontier_reply_never_advances_the_cursor_past_what_it_delivered() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x6c);
+    seed_room(&hub, 60, general);
+    let mut client = core_with(15);
+    client.sync(&hub).expect("initial");
+    // 40 more nodes, then a frontier path that sends only 5 of them at a time.
+    let tip = hub.publish(&foreign(vec![], 20_000, "more"));
+    let mut tip = tip;
+    for n in 20_001..20_040 {
+        tip = hub.publish(&foreign(vec![tip], n, "more still"));
+    }
+    let mut continuous = core_with(16);
+    continuous.sync(&hub).expect("continuous");
+
+    hub.state.borrow_mut().epoch ^= 0xffff;
+    hub.state.borrow_mut().trim_frontier = Some(5);
+    let result = client.sync(&hub).expect("frontier");
+    assert!(
+        result.failures.is_empty(),
+        "the retry must converge, not fail: {:?}",
+        result.failures
+    );
+    assert_eq!(result.spaces[0].path, SyncPath::FrontierDiff);
+    assert_same_state(&continuous, &client, &[general], "short frontier");
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the cursor only moves once the Hub has nothing left to send"
+    );
+}
+
+#[test]
+fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x6d);
+    let root = hub.publish(&foreign(vec![], 30_000, "the root"));
+    let op = create_topic(general, root, "general", 1_700_003_000_000);
+
+    let mut core = core_with(17);
+    // An archive writes the naming log first and the nodes after it.
+    let first = FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::NamingOp(op.clone())],
+        cursor: None,
+    };
+    let outcome = core.replay(&first).expect("op first");
+    assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
+    let second = FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
+        cursor: None,
+    };
+    core.replay(&second).expect("node second");
+
+    assert_eq!(
+        core.linear_stream(SPACE, general).expect("stream").len(),
+        1,
+        "the op applies once its root arrives, without waiting for another op"
+    );
+    // And re-feeding the same op is a duplicate, never a reset.
+    let again = core.replay(&first).expect("op again");
+    assert_eq!(again.naming_ops, 0);
+    assert_eq!(core.linear_stream(SPACE, general).expect("stream").len(), 1);
+}
+
+#[test]
+fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(18);
+    let mut other = core_with(19);
+    let tip = seed_room(&hub, 4, topic(0x6e));
+    let seeded = FrameLog {
+        space: Some(SPACE),
+        frames: hub.frames(),
+        cursor: None,
+    };
+    core.replay(&seeded).expect("seed");
+    other.replay(&seeded).expect("seed");
+    let full = foreign(vec![tip], 40_000, "purged then refetched");
+    let id = node_id(&full.envelope);
+    let header = WireNode {
+        envelope: full.envelope.clone(),
+        payload: None,
+    };
+
+    core.replay(&FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::Node(header.clone())],
+        cursor: None,
+    })
+    .expect("header");
+    core.replay(&FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::Node(full.clone())],
+        cursor: None,
+    })
+    .expect("body");
+
+    other
+        .replay(&FrameLog {
+            space: Some(SPACE),
+            frames: vec![Frame::Node(full), Frame::Node(header)],
+            cursor: None,
+        })
+        .expect("body first");
+
+    assert_eq!(
+        core.cache()
+            .node(SPACE, id)
+            .expect("read")
+            .expect("row")
+            .payload
+            .is_some(),
+        true,
+        "the body is kept whichever encoding arrived first"
+    );
+    assert_eq!(
+        core.cache().snapshot(SPACE).expect("a"),
+        other.cache().snapshot(SPACE).expect("b"),
+        "arrival order must not change the stored bytes"
+    );
+    assert_eq!(
+        core.search(SPACE, "refetched", 10).expect("search").len(),
+        1
+    );
+}
+
+#[test]
+fn a_payload_whose_kind_disagrees_with_the_draft_is_refused() {
+    let mut core = core_with(20);
+    let mut draft = Draft::text(SPACE, vec![], "hi");
+    // Canonical CBOR of a `NodePayload::Post` in a `Message` draft: a Hub
+    // decodes the payload and refuses the kind mismatch, so the client must
+    // never queue one.
+    draft.payload = canonical_cbor(&NodePayload::Post(passband_proto::PostPayload {
+        body: "hi".to_owned(),
+        quotes: Vec::new(),
+        cross_posts: Vec::new(),
+        attachments: Vec::new(),
+        emote_refs: Vec::new(),
+        title: "a post".to_owned(),
+        tags: Vec::new(),
+        summary: None,
+        source_commits: Vec::new(),
+    }));
+    assert!(matches!(
+        core.enqueue(draft),
+        Err(CoreError::InvalidDraft(message)) if message.contains("payload is a")
+    ));
+    assert_eq!(core.cache().outbox_len().expect("len"), 0);
+}
+
+#[test]
+fn one_broken_space_does_not_starve_the_others() {
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(21);
+    let other_space = SpaceId([0x77; 32]);
+    core.register_space(SpaceConfig {
+        space_id: other_space,
+        visibility: SpaceVisibility::PublicSigned,
+    })
+    .expect("register");
+
+    // Make this Space fail deterministically: a delta whose parent never
+    // existed on the Hub.
+    core.sync(&hub).expect("initial");
+    hub.state.borrow_mut().log.push(Frame::Node(foreign(
+        vec![NodeId([7; 32])],
+        50_000,
+        "orphan",
+    )));
+
+    let result = core.sync(&hub).expect("sync must isolate the failure");
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].0, SPACE);
+    assert!(
+        result.failures[0].1.contains("not cached"),
+        "{:?}",
+        result.failures
+    );
+    assert!(
+        result.spaces.iter().any(|s| s.space_id == other_space),
+        "the healthy Space still synced"
+    );
+}
+
+#[test]
+fn flipping_a_space_to_e2ee_drops_its_plaintext_and_index() {
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(22);
+    seed_room(&hub, 3, topic(0x6f));
+    core.sync(&hub).expect("sync");
+    assert!(
+        !core
+            .search(SPACE, "welcome", 10)
+            .expect("search")
+            .is_empty()
+    );
+
+    core.register_space(SpaceConfig {
+        space_id: SPACE,
+        visibility: SpaceVisibility::E2eePrivate,
+    })
+    .expect("flip");
+    assert!(
+        core.search(SPACE, "welcome", 10)
+            .expect("search")
+            .is_empty(),
+        "an E2EE Space keeps no public search index"
+    );
+    let payloads = core
+        .cache()
+        .nodes(SPACE)
+        .expect("nodes")
+        .into_values()
+        .filter(|wire| wire.payload.is_some())
+        .count();
+    assert_eq!(payloads, 0, "an E2EE Space keeps no plaintext bodies");
+}
+
+#[test]
+fn a_cross_topic_merge_is_reported_not_silently_dropped() {
+    // The anchor that places a node whose parents span two topics is chosen by
+    // the posting client and is not carried by the sync contract (the Hub
+    // stores it at post time; a frontier reply carries naming ops only). Until
+    // the wire carries it, the engine reports the defect rather than guessing
+    // a topic.
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(23);
+    let left_topic = topic(0x70);
+    let right_topic = topic(0x71);
+    let left = hub.publish(&foreign(vec![], 60_000, "left root"));
+    let right = hub.publish(&foreign(vec![], 60_001, "right root"));
+    hub.publish_op(create_topic(left_topic, left, "left", 1_700_004_000_000));
+    hub.publish_op(create_topic(right_topic, right, "right", 1_700_004_000_001));
+    let mut parents = vec![left, right];
+    parents.sort();
+    let merge = hub.publish(&foreign(parents, 60_002, "both sides at once"));
+    core.sync(&hub).expect("sync");
+
+    let defects = core.ownership_defects(SPACE).expect("defects");
+    assert!(
+        defects.iter().any(|defect| matches!(
+            defect,
+            passband_dag::ownership::OwnershipDefect::SplitWithoutMergeHome { node_id } if *node_id == merge
+        )),
+        "the unplaced merge must be reported: {defects:?}"
+    );
+    // It is still in the timeline (nothing is lost), and in neither topic.
+    assert!(
+        core.timeline(SPACE)
+            .expect("timeline")
+            .iter()
+            .any(|entry| entry.node_id == merge)
+    );
+    for topic_id in [left_topic, right_topic] {
+        assert!(
+            !core
+                .linear_stream(SPACE, topic_id)
+                .expect("stream")
+                .contains(&merge)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -742,7 +1052,7 @@ fn a_send_is_rendered_well_inside_fifty_milliseconds() {
     assert_eq!(pending[0].status, EntryStatus::Pending { attempts: 0 });
     assert_eq!(
         pending[0].payload.as_deref(),
-        Some(canonical_cbor(&"rendered before the hub answers").as_slice())
+        Some(message_payload("rendered before the hub answers").as_slice())
     );
     println!("send-to-render with 1,000 cached messages: {elapsed:?}");
     assert!(
@@ -951,7 +1261,7 @@ fn a_nonce_reuse_refusal_stays_visible_and_is_never_retried() {
         .expect("enqueue");
     // Somebody already stored a *different* node under our nonce.
     let mut squatter = write.wire.clone().expect("signed");
-    squatter.payload = Some(canonical_cbor(&"not mine"));
+    squatter.payload = Some(message_payload("not mine"));
     squatter.envelope.payload_digest = payload_digest(squatter.payload.as_deref().expect("body"));
     squatter.envelope.payload_len =
         u32::try_from(squatter.payload.as_ref().expect("body").len()).expect("small");
