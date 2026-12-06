@@ -21,7 +21,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 uniffi = ["dep:uniffi", "uniffi/bindgen"]
 
 [dependencies]
-getrandom = "0.3"
+getrandom = "0.4"
 # Canonical CBOR for the outbox's durable form of the Layer 2 request field
 # (`target_topic`, RFC 001 §2.4). There is no wire frame for it yet (#69), so
 # this crate owns the local encoding rather than inventing a protocol type.
@@ -29,13 +29,13 @@ minicbor = { version = "2", features = ["std"] }
 passband-dag.workspace = true
 passband-proto.workspace = true
 passband-sdk-handler.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = "2"
 # Optional; MPL-2.0 (file-level copyleft, compatible with linking from an
 # Apache-2.0 OR MIT crate). Only compiled with `--features uniffi`.
 uniffi = { version = "0.33", optional = true }
 # Frame batches over 512 B arrive zstd-compressed (RFC 003 §2.2).
-zstd = "0.13"
+zstd = "0.14"
 
 [lints]
 workspace = true
