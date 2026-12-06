@@ -87,6 +87,12 @@ jobs:
   test:
     name: cargo test
     runs-on: ubuntu-latest
+    # `cargo test --workspace` also runs the conformance crate, so the default
+    # depth-5 sweep executes here too. Measured on ubuntu-latest (PR #87):
+    # 2m06s to compile + 6m38s for the whole job, including the Postgres-backed
+    # integration suites. 20 minutes is ~3x that, which bounds a runaway sweep
+    # at the default depth without letting a broken job sit for the 6h default.
+    timeout-minutes: 20
     services:
       postgres:
         # PostgreSQL 19. Pin the multi-arch index digest so local Compose and CI run
@@ -121,6 +127,14 @@ jobs:
   conformance:
     name: conformance sweep
     runs-on: ubuntu-latest
+    # A hang must surface as a red check quickly instead of occupying a runner.
+    # Measured on ubuntu-latest (PR #87, run 47619172176): 39.15s to compile the
+    # crate's test target (177 third-party Compiling lines, 156 distinct -- the
+    # ZIP 215 vectors pull in passband-crypto, hence OpenMLS/RustCrypto) and
+    # 1m01s for the whole job. The sweep itself is 80ms at depth 5 and 359ms at
+    # depth 6, i.e. under 1% of the job. 10 minutes is ~10x the real total and
+    # still kills a runaway sweep long before the 6h runner default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable

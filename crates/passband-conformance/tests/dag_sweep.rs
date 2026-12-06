@@ -19,11 +19,13 @@
 //! PASSBAND_SWEEP_DEPTH=6 cargo test -p passband-conformance --test dag_sweep -- --nocapture
 //! ```
 //!
-//! Measured on an M3 Pro, debug build, four gate seeds: depth 5 inspects 1 804
-//! operations in **~85 ms** of test time, so the depth-5 PR gate is far inside
-//! the ~60 s budget. Depth 6 — what the nightly runs — inspects a few thousand
-//! operations per seed in well under a second, so [`the_depth_six_gate_seeds_are_clean`]
-//! costs ~0.4 s and the deeper soak stays cheap.
+//! Measured on an M3 Pro, debug build, the four gate seeds
+//! (`0x5eed0001..=0x5eed0004`): depth 5 inspects 1 804 operations in **80.0 ms**
+//! of sweep time (25.04 + 12.50 + 18.42 + 24.04 ms), so the depth-5 PR gate is
+//! far inside the ~60 s budget. Depth 6 — what the nightly runs — inspects 6 468
+//! operations in **359.4 ms** (4.5× depth 5), so
+//! [`the_depth_six_gate_seeds_are_clean`] costs ~0.4 s and the deeper soak stays
+//! cheap.
 //!
 //! ## Engine findings
 //!
