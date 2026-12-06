@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-theme.sh — design-token gates for apps/macos (issue #13).
+# check-theme.sh — design-token gates for the Apple apps.
 #
 #   1. Theme.swift matches a fresh export of docs/design-tokens.json.
 #   2. No literal hex colors, numeric color constructors, or literal font
@@ -38,7 +38,7 @@ fi
 swift_files=()
 while IFS= read -r file; do
   swift_files+=("$file")
-done < <(find "$SRC" -name '*.swift' ! -path "$THEME" | sort)
+done < <(find "$SRC" "$ROOT/apps/ios/Passband" -name '*.swift' ! -path "$THEME" | sort)
 
 scan() { # description, extended regex
   local hits
@@ -54,16 +54,16 @@ scan() { # description, extended regex
 # 2. Literals.
 scan "hex color literals" '#[0-9A-Fa-f]{6}\b|0x[0-9A-Fa-f]{6}\b'
 scan "numeric color constructors" \
-  'Color\((\.sRGB, |\.displayP3, |\.sRGBLinear, )?(red|white|hue): *[0-9.]|NSColor\((srgbR|r|calibratedR|deviceR|displayP3R)ed: *[0-9.]|NSColor\((white|calibratedWhite|deviceWhite|calibratedHue|hue): *[0-9.]|CGColor\((srgbRed|red|gray): *[0-9.]'
+  'Color\((\.sRGB, |\.displayP3, |\.sRGBLinear, )?(red|white|hue): *[0-9.]|NSColor\((srgbR|r|calibratedR|deviceR|displayP3R)ed: *[0-9.]|NSColor\((white|calibratedWhite|deviceWhite|calibratedHue|hue): *[0-9.]|UIColor\((red|white|hue): *[0-9.]|CGColor\((srgbRed|red|gray): *[0-9.]'
 scan "named system colors" \
-  '(Color|NSColor)?\.(red|orange|yellow|green|mint|teal|cyan|blue|indigo|pink|brown|gray|systemRed|systemOrange|systemYellow|systemGreen|systemMint|systemTeal|systemCyan|systemBlue|systemIndigo|systemPink|systemBrown|systemGray)\b[^(:]'
+  '(Color|NSColor|UIColor)?\.(red|orange|yellow|green|mint|teal|cyan|blue|indigo|pink|brown|gray|systemRed|systemOrange|systemYellow|systemGreen|systemMint|systemTeal|systemCyan|systemBlue|systemIndigo|systemPink|systemBrown|systemGray)\b[^(:]'
 scan "literal font sizes" '\.system\(size: *[0-9]|size: *[0-9.]+ *, *(weight|design):|Font\.custom\([^)]*size: *[0-9]|NSFont\.[a-zA-Z]*\(ofSize: *[0-9]'
 
 # 3. Purple: every way to reach the purple tokens, including through an
 # alias such as `P.\`private\``.
 scan "system purple" '\.purple\b|systemPurple|Color\.purple'
 purple_hits="$(grep -nE 'Roles\.encrypted|`private`|privateFill|privateSoft' "${swift_files[@]}" \
-  | grep -vE '/Theme/ThemeRoles\.swift:|/Views/EncryptionLabel\.swift:' || true)"
+  | grep -vE '/macos/Passband/(Theme/ThemeRoles|Views/EncryptionLabel)\.swift:|/ios/Passband/EncryptionLabel\.swift:' || true)"
 if [ -n "$purple_hits" ]; then
   fail "purple is reserved for EncryptionLabel.swift:"
   printf '%s\n' "$purple_hits" | sed "s|$ROOT/||; s/^/         /" >&2

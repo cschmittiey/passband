@@ -41,6 +41,7 @@ zstd = "0.13"
 workspace = true
 
 [dev-dependencies]
+ed25519-consensus = "2.1"
 minicbor = "2"
 passband-conformance.workspace = true
 passband-dag.workspace = true
