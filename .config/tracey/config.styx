@@ -22,18 +22,18 @@ specs (
         include (crates/**/*.rs)
         exclude (target/**)
       }
-      // Native clients and the web shell land with M1-13/M1-14. Add one block
-      // per language when `apps/` gains real source files — tracey accepts a
-      // glob that matches nothing, but an impl with no files only reports
-      // every rule as uncovered, which is noise until the code exists:
+      {
+        name swift-ios
+        include (apps/ios/Passband/**/*.swift)
+        test_include (apps/ios/PassbandTests/**/*.swift apps/ios/PassbandUITests/**/*.swift)
+      }
+      // Add other clients separately as their traceability references land.
+      // Tracey accepts a glob that matches nothing, but an impl with no files
+      // only reports every rule as uncovered, which is noise until the code exists:
       //
       //   {
-      //     name swift
-      //     include (apps/**/*.swift)
-      //   }
-      //   {
       //     name web
-      //     include (apps/web/**/*.ts) (apps/web/**/*.tsx)
+      //     include (apps/web/**/*.ts apps/web/**/*.tsx)
       //   }
       //
       // Integration tests live beside their crate today (`#[cfg(test)]` inline

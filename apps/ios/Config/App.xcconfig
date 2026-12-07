@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+PRODUCT_BUNDLE_IDENTIFIER = $(PASSBAND_BUNDLE_ID)
+INFOPLIST_KEY_CFBundleDisplayName = Passband
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
+INFOPLIST_KEY_UILaunchScreen_Generation = YES
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+SWIFT_INCLUDE_PATHS = $(SRCROOT)/Generated/PassbandCore
+LIBRARY_SEARCH_PATHS = $(SRCROOT)/Generated/PassbandCore/$(PLATFORM_NAME)
+OTHER_LDFLAGS = $(inherited) -lpassband_core
