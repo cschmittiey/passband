@@ -423,10 +423,11 @@ final class AppModel {
     /// first message in an empty room is a root.
     ///
     /// `CoreClient.topicLeaves` can name the exact frontier, and this will use
-    /// it as soon as the room has exactly one topic to name. Today a client
-    /// database has **no** topics — the FFI exposes no `CreateTopic` — so
-    /// `topicLeaves` cannot be asked anything and this names one tip, which is
-    /// always a legal (if narrower) parent set. See `CarveFlowAvailability`.
+    /// it as soon as the room has exactly one topic to name. Core can now open
+    /// one (`CreateTopic`), but this build does not call it yet, so its database
+    /// still has **no** topics: `topicLeaves` cannot be asked anything and this
+    /// names one tip, which is always a legal (if narrower) parent set. See
+    /// `CarveFlowAvailability`.
     static func parents(replyingTo replies: ReplySet, after timeline: [FfiEntry]) -> [Data] {
         if !replies.isEmpty {
             return replies.parentIDs
@@ -516,12 +517,12 @@ final class AppModel {
 
     /// Whether this build can resolve a selection's descendant closure.
     ///
-    /// It cannot, and the reason is a core gap, not a missing view: `preview_carve`
-    /// refuses with `WholeTopic`/`ParentlessRoot` instead of returning a node
-    /// set, and with no `CreateTopic` on the FFI a store has no topics at all.
-    /// Walking the parents in Swift would duplicate the carve solver that
-    /// `AGENTS.md` rule 2 puts in exactly one place, so the app says what it
-    /// needs instead of guessing. See `CarveFlowAvailability`.
+    /// It cannot yet, and the reason is this app's missing wiring, not core:
+    /// core exposes `carve_closure` (the solver's containment walk, without the
+    /// commit-only `WholeTopic`/`ParentlessRoot` verdicts) and `CreateTopic`, but
+    /// this build does not call them. Walking the parents in Swift would duplicate
+    /// the carve solver that `AGENTS.md` rule 2 puts in exactly one place, so the
+    /// app says what it needs instead of guessing. See `CarveFlowAvailability`.
     var canResolveCarveSelection: Bool { CarveFlowAvailability.isAvailable }
 
     /// `S`: turn selection mode on or off. Leaving it drops the selection, so a

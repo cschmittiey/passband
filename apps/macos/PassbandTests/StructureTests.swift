@@ -6,9 +6,10 @@ import XCTest
 ///
 /// These run against a real `passband-core` database where they touch core, and
 /// are pure values where they do not. The carve flow itself cannot be exercised
-/// end to end yet — a client store has no topics, because the FFI exposes no
-/// `CreateTopic` — so this suite proves the parts that *can* run and pins the
-/// gate that must hold when the missing call lands.
+/// end to end yet — a client store has no topics, because this app does not call
+/// the `CreateTopic` / `carveClosure` / `nodeHomes` surface core now provides —
+/// so this suite proves the parts that *can* run and pins the gate that must
+/// hold when the app wires that flow.
 @MainActor
 final class StructureTests: XCTestCase {
     private var directory: URL!
@@ -341,8 +342,9 @@ final class StructureTests: XCTestCase {
     // MARK: The real blocker, asserted
 
     /// A client store genuinely has no topics, so the carve flow cannot preview.
-    /// This test would start failing the day core exposes `CreateTopic` — which
-    /// is the signal to delete the availability gate and finish the flow.
+    /// This app has not wired the calls that would change that (core exposes
+    /// `CreateTopic`, `carveClosure` and `nodeHomes`); the test fails the day it
+    /// does, which is the signal to delete the availability gate.
     func testAClientStoreHasNoTopicsSoTheCarveFlowIsUnavailable() async throws {
         let world = try DemoWorld()
         let hub = DemoHub()

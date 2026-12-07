@@ -22,20 +22,38 @@ pub struct CarvePlan {
     pub nodes: BTreeSet<NodeId>,
 }
 
-/// The exact carve solver behind `Preview`, `Name`, and `Move`
-/// (RFC 001 §3.3, §3.4).
+/// A carve's containment: the nodes a `tops` selection would take, before the
+/// one-run check (RFC 001 §3.4 rules 1 and 2).
+///
+/// A shell needs this node set *without* the `Preview`-only refusals
+/// (`WholeTopic`, `ParentlessRoot`) so it can outline the rows a click would
+/// select, and attach those refusals to them afterwards. It is the same walk
+/// [`solve`] runs, so a selection and a preview cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarveClosure {
+    /// The topic the tops currently live in (the carve's source).
+    pub home: TopicId,
+    /// Every node travelling with the run, including every top.
+    pub nodes: BTreeSet<NodeId>,
+}
+
+/// The containment + descendant-closure walk shared by every carve
+/// (RFC 001 §3.4 rules 1 and 2).
 ///
 /// Containment: the walk descends from the tops and stops at any node owned by
 /// another topic. Descendant-closure: a node stays in the carve only if every
 /// in-topic reply beneath it is in the carve too; if a requested top drops out
-/// that way the op is refused with [`RefusalCode::StrandedReply`], and a
-/// closure that does not form one run is [`RefusalCode::DisconnectedRun`].
+/// that way the op is refused with [`RefusalCode::StrandedReply`].
+///
+/// The one-run check is deliberately **not** here: it is a property of the
+/// carve as a whole, and a selection needs the node set even when the carve it
+/// describes cannot be committed.
 ///
 /// # Errors
-/// `EmptyTops`, `UnknownNode` (unknown or annotation top), `TopsSpanTopics`,
-/// `StrandedReply`, or `DisconnectedRun`.
+/// `EmptyTops`, `UnknownNode` (unknown or annotation top), `TopsSpanTopics`, or
+/// `StrandedReply`.
 // r[impl req-dag-07]
-pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCode> {
+pub fn closure(space: &SpaceState, tops: &[NodeId]) -> Result<CarveClosure, RefusalCode> {
     if tops.is_empty() {
         return Err(RefusalCode::EmptyTops);
     }
@@ -101,15 +119,34 @@ pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCo
         }
     }
 
+    Ok(CarveClosure { home, nodes: carve })
+}
+
+/// The exact carve solver behind `Preview`, `Name`, and `Move`
+/// (RFC 001 §3.3, §3.4).
+///
+/// [`closure`] decides which nodes travel; this function only adds the
+/// one-run property — a closure that does not have a single root is
+/// [`RefusalCode::DisconnectedRun`].
+///
+/// # Errors
+/// Every refusal [`closure`] produces, plus `DisconnectedRun`.
+// r[impl req-dag-07]
+pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCode> {
+    let closure = closure(space, tops)?;
+
     // One run, one root.
-    let roots: Vec<NodeId> = carve
+    let roots: Vec<NodeId> = closure
+        .nodes
         .iter()
         .copied()
         .filter(|node| {
-            space
-                .nodes
-                .get(node)
-                .is_none_or(|header| !header.parents.iter().any(|parent| carve.contains(parent)))
+            space.nodes.get(node).is_none_or(|header| {
+                !header
+                    .parents
+                    .iter()
+                    .any(|parent| closure.nodes.contains(parent))
+            })
         })
         .collect();
     let [run_root] = roots.as_slice() else {
@@ -117,9 +154,9 @@ pub fn solve(space: &SpaceState, tops: &[NodeId]) -> Result<CarvePlan, RefusalCo
     };
 
     Ok(CarvePlan {
-        home,
+        home: closure.home,
         run_root: *run_root,
-        nodes: carve,
+        nodes: closure.nodes,
     })
 }
 

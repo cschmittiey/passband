@@ -102,6 +102,16 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "enum FfiPostTarget",
         "enum FfiCarvePreview",
         "struct FfiPartialQuote",
+        // The M1-13c prerequisites: without these a client store can have no
+        // topics (so no carve can plan), a selection cannot be resolved without
+        // duplicating the solver, and the Structure inspector cannot say which
+        // topic a row belongs to.
+        "case createTopic(", // the FfiNamingOp variant
+        "func carveClosure(",
+        "func nodeHomes(",
+        "enum FfiCarveSelection",
+        "struct FfiCarveClosure",
+        "struct FfiNodeHome",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }
@@ -163,6 +173,63 @@ fn swift_bindings_generate_and_drive_the_engine() {
     assert!(stdout.contains("acked=1 outbox=0"), "{stdout}");
     assert!(stdout.contains("status=confirmed"), "{stdout}");
     assert!(stdout.contains("hits=1"), "{stdout}");
+    // The M1-13c surface, driven from Swift: the store starts with no topics and
+    // a preview that cannot plan, `createTopic` is what changes that, the closure
+    // and the plan agree on the same selection, and every refusal crosses as a
+    // typed value a row can show.
+    assert!(
+        stdout.contains("topics_before=0"),
+        "a client store has no topics until one is created: {stdout}"
+    );
+    assert!(
+        stdout.contains("preview_before_refused=unknownNode"),
+        "with no topic, preview cannot answer for any selection: {stdout}"
+    );
+    assert!(
+        stdout.contains("created=16 topics=1"),
+        "CreateTopic is what gives the store a topic: {stdout}"
+    );
+    assert!(stdout.contains("leaves=1"), "{stdout}");
+    assert!(
+        stdout.contains("closure homes=16 nodes=1") || stdout.contains("closure home=16 nodes=1"),
+        "the closure names the run and its home: {stdout}"
+    );
+    assert!(
+        stdout.contains("plan home=16 root=32 nodes=1"),
+        "and Preview plans the same selection: {stdout}"
+    );
+    assert!(
+        stdout.contains("homes=2 annotations=0"),
+        "every node's home comes from the one resolver: {stdout}"
+    );
+    assert!(
+        stdout.contains("home=16=true node=32"),
+        "the first home names the created topic and a 32-byte node: {stdout}"
+    );
+    assert!(
+        stdout.contains("dup_slug=duplicateSlug"),
+        "a duplicate slug crosses as a refusal: {stdout}"
+    );
+    assert!(
+        stdout.contains("unknown_root=unknownNode"),
+        "an unknown root crosses as a refusal: {stdout}"
+    );
+    assert!(
+        stdout.contains("closure_unknown=unknownNode"),
+        "an unknown top is a refusal on the selection, not an error: {stdout}"
+    );
+    // A non-v7 id is an input error and never reaches the log: the engine signs
+    // the op itself, so a record its own read path refuses must not be written.
+    assert!(
+        stdout.contains("non_v7=refused true"),
+        "a non-v7 topic id must be an input error naming the rule: {stdout}"
+    );
+    // …and on the post path a shell reaches first. This used to abort the
+    // process inside the outbox encoder's debug assertion.
+    assert!(
+        stdout.contains("new_topic_non_v7=refused true"),
+        "a non-v7 NewTopic id must be an input error, not an abort: {stdout}"
+    );
 }
 
 const SMOKE: &str = r#"
@@ -216,4 +283,104 @@ let timeline = try core.timeline(space: space)
 if case .confirmed = timeline.last!.status { print("status=confirmed") }
 print("hits=\(try core.search(space: space, query: "swift", limit: 10).count)")
 _ = try core.sync(transport: hub)
+
+// The M1-13c flow, which is why this surface exists: a client store has no
+// topics until one is created, and a carve preview cannot plan without one.
+// Before CreateTopic was on the FFI, `topics` was 0 and `previewCarve` answered
+// `unknownNode` for every selection.
+print("topics_before=\(try core.topics(space: space).count)")
+if case .refused(let refusal) = try core.previewCarve(space: space, tops: [row.nodeId]) {
+    print("preview_before_refused=\(refusal)")
+}
+
+// A reply first, so the topic has a frontier to carve from and the whole-topic
+// rule is not the answer we get.
+let reply = try core.enqueueText(
+    space: space, parents: [row.nodeId], body: "a reply in the room",
+    targetTopic: nil, quotes: []
+)
+hub.accept = reply.nodeId
+_ = try core.flushOutbox(transport: hub)
+
+/// A UUIDv7-shaped topic id, as RFC 001 §3.6 requires.
+func v7(_ byte: UInt8) -> Data {
+    var bytes = [UInt8](repeating: byte, count: 16)
+    bytes[6] = (bytes[6] & 0x0f) | 0x70
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    return Data(bytes)
+}
+
+let general = v7(0x22)
+let created = try core.applyNamingOp(
+    space: space,
+    op: .createTopic(topic: general, root: row.nodeId, slug: "general")
+)
+if case let .applied(topic) = created {
+    print("created=\(topic?.count ?? 0) topics=\(try core.topics(space: space).count)")
+}
+print("leaves=\(try core.topicLeaves(space: space, topic: general).count)")
+
+// A contained selection: the closure names exactly the run under the top, with
+// its home — and it is the *solver's* answer, not a walk done in Swift.
+switch try core.carveClosure(space: space, tops: [reply.nodeId]) {
+case let .run(closure):
+    print("closure home=\(closure.home.count) nodes=\(closure.nodes.count)")
+case let .refused(refusal):
+    print("closure_refused=\(refusal)")
+}
+
+// The same selection, judged: a carve of one reply out of a topic with a root
+// is a plan, so the two calls agree.
+switch try core.previewCarve(space: space, tops: [reply.nodeId]) {
+case let .plan(home, runRoot, nodes):
+    print("plan home=\(home.count) root=\(runRoot.count) nodes=\(nodes.count)")
+case let .refused(refusal): print("plan_refused=\(refusal)")
+}
+
+// The Structure inspector's question, answered by the one ownership pass.
+let homes = try core.nodeHomes(space: space)
+print("homes=\(homes.count) annotations=\(homes.filter(\.annotation).count)")
+if let first = homes.first {
+    print("home=\(first.topic.count)=\(first.topic == general) node=\(first.node.count)")
+}
+
+// Every refusal a shell has to show inline, through the same surface.
+let duplicate = try core.applyNamingOp(
+    space: space, op: .createTopic(topic: v7(0x23), root: row.nodeId, slug: "general")
+)
+if case let .refused(refusal) = duplicate { print("dup_slug=\(refusal)") }
+let unknownRoot = try core.applyNamingOp(
+    space: space, op: .createTopic(topic: v7(0x24), root: Data(repeating: 0xEE, count: 32), slug: "ghost")
+)
+if case let .refused(refusal) = unknownRoot { print("unknown_root=\(refusal)") }
+switch try core.carveClosure(space: space, tops: [Data(repeating: 0xEE, count: 32)]) {
+case let .run(closure): print("unexpected_run=\(closure.nodes.count)")
+case let .refused(refusal): print("closure_unknown=\(refusal)")
+}
+do {
+    // A non-v7 topic id is an input error, not a refusal: the engine signs the
+    // op, so storing one would write a record the read path cannot decode.
+    _ = try core.applyNamingOp(
+        space: space,
+        op: .createTopic(topic: Data(repeating: 0x22, count: 16), root: row.nodeId, slug: "not-v7")
+    )
+    print("non_v7=accepted")
+} catch let error as FfiError {
+    if case let .InvalidInput(message) = error { print("non_v7=refused \(message.contains("UUIDv7"))") }
+}
+
+// The same rule on the post path, which is the one a shell hits *first*: it
+// posts the root into `NewTopic` before it applies the op. An unvalidated id
+// here reached the outbox encoder, whose `debug_assert!` aborts a debug build —
+// a crash where this should be an input error.
+do {
+    _ = try core.enqueueText(
+        space: space, parents: [], body: "a root with a bad topic id",
+        targetTopic: .newTopic(topic: Data(repeating: 0x33, count: 16), slug: "not-v7-root"),
+        quotes: []
+    )
+    print("new_topic_non_v7=enqueued")
+} catch let error as FfiError {
+    if case let .InvalidInput(message) = error { print("new_topic_non_v7=refused \(message.contains("UUIDv7"))") }
+}
 "#;
