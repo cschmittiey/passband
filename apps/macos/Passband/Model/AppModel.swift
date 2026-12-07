@@ -36,6 +36,9 @@ final class AppModel {
 
     private(set) var hubOnline: Bool
     private(set) var lastError: String?
+    /// A partial quote being composed (RFC 001 §2.2). One at a time: the wire
+    /// allows several and core accepts a `Vec`, but there is no UI for a second.
+    private(set) var quote: DraftQuote?
     private var sendingIDs: Set<Data> = []
     private var entriesByRoom: [Data: [FfiEntry]] = [:]
     /// Set before the first `await` of a send, so a second Return press
@@ -73,6 +76,27 @@ final class AppModel {
     }
 
     var selectedRow: StreamRow? { rows.first { $0.id == selectedRowID } }
+
+    /// What a row answers, resolved against this room's rows (RFC 001 §2.4).
+    func replyContext(for row: StreamRow) -> ReplyContext? {
+        ReplyContext(row: row, in: rows)
+    }
+
+    /// The origin sentence for a row, when it has one: a reply or merge says
+    /// who it answers, on the row, instead of leaving that to a graph.
+    func replyLine(for row: StreamRow) -> String? {
+        replyContext(for: row)?.label
+    }
+
+    /// Every refusal this device is holding, in the room on screen, attached to
+    /// the node it is about. A hub-refused draft keeps its typed reason
+    /// (RFC 001 §3.5) and a person can read it without a toast.
+    var refusedRows: [(row: StreamRow, explanation: RefusalExplanation)] {
+        rows.compactMap { row in
+            guard case let .refused(refusal) = row.delivery else { return nil }
+            return (row, refusal.explanation)
+        }
+    }
 
     private var streamSpaces: [Data] { rooms.filter(\.hasStream).map(\.id) }
 
@@ -341,15 +365,29 @@ final class AppModel {
 
     /// Signs and queues the draft, renders it at once, then offers the
     /// outbox to the hub. The draft text survives a failed enqueue.
+    ///
+    /// A partial quote rides the draft as a UTF-8 byte span of the quoted body
+    /// (RFC 001 §2.2). If the quoted row is gone by the time the draft is sent,
+    /// the quote is dropped and said out loud rather than sent pointing at
+    /// nothing — a dangling span is refused by a real hub, and silently
+    /// rewriting the offset would quote the wrong words.
     func send() async {
         let submittedDraft = draft
         let submittedReplies = replies
+        let submittedQuote = quote
         let body = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !enqueueInFlight, !body.isEmpty, let room = selectedRoom, room.hasStream else { return }
+        var quotes: [FfiPartialQuote] = []
+        if let submittedQuote, quoteTargetIsStillPresent(submittedQuote.span) {
+            quotes = [submittedQuote.span.ffi]
+        }
         enqueueInFlight = true
         do {
             let parents = Self.parents(replyingTo: submittedReplies, after: entriesByRoom[room.id] ?? [])
-            let entry = try await client.enqueueText(space: room.id, parents: parents, body: body)
+            let target = await targetTopic(replyingTo: submittedReplies)
+            let entry = try await client.enqueueText(
+                space: room.id, parents: parents, body: body, targetTopic: target, quotes: quotes
+            )
             enqueueInFlight = false
             // Optimistic render: the row core returned is already durable
             // in the outbox, so it is shown before any network work.
@@ -358,6 +396,7 @@ final class AppModel {
             // Only clear what was sent; anything typed meanwhile stays.
             if draft == submittedDraft { draft = "" }
             if replies == submittedReplies { replies.clear() }
+            if quote == submittedQuote { quote = nil }
             lastError = nil
         } catch {
             enqueueInFlight = false
@@ -369,16 +408,25 @@ final class AppModel {
         }
     }
 
+    /// Whether the quoted node is still in this room's timeline. A quote is only
+    /// meaningful against a body this device can still name.
+    private func quoteTargetIsStillPresent(_ span: QuoteSpan) -> Bool {
+        entriesByRoom.values.joined().contains { $0.nodeId == span.node }
+    }
+
     /// The parents of the next message.
     ///
     /// A reply names its targets. A plain message continues the stream: RFC
     /// 001 §2.5 refuses empty parents once a topic has a frontier
     /// (`EmptyParentsOnNonEmptyTopic`), so it attaches to the newest row core
     /// will accept as a parent (mirrored or queued, never refused). Only the
-    /// first message in an empty room is a root. `CoreClient.topicLeaves` can
-    /// name the exact frontier now that #97 landed it, but this shell has no
-    /// topic selection until the Structure inspector (M1-13c), so it names one
-    /// tip — which is always a legal (if narrower) parent set.
+    /// first message in an empty room is a root.
+    ///
+    /// `CoreClient.topicLeaves` can name the exact frontier, and this will use
+    /// it as soon as the room has exactly one topic to name. Today a client
+    /// database has **no** topics — the FFI exposes no `CreateTopic` — so
+    /// `topicLeaves` cannot be asked anything and this names one tip, which is
+    /// always a legal (if narrower) parent set. See `CarveFlowAvailability`.
     static func parents(replyingTo replies: ReplySet, after timeline: [FfiEntry]) -> [Data] {
         if !replies.isEmpty {
             return replies.parentIDs
@@ -388,6 +436,26 @@ final class AppModel {
             return true
         }
         return tip.map { [$0.nodeId] } ?? []
+    }
+
+    /// The `targetTopic` a send must carry (RFC 001 §2.4).
+    ///
+    /// A reply must name a topic that owns one of its parents, or a real Hub
+    /// refuses it as `UnattachedReply` — which is why every send now carries one
+    /// instead of leaving the field `nil`. With no topics in the store, the app
+    /// cannot name the room's topic, so it sends `nil` and says so in the
+    /// inspector; naming a topic the partition does not hold would be worse than
+    /// not naming one.
+    func targetTopic(replyingTo replies: ReplySet) async -> FfiPostTarget? {
+        guard let room = selectedRoomID else { return nil }
+        do {
+            let topics = try await client.topics(space: room)
+            guard topics.count == 1, let only = topics.first else { return nil }
+            return .topic(topic: only.topicId)
+        } catch {
+            report(error)
+            return nil
+        }
     }
 
     func reply(to row: StreamRow, adding: Bool) {
@@ -400,6 +468,219 @@ final class AppModel {
 
     func removeReplyTarget(_ id: Data) {
         replies.remove(id)
+    }
+
+    // MARK: Partial quotes (RFC 001 §2.2, ui-direction §4)
+
+    /// Quotes `text` out of `row` — a span the person selected in the stream.
+    ///
+    /// The span is UTF-8 bytes of the row's body, found from the exact substring
+    /// rather than by trusting a view's index (see `QuoteSpan`). A selection
+    /// that cannot be located in the body is refused, not approximated.
+    @discardableResult
+    func quote(_ selection: String, from row: StreamRow) -> Bool {
+        guard let body = row.text, !selection.isEmpty else { return false }
+        guard let byteRange = body.utf8Range(of: selection) else { return false }
+        let span = QuoteSpan(node: row.id, start: byteRange.lowerBound, end: byteRange.upperBound)
+        // Quoting implies answering the quoted message, which is what makes the
+        // span's parent set legal on a real hub (RFC 001 §2.4: a reply names the
+        // topic its parents live in).
+        reply(to: row, adding: false)
+        quote = DraftQuote(span: span, authorName: row.authorName, text: selection)
+        return true
+    }
+
+    /// Quotes a `String.Index` range, for a view that has a real text selection.
+    @discardableResult
+    func quote(range: Range<String.Index>, from row: StreamRow) -> Bool {
+        guard let body = row.text else { return false }
+        guard let span = QuoteSpan.between(node: row.id, range: range, in: body) else { return false }
+        guard let text = span.text(in: body) else { return false }
+        reply(to: row, adding: false)
+        quote = DraftQuote(span: span, authorName: row.authorName, text: text)
+        return true
+    }
+
+    func clearQuote() {
+        quote = nil
+    }
+
+    // MARK: Carve selection (ui-direction §4, RFC 001 §3.3)
+
+    /// Whether selection mode (`S`) is on. Row clicks then select instead of
+    /// opening the inspector.
+    var selectionMode = false
+    private(set) var selection = CarveSelection()
+    /// The Preview → Approve state machine for the Structure pane.
+    var carveFlow = CarveFlow()
+
+    /// Whether this build can resolve a selection's descendant closure.
+    ///
+    /// It cannot, and the reason is a core gap, not a missing view: `preview_carve`
+    /// refuses with `WholeTopic`/`ParentlessRoot` instead of returning a node
+    /// set, and with no `CreateTopic` on the FFI a store has no topics at all.
+    /// Walking the parents in Swift would duplicate the carve solver that
+    /// `AGENTS.md` rule 2 puts in exactly one place, so the app says what it
+    /// needs instead of guessing. See `CarveFlowAvailability`.
+    var canResolveCarveSelection: Bool { CarveFlowAvailability.isAvailable }
+
+    /// `S`: turn selection mode on or off. Leaving it drops the selection, so a
+    /// stale run cannot be committed from a mode the person has left.
+    func toggleSelectionMode() {
+        selectionMode.toggle()
+        if !selectionMode {
+            selection.clear()
+        }
+    }
+
+    func clearSelection() {
+        selection.clear()
+    }
+
+    /// Selects one row as the carve's starting point.
+    ///
+    /// Returns `false` when the closure cannot be resolved — which is every time
+    /// until core exposes the containment closure — and records the refusal so
+    /// the pane can explain it inline instead of a click that silently does
+    /// nothing.
+    @discardableResult
+    func select(_ row: StreamRow) async -> Bool {
+        selection.replace(with: [row.id], home: nil)
+        return await resolveSelection()
+    }
+
+    /// `⇧`-click: add or remove one row, then re-resolve the closure over the
+    /// whole set (the added rows are the carve's *tops*, not its members).
+    @discardableResult
+    func extendSelection(to row: StreamRow) async -> Bool {
+        selection.toggle(row.id)
+        return await resolveSelection()
+    }
+
+    /// Asks core for the run a selection would carve.
+    ///
+    /// The answer is the solver's, never the app's: `preview_carve` is the one
+    /// function that decides which nodes travel together (RFC 001 §3.4,
+    /// `REQ-DAG-07`). Until the FFI can answer that for a *selection* (rather
+    /// than only for a valid carve), this records `CarveFlowAvailability.missing`
+    /// and refuses — no local graph walk.
+    private func resolveSelection() async -> Bool {
+        guard canResolveCarveSelection, !selection.isEmpty, let room = selectedRoomID else {
+            return selectWithoutClosure()
+        }
+        do {
+            switch try await client.previewCarve(space: room, tops: selection.ids) {
+            case let .plan(home, _, nodes):
+                selection.replace(with: nodes, home: home)
+                return true
+            case let .refused(refusal):
+                selection.replace(with: selection.ids, home: nil)
+                record(refusal)
+                return false
+            }
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    /// The honest fallback while core cannot resolve a closure: keep the clicked
+    /// rows as the tops and say, once, that the closure is unavailable.
+    private func selectWithoutClosure() -> Bool {
+        false
+    }
+
+    /// Records a refusal on the selection so the pane can attach it inline
+    /// (ui-direction §3.5 — never a toast).
+    private func record(_ refusal: FfiRefusal) {
+        selection.note(refusal)
+    }
+
+    /// Runs Preview for the current selection and slug (RFC 001 §3.3).
+    ///
+    /// Preview is the only way to reach a commit: `carveFlow.canCommit` is false
+    /// until this has answered with a `Plan` (ui-direction §3, issue #13
+    /// acceptance). It is read-only — `preview_carve` is the same solver `Name`
+    /// runs, so the preview and the commit cannot disagree (`REQ-DAG-07`).
+    @discardableResult
+    func previewCarve(space: Data? = nil) async -> FfiCarvePreview? {
+        guard let room = space ?? selectedRoomID, !selection.isEmpty else { return nil }
+        do {
+            let preview = try await client.previewCarve(space: room, tops: selection.ids)
+            carveFlow.record(preview, tops: selection.ids)
+            if case let .refused(refusal) = preview {
+                record(refusal)
+            }
+            return preview
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
+    /// Whether Approve / commit is reachable right now.
+    ///
+    /// A view reads this and nothing else. It is false before a Preview, after a
+    /// refusal, and when the plan no longer matches the selection or slug.
+    var canCommitCarve: Bool { carveFlow.canCommit(for: selection.ids) }
+
+    /// The slug field's live verdict, checked against the Space's real slugs.
+    func slugCheck(_ space: Data? = nil) async -> SlugCheck {
+        guard let room = space ?? selectedRoomID else { return .empty }
+        do {
+            return SlugCheck.check(carveFlow.slug, existing: try await client.topics(space: room).map(\.slug))
+        } catch {
+            return .empty
+        }
+    }
+
+    /// Applies one naming verb after a Preview has rendered (ui-direction §3,
+    /// "Preview before Approve, never backwards").
+    ///
+    /// The commit path is unreachable before a preview for the verbs that change
+    /// the graph: `canCommitCarve` must already be true, and this refuses
+    /// otherwise rather than relying on a disabled button. Returns `nil` when it
+    /// did nothing, so a caller cannot mistake an inert click for a success.
+    @discardableResult
+    func apply(_ verb: NamingVerb, slug: String = "", destination: Data? = nil) async -> FfiNamingOutcome? {
+        guard let room = selectedRoomID, let topic = selection.home else { return nil }
+        switch verb {
+        case .name, .move:
+            // The gate, in the model: no Plan for this exact selection and slug
+            // means no commit, whatever the view drew. These are the verbs that
+            // change the graph's shape, and ui-direction §3 requires Preview to
+            // be primary ahead of them.
+            guard canCommitCarve else { return nil }
+        case .rename:
+            // A rename cannot alter a topic's extent (RFC 001 §3.3), so there is
+            // nothing to preview in core; it must still pass the same live slug
+            // check the field shows, because `DuplicateSlug` is a refusal a
+            // person can only fix before submitting.
+            guard (await slugCheck(room)).isUsable else { return nil }
+        case .unname:
+            // Exactly the operation core refuses for a top-level topic with
+            // `TopLevelTopic`; the outcome carries that refusal inline.
+            break
+        }
+        guard let op = verb.op(
+            topic: topic, tops: selection.ids, slug: slug, destination: destination
+        ) else { return nil }
+        do {
+            let outcome = try await client.applyNamingOp(space: room, op: op)
+            if case let .refused(refusal) = outcome {
+                record(refusal)
+                return outcome
+            }
+            // Re-enter through `reload` so `markRead`'s "last confirmed row"
+            // invariant stays in one place (13b's handoff note).
+            selection.clear()
+            selectionMode = false
+            await reload(room)
+            return outcome
+        } catch {
+            report(error)
+            return nil
+        }
     }
 
     // MARK: Hub

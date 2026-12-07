@@ -32,7 +32,7 @@ is `tools/uniffi-bindgen`, a tiny crate pinned to the exact `uniffi` release
 The app stores its database in `~/Library/Application Support/Passband/Demo/`.
 Delete that folder to start over; set `PASSBAND_DATA_DIR` to use another one.
 
-## What this build is (M1-13a and M1-13b)
+## What this build is (M1-13a, M1-13b and M1-13c)
 
 The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 
@@ -64,6 +64,27 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   author counts, **Jump to the new messages** and **Mark read**. Both say the
   position is device-local (ui-direction §3.6) because the shared Saved Vault
   cursors are M2 (RFC 008 §5).
+- **Structure inspector (M1-13c).** The pane shows the reply's parents, the
+  partial quote being composed with its exact UTF-8 byte span, and what the
+  selected message answers (a merge says so, and a parent this device does not
+  hold is named as missing rather than faked). Selection mode `S` records the
+  rows a carve would start from; **committing a carve waits on core** (see the
+  table below), and the pane says which call it needs instead of offering a
+  button that does nothing.
+- **Preview before Approve, as a rule of the model.** `CarveFlow` binds a
+  `Plan` to the selection and slug it was computed for, so `canCommitCarve` is
+  false before a Preview, after a refusal, and whenever either input changes —
+  a view cannot offer a commit the model would refuse. This is the part of the
+  carve flow that does not need core, and it is tested.
+- **Refusals inline, never a toast.** `FfiStatus::Refused` carries core's decoded
+  `FfiRefusal`, and `RefusalExplanation` turns every one of the sixteen codes
+  into a sentence, a short chip label and — where the app can really do it — the
+  one-click recovery ui-direction §3.5 names (`StrandedReply` → "Include it",
+  `WholeTopic` → "Rename topic instead", `DuplicateSlug` → a slug fix).
+- **Partial-text quotes.** Select text in a row, then **Quote in reply**; the
+  span travels as UTF-8 **bytes** (RFC 001 §2.2), so an emoji or an accent keeps
+  its exact length. Quoting a message also answers it, because a span with no
+  parent is a draft a real hub refuses. `q` quotes the selected row's body.
 - **One inspector, closed by default**, switching between Structure, Context
   (node id, author, kind, delivery, custody, hub) and Attention (unread mode,
   mentions, per-room override, read position).
@@ -75,10 +96,11 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   `crystallize`/`propose` point at core (#92). An unavailable verb does nothing
   when chosen; no fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
-  `⌥↑`/`⌥↓` cycle rooms, `⌘K` opens the Command Deck, `⌥⌘I` toggles the
-  inspector, `Esc` pops the innermost layer (deck, reply, inspector, then
-  selection). `⇧Return` adds a newline at the end of the draft, not at the
-  caret, for now.
+  `s` toggles carve selection mode (`r` extends the selection while it is on),
+  `q` quotes the selected row, `⌥↑`/`⌥↓` cycle rooms, `⌘K` opens the Command
+  Deck, `⌥⌘I` toggles the inspector, `Esc` pops the innermost layer (deck,
+  reply, inspector, then selection). `⇧Return` adds a newline at the end of the
+  draft, not at the caret, for now.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
 
@@ -118,13 +140,10 @@ for the visit only, so nothing is badged for a room you are looking at.
 
 | Feature | Waits on |
 | --- | --- |
-| Selection mode, Preview/Approve, undo stubs (carve flow) | the app's own Structure surface, M1-13c — core's `preview_carve` and naming ops landed in #97 |
-| Partial-text quote entry | the composer has no selection UI, M1-13c — `quotes` is on the FFI since #97 |
-| Reply context on rows (what a row answers, merge parents) | the row does not draw `parents` yet, M1-13c — the field is on `FfiEntry` since #97 |
-| "Payload purged" vs an empty or unrenderable body | `payload_present` is on `FfiEntry` since #97; the row has not drawn the distinction yet |
-| Typed refusal reasons inline | `FfiStatus::Refused` carries a decoded `FfiRefusal` since #97; the per-code recovery belongs to the carve flow (M1-13c) |
+| Committing a carve (`Name`/`Move`), and its departure stubs + Undo | `passband-core` exposing `CreateTopic` on the FFI. A client derives Layer 2 only from replayed naming ops, so a fresh store has **no topics at all** and `preview_carve` answers `UnknownNode` for every selection. The surface itself (selection mode `S`, Preview→Approve gate, live slug check) is in this build. Tracked as a core follow-up card. |
+| In-topic descendant closure for a selection | a containment-only closure call on the FFI. `preview_carve` post-processes with `WholeTopic`/`ParentlessRoot`, so it refuses where a selection needs a node set; walking parents in Swift would duplicate the solver `AGENTS.md` §2 forbids. |
+| A per-row home topic ("which topic is this in") | the same core card (node→topic homes over the FFI). The app will not derive the partition itself. |
 | Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
-| Frontier-exact parents for a plain message | the shell has no topic selection until M1-13c; `topic_leaves` is on the FFI since #97 |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI (#92, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
 | Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI (#92 item 12); `passband-dag::rhythm` already computes it, and the app will not compute liveness from timestamps |

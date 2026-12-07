@@ -141,15 +141,143 @@ private struct StructurePane: View {
                 }
             }
         }
+        InspectorSection(title: "Quote") {
+            QuoteFacts(model: model)
+        }
+        InspectorSection(title: "Selection") {
+            SelectionFacts(model: model)
+        }
         InspectorSection(title: "Carve") {
+            CarveFacts(model: model)
+        }
+        if let row = model.selectedRow, let context = model.replyContext(for: row) {
+            InspectorSection(title: "This message answers") {
+                Text(context.label)
+                    .themeFont(Theme.TypeScale.bodyMd)
+                    .foregroundStyle(Roles.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(context.parents, id: \.id) { parent in
+                    Fact(
+                        label: parent.authorName ?? "Not on this device",
+                        value: parent.id.hex, mono: true
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// The partial quote being composed, and how to make one.
+private struct QuoteFacts: View {
+    let model: AppModel
+
+    var body: some View {
+        if let quote = model.quote {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text(quote.label)
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                // The byte span is what travels into the signed payload
+                // (RFC 001 §2.2), so it is shown rather than hidden: a wrong
+                // offset here is an unfixable quote later.
+                Fact(label: "UTF-8 span", value: "\(quote.span.start)..<\(quote.span.end)", mono: true)
+                Button("Remove quote") { model.clearQuote() }
+                    .buttonStyle(.link)
+                    .themeFont(Theme.TypeScale.bodySm)
+            }
+        } else {
             Text(
-                "passband-core can preview and apply carves and naming ops now, but this app has no "
-                    + "selection mode or Preview surface yet. That is the next build (M1-13c), and "
-                    + "carve solving stays in core — the app never re-derives it."
+                "Select text in a message, then Quote in reply. The span travels as UTF-8 bytes of "
+                    + "that message (RFC 001 §2.2), so it stays exact through emoji and accents."
             )
             .themeFont(Theme.TypeScale.bodySm)
             .foregroundStyle(Roles.inkSecondary)
             .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Which rows a carve would take, and why that cannot be resolved yet.
+private struct SelectionFacts: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.selectionMode {
+            Fact(label: "Selected", value: "\(model.selection.count)")
+            if !model.canResolveCarveSelection {
+                Text(
+                    "Clicking a row should add it and everything below it in the same topic, and "
+                        + "Shift-click should add a range. That closure is the carve solver's job "
+                        + "(RFC 001 §3.4), not this app's, and core does not expose it — so a click "
+                        + "records the row without guessing the run."
+                )
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Done selecting") { model.toggleSelectionMode() }
+                .buttonStyle(.link)
+                .themeFont(Theme.TypeScale.bodySm)
+        } else {
+            Button("Select messages to carve (S)") { model.toggleSelectionMode() }
+                .themeFont(Theme.TypeScale.bodyMd)
+            Text("Selection mode: click a message, Shift-click to extend. System events select like any other row.")
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Preview → Approve, with each refusal's recovery inline.
+private struct CarveFacts: View {
+    let model: AppModel
+
+    var body: some View {
+        if !CarveFlowAvailability.isAvailable {
+            // The honest reason: no topics exist in a client store, so no carve
+            // can be previewed. Naming the missing FFI call is more useful than
+            // a disabled button with no explanation.
+            Text(CarveFlowAvailability.missing)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if let refusal = model.selection.refusal ?? model.carveFlow.refusal {
+            let explanation = refusal.explanation
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                Text(explanation.summary)
+                    .themeFont(Theme.TypeScale.titleBar)
+                    .foregroundStyle(Roles.warning)
+                Text(explanation.detail)
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let recovery = explanation.recovery {
+                    // The one-click fix, attached to the offending node rather
+                    // than a toast (ui-direction §3.5). It is offered only where
+                    // the app can really perform it.
+                    Button(recovery.title) { }
+                        .themeFont(Theme.TypeScale.bodySm)
+                        .disabled(true)
+                        .help("Recovery runs once the carve flow can preview a selection.")
+                }
+            }
+        }
+        if !model.selection.isEmpty, CarveFlowAvailability.isAvailable {
+            TextField("New topic name", text: Bindable(model).carveFlow.slug)
+                .textFieldStyle(.roundedBorder)
+            HStack(spacing: Theme.Spacing.sm) {
+                Button("Preview") {
+                    Task { await model.previewCarve() }
+                }
+                Button("Approve") {
+                    Task { await model.apply(model.carveFlow.verb) }
+                }
+                .disabled(!model.canCommitCarve)
+            }
+            .themeFont(Theme.TypeScale.bodySm)
         }
     }
 }

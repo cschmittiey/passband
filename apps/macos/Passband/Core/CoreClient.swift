@@ -42,6 +42,41 @@ actor CoreClient {
         return entry
     }
 
+    // MARK: Layer 2 (RFC 001 §3)
+
+    /// The topics a Space has, by slug. A client derives these only by replaying
+    /// signed naming ops, so this is the whole partition as this device knows it.
+    func topics(space: Data) throws -> [FfiTopic] {
+        try core.topics(space: space)
+    }
+
+    /// The exact frontier of one topic: the parents a next message must name
+    /// (`REQ-DAG-03`, RFC 001 §2.5).
+    func topicLeaves(space: Data, topic: Data) throws -> [Data] {
+        try core.topicLeaves(space: space, topic: topic)
+    }
+
+    /// The carve plan `Name` would apply, or the refusal to show inline
+    /// (RFC 001 §3.3, `REQ-DAG-07`).
+    ///
+    /// This is the same solver `Name` runs, so a preview cannot disagree with
+    /// the commit that follows. It is deliberately **not** used as a containment
+    /// primitive: it post-processes with `WholeTopic`/`ParentlessRoot`, so it
+    /// answers with a refusal where a selection needs a node set. Asking core
+    /// for that closure is the FFI gap this build is blocked on (see
+    /// `CarveFlowAvailability`).
+    func previewCarve(space: Data, tops: [Data]) throws -> FfiCarvePreview {
+        try core.previewCarve(space: space, tops: tops)
+    }
+
+    /// Applies one naming operation to this device's derived partition.
+    ///
+    /// A local apply: the Hub has no live naming-op admission yet (#78), so the
+    /// result is this device's partition until the signed op syncs.
+    func applyNamingOp(space: Data, op: FfiNamingOp) throws -> FfiNamingOutcome {
+        try core.applyNamingOp(space: space, op: op)
+    }
+
     func outboxLength() throws -> UInt64 {
         try core.outboxLen()
     }

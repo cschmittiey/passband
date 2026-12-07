@@ -28,7 +28,10 @@ final class StreamRowTests: XCTestCase {
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 0), sending: false), .inOutbox)
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 0), sending: true), .sending)
         XCTAssertEqual(DeliveryState(status: .pending(attempts: 2), sending: false), .retrying(attempts: 2))
-        XCTAssertEqual(DeliveryState(status: .refused(refusal: .disconnectedRun), sending: false), .refused)
+        XCTAssertEqual(
+            DeliveryState(status: .refused(refusal: .disconnectedRun), sending: false),
+            .refused(refusal: .disconnectedRun)
+        )
         // A confirmed row never claims to be sending, even mid-flush.
         XCTAssertEqual(DeliveryState(status: .confirmed, sending: true), .hubAccepted)
         XCTAssertEqual(DeliveryState.inOutbox.label, "In outbox")
@@ -52,12 +55,33 @@ final class StreamRowTests: XCTestCase {
         XCTAssertEqual(replies.parentIDs, [row.id])
     }
 
-    /// A row with no text must not claim "Payload purged": core does not say
-    /// why the body is missing.
-    func testMissingBodyIsNotCalledPurged() {
-        let row = StreamRow(entry: entry(text: nil), people: people, sending: false)
-        XCTAssertEqual(row.presentation, .bodyUnavailable)
-        XCTAssertFalse(row.excerpt.localizedCaseInsensitiveContains("purged"))
+    /// A row with no text must not claim "Payload purged": a stored payload this
+    /// build cannot decode is a different fact from a purged one.
+    func testMissingBodySeparatesPurgedFromUnreadable() {
+        let purged = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 1, count: 32), author: ada.principal,
+                authoredAtMs: 1_700_000_000_000, kind: 0, parents: [], text: nil,
+                payloadPresent: false, quotes: [], status: .confirmed
+            ),
+            people: people, sending: false
+        )
+        XCTAssertEqual(purged.presentation, .bodyUnavailable(reason: .purged))
+        XCTAssertEqual(purged.excerpt, "Payload purged")
+
+        let unreadable = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 2, count: 32), author: ada.principal,
+                authoredAtMs: 1_700_000_000_000, kind: 1, parents: [], text: nil,
+                payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: people, sending: false
+        )
+        XCTAssertEqual(unreadable.presentation, .bodyUnavailable(reason: .unreadable))
+        XCTAssertFalse(
+            unreadable.excerpt.localizedCaseInsensitiveContains("purged"),
+            "a body that is present but unrendered is not a takedown"
+        )
     }
 
     func testAuthorshipAndNames() {

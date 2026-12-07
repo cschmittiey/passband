@@ -102,12 +102,25 @@ struct StreamView: View {
             .contentMargins(.bottom, Theme.Spacing.xl, for: .scrollContent)
             .frame(maxWidth: Layout.readingMaxWidth)
             .frame(maxWidth: .infinity)
-            .onKeyPress(characters: ["j", "k", "r"]) { press in
+            .onKeyPress(characters: ["j", "k", "s", "r", "q"]) { press in
                 switch press.characters {
                 case "j": model.moveSelection(by: 1)
                 case "k": model.moveSelection(by: -1)
+                case "s": model.toggleSelectionMode()
+                case "q":
+                    // Quotes the whole selected row; a partial span comes from
+                    // the stream's text selection (see `RowMenu`).
+                    guard let row = model.selectedRow, let text = row.text else { return .ignored }
+                    model.quote(text, from: row)
                 default:
                     guard let row = model.selectedRow else { return .ignored }
+                    // In selection mode `r` must not start a reply: the click
+                    // vocabulary of the carve flow owns the keyboard while it is
+                    // on, so `r` extends the selection instead.
+                    if model.selectionMode {
+                        Task { await model.extendSelection(to: row) }
+                        return .handled
+                    }
                     model.reply(to: row, adding: press.modifiers.contains(.option))
                 }
                 return .handled

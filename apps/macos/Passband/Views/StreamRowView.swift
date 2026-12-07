@@ -12,20 +12,41 @@ struct StreamRowView: View {
         model.replies.parentIDs.contains(row.id)
     }
 
+    /// The row's tint: a selection mark wins over the reply tint, so the two
+    /// states cannot be confused while both are on.
+    private var tint: Color {
+        if model.selectionMode, model.selection.contains(row.id) {
+            return Roles.accentSoft
+        }
+        return isReplyTarget ? Roles.accentSoft : Color.clear
+    }
+
     var body: some View {
         Group {
             switch row.presentation {
             case .systemEvent:
                 SystemEventBody(row: row)
             case .message, .bodyUnavailable:
-                MessageBody(row: row)
+                MessageBody(row: row, model: model)
             }
         }
         .padding(.vertical, row.presentation == .systemEvent ? Theme.Spacing.xs / 2 : Theme.Spacing.xs)
         .padding(.horizontal, Theme.Spacing.sm)
         .background {
             RoundedRectangle(cornerRadius: Theme.Radius.md)
-                .fill(isReplyTarget ? Roles.accentSoft : Color.clear)
+                .fill(tint)
+        }
+        .overlay(alignment: .leading) {
+            // Selection mode's mark, on the edge, so a selected row is readable
+            // as selected without repainting the body (which would collide with
+            // the reply tint).
+            if model.selectionMode, model.selection.contains(row.id) {
+                RoundedRectangle(cornerRadius: Theme.Radius.xs)
+                    .fill(Roles.accent)
+                    .frame(width: Theme.Spacing.xs / 2)
+                    .padding(.vertical, Theme.Spacing.xs)
+                    .accessibilityHidden(true)
+            }
         }
         .overlay(alignment: .topTrailing) {
             if hovering {
@@ -36,6 +57,21 @@ struct StreamRowView: View {
         }
         .onHover { hovering = $0 }
         .contextMenu { RowMenu(row: row, model: model) }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // In selection mode a click selects instead of opening the
+            // inspector, and Shift-click extends (ui-direction §4). The closure
+            // still comes from core; this only records which rows were named.
+            guard model.selectionMode else { return }
+            let extending = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            Task {
+                if extending {
+                    await model.extendSelection(to: row)
+                } else {
+                    await model.select(row)
+                }
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
         .accessibilityActions {
@@ -64,6 +100,7 @@ struct StreamRowView: View {
 
 private struct MessageBody: View {
     let row: StreamRow
+    let model: AppModel
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.sm) {
@@ -81,6 +118,15 @@ private struct MessageBody: View {
                         DeliveryChip(state: row.delivery)
                     }
                 }
+                // What this answers, on the row itself (RFC 001 §2.4): a branch
+                // reply is drawn after the message it answers, so position is a
+                // lie the timeline can tell — the signed `parents` are not.
+                if let line = model.replyLine(for: row) {
+                    Text(line)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                        .lineLimit(1)
+                }
                 switch row.presentation {
                 case .message:
                     Text(row.text ?? "")
@@ -88,15 +134,45 @@ private struct MessageBody: View {
                         .foregroundStyle(Roles.ink)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                case .bodyUnavailable, .systemEvent:
-                    Text("Body unavailable on this device")
+                case let .bodyUnavailable(reason):
+                    Text(reason == .purged ? "Payload purged · the envelope and signatures are intact" : "Body unavailable on this device")
                         .themeFont(Theme.TypeScale.bodySm)
                         .italic()
                         .foregroundStyle(Roles.inkTertiary)
+                case .systemEvent:
+                    EmptyView()
+                }
+                if case let .refused(refusal) = row.delivery {
+                    RefusalNote(explanation: refusal.explanation)
                 }
             }
             Spacer(minLength: 0)
         }
+    }
+}
+
+/// A refused row's reason, attached to the row (ui-direction §3.5).
+///
+/// Never a toast: the sentence and the recovery sit under the node they are
+/// about, so scrolling away from a refusal is the only way to lose it.
+private struct RefusalNote: View {
+    let explanation: RefusalExplanation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+            Text(explanation.summary)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.warning)
+            Text(explanation.detail)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Theme.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(explanation.summary). \(explanation.detail)")
     }
 }
 
@@ -209,6 +285,19 @@ private struct RowMenu: View {
         Button("Reply") { model.reply(to: row, adding: false) }
         Button(model.replies.parentIDs.contains(row.id) ? "Remove from Reply" : "Add to Reply") {
             model.reply(to: row, adding: true)
+        }
+        if let text = row.text, !text.isEmpty {
+            // Selects the whole body. A partial span needs the stream's own text
+            // selection, which the composer reads through `quote(range:from:)`.
+            Button("Quote in reply") { model.quote(text, from: row) }
+        }
+        Divider()
+        if model.selectionMode {
+            Button(model.selection.contains(row.id) ? "Remove from selection" : "Add to selection") {
+                Task { await model.extendSelection(to: row) }
+            }
+        } else {
+            Button("Select to carve (S)") { model.toggleSelectionMode() }
         }
         Divider()
         Button("Show Info") { model.inspect(row) }

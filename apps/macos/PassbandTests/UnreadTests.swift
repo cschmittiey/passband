@@ -530,12 +530,15 @@ final class UnreadTests: XCTestCase {
         model.deck.query = "car"
         XCTAssertEqual(model.deckItems.count, 1)
         let carve = try XCTUnwrap(model.deckItems.first)
-        XCTAssertFalse(carve.isAvailable, "the app has no selection surface for it yet")
+        XCTAssertFalse(carve.isAvailable, "a carve still cannot run in this build")
         XCTAssertEqual(carve.detail, DeckVerb.carve.missing)
-        XCTAssertTrue(carve.detail.contains("M1-13c"), "the reason names what it waits on")
         XCTAssertFalse(
-            carve.detail.contains("#92"),
-            "core previews and applies carves now (#97); blaming core would be false"
+            carve.detail.contains("M1-13c"),
+            "the selection surface exists now (M1-13c); the remaining blocker is core's FFI"
+        )
+        XCTAssertTrue(
+            carve.detail.contains("CreateTopic"),
+            "the reason names the exact FFI call core is missing"
         )
 
         // An unavailable verb runs nothing and leaves the deck open.
@@ -581,13 +584,20 @@ final class UnreadTests: XCTestCase {
             DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"],
             "the deck's verb set is the one ui-direction §2 fixes"
         )
-        // Core gained `preview_carve` and the naming ops (#97), so carve and
-        // move must no longer blame core. Their reason is the app's missing
-        // selection surface, which is M1-13c.
+        // Core has preview_carve and the naming ops (#97) but no way to open a
+        // topic, so carve/move must name *that* — not the app's selection
+        // surface, which this build has, and not the older #92 umbrella.
         for verb in [DeckVerb.carve, .move] {
             let reason = try! XCTUnwrap(verb.missing)
-            XCTAssertFalse(reason.contains("#92"), "\(verb.rawValue) no longer waits on core")
-            XCTAssertTrue(reason.contains("M1-13c"), "\(verb.rawValue) waits on the app's own flow")
+            XCTAssertFalse(reason.contains("#92"), "\(verb.rawValue) no longer waits on core's kinds")
+            XCTAssertFalse(
+                reason.contains("M1-13c"),
+                "\(verb.rawValue) is M1-13c's own work; it must not blame itself"
+            )
+            XCTAssertTrue(
+                reason.contains("CreateTopic"),
+                "\(verb.rawValue) names the missing FFI call, which is the real gap"
+            )
         }
         for verb in [DeckVerb.crystallize, .propose] {
             let reason = try! XCTUnwrap(verb.missing)

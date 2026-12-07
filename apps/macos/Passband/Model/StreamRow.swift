@@ -36,11 +36,13 @@ enum DeliveryState: Equatable {
     case inOutbox
     /// A submission failed; core keeps the signed bytes and retries them.
     case retrying(attempts: UInt32)
-    /// The hub refused it. #97 made `FfiStatus::Refused` carry a decoded
-    /// `FfiRefusal`, so the reason can be shown inline; this build still
-    /// renders it as a plain refused row until the carve flow (M1-13c) needs
-    /// the per-code recovery.
-    case refused
+    /// The hub refused it, with the reason core decoded (#97).
+    ///
+    /// The reason is part of the state, not a side channel, so a row cannot be
+    /// "refused" without the app knowing why: `FfiStatus::Refused` carries a
+    /// typed `FfiRefusal` (RFC 001 §3.5) and a shell has no CBOR codec to
+    /// re-derive it from bytes (AGENTS.md rule 2).
+    case refused(refusal: FfiRefusal)
     /// Stored by the hub.
     case hubAccepted
 
@@ -56,8 +58,8 @@ enum DeliveryState: Equatable {
             } else {
                 self = .retrying(attempts: attempts)
             }
-        case .refused:
-            self = .refused
+        case let .refused(refusal):
+            self = .refused(refusal: refusal)
         }
     }
 
@@ -66,7 +68,7 @@ enum DeliveryState: Equatable {
         case .sending: "Sending…"
         case .inOutbox: "In outbox"
         case let .retrying(attempts): attempts == 1 ? "Failed · retrying" : "Failed · retrying (\(attempts))"
-        case .refused: "Refused by hub"
+        case let .refused(refusal): refusal.shortLabel
         case .hubAccepted: "Hub accepted"
         }
     }
@@ -83,12 +85,22 @@ struct StreamRow: Identifiable, Equatable {
         /// A room lifecycle event, compacted but never inert (REQ-DAG-14,
         /// RFC 001 §2.3). Kind-agnostic: anything with `kind == 10`.
         case systemEvent
-        /// The node is here (id, author, signature) but core returned no
-        /// text. `FfiEntry.payloadPresent` reports whether a body is stored,
-        /// so this build no longer confuses a purged payload (`REQ-DAG-12`)
-        /// with an empty or unrenderable one — it just does not render the
-        /// difference yet, which is M1-13c.
-        case bodyUnavailable
+        /// The envelope is here (id, author, signature) but core holds no body.
+        ///
+        /// `FfiEntry.payloadPresent` separates the two reasons, and they are not
+        /// the same thing to a person: a purged payload (`REQ-DAG-12`) is a
+        /// legal takedown with the envelope intact, while a body this build
+        /// cannot decode is a compatibility gap. Saying "Payload purged" for both
+        /// would accuse someone of a takedown that never happened.
+        case bodyUnavailable(reason: BodyLoss)
+    }
+
+    /// Why a row has no body to draw.
+    enum BodyLoss: Equatable {
+        /// Core has no payload for it: purged, or sent header-only.
+        case purged
+        /// Core holds a payload but it is not text this build renders.
+        case unreadable
     }
 
     let id: Data
@@ -100,6 +112,11 @@ struct StreamRow: Identifiable, Equatable {
     let text: String?
     let presentation: Presentation
     let delivery: DeliveryState
+    /// The nodes this one replies to, in the signer's order (RFC 001 §2.4).
+    /// Empty for a root and for a detached annotation.
+    let parents: [Data]
+    /// Partial quotes this body carries, as UTF-8 spans of their targets.
+    let quotes: [FfiPartialQuote]
 
     /// `NodeKind::SystemEvent` (RFC 001 §2.3, REQ-DAG-14).
     static let systemEventKind: UInt16 = 10
@@ -112,10 +129,12 @@ struct StreamRow: Identifiable, Equatable {
         authoredAt = Date(timeIntervalSince1970: TimeInterval(entry.authoredAtMs) / 1000)
         kind = entry.kind
         text = entry.text
+        parents = entry.parents
+        quotes = entry.quotes
         if entry.kind == Self.systemEventKind {
             presentation = .systemEvent
         } else if entry.text == nil {
-            presentation = .bodyUnavailable
+            presentation = .bodyUnavailable(reason: entry.payloadPresent ? .unreadable : .purged)
         } else {
             presentation = .message
         }
@@ -126,6 +145,11 @@ struct StreamRow: Identifiable, Equatable {
     /// they are ordinary Layer 1 nodes with a `NodeId` (ui-direction §1.1).
     var isReplyable: Bool { true }
 
+    /// Whether this node is a merge: one message answering several parents
+    /// (RFC 001 §2.1). A merge reply is legal, so a row has to be able to say
+    /// it is one instead of looking like a plain reply.
+    var isMerge: Bool { parents.count > 1 }
+
     /// A short excerpt for reply chips and accessibility.
     var excerpt: String {
         switch presentation {
@@ -134,8 +158,8 @@ struct StreamRow: Identifiable, Equatable {
             return flat.count > 80 ? String(flat.prefix(79)) + "…" : flat
         case .systemEvent:
             return text ?? "System event"
-        case .bodyUnavailable:
-            return "Body unavailable"
+        case let .bodyUnavailable(reason):
+            return reason == .purged ? "Payload purged" : "Body unavailable"
         }
     }
 
@@ -155,6 +179,64 @@ struct StreamRow: Identifiable, Equatable {
         case Self.systemEventKind: "System event"
         default: "Kind \(kind)"
         }
+    }
+}
+
+/// What one row answers, resolved from the rows this device holds.
+///
+/// RFC 001 §2.4: a node's `parents` are part of its signed envelope, so this is
+/// read off the row rather than inferred from position — a reply drawn after the
+/// message it answers is a lie the timeline can easily tell once a branch reply
+/// lands. The app resolves parent ids against the room it already has; it never
+/// walks the graph to guess (AGENTS.md rule 2).
+struct ReplyContext: Equatable {
+    /// One parent, as a row can name it.
+    struct Parent: Equatable {
+        let id: Data
+        /// `nil` when this device does not hold the parent — a header-only sync,
+        /// or a parent from a run that has since been carved elsewhere.
+        let authorName: String?
+    }
+
+    let parents: [Parent]
+
+    /// `nil` for a root: a message that answers nothing says nothing extra.
+    init?(row: StreamRow, in rows: [StreamRow]) {
+        guard !row.parents.isEmpty else { return nil }
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        parents = row.parents.map { parent in
+            Parent(id: parent, authorName: byID[parent]?.authorName)
+        }
+    }
+
+    var isMerge: Bool { parents.count > 1 }
+
+    /// "Replying to Ada", "Merge reply · Ada (2)", or "Replying to 2 messages
+    /// this device does not hold". Never merely "1 parent": ids are not what a
+    /// person reads, and never the same name twice.
+    var label: String {
+        var counts: [String: Int] = [:]
+        var order: [String] = []
+        var missing = 0
+        for parent in parents {
+            guard let name = parent.authorName else {
+                missing += 1
+                continue
+            }
+            if counts[name] == nil { order.append(name) }
+            counts[name, default: 0] += 1
+        }
+        var parts = order.map { name in
+            let count = counts[name] ?? 1
+            return count == 1 ? name : "\(name) (\(count))"
+        }
+        if missing == 1 {
+            parts.append("1 message this device does not hold")
+        } else if missing > 1 {
+            parts.append("\(missing) messages this device does not hold")
+        }
+        let who = parts.joined(separator: " and ")
+        return isMerge ? "Merge reply · \(who)" : "Replying to \(who)"
     }
 }
 
