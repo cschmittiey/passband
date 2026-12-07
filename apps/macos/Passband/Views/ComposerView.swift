@@ -8,6 +8,9 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            if let quote = model.quote {
+                QuoteChip(quote: quote, model: model)
+            }
             if !model.replies.isEmpty {
                 ReplyChips(model: model)
             }
@@ -59,6 +62,45 @@ struct ComposerView: View {
             return "Reply to \(target.authorName)"
         }
         return "Message #\(room.name)"
+    }
+}
+
+/// The partial quote riding this draft (RFC 001 §2.2, ui-direction §4).
+///
+/// The exact bytes and the byte span are both shown: the span is what a hub and
+/// every other client will read, so a person can see that "é" cost two bytes and
+/// that the quote is not counting characters.
+private struct QuoteChip: View {
+    let quote: DraftQuote
+    let model: AppModel
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            Image(systemName: "text.quote")
+                .foregroundStyle(Roles.accent)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+                Text(quote.label)
+                    .foregroundStyle(Roles.ink)
+                    .lineLimit(2)
+                Text("UTF-8 bytes \(quote.span.start)..<\(quote.span.end) of \(quote.span.node.shortHex)")
+                    .foregroundStyle(Roles.inkTertiary)
+            }
+            .themeFont(Theme.TypeScale.bodySm)
+            Spacer(minLength: Theme.Spacing.sm)
+            Button {
+                model.clearQuote()
+            } label: {
+                Label("Remove quote", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove the quote")
+        }
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, Theme.Spacing.xs)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.accentSoft))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(quote.label)
     }
 }
 

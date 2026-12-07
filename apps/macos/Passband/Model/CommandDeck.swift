@@ -33,15 +33,26 @@ enum DeckVerb: String, CaseIterable, Identifiable {
     /// Each reason has to name the system that actually lacks the piece, not
     /// whichever gap is convenient — claiming core cannot carve would be as
     /// dishonest as offering a carve that does nothing.
+    ///
+    /// `carve` and `move` used to blame this app's missing selection surface.
+    /// That surface now exists (the Structure pane), and what stops a carve is
+    /// core: a client store has no topics at all, because the FFI exposes no
+    /// `CreateTopic` and Layer 2 is derived only from replayed naming ops. See
+    /// `CarveFlowAvailability` for the measurement.
     var missing: String? {
         switch self {
         case .carve:
-            "passband-core can preview and apply a carve now, but this deck has no selection or "
-                + "Preview surface yet, so choosing it would do nothing. That flow is M1-13c."
+            CarveFlowAvailability.isAvailable
+                ? nil
+                : "The Structure pane can select and preview now, but core cannot open or name a "
+                    + "topic: the FFI has no CreateTopic, so a client store has no topics and "
+                    + "preview_carve answers UnknownNode for any selection (this app's carve "
+                    + "follow-up card)."
         case .move:
-            "A move needs a selected run and a destination topic. The engine path landed with "
-                + "`preview_carve` and the naming ops, but the selection and Preview surface is "
-                + "M1-13c, so this would do nothing yet."
+            CarveFlowAvailability.isAvailable
+                ? nil
+                : "A move needs a topic to move into, and a client store has none until core "
+                    + "exposes CreateTopic on the FFI (same card as carve)."
         case .crystallize:
             "passband-core cannot enqueue a Crystallize node with citations yet (#92, other kinds). "
                 + "The FFI only queues text messages and annotations, so the deck will not pretend "
