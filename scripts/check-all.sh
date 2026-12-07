@@ -22,6 +22,9 @@ step() {
   printf '\n==> %s\n' "$1"
 }
 
+step "shared Cargo target resolution"
+bash "$ROOT/scripts/check-cargo-target.sh"
+
 step "license boundary"
 bash "$ROOT/scripts/check-licenses.sh"
 

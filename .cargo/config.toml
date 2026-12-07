@@ -1,9 +1,11 @@
-# Kanban cards each get their own worktree. Without this, every worktree builds
-# a separate target/ (8-17 GiB each) and concurrent cards filled the disk.
-# One shared target dir means worktrees reuse artifacts instead of re-copying.
+# A relative Cargo target-dir is resolved from the directory containing this
+# config, not from the common Git checkout. Plain `.target` therefore creates a
+# private multi-GiB build tree in every kanban worktree and eventually fills the
+# disk. Worktrees live at <repo>/.worktrees/<card>, so two `..` components from the
+# nested .cargo directory reach the primary checkout's shared, ignored .target.
+# In the primary checkout the same path also resolves to its own .target.
 #
-# Cargo takes a lock, so parallel worktrees serialize on the build rather than
-# colliding. Keep it out of git and out of .worktrees/ so `git worktree remove`
-# stays clean.
+# Keep this outside .worktrees/ so removing a card does not remove shared build
+# artifacts. Cargo's file lock serializes concurrent access to the shared tree.
 [build]
-target-dir = ".target"
+target-dir = "../../.target"
