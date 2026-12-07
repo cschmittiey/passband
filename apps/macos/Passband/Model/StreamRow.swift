@@ -27,8 +27,8 @@ struct Room: Identifiable, Hashable {
 
 /// Honest delivery states (ui-direction §3.2, DESIGN.md "Do's").
 ///
-/// `Mirrored` (seen again through a Hub read) and typed refusal reasons need
-/// fields `FfiEntry` does not carry yet, so they are not claimed here.
+/// `Mirrored` (seen again through a Hub read) needs a field `FfiEntry` still
+/// does not carry (#92 item 10), so the ladder here stops at "hub accepted".
 enum DeliveryState: Equatable {
     /// The app is handing this row to the hub right now.
     case sending

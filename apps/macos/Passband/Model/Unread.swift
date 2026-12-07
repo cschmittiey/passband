@@ -36,9 +36,11 @@ enum UnreadMode: String, Codable, CaseIterable, Identifiable {
 ///
 /// RFC 001 §4.1 lets a client render liveness only from a topic's raw rhythm
 /// inputs (`TopicRhythm`: last authored time, median gap, gap count, optional
-/// log histogram). `passband-core` does not expose them over the FFI yet, and
-/// ui-direction §3.6 forbids the app from inventing a decay score in Swift, so
-/// the mode is offered and explained rather than faked.
+/// log histogram). `passband-core` does not expose them over the FFI yet
+/// (#92 item 12, though `passband-dag::rhythm` already computes them), and
+/// ui-direction §3.6 forbids the app from inventing a decay score in Swift —
+/// `authored_at_ms` is client-asserted, so a skewed clock would keep a topic
+/// looking alive — so the mode is offered and explained rather than faked.
 enum RhythmAvailability {
     static let reason =
         "Activity rhythm needs the TopicRhythm inputs (RFC 001 §4.1) from passband-core; "

@@ -127,7 +127,7 @@ for the visit only, so nothing is badged for a room you are looking at.
 | Frontier-exact parents for a plain message | the shell has no topic selection until M1-13c; `topic_leaves` is on the FFI since #97 |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI (#92, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
-| Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI; the app will not compute liveness from timestamps |
+| Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI (#92 item 12); `passband-dag::rhythm` already computes it, and the app will not compute liveness from timestamps |
 | Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
 | DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
 | Running `crystallize` / `propose` from the deck | core cannot enqueue a Crystallize node or a Proposal over the FFI yet (#92) |
@@ -171,6 +171,12 @@ TEST_RUNNER_PASSBAND_SNAPSHOT_DIR=/tmp/passband-snaps \
   xcodebuild -project apps/macos/Passband.xcodeproj -scheme Passband \
   -destination 'platform=macOS' test -only-testing:PassbandTests/SnapshotTests
 ```
+
+It always renders the whole set (the shell frames *and* every later letter's),
+so point it at a scratch directory and copy in only the frames the letter you
+are working on actually changes — rendering straight into
+`docs/screenshots/<letter>/` would leave the older letters' frames rewritten
+with new clock times.
 
 Offscreen capture cannot see window-server materials, so the Liquid Glass
 sidebar comes out black in these images; the live window draws it. That is why
