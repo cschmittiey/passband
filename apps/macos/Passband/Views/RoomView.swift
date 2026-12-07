@@ -81,23 +81,25 @@ private struct ErrorStrip: View {
     }
 }
 
-/// The Stream lens (RFC 004 §2.2): rows in core's causal order.
+/// The Stream lens (RFC 004 §2.2): rows in core's causal order, with the
+/// arrival boundary drawn where this device last stopped reading.
 struct StreamView: View {
     @Bindable var model: AppModel
 
     var body: some View {
         ScrollViewReader { proxy in
             List(selection: $model.selectedRowID) {
-                ForEach(model.rows) { row in
-                    StreamRowView(row: row, model: model)
-                        .tag(Optional(row.id))
-                        .id(row.id)
+                ForEach(model.streamItems) { item in
+                    itemView(item, proxy: proxy)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            // Room for the last row to clear the composer edge when the list
+            // is scrolled to the bottom, so a new arrival is never half cut.
+            .contentMargins(.bottom, Theme.Spacing.xl, for: .scrollContent)
             .frame(maxWidth: Layout.readingMaxWidth)
             .frame(maxWidth: .infinity)
             .onKeyPress(characters: ["j", "k", "r"]) { press in
@@ -124,5 +126,132 @@ struct StreamView: View {
                 }
             }
         }
+    }
+
+    /// One list row: the Catch-up card, the `New · N` divider, or a message.
+    ///
+    /// The divider is not a `NodeId`, so it is never selectable and never takes
+    /// part in `j`/`k`; the Catch-up card's jump link scrolls to the first new
+    /// row instead (ui-direction §1.2).
+    @ViewBuilder
+    private func itemView(_ item: StreamItem, proxy: ScrollViewProxy) -> some View {
+        switch item {
+        case let .catchUp(summary, room):
+            CatchUpCard(summary: summary, room: room, model: model) {
+                if let target = model.jumpTarget(for: room) {
+                    proxy.scrollTo(target, anchor: .top)
+                }
+            }
+            .id(item.id)
+        case let .newDivider(count, boundaryLost):
+            NewDivider(count: count, boundaryLost: boundaryLost)
+                .id(item.id)
+        case let .row(row):
+            StreamRowView(row: row, model: model)
+                .tag(Optional(row.id))
+                .id(row.id)
+        }
+    }
+}
+
+/// `New · N`, the arrival boundary (ui-direction §1.2).
+///
+/// ui-direction §3.6: the read cursor is device-local until multi-device Saved
+/// Vault cursors ship (RFC 008 §5, M2), and the divider says so instead of
+/// implying the position is shared.
+struct NewDivider: View {
+    let count: Int
+    let boundaryLost: Bool
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.sm) {
+            line
+            VStack(spacing: 0) {
+                Text("New · \(count)")
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkSecondary)
+                if boundaryLost {
+                    Text("This device no longer holds the last message you read, so everything here counts as new.")
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                        .multilineTextAlignment(.center)
+                } else {
+                    Text("Since you last read here · this device only")
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                }
+            }
+            line
+        }
+        .padding(.vertical, Theme.Spacing.sm)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var line: some View {
+        Rectangle()
+            .fill(Roles.hairline)
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+
+    private var accessibilityText: String {
+        let base = count == 1 ? "1 new message since you last read here" : "\(count) new messages since you last read here"
+        return boundaryLost
+            ? base + ", counted on this device because the last read message is no longer held here"
+            : base + ", counted on this device"
+    }
+}
+
+/// The optional Catch-up card for a large gap (ui-direction §1.2).
+///
+/// It summarises counts on this device only — who, how many — because the app
+/// has no model and will not invent a summary of what was said.
+struct CatchUpCard: View {
+    let summary: CatchUpSummary
+    /// The room the card was built for, so Mark read acts on it even if the
+    /// selection moved between the draw and the click.
+    let room: Data
+    let model: AppModel
+    let jump: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(
+                summary.count == 1
+                    ? "1 message while you were away"
+                    : "\(summary.count) messages while you were away"
+            )
+            .themeFont(Theme.TypeScale.titleBar)
+            .foregroundStyle(Roles.ink)
+            if !summary.authorLine.isEmpty {
+                Text(summary.authorLine)
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+            }
+            Text(
+                summary.boundaryLost
+                    ? "Counted on this device. It no longer holds the last message you read, so every message not yours counts as new."
+                    : "Counted on this device, which is the only place this read position lives in this build."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: Theme.Spacing.sm) {
+                Button("Jump to the new messages", action: jump)
+                Button("Mark read") { model.dismissArrival(room) }
+            }
+            .buttonStyle(.link)
+            .themeFont(Theme.TypeScale.bodySm)
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Roles.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.md).strokeBorder(Roles.hairline, lineWidth: 0.5)
+        )
+        .padding(.vertical, Theme.Spacing.sm)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Catch up: \(summary.count) new messages")
     }
 }

@@ -27,8 +27,8 @@ struct Room: Identifiable, Hashable {
 
 /// Honest delivery states (ui-direction §3.2, DESIGN.md "Do's").
 ///
-/// `Mirrored` (seen again through a Hub read) and typed refusal reasons need
-/// fields `FfiEntry` does not carry yet, so they are not claimed here.
+/// `Mirrored` (seen again through a Hub read) needs a field `FfiEntry` still
+/// does not carry (#92 item 10), so the ladder here stops at "hub accepted".
 enum DeliveryState: Equatable {
     /// The app is handing this row to the hub right now.
     case sending
@@ -36,7 +36,10 @@ enum DeliveryState: Equatable {
     case inOutbox
     /// A submission failed; core keeps the signed bytes and retries them.
     case retrying(attempts: UInt32)
-    /// The hub refused it. The reason is core's canonical CBOR `RefusalCode`.
+    /// The hub refused it. #97 made `FfiStatus::Refused` carry a decoded
+    /// `FfiRefusal`, so the reason can be shown inline; this build still
+    /// renders it as a plain refused row until the carve flow (M1-13c) needs
+    /// the per-code recovery.
     case refused
     /// Stored by the hub.
     case hubAccepted
@@ -81,9 +84,10 @@ struct StreamRow: Identifiable, Equatable {
         /// RFC 001 §2.3). Kind-agnostic: anything with `kind == 10`.
         case systemEvent
         /// The node is here (id, author, signature) but core returned no
-        /// text. That is a purged payload (REQ-DAG-12), an empty body, or a
-        /// kind this build cannot render; `FfiEntry` does not say which (#92), so
-        /// the row does not claim "Payload purged".
+        /// text. `FfiEntry.payloadPresent` reports whether a body is stored,
+        /// so this build no longer confuses a purged payload (`REQ-DAG-12`)
+        /// with an empty or unrenderable one — it just does not render the
+        /// difference yet, which is M1-13c.
         case bodyUnavailable
     }
 
@@ -172,9 +176,11 @@ struct ReplyTarget: Identifiable, Equatable {
 /// A plain Reply replaces the set; an Option-click Reply adds or removes one
 /// parent, building a multi-parent (merge) reply (ui-direction §4).
 struct ReplySet: Equatable {
-    /// `passband_proto::MAX_PARENTS` (RFC 001 §2.5 rule 1). Not on the FFI
-    /// yet (#92); core does not check it before persisting either (#94), so
-    /// the composer must never offer a 17th parent.
+    /// `passband_proto::MAX_PARENTS` (RFC 001 §2.5 rule 1), and core now
+    /// exports it as `max_parents()` — the composer still holds its own copy so
+    /// a keypress cannot depend on a blocking FFI call. Core also refuses an
+    /// over-limit draft before it is signed (#94), so this is the first of two
+    /// guards, not the only one.
     static let maxParents = 16
 
     private(set) var targets: [ReplyTarget] = []

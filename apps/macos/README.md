@@ -32,7 +32,7 @@ is `tools/uniffi-bindgen`, a tiny crate pinned to the exact `uniffi` release
 The app stores its database in `~/Library/Application Support/Passband/Demo/`.
 Delete that folder to start over; set `PASSBAND_DATA_DIR` to use another one.
 
-## What this build is (M1-13a)
+## What this build is (M1-13a and M1-13b)
 
 The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 
@@ -49,12 +49,36 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   topic that already has a frontier.
 - **Replyable system events.** Rows of `NodeKind::SystemEvent` render compact
   but keep every action a message has.
+- **Unread display** (ui-direction §1.2). Counts by default, with global
+  **Counts / Dots / Rhythm / Off** in the Attention inspector and a per-room
+  override beside it; "Always count mentions" keeps a number for mentions
+  even when the room is on Dots or Off. (Every DM is end-to-end encrypted and
+  does not open in this build, so the DM half of the rule is implemented but
+  cannot show a number yet; inside a room no mention number exists either,
+  because no field on the wire says which message mentions you.) The Dock
+  badge follows the global mode. Counts are computed on this device from rows
+  core already returned; nothing is summarised or sent anywhere.
+- **`New · N` divider and the Catch-up card.** Launching into a room with
+  something new draws the boundary once, between the rows last read and the
+  first new one; three or more arrivals also offer a card with the on-device
+  author counts, **Jump to the new messages** and **Mark read**. Both say the
+  position is device-local (ui-direction §3.6) because the shared Saved Vault
+  cursors are M2 (RFC 008 §5).
 - **One inspector, closed by default**, switching between Structure, Context
-  (node id, author, kind, delivery, custody, hub) and Attention.
+  (node id, author, kind, delivery, custody, hub) and Attention (unread mode,
+  mentions, per-room override, read position).
+- **`⌘K` Command Deck.** A room navigator plus the typed verbs `carve`,
+  `move`, `crystallize`, `propose`, the same vocabulary `passband-mcp` gives an
+  agent (RFC 005 §5). A verb the app cannot finish yet is listed with the
+  reason — and the reason names the system that actually lacks the piece, so
+  `carve`/`move` point at this app's missing Preview surface (M1-13c) while
+  `crystallize`/`propose` point at core (#92). An unavailable verb does nothing
+  when chosen; no fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
-  `⌥↑`/`⌥↓` cycle rooms, `⌥⌘I` toggles the inspector, `Esc` pops the
-  innermost layer (reply, then inspector, then selection). `⇧Return` adds a
-  newline at the end of the draft, not at the caret, for now.
+  `⌥↑`/`⌥↓` cycle rooms, `⌘K` opens the Command Deck, `⌥⌘I` toggles the
+  inspector, `Esc` pops the innermost layer (deck, reply, inspector, then
+  selection). `⇧Return` adds a newline at the end of the draft, not at the
+  caret, for now.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
 
@@ -77,21 +101,42 @@ The opening conversation is written through core exactly like a typed
 message: each person's own core handle signs and queues it, and the demo hub
 acknowledges it.
 
+### The read position
+
+The read cursor and the display policy live in `read-state.json` beside
+`core.sqlite` in the data directory, not in `passband-core`: the FFI has no
+read cursor yet (#92), and ui-direction §3.6 allows an app-side file for M1
+until the Saved Vault cursors ship in M2. The file is written
+atomically, and a missing, corrupt or unknown entry degrades to the defaults
+(Counts, no override) rather than throwing the state away. A fresh install
+adopts the newest row of every room it finds, so the seeded conversation is
+history rather than a badge; a room seen for the first time later counts from
+its first message. Arriving in a room marks it read and keeps that boundary
+for the visit only, so nothing is badged for a room you are looking at.
+
 ### Not in this build, and why
 
 | Feature | Waits on |
 | --- | --- |
-| Partial-text quotes | `enqueue_text` has no `quotes` field over the FFI |
-| Reply context on rows, carve, move, rename | `FfiEntry` has no parents; no `preview_carve` or naming ops over the FFI |
-| Frontier-exact parents for a plain message | topic leaves and `target_topic` are not on the FFI |
-| Reactions, edits (`↑` to edit) | the FFI only enqueues text messages |
-| "Payload purged" vs other missing bodies | `FfiEntry.text == nil` does not say why |
-| Typed refusal reasons | refusals cross as CBOR bytes; the app has no codec, by design |
-| E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI |
+| Selection mode, Preview/Approve, undo stubs (carve flow) | the app's own Structure surface, M1-13c — core's `preview_carve` and naming ops landed in #97 |
+| Partial-text quote entry | the composer has no selection UI, M1-13c — `quotes` is on the FFI since #97 |
+| Reply context on rows (what a row answers, merge parents) | the row does not draw `parents` yet, M1-13c — the field is on `FfiEntry` since #97 |
+| "Payload purged" vs an empty or unrenderable body | `payload_present` is on `FfiEntry` since #97; the row has not drawn the distinction yet |
+| Typed refusal reasons inline | `FfiStatus::Refused` carries a decoded `FfiRefusal` since #97; the per-code recovery belongs to the carve flow (M1-13c) |
+| Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
+| Frontier-exact parents for a plain message | the shell has no topic selection until M1-13c; `topic_leaves` is on the FFI since #97 |
+| E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI (#92, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
-| Unread modes, `⌘K` | M1-13b |
+| Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI (#92 item 12); `passband-dag::rhythm` already computes it, and the app will not compute liveness from timestamps |
+| Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
+| DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
+| Running `crystallize` / `propose` from the deck | core cannot enqueue a Crystallize node or a Proposal over the FFI yet (#92) |
+| `move` and `crystallize` as MCP tools | RFC 005 §5's tool list has `preview_carve` and `submit_proposal` but neither of these; the deck keeps ui-direction §2's names |
+| Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
-These are core-side gaps, collected in #92 rather than patched from the app.
+The rows that name `#92` are core-side gaps, collected there rather than patched
+from the app. The rest are this app's own remaining work, listed with the build
+that does them so nothing here reads as a core limitation it no longer has.
 
 ## Design tokens
 
@@ -127,8 +172,21 @@ TEST_RUNNER_PASSBAND_SNAPSHOT_DIR=/tmp/passband-snaps \
   -destination 'platform=macOS' test -only-testing:PassbandTests/SnapshotTests
 ```
 
+It always renders the whole set (the shell frames *and* every later letter's),
+so point it at a scratch directory and copy in only the frames the letter you
+are working on actually changes — rendering straight into
+`docs/screenshots/<letter>/` would leave the older letters' frames rewritten
+with new clock times.
+
 Offscreen capture cannot see window-server materials, so the Liquid Glass
-sidebar comes out black in these images; the live window draws it.
+sidebar comes out black in these images; the live window draws it. That is why
+the four unread modes, plus the mentions number, are also rendered on their own
+(`7-unread-modes.png`): the rail row that draws them is a sidebar material and
+would come out black.
+
+Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
+shell, and `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
+inspector and the Command Deck.
 
 ## Where it is going (the rest of M1-13)
 

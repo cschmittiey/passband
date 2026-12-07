@@ -18,6 +18,11 @@ enum Roles {
     static let inkSecondary = Color.appearance(light: P.secondary, dark: P.separator)
     static let inkTertiary = Color.appearance(light: P.tertiary, dark: P.separator)
     static let separator = Color.appearance(light: P.separator, dark: P.surfaceDarkElevated)
+    /// A rule drawn *on* the canvas (the `New · N` divider, card borders).
+    /// `separator` is an elevated-surface gray, so on the dark canvas it is
+    /// nearly invisible; this uses the light separator gray there instead
+    /// (about 12:1 against `surfaceDark`).
+    static let hairline = Color.appearance(light: P.separator, dark: P.separator)
 
     /// Standard interaction accent. Applied as the window tint so a user's
     /// purple system accent never paints ordinary controls purple.
@@ -46,4 +51,14 @@ enum Layout {
     static let inspectorIdealWidth: CGFloat = 320
     static let readingMaxWidth: CGFloat = 900
     static let avatarSize: CGFloat = 28
+
+    /// The `⌘K` Command Deck's sheet, and how tall its list may grow before it
+    /// scrolls (a sheet wants a fixed frame; `.fixedSize` would follow content).
+    static let deckWidth: CGFloat = 560
+    static let deckMaxListHeight: CGFloat = 420
+
+    /// Component dimensions that are not spacing: an unread dot, and the slot
+    /// the Rhythm mark reserves so the rail does not reflow between modes.
+    static let unreadDot: CGFloat = 8
+    static let rhythmSlotWidth: CGFloat = 22
 }

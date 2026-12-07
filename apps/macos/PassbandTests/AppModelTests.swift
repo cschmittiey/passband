@@ -20,10 +20,16 @@ final class AppModelTests: XCTestCase {
 
     private func makeModel(world: DemoWorld, hub: DemoHub) async throws -> AppModel {
         let client = try CoreClient(databaseURL: database, signer: world.me)
-        let model = AppModel(client: client, hub: hub, people: world.people, rooms: world.rooms)
+        let model = AppModel(
+            client: client, hub: hub, people: world.people, rooms: world.rooms,
+            readStore: ReadStateStore(url: readStateURL)
+        )
         await model.load()
         return model
     }
+
+    /// The device-local read state lives beside the core database.
+    private var readStateURL: URL { directory.appendingPathComponent("read-state.json") }
 
     func testSeedGoesThroughCoreAndEveryRowIsAccepted() async throws {
         let world = try DemoWorld()

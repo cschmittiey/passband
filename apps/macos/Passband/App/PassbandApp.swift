@@ -27,6 +27,8 @@ struct PassbandApp: App {
                     .keyboardShortcut(.downArrow, modifiers: .option)
             }
             CommandGroup(after: .sidebar) {
+                Button("Command Deck") { bootstrap.model?.openDeck() }
+                    .keyboardShortcut("k", modifiers: .command)
                 Button("Toggle Inspector") { bootstrap.model?.inspectorPresented.toggle() }
                     .keyboardShortcut("i", modifiers: [.command, .option])
             }
