@@ -34,25 +34,25 @@ enum DeckVerb: String, CaseIterable, Identifiable {
     /// whichever gap is convenient — claiming core cannot carve would be as
     /// dishonest as offering a carve that does nothing.
     ///
-    /// `carve` and `move` used to blame this app's missing selection surface.
-    /// That surface now exists (the Structure pane), and what stops a carve is
-    /// core: a client store has no topics at all, because the FFI exposes no
-    /// `CreateTopic` and Layer 2 is derived only from replayed naming ops. See
-    /// `CarveFlowAvailability` for the measurement.
+    /// `carve` and `move` used to blame this app's missing selection surface,
+    /// then core's missing `CreateTopic`. Both exist now (the Structure pane,
+    /// and core's own card for this), so what is left is this app not having
+    /// wired the flow: its own follow-up, and the reason says so instead of
+    /// blaming core.
     var missing: String? {
         switch self {
         case .carve:
             CarveFlowAvailability.isAvailable
                 ? nil
-                : "The Structure pane can select and preview now, but core cannot open or name a "
-                    + "topic: the FFI has no CreateTopic, so a client store has no topics and "
-                    + "preview_carve answers UnknownNode for any selection (this app's carve "
-                    + "follow-up card)."
+                : "The Structure pane can select and preview, and core can now open and name a "
+                    + "topic (CreateTopic, carveClosure, nodeHomes). This build has not wired that "
+                    + "flow yet, so its database has no topics and preview_carve still answers "
+                    + "UnknownNode for any selection (this app's carve follow-up card)."
         case .move:
             CarveFlowAvailability.isAvailable
                 ? nil
-                : "A move needs a topic to move into, and a client store has none until core "
-                    + "exposes CreateTopic on the FFI (same card as carve)."
+                : "A move needs a topic to move into. Core can open one, but this build does not "
+                    + "call CreateTopic yet, so the store has none (same card as carve)."
         case .crystallize:
             "passband-core cannot enqueue a Crystallize node with citations yet (#92, other kinds). "
                 + "The FFI only queues text messages and annotations, so the deck will not pretend "

@@ -58,26 +58,25 @@ struct CarveSelection: Equatable {
 
 /// Whether the carve flow can run at all in this build, and if not, why.
 ///
-/// This is the honest half of a missing capability. `FfiNamingOp` has no
-/// `CreateTopic` variant, and a client derives Layer 2 exclusively from replayed
-/// naming ops, so a fresh store has **no topics whatsoever**: `preview_carve`
-/// answers `UnknownNode` for every top, and no carve can ever produce a plan.
-/// Measured, not assumed — see the note on `StructurePane`.
+/// Core now exposes the whole prerequisite (`FfiNamingOp::CreateTopic`,
+/// `carve_closure`, `node_homes` — 13c's core card landed), so nothing is
+/// missing from the engine any more. What is missing is *this app*: it has not
+/// wired those calls, so its store still has no topics, `preview_carve` still
+/// answers `UnknownNode`, and no carve can produce a plan. The remaining work is
+/// the app's own follow-up; the reason below must not blame core for it, because
+/// core would now do the job.
 ///
 /// The app therefore offers the verbs with the reason rather than a button that
-/// does nothing (the same rule the Command Deck already follows), and flips to
-/// available the day core exposes `CreateTopic`.
+/// does nothing (the same rule the Command Deck already follows).
 enum CarveFlowAvailability {
     /// One sentence naming the system that actually lacks the piece.
     static let missing =
-        "A carve needs a named topic to start from, and a client database has none: the FFI "
-        + "exposes Name/Move/Rename/Unname but no CreateTopic, and Layer 2 is derived only from "
-        + "replayed naming ops. Until core exposes it, preview_carve answers UnknownNode for every "
-        + "selection, so this pane cannot preview or commit a carve."
+        "A carve needs a named topic to start from, and this app has not opened one yet: core "
+        + "exposes CreateTopic, carveClosure and nodeHomes, but this build does not call them, so "
+        + "its database still has no topics and preview_carve answers UnknownNode for every "
+        + "selection. Wiring that flow is this app's own follow-up card."
 
-    /// Whether core's FFI can open a topic. Hard-coded until the variant exists;
-    /// keeping it a named constant means the pane, the deck and the tests all
-    /// flip together.
+    /// Whether this app opens a topic today. Core can; this build does not yet.
     static let canOpenTopic = false
 
     static var isAvailable: Bool { canOpenTopic }

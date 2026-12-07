@@ -14,8 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use passband_proto::{NamingOpKind, NodeId, RefusalCode, SignedNamingOp};
 
 use crate::ops;
-use crate::ownership;
-use crate::state::{OpContext, SpaceState, new_topic};
+use crate::state::{OpContext, SpaceState};
 
 /// What a replay pass did, for callers that have to report recovery state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,13 +86,7 @@ fn apply(space: &mut SpaceState, op: &SignedNamingOp, ctx: OpContext) -> Result<
                 // op, otherwise the id was reused.
                 return Ok(existing.original_origin == *root);
             }
-            if !space.is_topology(root) {
-                return Err(RefusalCode::UnknownNode { node_id: *root });
-            }
-            let mut topic = new_topic(*topic_id, slug.clone(), *default_lens, *root);
-            topic.origins.insert(*root);
-            space.topics.insert(*topic_id, topic);
-            ownership::rebalance(space);
+            ops::create_topic(space, *topic_id, *root, slug, *default_lens)?;
             Ok(true)
         },
         NamingOpKind::Name {

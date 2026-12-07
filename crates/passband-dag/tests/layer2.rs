@@ -9,8 +9,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::*;
-use passband_dag::carve::preview;
-use passband_dag::ops::{move_run, name, rename, unname};
+use passband_dag::carve::{closure, preview};
+use passband_dag::ops::{create_topic, move_run, name, rename, unname};
 use passband_dag::ownership::resolve;
 use passband_dag::{NodeHeader, PostTarget, SpaceState, post, rhythm};
 use passband_proto::{LensKind, NodeKind, RefusalCode, SortedSet, TopicId};
@@ -1343,4 +1343,218 @@ fn naming_a_moved_carve_root_then_unname_returns_it_to_its_seat() {
         space.move_ledger
     );
     assert_invariants(&space);
+}
+
+// ---------------------------------------------------------------------------
+// The containment closure a shell selects with (`carve::closure`), and
+// `CreateTopic` — the op that gives a client database its first topic.
+// ---------------------------------------------------------------------------
+
+/// `closure` is the solver without the commit-only verdicts: it answers with
+/// the node set where `preview` refuses, and with exactly `preview`'s set where
+/// `preview` plans.
+// r[verify req-dag-07]
+#[test]
+fn closure_is_the_same_walk_as_preview_without_the_commit_only_refusals() {
+    let (space, general) = branchy();
+    // Every top both solvers know about must produce the same node set; only
+    // the verdicts differ, so a shell's selection cannot disagree with the plan
+    // the commit will apply.
+    let mut compared = 0;
+    for top in [1_u8, 2, 3, 4] {
+        let walk = closure(&space, &[nid(top)]).expect("a known top always has a closure");
+        assert_eq!(walk.home, general, "top {top}");
+        compared += 1;
+        match preview(&space, &[nid(top)]) {
+            Ok(plan) => {
+                assert_eq!(plan.nodes, walk.nodes, "top {top}: sets must agree");
+                assert_eq!(plan.home, walk.home);
+            },
+            // `WholeTopic` (the root) and `ParentlessRoot` are the only verdicts
+            // closure deliberately does not have.
+            Err(RefusalCode::WholeTopic { topic_id }) => assert_eq!(topic_id, general),
+            Err(RefusalCode::ParentlessRoot { node_id }) => assert_eq!(node_id, nid(top)),
+            Err(other) => panic!("unexpected preview refusal for top {top}: {other:?}"),
+        }
+    }
+    assert!(compared >= 3, "the parity check must actually run");
+
+    // The root is the whole topic: `preview` refuses, `closure` still names the
+    // rows so a selection can outline them and attach the reason.
+    assert_eq!(
+        preview(&space, &[nid(1)]),
+        Err(RefusalCode::WholeTopic { topic_id: general })
+    );
+    assert_eq!(
+        closure(&space, &[nid(1)]).expect("closure").nodes,
+        BTreeSet::from([nid(1), nid(2), nid(3), nid(4)]),
+        "the closure of the root is the whole topic, refusal notwithstanding"
+    );
+
+    // Containment stops at another topic's node; when the run beyond it belongs
+    // back to the home topic, the closure refuses with the same `StrandedReply`
+    // preview gives, naming the same stranded vertex — both come from this one
+    // walk.
+    let mut tunnel = SpaceState::new();
+    let general = tid(1);
+    let other = tid(2);
+    for (id, parents) in [(1_u8, vec![]), (2, vec![nid(1)]), (3, vec![nid(2)])] {
+        tunnel.nodes.insert(
+            nid(id),
+            NodeHeader::topology(nid(id), parents, NodeKind::Message, 1_000),
+        );
+    }
+    let mut home_topic =
+        passband_dag::new_topic(general, "general".to_owned(), LensKind::Stream, nid(1));
+    home_topic.origins = SortedSet::from([nid(1), nid(3)]);
+    tunnel.topics.insert(general, home_topic);
+    let mut tunnel_topic =
+        passband_dag::new_topic(other, "other".to_owned(), LensKind::Stream, nid(2));
+    tunnel_topic.origins = SortedSet::from([nid(2)]);
+    tunnel.topics.insert(other, tunnel_topic);
+
+    let stranded = RefusalCode::StrandedReply {
+        topic_id: general,
+        node_id: nid(3),
+    };
+    assert_eq!(
+        closure(&tunnel, &[nid(1)]),
+        Err(stranded.clone()),
+        "node 3 is home again but sits below another topic's node"
+    );
+    assert_eq!(
+        preview(&tunnel, &[nid(1)]),
+        Err(stranded),
+        "the stranded vertex is the walk's, so both calls name the same node"
+    );
+}
+
+/// `closure` refuses a selection that is not a run exactly as `solve` does, and
+/// never by guessing: an unknown id, an annotation, no tops at all, or tops in
+/// two topics.
+// r[verify req-dag-07]
+#[test]
+fn closure_refuses_what_is_not_a_selection() {
+    let (mut space, _general) = branchy();
+    annotate(&mut space, 90, NodeKind::Reaction, 3, 1_400).expect("annotation");
+
+    assert_eq!(closure(&space, &[]), Err(RefusalCode::EmptyTops));
+    assert_eq!(
+        closure(&space, &[nid(200)]),
+        Err(RefusalCode::UnknownNode { node_id: nid(200) }),
+        "an id the Space does not hold"
+    );
+    assert_eq!(
+        closure(&space, &[nid(90)]),
+        Err(RefusalCode::UnknownNode { node_id: nid(90) }),
+        "an annotation is never carveable (REQ-DAG-11)"
+    );
+
+    // Two tops whose runs never meet form two roots: closure answers with both
+    // (the one-run rule is `solve`'s), and `solve` refuses the same set.
+    let (mut space, general) = branchy();
+    reply(&mut space, 10, &[3], general, 1_500);
+    let both = closure(&space, &[nid(10), nid(4)]).expect("both tops share a home");
+    assert_eq!(both.nodes, BTreeSet::from([nid(10), nid(4)]));
+    assert_eq!(
+        passband_dag::solve(&space, &[nid(10), nid(4)]),
+        Err(RefusalCode::DisconnectedRun),
+        "the two branches are one closure and two runs"
+    );
+
+    // Tops in different topics have no shared home to carve out of.
+    let (mut space, _general, other) = two_topics();
+    reply(&mut space, 3, &[1], _general, 1_500);
+    assert_eq!(
+        closure(&space, &[nid(3), nid(50)]),
+        Err(RefusalCode::TopsSpanTopics)
+    );
+    assert!(space.topics.contains_key(&other));
+}
+
+/// A node reachable two ways is only counted once, and closure over a top that
+/// is already an interior node returns its subtree, not the whole topic.
+// r[verify req-dag-07]
+#[test]
+fn closure_walks_a_merge_once_and_starts_from_any_interior_node() {
+    let (mut space, general) = branchy();
+    // 2 <- 3 and 2 <- 4, then a merge 5 over both: the closure below 2 must
+    // contain 5 exactly once even though both its parents lead to it.
+    reply(&mut space, 5, &[3, 4], general, 1_700);
+    assert_invariants(&space);
+
+    let from_two = closure(&space, &[nid(2)]).expect("closure");
+    assert_eq!(
+        from_two.nodes,
+        BTreeSet::from([nid(2), nid(3), nid(4), nid(5)])
+    );
+    assert_eq!(
+        closure(&space, &[nid(5)]).expect("closure").nodes,
+        BTreeSet::from([nid(5)]),
+        "a merge top carries only itself"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn create_topic_refuses_a_taken_id_an_unknown_root_and_a_duplicate_slug() {
+    let (mut space, general) = seeded();
+    let before = space.clone();
+
+    // The id is the actor's claim inside the signed op: a second op naming it is
+    // a different claim, so it is refused rather than "already applied".
+    assert_eq!(
+        create_topic(&mut space, general, nid(1), "other-slug", LensKind::Stream),
+        Err(RefusalCode::DuplicateSlug {
+            slug: "other-slug".to_owned()
+        })
+    );
+    // A node the Space does not hold, and an annotation, can never open a topic.
+    assert_eq!(
+        create_topic(&mut space, tid(5), nid(200), "fresh", LensKind::Stream),
+        Err(RefusalCode::UnknownNode { node_id: nid(200) })
+    );
+    let mut with_note = space.clone();
+    annotate(&mut with_note, 91, NodeKind::Reaction, 1, 1_400).expect("annotation");
+    assert_eq!(
+        create_topic(&mut with_note, tid(5), nid(91), "fresh", LensKind::Stream),
+        Err(RefusalCode::UnknownNode { node_id: nid(91) }),
+        "REQ-DAG-11: an annotation never opens a topic"
+    );
+    // A Hub stores `(space, slug)` uniquely, so a slug another topic holds is
+    // refused here too — otherwise a client would derive a partition its Hub
+    // refuses to store.
+    assert_eq!(
+        create_topic(&mut space, tid(5), nid(1), "general", LensKind::Stream),
+        Err(RefusalCode::DuplicateSlug {
+            slug: "general".to_owned()
+        })
+    );
+    // Every refusal left the state byte-identical (REQ-DAG-08).
+    assert_eq!(space, before, "a refused CreateTopic mutated the state");
+
+    // The success case, and the flow a shell actually walks: the root arrives
+    // first as a bare Layer 1 header with no home (a `Post` a `NewTopic` root
+    // carries), and this op is what gives it one. Until it runs the store has
+    // no topics at all, which is exactly the state a carve could not preview.
+    let mut fresh = SpaceState::new();
+    fresh.nodes.insert(
+        nid(7),
+        NodeHeader::topology(nid(7), vec![], NodeKind::Message, 1_000),
+    );
+    assert_eq!(resolve(&fresh).home_of(&nid(7)), None, "no topic yet");
+    create_topic(&mut fresh, tid(5), nid(7), "general", LensKind::Board)
+        .expect("the root opens the topic");
+    assert_invariants(&fresh);
+    assert_eq!(
+        resolve(&fresh).home_of(&nid(7)),
+        Some(tid(5)),
+        "the root now has a home, so a carve can be previewed"
+    );
+    let created = &fresh.topics[&tid(5)];
+    assert_eq!(created.slug, "general");
+    assert_eq!(created.default_lens, LensKind::Board);
+    assert_eq!(created.original_origin, nid(7));
+    assert_eq!(created.origins, BTreeSet::from([nid(7)]));
+    assert_eq!(created.leaves, BTreeSet::from([nid(7)]));
 }

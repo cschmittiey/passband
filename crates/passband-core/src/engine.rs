@@ -1137,20 +1137,12 @@ fn apply_naming(
             slug,
             default_lens,
         } => {
-            if state.topics.contains_key(topic_id) {
-                return Err(CoreError::Refused(RefusalCode::DuplicateSlug {
-                    slug: slug.clone(),
-                }));
-            }
-            if !state.is_topology(root) {
-                return Err(CoreError::Refused(RefusalCode::UnknownNode {
-                    node_id: *root,
-                }));
-            }
-            let mut topic = passband_dag::new_topic(*topic_id, slug.clone(), *default_lens, *root);
-            topic.origins.insert(*root);
-            state.topics.insert(*topic_id, topic);
-            passband_dag::ownership::rebalance(state);
+            // One implementation of the op, shared with replay (REQ-DAG-13):
+            // the checks (taken id, unknown/annotation root, duplicate slug) and
+            // the rows it writes cannot drift between a live apply and a
+            // recovered log.
+            passband_dag::create_topic(state, *topic_id, *root, slug, *default_lens)
+                .map_err(CoreError::Refused)?;
             Ok(Some(*topic_id))
         },
         NamingOpKind::Name {

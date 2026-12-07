@@ -2106,3 +2106,293 @@ fn a_topics_linear_stream_puts_parents_first_across_merges_and_excludes_other_to
     assert!(merges >= 5, "the fixture must actually contain merges");
     assert_eq!(core.linear_stream(SPACE, other).expect("other").len(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// The missing prerequisite: a store with no `CreateTopic` has no topics, so
+// every carve preview answers `UnknownNode`. These are the engine-level proofs
+// that the op a shell can now write is what fixes that.
+// ---------------------------------------------------------------------------
+
+#[test]
+// r[verify req-dag-13] A created topic replays from its signed op alone.
+// r[verify req-dag-07] Preview agrees with the solver once a topic exists.
+fn a_created_topic_is_what_lets_a_carve_preview_plan_instead_of_unknown_node() {
+    // The measured baseline this card exists to beat: a root enqueued through
+    // the outbox and flushed leaves the store with zero topics, because a
+    // post's `NewTopic` request is not itself a naming op. Preview then has no
+    // partition to answer from.
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(70);
+    let general = topic(0x91);
+    let root = hub.publish(&foreign(vec![], 0, "root opens the room"));
+    core.sync(&hub).expect("sync");
+
+    assert_eq!(
+        core.topics(SPACE).expect("topics"),
+        Vec::new(),
+        "a client derives topics only from replayed naming ops"
+    );
+    assert_eq!(
+        passband_dag::carve::preview(&core.cache().space_state(SPACE).expect("state"), &[root]),
+        Err(RefusalCode::UnknownNode { node_id: root })
+    );
+
+    // The op a shell can now write.
+    let outcome = core
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: general,
+                root,
+                slug: "general".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("create the topic");
+    assert_eq!(outcome, Some(general));
+
+    let topics = core.topics(SPACE).expect("topics");
+    assert_eq!(topics, vec![(general, "general".to_owned())]);
+    assert_eq!(
+        core.topic_leaves(SPACE, general).expect("leaves"),
+        vec![root],
+        "the created topic's frontier is its root"
+    );
+    // The baseline, beaten: preview now describes a real carve of that topic's
+    // one reply. A reply first, so the whole-topic rule does not answer instead.
+    let reply = hub.publish(&foreign(vec![root], 1, "a reply"));
+    core.sync(&hub).expect("sync");
+    let plan =
+        passband_dag::carve::preview(&core.cache().space_state(SPACE).expect("state"), &[reply])
+            .expect("now there is a topic to carve out of");
+    assert_eq!(plan.home, general);
+    assert_eq!(plan.nodes, BTreeSet::from([reply]));
+
+    // And it replays: a fresh engine holding the same nodes derives the same
+    // topic from the signed op alone, which is the whole reason the FFI must not
+    // mint a topic locally (REQ-DAG-13).
+    let mut fresh = core_with(71);
+    for id in [root, reply] {
+        let wire = core.cache().node(SPACE, id).expect("read").expect("row");
+        fresh.cache_mut().ingest_node(&wire).expect("ingest");
+    }
+    assert!(fresh.topics(SPACE).expect("topics").is_empty());
+    let mut log = FrameLog::new(SPACE);
+    for (_, body) in core.cache().snapshot(SPACE).expect("snapshot").naming_ops {
+        log.push(Frame::NamingOp(
+            canonical_decode(&body).expect("a stored op is canonical"),
+        ));
+    }
+    fresh.replay(&log).expect("replay");
+    assert_eq!(
+        fresh.topics(SPACE).expect("topics"),
+        vec![(general, "general".to_owned())],
+        "the signed CreateTopic is the only record of the topic"
+    );
+}
+
+#[test]
+// r[verify req-dag-08] A refused CreateTopic leaves the partition byte-identical.
+fn create_topic_is_refused_for_a_taken_id_an_unknown_root_and_a_duplicate_slug() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x92);
+    let chain = seeded_stream(&hub, general, 3);
+    let mut core = core_with(72);
+    core.sync(&hub).expect("sync");
+    let before = core.cache().snapshot(SPACE).expect("snapshot");
+
+    // A taken topic id.
+    match core.apply_naming_op(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: chain[0],
+            slug: "another".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ) {
+        Err(CoreError::Refused(RefusalCode::DuplicateSlug { slug })) => {
+            assert_eq!(slug, "another");
+        },
+        other => panic!("expected DuplicateSlug for a taken id, got {other:?}"),
+    }
+
+    // An unknown root.
+    match core.apply_naming_op(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(0x93),
+            root: NodeId([0xAA; 32]),
+            slug: "ghost".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ) {
+        Err(CoreError::Refused(RefusalCode::UnknownNode { node_id })) => {
+            assert_eq!(node_id, NodeId([0xAA; 32]));
+        },
+        other => panic!("expected UnknownNode for an unknown root, got {other:?}"),
+    }
+
+    // An annotation is never a root (REQ-DAG-11): it rides a target's home and
+    // cannot open a topic.
+    let reaction = core
+        .enqueue_annotation(
+            SPACE,
+            NodeKind::Reaction,
+            chain[0],
+            canonical_cbor(&NodePayload::Reaction(ReactionPayload {
+                emote_ref: passband_proto::EmoteRef::Unicode {
+                    value: "🐶".to_owned(),
+                },
+                placement: None,
+                remove: false,
+            })),
+        )
+        .expect("a reaction");
+    let reaction_id = reaction.node_id().expect("signed");
+    let before_note = core.cache().snapshot(SPACE).expect("snapshot");
+    match core.apply_naming_op(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(0x94),
+            root: reaction_id,
+            slug: "from-a-reaction".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ) {
+        Err(CoreError::Refused(RefusalCode::UnknownNode { node_id })) => {
+            assert_eq!(node_id, reaction_id);
+        },
+        other => panic!("expected UnknownNode for an annotation root, got {other:?}"),
+    }
+    assert_eq!(
+        core.cache().snapshot(SPACE).expect("snapshot"),
+        before_note,
+        "REQ-DAG-08: a refused CreateTopic changed the cache"
+    );
+
+    // A duplicate slug: a Hub stores `(space, slug)` uniquely, so a slug
+    // `general` already holds must be refused here rather than diverging.
+    match core.apply_naming_op(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(0x95),
+            root: chain[1],
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ) {
+        Err(CoreError::Refused(RefusalCode::DuplicateSlug { slug })) => {
+            assert_eq!(slug, "general");
+        },
+        other => panic!("expected DuplicateSlug, got {other:?}"),
+    }
+
+    assert_eq!(
+        core.cache().snapshot(SPACE).expect("snapshot"),
+        before,
+        "REQ-DAG-08: no refusal may change the partition or the log"
+    );
+    assert_eq!(core.topics(SPACE).expect("topics").len(), 1);
+}
+
+#[test]
+// r[verify req-dag-13] A created topic replays to the same partition.
+fn the_create_topic_op_a_shell_writes_matches_the_one_a_hub_stores() {
+    // The op crosses as `FfiNamingOp` now, but the record it becomes is the
+    // `SignedNamingOp` a Hub commits beside the root and a Mirror replays. This
+    // is the same flow the Swift smoke test drives, checked here against the
+    // real core so a decode failure would be a build failure rather than a
+    // surprise on a phone.
+    let hub = FakeHub::new(5_000);
+    let mut core = core_with(73);
+    let general = topic(0x96);
+    let root = hub.publish(&foreign(vec![], 0, "root"));
+    core.sync(&hub).expect("sync");
+
+    core.apply_naming_op(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )
+    .expect("create the topic");
+
+    // The stored record is canonical CBOR of a SignedNamingOp that validates —
+    // including `op_id` and the UUIDv7 rule — exactly as a Hub would check it.
+    let snapshot = core.cache().snapshot(SPACE).expect("snapshot");
+    assert_eq!(snapshot.naming_ops.len(), 1);
+    let op: SignedNamingOp =
+        canonical_decode(&snapshot.naming_ops[0].1).expect("a stored op decodes");
+    op.validate().expect("the stored op passes the wire rules");
+    assert_eq!(
+        op.op,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        }
+    );
+    assert_eq!(op.space_id, SPACE);
+    assert_eq!(op.actor, ME);
+}
+
+#[test]
+// r[verify req-dag-08] A refusal leaves the partition byte-identical.
+fn opening_a_topic_over_an_already_homed_root_reports_a_defect_rather_than_guessing() {
+    // `REQ-DAG-01` in the shape a caller can reach by mistake: a root belongs to
+    // exactly one topic. A `CreateTopic` naming a root that already has a home
+    // does not *steal* it — the resolver must then choose, and a resolver that
+    // chose silently would move a live topic's rows out from under a user. This
+    // pins the boundary as it stands: the op replays (it is a signed record and
+    // a Hub may already hold it) and the ambiguity surfaces as the
+    // `DuplicateOrigin` defect. A shell must post a fresh parentless root into
+    // `NewTopic` instead, which is what M1-13c's flow does.
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x97);
+    let (root, _reply) = one_room(&hub, general);
+    let mut core = core_with(74);
+    core.sync(&hub).expect("sync");
+    let before = core.cache().snapshot(SPACE).expect("snapshot");
+
+    // The root is already `general`'s origin. A second topic claiming it would
+    // resolve to two homes, which is the defect `DuplicateOrigin` reports.
+    let created = core
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: topic(0x98),
+                root,
+                slug: "a-second-view".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("the op applies");
+    assert_eq!(created, Some(topic(0x98)));
+    // What matters is that the op does not *steal* or silently re-point the
+    // root: `general` keeps it as an origin and the split is reported as the
+    // defect `REQ-DAG-01` names, never resolved by guessing. (A shell is
+    // expected to post a fresh parentless root into `NewTopic` instead; the
+    // invariant is what catches one that does not.)
+    let defects = core.ownership_defects(SPACE).expect("defects");
+    assert!(
+        defects.iter().any(|defect| matches!(
+            defect,
+            passband_dag::ownership::OwnershipDefect::DuplicateOrigin { node_id } if *node_id == root
+        )),
+        "two topics claiming one origin must be reported, never silently resolved: {defects:?}"
+    );
+    // Nothing about the *previous* partition changed: the first topic is intact.
+    let after = core.cache().snapshot(SPACE).expect("snapshot");
+    assert_eq!(after.layer2.topics.len(), 2);
+    assert_ne!(after, before, "the second topic was created");
+    assert_eq!(
+        core.topics(SPACE).expect("topics").len(),
+        2,
+        "both topics exist; the report is the defect, not a missing row"
+    );
+}

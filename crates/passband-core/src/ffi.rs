@@ -102,11 +102,33 @@ fn topic_of(bytes: &[u8]) -> Result<TopicId, FfiError> {
     array::<16>(bytes, "topic id").map(TopicId::from_bytes)
 }
 
+/// A topic id an actor chose inside a signed naming op, which the wire requires
+/// to be UUIDv7 (RFC 001 §3.6, `SignedNamingOp::validate`).
+///
+/// The engine signs the op itself, so a non-v7 id would be stored as a durable
+/// record the read path then refuses to decode — an input error here, never a
+/// refusal (#94).
+fn v7_topic_of(bytes: &[u8]) -> Result<TopicId, FfiError> {
+    let topic = topic_of(bytes)?;
+    if !topic.is_v7() {
+        return Err(invalid(
+            "topic id must be UUIDv7: version 7 in byte 6, variant 10 in byte 8 (RFC 001 §3.6)",
+        ));
+    }
+    Ok(topic)
+}
+
 fn post_target_of(target: FfiPostTarget) -> Result<PostTarget, FfiError> {
     Ok(match target {
         FfiPostTarget::Topic { topic } => PostTarget::Topic(topic_of(&topic)?),
         FfiPostTarget::NewTopic { topic, slug } => PostTarget::NewTopic {
-            topic_id: topic_of(&topic)?,
+            // A topic a `Post` opens is stored in the outbox and re-checked by
+            // `SignedNamingOp::validate` on the way back out, so a non-v7 id
+            // would be a durable row the read path refuses — and the outbox
+            // encoder asserts the rule, which would abort a debug build instead
+            // of returning an input error. Checked here, where it is still the
+            // shell's argument (#94).
+            topic_id: v7_topic_of(&topic)?,
             slug,
             default_lens: crate::DEFAULT_LENS,
         },
@@ -745,6 +767,52 @@ pub struct FfiTopic {
     pub slug: String,
 }
 
+/// One entry of the Space-wide home table: which topic owns which node
+/// (RFC 001 §3.2, from the single `ownership::resolve` pass).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiNodeHome {
+    /// 32-byte node id.
+    pub node: Vec<u8>,
+    /// 16-byte topic id that owns it.
+    pub topic: Vec<u8>,
+    /// Whether this row is a detached annotation (`Edit`/`Redact`/`Reaction`/
+    /// `Vote`) rather than carveable topology (`REQ-DAG-11`).
+    ///
+    /// An annotation rides its target's home and never travels in a carve, so a
+    /// Structure inspector that showed it as part of a topic's run would be
+    /// lying about what a selection contains.
+    pub annotation: bool,
+}
+
+/// The run a selection would carve, before the carve is judged (`REQ-DAG-07`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCarveClosure {
+    /// 16-byte id of the topic the selection lives in.
+    pub home: Vec<u8>,
+    /// 32-byte ids of every node the carve would take, in stable id order.
+    pub nodes: Vec<Vec<u8>>,
+}
+
+/// The result of a closure request: the run, or why the selection is not one.
+///
+/// Deliberately not [`FfiCarvePreview`]: `Preview` answers with `WholeTopic` and
+/// `ParentlessRoot`, refusals that say "you may not *commit* this carve". A
+/// selection needs the node set even then, so it can outline the rows and attach
+/// the reason to them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCarveSelection {
+    /// The selection is a run: exactly the nodes a carve would take.
+    Run {
+        /// The containment closure, with its home topic.
+        closure: FfiCarveClosure,
+    },
+    /// The selection is not a carveable run, with the reason to attach inline.
+    Refused {
+        /// The decoded refusal.
+        refusal: FfiRefusal,
+    },
+}
+
 /// The result of a carve preview (`Preview`, RFC 001 §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiCarvePreview {
@@ -767,6 +835,23 @@ pub enum FfiCarvePreview {
 /// One naming operation a shell can request (RFC 001 §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiNamingOp {
+    /// Open a topic with a root, without carving (RFC 001 §2.4, `CreateTopic`
+    /// in §3.6).
+    ///
+    /// The one op that lets a client database have topics at all: Layer 2 is
+    /// derived only from replayed naming ops, so a store with no `CreateTopic`
+    /// has none — and every carve preview answers `UnknownNode`. A shell must
+    /// post `root` as a `NewTopic` root *and* apply this op for the same id; the
+    /// op is what the partition is built from.
+    CreateTopic {
+        /// 16-byte, UUIDv7 topic id the actor chose. It travels inside the
+        /// signed op, so every replayer derives the same `TopicId`.
+        topic: Vec<u8>,
+        /// 32-byte node id of the parentless root that opens the topic.
+        root: Vec<u8>,
+        /// Slug for the new topic; must not collide in the Space.
+        slug: String,
+    },
     /// Carve `tops` into a brand-new topic.
     Name {
         /// 16-byte, UUIDv7 topic id the actor chose.
@@ -803,10 +888,19 @@ impl FfiNamingOp {
     /// The conversion below cannot report a wrong-width id, so this is the
     /// checked path the exported method takes; a malformed id is an input error,
     /// never a refusal.
+    ///
+    /// `CreateTopic` and `Name` also have to carry a UUIDv7 topic id: the wire
+    /// rule `SignedNamingOp::validate` enforces on decode (RFC 001 §3.6). The
+    /// engine signs the op itself here, so skipping the rule would store a
+    /// durable record its own read path cannot decode — the #94 shape again.
     fn checked(self) -> Result<NamingOpKind, FfiError> {
         match &self {
+            Self::CreateTopic { topic, root, .. } => {
+                v7_topic_of(topic)?;
+                node_of(root)?;
+            },
             Self::Name { topic, tops, .. } => {
-                topic_of(topic)?;
+                v7_topic_of(topic)?;
                 node_ids(tops)?;
             },
             Self::Move { tops, destination } => {
@@ -824,6 +918,12 @@ impl FfiNamingOp {
 impl From<FfiNamingOp> for NamingOpKind {
     fn from(op: FfiNamingOp) -> Self {
         match op {
+            FfiNamingOp::CreateTopic { topic, root, slug } => Self::CreateTopic {
+                topic_id: TopicId::from_bytes(topic_array(&topic)),
+                root: node_array(&root),
+                slug,
+                default_lens: crate::DEFAULT_LENS,
+            },
             FfiNamingOp::Name { topic, tops, slug } => Self::Name {
                 topic_id: TopicId::from_bytes(topic_array(&topic)),
                 tops: tops.iter().map(|id| node_array(id)).collect(),
@@ -1116,6 +1216,85 @@ impl PassbandCore {
                 refusal: refusal.into(),
             },
         })
+    }
+
+    /// The run `tops` would carve, without judging whether it may be committed
+    /// (RFC 001 §3.4 rules 1 and 2, `REQ-DAG-07`).
+    ///
+    /// This is the containment + descendant-closure walk [`Self::preview_carve`]
+    /// runs — the same function in `passband-dag`, not a second solver — minus
+    /// the two refusals that only concern *committing* a carve (`WholeTopic`,
+    /// `ParentlessRoot`). A shell needs the node set even when the carve would be
+    /// refused, so it can outline the rows a click selects and attach the reason
+    /// to them; asking `preview_carve` instead answers "no" where the selection
+    /// still has an answer.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id or a bad cache. A selection that is not a
+    /// run is a [`FfiCarveSelection::Refused`], not an error.
+    pub fn carve_closure(
+        &self,
+        space: Vec<u8>,
+        tops: Vec<Vec<u8>>,
+    ) -> Result<FfiCarveSelection, FfiError> {
+        let space_id = space_of(&space)?;
+        let tops = node_ids(&tops)?;
+        let state = self.core()?.cache().space_state(space_id)?;
+        Ok(match passband_dag::carve::closure(&state, &tops) {
+            Ok(closure) => FfiCarveSelection::Run {
+                closure: FfiCarveClosure {
+                    home: closure.home.as_bytes().to_vec(),
+                    nodes: closure.nodes.iter().map(|id| id.0.to_vec()).collect(),
+                },
+            },
+            Err(refusal) => FfiCarveSelection::Refused {
+                refusal: refusal.into(),
+            },
+        })
+    }
+
+    /// Which topic owns every node in the Space, annotations included
+    /// (RFC 001 §3.2, `REQ-DAG-01`).
+    ///
+    /// The Structure inspector has to label each row with its home, and deriving
+    /// that in a shell would be a second ownership pass — the duplicated
+    /// partition logic `AGENTS.md` rule 2 forbids. This is the one resolver's
+    /// answer, in stable node order.
+    ///
+    /// A node the partition cannot place appears with no entry at all rather
+    /// than a guessed topic; `ownership_defects` is where the cache reports that
+    /// state.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id or a bad cache.
+    pub fn node_homes(&self, space: Vec<u8>) -> Result<Vec<FfiNodeHome>, FfiError> {
+        let space_id = space_of(&space)?;
+        let state = self.core()?.cache().space_state(space_id)?;
+        let ownership = passband_dag::ownership::resolve(&state);
+        let mut homes: Vec<FfiNodeHome> = ownership
+            .home
+            .iter()
+            .map(|(node, topic)| FfiNodeHome {
+                node: node.0.to_vec(),
+                topic: topic.as_bytes().to_vec(),
+                annotation: false,
+            })
+            .chain(
+                ownership
+                    .annotations
+                    .iter()
+                    .map(|(node, topic)| FfiNodeHome {
+                        node: node.0.to_vec(),
+                        topic: topic.as_bytes().to_vec(),
+                        annotation: true,
+                    }),
+            )
+            .collect();
+        // `home` and `annotations` are each id-ordered, but a shell renders one
+        // list; sort it once here so "in stable id order" is a property of this
+        // call and not of the two maps' concatenation.
+        homes.sort_unstable_by(|left, right| left.node.cmp(&right.node));
+        Ok(homes)
     }
 
     /// Applies one naming operation to the local mirror (RFC 001 §3.3).

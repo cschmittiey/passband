@@ -222,6 +222,49 @@ fn post_topology(
     Ok(node_id)
 }
 
+/// Opens a topic with a root (RFC 001 §2.4, `CreateTopic` in §3.6).
+///
+/// This is the one implementation of the op: a live `CreateTopic` and a
+/// replayed one both run it, so a client that opens a topic and a Mirror that
+/// replays the signed record cannot derive different Layer 2 rows
+/// (`REQ-DAG-13`).
+///
+/// `topic_id` and `slug` are the actor's; the id is UUIDv7 by the wire rule
+/// (`SignedNamingOp::validate`) and this function does not re-check that — the
+/// caller has already decoded or checked it.
+///
+/// # Errors
+/// `DuplicateSlug` when `topic_id` is already taken (the id is the actor's
+/// claim, so a second op naming it is a different claim, not a replay) or
+/// another topic in the Space already holds `slug`; `UnknownNode` when `root`
+/// is not a topology node (unknown, or an annotation, which can never open a
+/// topic — `REQ-DAG-11`).
+// r[impl req-dag-13]
+pub fn create_topic(
+    space: &mut SpaceState,
+    topic_id: TopicId,
+    root: NodeId,
+    slug: &str,
+    lens: LensKind,
+) -> Result<TopicId, RefusalCode> {
+    if space.topics.contains_key(&topic_id) {
+        return Err(RefusalCode::DuplicateSlug {
+            slug: slug.to_owned(),
+        });
+    }
+    if !space.is_topology(&root) {
+        return Err(RefusalCode::UnknownNode { node_id: root });
+    }
+    // A Hub stores `(space, slug)` uniquely, so an op the Hub would refuse must
+    // not be applied locally: that is the divergence replay exists to prevent.
+    ensure_slug_free(space, None, slug)?;
+    let mut topic = new_topic(topic_id, slug.to_owned(), lens, root);
+    topic.origins.insert(root);
+    space.topics.insert(topic_id, topic);
+    ownership::rebalance(space);
+    Ok(topic_id)
+}
+
 /// Carves `tops` into a brand-new topic (RFC 001 §3.3, `REQ-DAG-06`/`07`).
 ///
 /// Refuses a carve that would take an entire topic (`WholeTopic`); transfers

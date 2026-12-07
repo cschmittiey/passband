@@ -534,11 +534,15 @@ final class UnreadTests: XCTestCase {
         XCTAssertEqual(carve.detail, DeckVerb.carve.missing)
         XCTAssertFalse(
             carve.detail.contains("M1-13c"),
-            "the selection surface exists now (M1-13c); the remaining blocker is core's FFI"
+            "the selection surface exists now (M1-13c); the remaining gap is this app's wiring"
         )
         XCTAssertTrue(
             carve.detail.contains("CreateTopic"),
-            "the reason names the exact FFI call core is missing"
+            "the reason names the call the follow-up has to use"
+        )
+        XCTAssertFalse(
+            carve.detail.contains("the FFI has no CreateTopic"),
+            "core exposes CreateTopic now; the app must not claim otherwise"
         )
 
         // An unavailable verb runs nothing and leaves the deck open.
@@ -584,9 +588,11 @@ final class UnreadTests: XCTestCase {
             DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"],
             "the deck's verb set is the one ui-direction §2 fixes"
         )
-        // Core has preview_carve and the naming ops (#97) but no way to open a
-        // topic, so carve/move must name *that* — not the app's selection
-        // surface, which this build has, and not the older #92 umbrella.
+        // Core has preview_carve, the naming ops (#97) and now `CreateTopic` /
+        // `carve_closure` / `node_homes`, so carve/move must stop blaming core:
+        // the remaining gap is this app not having wired the flow. The reason
+        // still names the call, because that is what tells a reader what the
+        // follow-up has to use.
         for verb in [DeckVerb.carve, .move] {
             let reason = try! XCTUnwrap(verb.missing)
             XCTAssertFalse(reason.contains("#92"), "\(verb.rawValue) no longer waits on core's kinds")
@@ -596,7 +602,16 @@ final class UnreadTests: XCTestCase {
             )
             XCTAssertTrue(
                 reason.contains("CreateTopic"),
-                "\(verb.rawValue) names the missing FFI call, which is the real gap"
+                "\(verb.rawValue) names the call the follow-up has to use"
+            )
+            XCTAssertFalse(
+                reason.contains("the FFI has no CreateTopic")
+                    || reason.contains("core cannot open"),
+                "\(verb.rawValue) must not claim core is missing the call it now has"
+            )
+            XCTAssertTrue(
+                reason.contains("this build") || reason.contains("this app"),
+                "\(verb.rawValue) names the app as the system that lacks the wiring"
             )
         }
         for verb in [DeckVerb.crystallize, .propose] {
