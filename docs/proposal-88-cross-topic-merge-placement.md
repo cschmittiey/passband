@@ -407,8 +407,9 @@ before the `Name` that created its topic hits `UnknownTopic` at
 #### 3.3.2 The rule: replay the stream in `seq` order
 
 Wherever an unbroken `seq` stream exists, Layer 2 is replayed in **space `seq`
-order** and never re-sorted. That covers Mirror sync, client delta and
-frontier catch-up, and the stored prefix in `HubStore::seed_naming`. `seq` order
+order** and never re-sorted. That covers every copy that reads a Hub stream:
+Mirror sync, client delta and frontier catch-up, and the stored prefix in
+`HubStore::seed_naming`. `seq` order
 is exactly the order the live Hub applied, so fresh replay and incremental replay
 are the same computation by construction, whatever any clock says. The §3.3.1
 case replays as `PlaceMerge` then `Name`, and every copy ends with `{A, B, C}`.
@@ -432,7 +433,8 @@ Today's live Hub cannot reach this state, because `q` is a cross-topic merge and
 gets `UnattachedReply` (§2.5). So it is latent, exactly like `m`. It becomes
 reachable the moment #69 lands. Under this proposal, `q`'s own
 `PlaceMerge { q, x }`, committed with it right after its node, would then fail
-with `MergeAnchorConflict` on the replaying copy. A replay that sorts only the
+with `MergeAnchorConflict` on a copy that had mis-applied the earlier `Name` — a
+second visible symptom on the same divergence. A replay that sorts only the
 *ops* by `seq` still diverges, so **nodes must be inserted at their `seq` too.** The Hub
 already numbers both from one sequence (`dag_nodes.seq` and `space_events.seq`,
 RFC 003 §3.1, both from `next_seq`). #131's current text says "takes ops in seq
