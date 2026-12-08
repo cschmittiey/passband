@@ -201,9 +201,26 @@ fails when:
   else, and the window tint is pinned to the primary accent so a purple system
   accent cannot leak into ordinary controls.
 
-The token export has no dark-mode accent values and no line heights yet
-(#93). In dark mode the app uses the exported dark surfaces and ink, and it
-uses the system's line spacing, until the export carries them.
+`docs/design-tokens.json` is generated from `DESIGN.md` by
+`scripts/export-design-tokens.sh` (the exporter is pinned to
+`@google/design.md@0.4.0`); `--check` fails when the export drifts, and
+`check-theme.sh` runs it where `npx` exists.
+
+Dark appearance uses DESIGN.md's documented dark accents — `primary-dark`,
+`primary-fill-dark`, `private-dark`, `signed-ok-dark`, `warning-dark`,
+`danger-dark` — plus the dark sidebar and grouped surfaces, so each accent is
+an exported token rather than a single light value reused on a dark canvas.
+Every type scale carries DESIGN.md's `lineHeight` and the view modifier lays
+text out at it, by adding the difference between that target and the font's own
+line, measured on the font actually used.
+
+What DESIGN.md still does not state, and therefore what the app does not
+invent: a dark secondary/tertiary gray (dark appearance uses the separator gray,
+10-13:1 on the surfaces it is drawn on), a dark soft chip for the warning and
+encryption labels (those chips stay light in both appearances, as DESIGN.md
+pairs them only with the light ink), and a dark selection fill that is visible
+against a card — `accentSoft` still resolves to `surface-dark-elevated` there,
+which is #123's decision to make now that the tokens exist.
 
 ## Screenshots for review
 

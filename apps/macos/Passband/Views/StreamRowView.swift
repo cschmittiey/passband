@@ -183,7 +183,7 @@ private struct RefusalNote: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
             Text(explanation.summary)
                 .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.warning)
+                .foregroundStyle(Roles.warningOnChip)
             Text(explanation.detail)
                 .themeFont(Theme.TypeScale.caption)
                 .foregroundStyle(Roles.inkSecondary)
@@ -255,7 +255,7 @@ struct DeliveryChip: View {
     private var foreground: Color {
         switch state {
         case .refused: Roles.danger
-        case .retrying, .inOutbox: Roles.warning
+        case .retrying, .inOutbox: Roles.warningOnChip
         case .sending, .hubAccepted: Roles.inkTertiary
         }
     }

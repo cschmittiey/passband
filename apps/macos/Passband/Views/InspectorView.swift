@@ -500,7 +500,7 @@ private struct InlineRefusal: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             Text(explanation.summary)
                 .themeFont(Theme.TypeScale.titleBar)
-                .foregroundStyle(Roles.warning)
+                .foregroundStyle(Roles.warningOnChip)
             Text(explanation.detail)
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkSecondary)

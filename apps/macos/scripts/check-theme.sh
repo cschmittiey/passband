@@ -8,7 +8,10 @@
 #      tokens and the `Roles.encrypted*` roles are only read by
 #      EncryptionLabel.swift, and no system purple is used anywhere.
 #
-# Needs only bash, python3 and grep, so it runs on CI's Linux runners.
+# Needs only bash, python3 and grep, so it runs on CI's Linux runners. The
+# DESIGN.md -> docs/design-tokens.json drift check needs node/npx, so it only
+# runs where npx exists (a developer machine); the generated-file checks below
+# still catch a stale Theme.swift on CI.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +25,17 @@ fail() {
   printf 'FAIL  %s\n' "$1" >&2
   failures=$((failures + 1))
 }
+
+# 0. The export is generated from DESIGN.md, so check it still is. Skipped
+# where npx is absent (CI's Linux token job); a stale export still fails step 1
+# once Theme.swift is regenerated from it.
+if command -v npx >/dev/null 2>&1; then
+  if ! bash "$ROOT/scripts/export-design-tokens.sh" --check; then
+    fail "docs/design-tokens.json drifted from DESIGN.md; run scripts/export-design-tokens.sh"
+  fi
+else
+  echo "ok    skipped DESIGN.md -> design-tokens.json drift check (no npx)"
+fi
 
 # 1. Drift.
 fresh="$(mktemp "${TMPDIR:-/tmp}/Theme.swift.XXXXXX")"

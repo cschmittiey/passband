@@ -292,7 +292,7 @@ private struct RefusalNoteSnapshot: View {
                         .foregroundStyle(Roles.inkTertiary)
                     Text(entry.0.summary)
                         .themeFont(Theme.TypeScale.bodySm)
-                        .foregroundStyle(Roles.warning)
+                        .foregroundStyle(Roles.warningOnChip)
                     Text(entry.0.detail)
                         .themeFont(Theme.TypeScale.caption)
                         .foregroundStyle(Roles.inkSecondary)
