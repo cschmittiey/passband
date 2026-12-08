@@ -153,7 +153,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | Path | Purpose | License |
 | --- | --- | --- |
 | `rfcs/` | Authoritative protocol and architecture RFCs (`000`–`008`). Read these before coding. | `Apache-2.0 OR MIT` |
-| `DESIGN.md`, `docs/` | Machine-readable UI tokens (`DESIGN.md`, `docs/design-tokens.json`), UX direction (`docs/ui-direction.md`), and the M1 issue graph (`docs/MILESTONE-1-ISSUES.md`). | — |
+| `DESIGN.md`, `docs/` | Machine-readable UI tokens (`DESIGN.md`, `docs/design-tokens.json`), UX direction (`docs/ui-direction.md`), the UI review checklist (`docs/ui-review-checklist.md`), and the M1 issue graph (`docs/MILESTONE-1-ISSUES.md`). | — |
 | `crates/passband-proto/` | Wire frames, strict canonical CBOR codecs, typed IDs, identity records, refusal codes. | `Apache-2.0 OR MIT` |
 | `crates/passband-dag/` | Pure Merkle DAG, single-home partition, carve solver, naming ops, replay, rhythm liveness. | `Apache-2.0 OR MIT` |
 | `crates/passband-crypto/` | Portable identities, key logs, ZIP 215 / hybrid signatures, steward governance, OpenMLS X-Wing E2EE. | `Apache-2.0 OR MIT` |

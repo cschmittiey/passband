@@ -207,6 +207,14 @@ Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
 shell, and `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
 inspector and the Command Deck.
 
+A frame is evidence for the commit it was rendered at and nothing later. These
+are pictures, not assertions: nothing fails when a later commit changes a string
+a frame quotes. Known case today: `m1-13b/8-command-deck.png` and
+`m1-13b/9-command-deck-verb-unavailable.png` both show the `carve` reason as it
+read at `924dbeb`; `5bb88ea` and `fec8ac4` rewrote it twice since (`8` also
+shows a superseded `move` reason). Re-render before reviewing copy in them, and
+see `../../docs/ui-review-checklist.md` rule 13.
+
 ## Where it is going (the rest of M1-13)
 
 - **Stream, Board, and DAG rail.** Linear chat, asymmetric board feed, and the
