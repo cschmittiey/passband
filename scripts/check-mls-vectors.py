@@ -22,11 +22,14 @@ Checks performed on every row:
     devices carries a Welcome and vice versa (§3.4.6 rule 7), chunk offsets are
     monotone and the last chunk completes `total_len` (§3.4.8 rules 2 and 3);
   * the normative prose agrees with the vectors and with itself: acceptance
-    criterion 6's `expected` is the source epoch plus one, §3.4.10's header
-    admits the one exemption its own bullet grants, and §3.4.7 refuses only on
-    facts the Hub is allowed to know. A vector set can decode perfectly and
-    still be contradicted by the sentence that tells an implementer what to
-    assert; that class of defect is checked here too.
+    criterion 6's `expected` is the source epoch plus one, acceptance criterion
+    10 asserts the put-side `bundle_hash == BLAKE3(sealed)` check, §3.4.10's
+    header admits the one exemption its own bullet grants, §3.4.7 refuses only
+    on facts the Hub is allowed to know and never promises a reply no frame can
+    carry, §3.4.4 states the trigger for both mandatory key-package refusals,
+    and OQ-CRY-11 reads as decided rather than open. A vector set can decode
+    perfectly and still be contradicted by the sentence that tells an
+    implementer what to assert; that class of defect is checked here too.
 
 Usage: scripts/check-mls-vectors.py [path/to/002-identity-and-crypto.md]
        scripts/check-mls-vectors.py --self-test
@@ -403,14 +406,17 @@ def _section(text: str, start: str, end: str) -> str:
 def _prose_contract(checker: Checker, text: str) -> Checker:
     """Rules that tie §3.4's normative prose to the vectors and to itself.
 
-    A decode check cannot see a contradiction between two sentences, and three
+    A decode check cannot see a contradiction between two sentences, and four
     review rounds each found one: an acceptance criterion that kept an old
     epoch rule after the normative rule *and* the golden vector had been
     corrected, a section header that denied an exemption its own bullet grants,
-    and a refusal that presupposed a fact the same section forbids the Hub to
-    learn. Each is cheap to state, so each is stated here — the point is that
-    the next contributor who reverts one gets a `FAIL` naming the section
-    instead of a reviewer noticing it again.
+    a refusal that presupposed a fact the same section forbids the Hub to
+    learn, and then a set of completeness defects — an open question the owner
+    had already decided, a put promising a reply no frame can carry, a hash
+    nothing bound to the bytes it names, and two mandatory refusal vectors with
+    no rule anywhere that emits them. Each is cheap to state, so each is stated
+    here — the point is that the next contributor who reverts one gets a `FAIL`
+    naming the section instead of a reviewer noticing it again.
     """
     criteria = _criteria(text)
 
@@ -477,6 +483,99 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
             "acceptance criterion 10 must bind recipient refusal to the seal (the HPKE open), "
             "not to a Hub that §3.4.7 forbids from knowing the recipient",
         )
+        checker.check(
+            "CiphertextHashMismatch" in criterion10,
+            "acceptance criterion 10 must assert the put-side `bundle_hash == BLAKE3(sealed)` "
+            "check (§3.4.7), because without it a corrupt upload and an unauthorized fetch "
+            "produce the same observable",
+        )
+
+    # --- round 4: a question the owner answered, a reply no frame carries,
+    # a hash nothing binds, and refusal codes with no trigger ----------------
+
+    oq11 = re.search(r"(?m)^- \*\*OQ-CRY-11[^\n]*", text)
+    if oq11 is None:
+        checker.check(False, "OQ-CRY-11: not found in §6 Open Questions")
+    else:
+        checker.check(
+            "Resolved" in oq11.group(0),
+            "OQ-CRY-11 is still written as an open question, but the owner decided it on "
+            "2026-12-08 (§3.4.7, seal-enforced recipient binding, single use client-side "
+            "only). An RFC that asks a question the owner has answered gets it re-raised",
+        )
+    checker.check(
+        "left open rather than chosen here" not in text,
+        "OQ-CRY-11 still says the decision was \"left open rather than chosen here\"; the "
+        "owner chose it, so the entry must read as resolved (§3.4.7)",
+    )
+    checker.check(
+        "whether a deployment wants a stronger" not in text,
+        "§3.4.7 still offers Hub-enforced recipient binding as an undecided option; that was "
+        "rejected by owner decision and OQ-CRY-11 records it as resolved",
+    )
+
+    checker.check(
+        "returns its `bundle_hash`" not in history,
+        "§3.4.7 says `MlsHistoryBundlePut` returns its `bundle_hash`, but `bundle_hash` is a "
+        "request field and no frame answers a put (`MlsAck.kind` is only 0/1): a put is "
+        "fire-and-forget, as `MlsKeyPackagePublish` is",
+    )
+    checker.check(
+        "fire-and-forget" in history,
+        "§3.4.7 must state that `MlsHistoryBundlePut` is fire-and-forget, so no implementer "
+        "waits for a reply the grammar cannot send",
+    )
+    checker.check(
+        "BLAKE3(sealed)" in history and "CiphertextHashMismatch" in history,
+        "§3.4.7 never binds `bundle_hash` to the bytes: mirror §3.4.8 rule 3 by checking "
+        "`bundle_hash == BLAKE3(sealed)` at put and refusing a mismatch with "
+        "`Mls(CiphertextHashMismatch { ciphertext_hash: bundle_hash })`, or the non-addressee's "
+        "failed HPKE open means both \"wrong recipient\" and \"corrupt upload\"",
+    )
+
+    # Every mandatory refusal vector needs a rule that emits it. These two used
+    # to appear only in the §3.4.9 grammar and their own vector rows, so no
+    # implementer could decide when to send either.
+    keypackages = _section(text, "#### 3.4.4 Per-device KeyPackage consumption", "#### 3.4.5")
+    checker.check(
+        bool(keypackages),
+        "§3.4.4 Per-device KeyPackage consumption: section not found",
+    )
+    for code, trigger in (
+        (
+            "KeyPackageLimitExceeded",
+            "§3.4.4 never states when `Mls(KeyPackageLimitExceeded { limit })` (tag 4) is "
+            "returned, yet criterion 13 makes vector 26 a byte-exact fixture: it must say a "
+            "fetch with `limit > 32` is that refusal, and that an empty inventory is an empty "
+            "`MlsKeyPackageBatch`",
+        ),
+        (
+            "DeviceNotEligible",
+            "§3.4.4 never states when `Mls(DeviceNotEligible { principal, device_seq })` "
+            "(tag 10) is returned, yet criterion 13 makes vector 32 a byte-exact fixture: it "
+            "must say a publish whose leaf credential is not an active certified device is "
+            "that refusal, and that a fetch never returns it",
+        ),
+    ):
+        checker.check(code in keypackages, trigger)
+        section = text.split("#### 3.4.9 Refusal codes", 1)[-1]
+        grammar = section.split("```text", 1)[-1].split("```", 1)[0]
+        checker.check(
+            f"; {code}" in grammar,
+            f"§3.4.9's grammar does not name {code} on its sub-code line, so tag 4/10 has no "
+            f"declared meaning",
+        )
+
+    criterion1 = criteria.get(1)
+    if criterion1 is None:
+        checker.check(False, "acceptance criterion 1: not found in §3.4.13")
+    else:
+        for code in ("KeyPackageLimitExceeded", "DeviceNotEligible"):
+            checker.check(
+                code in criterion1,
+                f"acceptance criterion 1 must assert {code}, so the mandatory vector that "
+                f"encodes it has an acceptance test rather than only a rule",
+            )
 
     return checker
 
@@ -532,6 +631,10 @@ SELF_TEST_CASES = (
     "a criterion 6 that names the source epoch as `expected` (round-3 defect 1)",
     "a §3.4.10 header denying the exemption (round-3 defect 2)",
     "a §3.4.7 refusal the Hub cannot enforce (round-3 defect 3)",
+    "OQ-CRY-11 written as an open question (round-4 defect 1)",
+    "a history put promising a reply (round-4 defect 2)",
+    "a bundle hash bound to nothing (round-4 defect 3)",
+    "a mandatory refusal with no trigger (round-4 defect 4)",
 )
 
 
@@ -605,6 +708,27 @@ def _self_test(path: Path) -> int:
         ).replace(
             "The observable is that the non-addressee's HPKE open fails.",
             "The observable is that the non-addressee is refused.",
+        ),
+        # --- round 4: completeness of the contract a later impl is built on --
+        "OQ-CRY-11 written as an open question (round-4 defect 1)": text.replace(
+            "- **OQ-CRY-11** *(Resolved → §3.4.7, owner decision 2026-12-08)*",
+            "- **OQ-CRY-11 Hub-enforced history-bundle recipient binding.**",
+        ),
+        "a history put promising a reply (round-4 defect 2)": text.replace(
+            "uploads a `SealedHistoryBundle` as opaque bytes and is **fire-and-forget**",
+            "uploads a `SealedHistoryBundle` as opaque bytes and returns its `bundle_hash`",
+        ),
+        "a bundle hash bound to nothing (round-4 defect 3)": text.replace(
+            "the Hub MUST check `bundle_hash == BLAKE3(sealed)` before it stores a bundle",
+            "the Hub stores the bundle unverified",
+        ),
+        "a mandatory refusal with no trigger (round-4 defect 4)": text.replace(
+            "`limit` MUST be at most 32; a Hub MAY return fewer. **A request for more is the one "
+            "thing `Mls(KeyPackageLimitExceeded { limit })` means**",
+            "`limit` MUST be at most 32; a Hub MAY return fewer.",
+        ).replace(
+            "**The publish-side refusal is `Mls(DeviceNotEligible { principal, device_seq })`**",
+            "The publish-side refusal is implementation-defined",
         ),
     }
 
