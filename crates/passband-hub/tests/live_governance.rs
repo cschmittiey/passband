@@ -1418,6 +1418,143 @@ async fn pending_revokes_for_unknown_certificates_are_bounded_per_delegator(pool
     assert_eq!(store.records(SPACE).await.unwrap().len(), before);
 }
 
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_record_one_space_refuses_is_not_stored_in_any_of_them(pool: PgPool) {
+    let mut world = World::new();
+    let delegator = world.member(0x4D);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+
+    // Fill `SPACE`'s per-delegator pending bound directly, so the Space refuses one
+    // more and `OTHER_SPACE` (which holds none) would still admit it. This is the
+    // two-Space asymmetry the bound and the fan-out meet at.
+    let bound = passband_hub::authority::MAX_PENDING_REVOKES_PER_DELEGATOR;
+    for n in 0..bound {
+        let mut digest = [0u8; 32];
+        digest[0] = 0xE0;
+        digest[1] = u8::try_from(n % 256).unwrap();
+        digest[2] = u8::try_from(n / 256).unwrap();
+        let revoke = delegation_revoke(
+            &delegator.clone(),
+            passband_proto::DelegationId::from_bytes(digest),
+            T0 + 4_000,
+        );
+        store
+            .append_record(SPACE, &SignedRecord::DelegationRevoke { revoke })
+            .await
+            .expect("the bound fills");
+    }
+    let mut session = session_for_spaces(&hub, &world, &delegator, &[SPACE, OTHER_SPACE]).await;
+
+    // The 65th revocation. `SPACE` refuses it (`TooManyPendingRevokes`); `OTHER_SPACE`
+    // has no pending set and would store it. The frame is one write, so it is refused
+    // and lands nowhere — a revocation in one Space and not another is the asymmetric
+    // state RFC 002 §2.5.4 exists to prevent, and reporting it as success hid it.
+    let revoke = delegation_revoke(
+        &delegator.clone(),
+        passband_proto::DelegationId::from_bytes([0xEF; 32]),
+        T0 + 4_000,
+    );
+    let refusal = refused(RefusalCode::PermissionDenied {
+        capability: Capability::ManageCapabilities,
+    });
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke })
+        )
+        .await,
+        refusal,
+        "one refusing Space refuses the frame"
+    );
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        bound,
+        "the refusing Space gained nothing"
+    );
+    assert_eq!(
+        store.records(OTHER_SPACE).await.unwrap().len(),
+        0,
+        "and the willing Space is not written either: the frame is all or nothing"
+    );
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_grant_for_a_space_the_session_does_not_read_is_refused(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x4E);
+    let store = prepared(&pool, &world).await;
+    world
+        .governance_head_in(&store, OTHER_SPACE, &[world.steward.id], 1)
+        .await;
+    let hub = hub(store.clone(), &world);
+    // Reads `SPACE` only, so the grant's own Space is not a landing place and no
+    // other Space may be invented for it.
+    let mut session = session_for(&hub, &world, &world.steward.clone()).await;
+
+    let grant = world.grant_record_for(
+        &member,
+        CapabilityScope::Space { id: OTHER_SPACE },
+        &[Capability::NameTopic],
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "a record addressed to a Space this session cannot write is refused"
+    );
+    assert_eq!(store.records(OTHER_SPACE).await.unwrap().len(), 0);
+    assert_eq!(store.records(SPACE).await.unwrap().len(), 0);
+}
+
+// r[verify req-agt-01]
+#[sqlx::test(migrations = false)]
+async fn an_unsatisfiable_governance_head_roots_no_grants(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x4F);
+    let store = prepared(&pool, &world).await;
+    // A head whose threshold (2) exceeds its steward set (1) can never be met, so it
+    // has no governing majority. Storing it is allowed — the payload is legal — but it
+    // must not root a `GrantBook` in its steward, or a head that cannot pass a vote
+    // could still issue grants.
+    world
+        .governance_head_in(&store, OTHER_SPACE, &[world.steward.id], 2)
+        .await;
+    let unsatisfiable = store.quorum(OTHER_SPACE).await.unwrap();
+    assert!(
+        unsatisfiable.stewards.is_empty(),
+        "an unreachable quorum reports no stewards"
+    );
+
+    let hub = hub(store.clone(), &world);
+    let mut session =
+        session_for_spaces(&hub, &world, &world.steward.clone(), &[OTHER_SPACE]).await;
+    let grant = world.grant_record_for(
+        &member,
+        CapabilityScope::Space { id: OTHER_SPACE },
+        &[Capability::NameTopic],
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "a steward of a quorum nobody can reach may not issue grants"
+    );
+    assert_eq!(store.records(OTHER_SPACE).await.unwrap().len(), 0);
+}
+
 // r[verify req-agt-01]
 #[sqlx::test(migrations = false)]
 async fn a_grant_into_a_space_with_no_governance_head_is_refused(pool: PgPool) {

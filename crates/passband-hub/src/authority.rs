@@ -108,6 +108,16 @@ pub const MAX_PENDING_REVOKES_PER_DELEGATOR: usize = 64;
 /// (nothing may issue one) and `ProposalEngine` has no steward, so nothing can be
 /// approved. It is not a bypass and it is not an error — a Space whose genesis the
 /// Hub has not verified has no authority to serve yet.
+///
+/// # `threshold` is carried, not enforced
+///
+/// `is_satisfiable` decides whether a head can be met *at all*, and
+/// [`crate::store::HubStore::quorum`] fails closed on a head that cannot. What this
+/// version does **not** do is count votes against `threshold`: RFC 005 §4 reads as
+/// one authorized approver per `ProposalDecision`, so approval is single-approver
+/// today and a threshold above one is stored and unused. That is a stated v1
+/// limitation, not an omission — a quorum-gated approval needs a ballot tally this
+/// engine does not yet keep (see #80).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quorum {
     pub threshold: u8,
@@ -127,9 +137,11 @@ impl Quorum {
     /// Whether the head names a quorum that can be met at all.
     ///
     /// A threshold of zero, or one larger than the steward set, cannot be met by
-    /// any vote. `passband_crypto::PriorKeyset::validate` refuses those when a
-    /// governance node is verified; re-checking here keeps a hand-written row from
-    /// granting a quorum nobody can reach.
+    /// any vote. `passband_crypto::verify_governance` refuses such a head when a
+    /// governance node is accepted (RFC 002 §4), so a conforming Hub never stores
+    /// one; [`crate::store::HubStore::quorum`] re-checks before acting on the row,
+    /// which keeps a hand-written or migrated row from rooting a `GrantBook` in
+    /// stewards whose quorum nobody could ever reach.
     #[must_use]
     pub fn is_satisfiable(&self) -> bool {
         self.threshold > 0 && usize::from(self.threshold) <= self.stewards.len()

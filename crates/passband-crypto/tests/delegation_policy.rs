@@ -229,6 +229,92 @@ fn the_expiry_boundary_is_inclusive() {
 
 // r[verify req-cry-10]
 #[test]
+fn a_revocation_kept_before_its_certificate_applies_once_the_certificate_arrives() {
+    // RFC 002 §2.5.5 keeps a revoke that arrives before its certificate so it applies
+    // when the certificate does. Nothing covered that promise: the Hub fixture refuses
+    // a delegated proposal even with no revoke present, so a refusal proved nothing.
+    // Here the control arm is clean — the same certificate, the same operation, no
+    // revoke — and only the revoke's presence changes the answer.
+    let delegator = Principal::human(1);
+    let delegate = Principal::human(2);
+    let cert = CertSpec::new(
+        &delegator,
+        &delegate,
+        ProposedActionKind::NameTopic,
+        ISSUED,
+        EXPIRES,
+    )
+    .signed_by(&delegator);
+    let operation = DelegatedOperation {
+        delegate: delegate.id,
+        at_ms: ISSUED + 1_000,
+        action: proposal(ProposedActionKind::NameTopic),
+        space: None,
+    };
+
+    // Control: the certificate alone authorizes the operation.
+    authorize_delegation(
+        &cert,
+        &operation,
+        &[],
+        &delegator.resolver(),
+        &NoAdmissionEvidence,
+    )
+    .expect("a clean control: no revoke, the delegation authorizes");
+
+    // The revoke was signed before the verifier held the certificate — it names the
+    // delegator and its device, which is all its signature needs (RFC 002 §2.5.5) —
+    // and it is kept. Once the certificate is in hand the same revoke binds against it,
+    // refusing the operation at or after its timestamp.
+    let kept_early = revoke(&cert, &delegator, ISSUED + 500);
+    verify_delegation_revoke(
+        &kept_early,
+        &cert,
+        &delegator.resolver(),
+        &NoAdmissionEvidence,
+    )
+    .expect("a kept revoke verifies against the certificate once it arrives");
+    assert_err(
+        authorize_delegation(
+            &cert,
+            &operation,
+            std::slice::from_ref(&kept_early),
+            &delegator.resolver(),
+            &NoAdmissionEvidence,
+        ),
+        CryptoError::DelegationRevoked {
+            cert_id: cert.cert_id,
+            revoked_at_ms: ISSUED + 500,
+            at_ms: operation.at_ms,
+        },
+    );
+
+    // And the kept revoke does not silently cancel some other delegation by the same
+    // delegator: `check_delegation_revoked` binds a revoke only to the certificate its
+    // `cert_id` names. (Deliberately not `verify_delegation_revoke` here — that
+    // function checks the delegator and signature, and `cert_id` filtering is the
+    // caller's job, which is exactly what this asserts.)
+    let other = Principal::human(3);
+    let unrelated = CertSpec::new(
+        &delegator,
+        &other,
+        ProposedActionKind::NameTopic,
+        ISSUED,
+        EXPIRES,
+    )
+    .signed_by(&delegator);
+    check_delegation_revoked(
+        &unrelated,
+        std::slice::from_ref(&kept_early),
+        &delegator.resolver(),
+        &NoAdmissionEvidence,
+        ISSUED + 1_000,
+    )
+    .expect("a revoke for another cert_id does not bind this certificate");
+}
+
+// r[verify req-cry-10]
+#[test]
 fn revoked_delegation_is_rejected() {
     let delegator = Principal::human(1);
     let delegate = Principal::human(2);

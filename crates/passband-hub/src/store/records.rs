@@ -33,8 +33,14 @@ use super::{EventKind, HubStore, SpaceWrite, StoreError, read_seq};
 impl HubStore {
     /// Appends one verified authority record, idempotently.
     ///
-    /// The caller owns verification: [`crate::authority::VerifiedRecord`] checks
-    /// shape, device and signature before this is reached. This function is
+    /// The caller owns verification. On the live path the check is
+    /// [`crate::authority::SpaceAuthority::admit_record`], reached through
+    /// `LiveHub::verdict_in_space` before this is called: it verifies the record's
+    /// shape, the signing device, the signature and the issuer's authority. Until
+    /// #78's review, a `DelegationRevoke` for a certificate the Hub did not hold
+    /// reached this function with **no** signature check at all, because the
+    /// certificate lookup skipped it — that is the defect this sentence used to
+    /// promise against under a type that did not exist. This function itself is
     /// storage plus the Space fence, nothing more.
     ///
     /// # Errors

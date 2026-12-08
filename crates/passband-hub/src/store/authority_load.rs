@@ -161,6 +161,14 @@ impl HubStore {
     /// an error, because a Space whose genesis the Hub has not verified has no
     /// authority to serve yet.
     ///
+    /// A head that names a quorum nobody can reach — a threshold of zero, or more
+    /// voters than there are stewards — is reported as that same empty quorum. It is
+    /// the fail-closed direction: an unreachable quorum has no governing majority, so
+    /// rooting `GrantBook`/`ProposalEngine` in its stewards would let a head that
+    /// cannot pass a vote nonetheless issue grants for the Space. `verify_governance`
+    /// refuses such a head at the chain (RFC 002 §4), and this is the last check
+    /// before the Hub acts on the stored row.
+    ///
     /// # Errors
     /// Unknown Space, or a stored head whose payload will not decode.
     pub async fn quorum(&self, space: SpaceId) -> Result<Quorum, StoreError> {
@@ -177,7 +185,18 @@ impl HubStore {
             return Ok(Quorum::default());
         };
         match canonical_decode::<NodePayload>(bytes) {
-            Ok(NodePayload::Governance(payload)) => Ok(Quorum::of(&payload)),
+            Ok(NodePayload::Governance(payload)) => {
+                let quorum = Quorum::of(&payload);
+                // r[impl req-agt-01]
+                if quorum.is_satisfiable() {
+                    Ok(quorum)
+                } else {
+                    // Fail closed: a head that cannot be met governs nothing, so it
+                    // roots nobody. Not an error — the row is stored and readable;
+                    // it simply has no authority to hand out.
+                    Ok(Quorum::default())
+                }
+            },
             // A head that is not a governance payload cannot name a quorum. Reported
             // as an empty one rather than an error, for the same reason.
             _ => Ok(Quorum::default()),

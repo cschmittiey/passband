@@ -406,13 +406,32 @@ impl LiveHub {
     /// # Which Space
     ///
     /// `Frame::Record` carries no `space_id` (RFC 002 §2.5.8), while a record is
-    /// verified against the Space it joins. RFC 002 §2.5.4 requires a revocation in
-    /// the ordered stream of **every** Space the affected principal holds membership
-    /// in, so the record is offered to every Space this session reads and stored in
-    /// each one whose authority admits it. That is the only rule that both lands a
-    /// revocation everywhere §2.5.4 says and lets a grant scoped to one Space arrive
-    /// through a session subscribed to several. A record no Space admits is refused
-    /// with the refusal the first Space gave, so a member sees why.
+    /// verified against the Space it joins. So the landing places are derived from
+    /// the record itself and from what the session reads
+    /// ([`Self::record_targets`]): a grant or certificate that names a Space is
+    /// addressed to that Space alone, and a revocation — which names no Space —
+    /// is addressed to every Space this session reads, which is the only membership
+    /// view this Hub has.
+    ///
+    /// # All or nothing
+    ///
+    /// The frame is **one** write from the client's point of view, so it is one
+    /// write here too: every target Space renders its verdict first
+    /// ([`Self::admit_record_in_space`] admits into memory and writes nothing), and
+    /// only when all of them admit is the record appended to any of them. One
+    /// refusal refuses the frame and stores nothing.
+    ///
+    /// That is the rule RFC 002 §2.5.4 actually needs. A revocation that lands in
+    /// one Space and not another is the asymmetric state the section exists to
+    /// prevent, and an earlier form of this function produced it while answering
+    /// `Reaction::default()`, so the client could not even learn the record was
+    /// missing. Partial success is not success.
+    ///
+    /// The remaining risk is a *store* failure part-way through the appends, which
+    /// no in-memory verdict can rule out. That is not silent: the frame is refused
+    /// with the store's error, and `append_record` is idempotent on the record's
+    /// digest, so a client that re-sends the same record completes it — the Spaces
+    /// that already hold it gain nothing, and the missing one gains the row.
     ///
     /// # Who
     ///
@@ -432,35 +451,82 @@ impl LiveHub {
                 capability: Capability::ManageCapabilities,
             });
         };
+        let targets = Self::record_targets(session, record);
+        if targets.is_empty() {
+            // A grant or certificate addressed to a Space this session does not read
+            // has nowhere to go, and a session reading no Space at all has no
+            // record scope. Both are refusals rather than silent no-ops.
+            return Reaction::refuse(RefusalCode::PermissionDenied {
+                capability: Capability::ManageCapabilities,
+            });
+        }
         let devices = Verified::new(self.devices.clone());
         let now_ms = clock_ms();
-        let mut accepted = 0;
-        let mut first_refusal: Option<Reaction> = None;
-        for space in session.spaces().collect::<Vec<_>>() {
-            match self
-                .admit_record_in_space(space, record, submitter, &devices, now_ms)
+        // Phase one: every Space renders its verdict against the state it holds, and
+        // writes nothing (`verdict_in_space` stops before the append).
+        for space in &targets {
+            if let Err(reaction) = self
+                .verdict_in_space(*space, record, submitter, &devices, now_ms)
                 .await
             {
-                Ok(()) => accepted += 1,
-                Err(reaction) => {
-                    first_refusal.get_or_insert(reaction);
-                },
+                return reaction;
             }
         }
-        if accepted == 0 {
-            // No Space admitted it: report the first refusal, or — when the session
-            // reads none — the capability every record frame needs.
-            return first_refusal.unwrap_or_else(|| {
-                Reaction::refuse(RefusalCode::PermissionDenied {
-                    capability: Capability::ManageCapabilities,
-                })
-            });
+        // Phase two: every Space admitted it, so append to each. Nothing here can
+        // refuse on authority — that was decided above — so the only failure left is
+        // the store's, and `append_record` is idempotent on the record's digest: a
+        // client that re-sends the same record completes the Spaces that missed the
+        // row instead of duplicating it in the ones that kept it.
+        for space in targets {
+            if let Err(error) = self.store.append_record(space, record).await {
+                return refusal(error);
+            }
+            self.announce(space).await;
         }
         Reaction::default()
     }
 
-    /// Admits one record into one Space, or names why not.
-    async fn admit_record_in_space(
+    /// The Spaces one record frame is addressed to.
+    ///
+    /// A grant or a certificate names its Space, and it is an address rather than a
+    /// hint: `CapabilityScope::Space { id }` and `DelegationCert::space_scope` both
+    /// say which Space's authority the record belongs to, so the record is judged
+    /// against that Space and no other. A grant scoped to a Space the session does
+    /// not read therefore has no landing place (it is refused), and one written
+    /// while the session reads several lands only in the one it names.
+    ///
+    /// A `DelegationRevoke` names no Space at all — it identifies a certificate and a
+    /// delegator — and §2.5.4 requires it in the stream of every Space where the
+    /// affected principal holds membership, which this Hub cannot see. Every Space
+    /// the session reads is the honest upper bound, and the all-or-nothing rule is
+    /// what keeps that from being an asymmetric revocation.
+    fn record_targets(session: &Session, record: &SignedRecord) -> Vec<SpaceId> {
+        match record {
+            SignedRecord::CapabilityGrant { grant } => {
+                let space = match grant.scope {
+                    CapabilityScope::Space { id } => id,
+                    CapabilityScope::Topic { space_id, .. } => space_id,
+                };
+                session.reads(space).then_some(space).into_iter().collect()
+            },
+            // A certificate pinned to a Space belongs to that Space. One with no
+            // `space_scope` delegates in every Space, so it is offered to every Space
+            // this session reads — the same shape as a revocation, and for the same
+            // reason: the record itself cannot name a single home.
+            SignedRecord::DelegationCert { cert } => match cert.space_scope {
+                Some(space) => session.reads(space).then_some(space).into_iter().collect(),
+                None => session.spaces().collect(),
+            },
+            _ => session.spaces().collect(),
+        }
+    }
+
+    /// Renders one record's verdict for one Space, writing nothing.
+    ///
+    /// Deliberately split from the append: a caller asks every target Space in turn
+    /// and only writes once all of them have admitted (see
+    /// [`Self::dispatch_record`]), so one refusal leaves no partial record behind.
+    async fn verdict_in_space(
         &self,
         space: SpaceId,
         record: &SignedRecord,
@@ -494,17 +560,14 @@ impl LiveHub {
         }
         let evidence = loaded.authority.evidence().clone();
         // The seq this record is about to occupy, so its own position is part of the
-        // evidence a later record is judged against.
+        // evidence a later record is judged against. Admission already rejects a
+        // duplicate record, so a re-sent frame is a verdict here and a no-op append
+        // there — it cannot occupy a second position.
         let seq = loaded.cursor.seq + 1;
         loaded
             .authority
             .admit_record(record, seq, devices, &evidence, now_ms)
             .map_err(admission_refusal)?;
-        self.store
-            .append_record(space, record)
-            .await
-            .map_err(refusal)?;
-        self.announce(space).await;
         Ok(())
     }
 

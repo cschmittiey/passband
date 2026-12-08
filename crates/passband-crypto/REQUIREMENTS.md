@@ -154,7 +154,7 @@ the genesis entry: a handle can change without moving `PrincipalId`.
 
 | test | what it pins |
 | --- | --- |
-| `delegation_policy::*` (26 tests) | signature, window, scope, action allow-list, revocation, re-delegation |
+| `delegation_policy::*` (27 tests) | signature, window, scope, action allow-list, revocation, re-delegation |
 | `conformance::delegation_chain_second_principal_derives_from_its_own_genesis` | the delegate is a real principal, not a placeholder id |
 | `conformance::delegation_chain_fixture_ids_and_signatures_are_pinned` | both legs' `cert_id` and Ed25519 signature, and refusal under the node context |
 | `fixture_consistency::delegation_fixture_id_covers_no_signature_or_id` | `cert_id` covers `unsigned(cert)` only |
