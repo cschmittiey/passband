@@ -25,6 +25,14 @@ bash "$ROOT/scripts/check-licenses.sh"
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
+# RFC 002 §3.4.11's worked vectors are the only evidence §3.4's frame grammar
+# offers, so a vector that disagrees with the grammar is a spec defect, not a
+# typo. This decodes every row with an independent strict canonical-CBOR
+# decoder and checks it against the declared shape and the section's
+# cross-field rules. Pure stdlib, no build required.
+step "RFC 002 §3.4.11 vectors match the §3.4.3 grammar"
+python3 "$ROOT/scripts/check-mls-vectors.py"
+
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 
