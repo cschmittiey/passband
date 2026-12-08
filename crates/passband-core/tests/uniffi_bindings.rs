@@ -1,11 +1,19 @@
 //! UniFFI bindings generate cleanly from the built library, and (on macOS,
 //! when `swiftc` is installed) a Swift program drives the engine through them:
 //! a Swift signer signs, a Swift transport acknowledges, and the row turns from
-//! pending to confirmed.
+//! pending to confirmed. The same program reads a topic's rhythm through the
+//! generated bindings, and its printed values are compared against
+//! `passband_dag::rhythm` computed independently in Rust (#92 item 12).
 #![cfg(feature = "uniffi")]
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use common::{SPACE as RHYTHM_SPACE, topic as rhythm_topic};
+use passband_core::SpaceCache;
+use passband_proto::TopicRhythm;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -112,6 +120,11 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "enum FfiCarveSelection",
         "struct FfiCarveClosure",
         "struct FfiNodeHome",
+        // #92 item 12: the rhythm read and its two records. A shell renders
+        // liveness from these numbers; it must not compute them.
+        "func topicRhythm(",
+        "struct FfiTopicRhythm",
+        "struct FfiGapBucket",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }
@@ -230,6 +243,81 @@ fn swift_bindings_generate_and_drive_the_engine() {
         stdout.contains("new_topic_non_v7=refused true"),
         "a non-v7 NewTopic id must be an input error, not an abort: {stdout}"
     );
+
+    // #92 item 12: the values Swift received from the generated bindings, checked
+    // against the DAG computed independently here from the same database the
+    // smoke program wrote. Not a string-shaped smoke test — the expected text is
+    // built from `passband_dag::rhythm`, so a bindings round-trip that mangled a
+    // number, a bucket, or the nil-versus-empty histogram would fail.
+    let cache = SpaceCache::open(&db).expect("reopen the smoke database");
+    let state = cache.space_state(RHYTHM_SPACE).expect("space state");
+    let general = rhythm_topic(0x22);
+    for (label, topic, now_ms) in [
+        ("empty", rhythm_topic(0x99), 1_800_000_000_000_i64),
+        ("empty_again", rhythm_topic(0x99), 1_900_000_000_000),
+        ("room", general, 1_800_002_000_000),
+    ] {
+        let rhythm = passband_dag::rhythm(&state, topic, now_ms);
+        let expected = rust_rhythm_line(label, &rhythm, now_ms);
+        assert!(
+            stdout.contains(&expected),
+            "generated Swift reported different values than the DAG does.\nexpected: {expected}\nactual output:\n{stdout}"
+        );
+        println!("{expected}  <- passband_dag::rhythm on the stored state");
+    }
+    // The two `empty` readings differ only in `observed`: a liveness measurement
+    // that moved with the caller's clock would be the stale-score bug the RFC
+    // forbids, so this is asserted on Swift's own output rather than in Rust.
+    let empty_line = rust_rhythm_line(
+        "empty",
+        &passband_dag::rhythm(&state, rhythm_topic(0x99), 1_800_000_000_000),
+        1_800_000_000_000,
+    );
+    let again_line = rust_rhythm_line(
+        "empty_again",
+        &passband_dag::rhythm(&state, rhythm_topic(0x99), 1_800_000_000_000),
+        1_900_000_000_000,
+    );
+    assert!(
+        stdout.contains(&empty_line) && stdout.contains(&again_line),
+        "{stdout}"
+    );
+    // The spaced room proves the histogram crosses as buckets, not as one
+    // undifferentiated pile: the last two messages were written ~1.1 s and
+    // ~1.4 s after their parents, and the pinned bucket function puts those in
+    // buckets 1 and 2.
+    let spaced = passband_dag::rhythm(&state, general, 1_800_002_000_000);
+    let buckets = spaced.log_gap_histogram.expect("histogram");
+    assert!(
+        buckets.iter().any(|(bucket, _)| *bucket == 1)
+            && buckets.iter().any(|(bucket, _)| *bucket == 2),
+        "the smoke room's gaps must land in more than one bucket: {buckets:?}"
+    );
+    assert_eq!(
+        buckets.iter().map(|(_, count)| *count).sum::<u32>(),
+        spaced.gap_count,
+        "the histogram accounts for every measured gap"
+    );
+}
+
+/// Builds the exact line [`SMOKE`] prints for one rhythm reading, from the DAG's
+/// own answer — so the comparison is of values, not of a transcribed string.
+fn rust_rhythm_line(label: &str, rhythm: &TopicRhythm, observed_at_ms: i64) -> String {
+    let histogram = match &rhythm.log_gap_histogram {
+        Some(buckets) => format!(
+            "[{}]",
+            buckets
+                .iter()
+                .map(|(bucket, count)| format!("{bucket}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        None => "nil".to_owned(),
+    };
+    format!(
+        "rhythm_{label} last={} median={} gaps={} observed={observed_at_ms} histogram={histogram}",
+        rhythm.last_authored_ms, rhythm.median_gap_ms, rhythm.gap_count
+    )
 }
 
 const SMOKE: &str = r#"
@@ -383,4 +471,59 @@ do {
 } catch let error as FfiError {
     if case let .InvalidInput(message) = error { print("new_topic_non_v7=refused \(message.contains("UUIDv7"))") }
 }
+
+// #92 item 12: the rhythm read (RFC 001 §4.1). Nothing below computes a liveness
+// number in Swift — the values are core's, crossed through the generated
+// bindings, and the Rust test opens this same database afterwards and checks
+// every one of them against `passband_dag::rhythm` run on the stored state.
+//
+// Two situations a renderer meets: a topic nothing has landed in, and a room
+// with real gaps between authored messages.
+func rhythmLine(_ label: String, _ rhythm: FfiTopicRhythm) {
+    // `nil` and `[]` must stay distinguishable all the way into Swift: no nodes
+    // versus no gaps yet are different readings.
+    let histogram = rhythm.logGapHistogram.map { buckets in
+        "[" + buckets.map { "\($0.bucket):\($0.count)" }.joined(separator: ",") + "]"
+    } ?? "nil"
+    print("rhythm_\(label) last=\(rhythm.lastAuthoredMs) median=\(rhythm.medianGapMs) "
+        + "gaps=\(rhythm.gapCount) observed=\(rhythm.observedAtMs) histogram=\(histogram)")
+}
+
+// Unknown topic: no evidence at all. `nil` histogram, not an empty one — a young
+// topic must read as fully alive, never as infinitely quiet.
+rhythmLine("empty", try core.topicRhythm(space: space, topic: v7(0x99), nowMs: 1_800_000_000_000))
+// The same call at a different instant must return the same measurements: only
+// `observed` moves, because the instant is the caller's and never history.
+rhythmLine("empty_again", try core.topicRhythm(space: space, topic: v7(0x99), nowMs: 1_900_000_000_000))
+
+// Now a populated room. Two replies first, so the room has three nodes and two
+// gaps — an even count, which makes the median the mean of the middle pair.
+let third = try core.enqueueText(
+    space: space, parents: [reply.nodeId], body: "another reply in the room",
+    targetTopic: .topic(topic: general), quotes: []
+)
+hub.accept = third.nodeId
+_ = try core.flushOutbox(transport: hub)
+
+// Two more, spaced so the gaps land in *different* pinned buckets — one just
+// over a second, one just under a second and a half (`log_gap_bucket` is base
+// 1000 ms, ratio 5/4, so 1.0-1.25 s is bucket 1 and 1.25-1.56 s is bucket 2).
+// Without this the whole room would be authored inside one millisecond and the
+// histogram would only ever exercise bucket 0 — a bindings bug in the bucket
+// field could hide behind it.
+var parent = third.nodeId
+for (body, pause) in [("spaced one", 1.1), ("spaced two", 1.4)] {
+    Thread.sleep(forTimeInterval: pause)
+    let row = try core.enqueueText(
+        space: space, parents: [parent], body: body,
+        targetTopic: .topic(topic: general), quotes: []
+    )
+    hub.accept = row.nodeId
+    _ = try core.flushOutbox(transport: hub)
+    parent = row.nodeId
+}
+// Read once, at the end: a rhythm reading is of the room *as it is now*, so
+// comparing an earlier reading against the finished history would be comparing
+// two different rooms.
+rhythmLine("room", try core.topicRhythm(space: space, topic: general, nowMs: 1_800_002_000_000))
 "#;

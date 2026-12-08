@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use passband_proto::{
     Frame, NamingOpKind, NodeId, NodeKind, PrincipalId, RefusalCode, Signature, SpaceId,
-    SpaceVisibility, StreamCursor, TopicId, canonical_cbor, canonical_decode,
+    SpaceVisibility, StreamCursor, TopicId, TopicRhythm, canonical_cbor, canonical_decode,
 };
 
 use crate::PendingWrite;
@@ -648,6 +648,78 @@ impl From<RefusalCode> for FfiRefusal {
             RefusalCode::Proposal(reason) => Self::Proposal {
                 reason: reason as u8,
             },
+        }
+    }
+}
+
+/// One bucket of the sparse log-gap histogram (RFC 001 §4.1).
+///
+/// A record rather than a `(u8, u32)` tuple: UniFFI has no tuple of primitives
+/// it generates into Swift the way a shell would want to read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGapBucket {
+    /// Bucket index, `0..60`; `59` is the overflow bucket
+    /// (`passband_proto::log_gap_bucket`).
+    pub bucket: u8,
+    /// How many of the topic's gaps fell in it.
+    pub count: u32,
+}
+
+/// A topic's raw liveness inputs (RFC 001 §4.1), as a shell reads them.
+///
+/// Deliberately raw, and deliberately not a score: the Hub transmits rhythm
+/// inputs and never a pre-baked decay value, because a score goes stale in
+/// transit and cannot be recomputed from anything else. A shell decides what
+/// "quiet" means relative to the topic's own pace, and never invents the
+/// numbers with its own timestamp math — this record is `passband_dag::rhythm`'s
+/// answer, unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTopicRhythm {
+    /// `authored_at_ms` of the last node in causal order; `0` when the topic has
+    /// no topology nodes.
+    pub last_authored_ms: i64,
+    /// Median of the gaps between consecutive authoring times, in causal order.
+    /// `0` when there is no gap to measure.
+    pub median_gap_ms: i64,
+    /// How many gaps were measured: one fewer than the topic's node count.
+    ///
+    /// `MIN_EVIDENCE_GAPS` (5) is the boundary a renderer uses to keep a young
+    /// topic looking fully alive rather than quiet.
+    pub gap_count: u32,
+    /// The sparse histogram, in ascending bucket order. `nil` when the topic has
+    /// no nodes at all (no evidence yet); an empty list when it has one node and
+    /// therefore no gaps. Both are distinguishable on purpose.
+    pub log_gap_histogram: Option<Vec<FfiGapBucket>>,
+    /// The caller's clock instant this reading was taken at, echoed back.
+    ///
+    /// It is **not** part of the measurement: `last_authored_ms`, the median and
+    /// the histogram depend on authored content alone, so the same topic answers
+    /// identically at two instants. A renderer pairs this with
+    /// `last_authored_ms` itself when it wants "how long has it been" — that
+    /// subtraction is the only clock math a shell needs, and it is the shell's to
+    /// do because only the shell knows when it is drawing.
+    pub observed_at_ms: i64,
+}
+
+impl FfiTopicRhythm {
+    /// Wraps `passband_dag::rhythm`'s answer, tagging it with the instant the
+    /// shell asked.
+    ///
+    /// A plain function rather than a `From` impl on purpose: `observed_at_ms` is
+    /// the caller's, so a conversion that defaulted it to `0` would hand a shell
+    /// a plausible-looking lie if anyone ever called it without a clock.
+    fn measure(rhythm: TopicRhythm, observed_at_ms: i64) -> Self {
+        Self {
+            last_authored_ms: rhythm.last_authored_ms,
+            median_gap_ms: rhythm.median_gap_ms,
+            gap_count: rhythm.gap_count,
+            log_gap_histogram: rhythm.log_gap_histogram.map(|buckets| {
+                buckets
+                    .into_iter()
+                    .map(|(bucket, count)| FfiGapBucket { bucket, count })
+                    .collect()
+            }),
+            observed_at_ms,
         }
     }
 }
@@ -1374,6 +1446,39 @@ impl PassbandCore {
                 slug,
             })
             .collect())
+    }
+
+    /// A topic's raw liveness inputs (RFC 001 §4.1).
+    ///
+    /// The numbers a Rhythm/unread renderer needs, from `passband_dag::rhythm` —
+    /// the one implementation, not a second one in Swift. Nothing here is a
+    /// score: a shell decides what "quiet" means from `gap_count`,
+    /// `median_gap_ms` and the histogram, relative to the topic's own pace.
+    ///
+    /// `now_ms` is the **shell's** clock. This method does not read one
+    /// (AGENTS.md rule 5): the engine's clock is injected, and a liveness read
+    /// must not depend on it. It is echoed back as `observed_at_ms` so a renderer
+    /// can compute "how long since the last message" against the instant it
+    /// actually asked, and two calls at different `now_ms` return identical
+    /// measurements.
+    ///
+    /// An unknown topic is not an error — it answers "no evidence", which is the
+    /// honest answer for a topic nothing has landed in. A Space this cache does
+    /// not hold reads the same way, exactly as [`Self::topics`] and
+    /// [`Self::node_homes`] do: empty is empty, and a shell only asks about
+    /// Spaces it registered.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id or a bad cache.
+    pub fn topic_rhythm(
+        &self,
+        space: Vec<u8>,
+        topic: Vec<u8>,
+        now_ms: i64,
+    ) -> Result<FfiTopicRhythm, FfiError> {
+        let (space_id, topic_id) = (space_of(&space)?, topic_of(&topic)?);
+        let rhythm = self.core()?.topic_rhythm(space_id, topic_id, now_ms)?;
+        Ok(FfiTopicRhythm::measure(rhythm, now_ms))
     }
 
     /// Full-text search over mirrored public bodies.
