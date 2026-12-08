@@ -70,6 +70,28 @@ pub struct SignedLabel {
 - **Vouch Graph:** Communities may optionally require an invite/vouch edge from an existing member to join or post publicly, giving Labelers and Discovery Recommenders a verifiable Sybil-resistance graph without central gatekeepers. A vouch MAY be expressed as a `SignedLabel` with `target: PrincipalId` and `code: "vouch"`, reusing label signing, expiry, and retraction. Vouch edges are public by construction, and the UI should say so before a user vouches.
 - **Lens Integration:** The host enforces `Hide`, `Collapse`, and `Blur` itself. Hidden nodes are never passed to a Lens, and blurred or collapsed nodes are wrapped in host chrome around whatever the Lens renders. Lenses receive the resolved `Vec<SignedLabel>` per node for badges and styling, but cannot override a moderation decision (`REQ-EXT-05`).
 
+### 3.3 Label bytes and signer
+
+§3.1's struct was prose-only: it had no wire encoding, no `device_seq`, and no row in RFC 002 §2.5.2, so a reader could not verify a label it received, and two implementations could not agree on what a label's signature covered. Tier 1 reads (RFC 008 §4.1.1) ship labels to anonymous readers, so the bytes are pinned here.
+
+```text
+SignedLabel = [labeler: PrincipalId, labeler_device_seq: u32, target: LabelTarget,
+               code: tstr, severity: LabelSeverity, confidence_bp: u16 / null,
+               reason: tstr / null, expires_at_ms: i64 / null, issued_at_ms: i64,
+               neg: bool, signature: Signature]
+LabelTarget = [0, node: NodeId] / [1, principal: PrincipalId]
+            / [2, space: SpaceId] / [3, domain: tstr]
+```
+
+- **Digest and signer.** `d = BLAKE3(canonical_cbor(unsigned(label)))` over the ten elements without `signature` (RFC 002 §2.5.2), signed under `passband:v1:label` by `labeler`'s certified device `labeler_device_seq`. A label therefore obeys the same device-signed-record rules as every other record: the device must be issued, unexpired, and unrevoked at `issued_at_ms` (§2.5.2, §2.5.4), and `Signature::Hybrid` is accepted only when that device carries an ML-DSA-65 key.
+- **Why `device_seq` is new.** RFC 002 §2.5.2 accepts a device-signed record only against the signer's replayed key log, which needs the device index. Without it a verifier could only check the signature against "some device of that principal", which is not the rule the rest of the protocol uses, and `REQ-CRY-11` revocation would not reach labels.
+- **`severity` and `confidence_bp`.** `severity` is the RFC 001 §2.2 small-integer enum (`Inform = 0` … `Hide = 4`); `confidence_bp` is basis points `0..=10_000`, and a value above `10_000` is a decode error.
+- **Freshness.** A label is superseded by the newest `issued_at_ms` for its `(labeler, target, code)` tuple, and `neg: true` withdraws it (§3.1). An expired label is dropped, not downgraded to a weaker severity (`REQ-EXT-02`).
+- **Domain targets** are canonical ASCII-lowercase LDH labels (the same grammar as RFC 002 §2.5.6's `domain`), so `X.Com` and `x.com` cannot be two different label targets.
+- Separation from nodes: a label is never a DAG node and never in `topic_leaves`, so labeling a node cannot change `NodeId`s, ownership, or `leaves` (`REQ-DAG-01..03`).
+
+RFC 002 §2.5.2 gains the matching row, and `passband-proto`'s `SignedLabel` type and vectors follow in the implementation PR.
+
 ## 4. Pluggable Link Handlers (Killing `fxtwitter` Forever)
 
 Users should never have to manually edit URLs to `fxtwitter.com`, `vxtwitter.com`, or `ddinstagram.com` just to share a video or image thread with friends.
