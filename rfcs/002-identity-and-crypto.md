@@ -109,6 +109,7 @@ For a record `R`, **`unsigned(R)`** is `R` with its signature element(s) removed
 | `DelegationRevoke` | revoke digest (no embedded ID) | `passband:v1:delegation-revoke` | `delegator`, device `delegator_device_seq` |
 | `CapabilityGrant` (RFC 005 §2.1) | `grant_id` | `passband:v1:capability-grant` | `issued_by`, device `issuer_device_seq` |
 | `OperatorAttestation` | attestation digest (no embedded ID) | `passband:v1:operator-attestation` | `operator`, device `operator_device_seq` |
+| `SignedLabel` (RFC 004 §3.3) | none: `d` is the label digest | `passband:v1:label` | `labeler`, device `labeler_device_seq` |
 | `GovernanceApproval` (§4) | none: `d` is the governance node's `NodeId` | `passband:v1:governance` | `steward`, device `device_seq` |
 
 - **Device-signed records** accept `Signature::Ed25519`, or `Signature::Hybrid` when the named device certificate carries an ML-DSA-65 key. The signing device MUST be issued in the signer's key log and, at the record's own timestamp (`authored_at_ms`, `issued_at_ms`, or `revoked_at_ms`), MUST be unexpired (`timestamp <= expires_at_ms`) and not revoked under §2.5.4. A `GovernanceApproval` is checked at the governance node's `authored_at_ms`.

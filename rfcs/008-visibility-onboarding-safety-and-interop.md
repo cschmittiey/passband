@@ -75,6 +75,143 @@ To protect small self-hosted Hubs from viral traffic spikes (e.g., a board post 
 - **Granular Subscriptions:** Users MAY subscribe to individual **Boards**, **Topics**, or **Principals** across arbitrary Hubs in a top-level **Reader / Discover** surface without joining the enclosing Space's full chat sidebar.
 - **Aggregator Spaces & Cross-Board URL Discussion:** External feeds (RSS/Atom, Hacker News, Lobsters, arXiv, release feeds) run cleanly as **Agent Principals** posting native `NodeKind::Post` items into public Board Spaces. Optional Recommender/Indexer endpoints MAY index `canonical_url` across public boards so any shared link surfaces active discussions elsewhere in the network.
 
+#### 4.1.1 Tier 1 public reader contract (pins #69 item 5)
+
+Tier 1 says Hubs expose cacheable reads. It does not say what a reader receives, so a shared link cannot yet show posts whose authorship it can check, a thread whose causality it can reconstruct, or moderation it can honor. This section pins the public-only read contract (#106, prerequisite for #14). It adds no new ownership logic: every home topic comes from `passband_dag::ownership::resolve` (RFC 001 §3.2) and every signature check is the one in RFC 002 §2.5.
+
+**Reader states.** Two words are used exactly: *verified* means the bytes a reader holds were signature-checked by the reader itself, against evidence it fetched; *advisory* means a Hub computed it and no reader can recompute it from what the response contains. A reader MUST NOT display an advisory value as verified, and MUST NOT render a verification mark (badge, checkmark, "signed by") from an advisory field. This single rule is what stops a Hub from laundering its own aggregates into author trust.
+
+**Endpoints.** All are `GET`, credential-free, `application/cbor`, and reachable only for `PublicSigned` Spaces.
+
+| Path | Returns | Cache |
+| --- | --- | --- |
+| `/v1/spaces/{space}/board` | index + first page of posts per topic | short live |
+| `/v1/spaces/{space}/board?topic={topic}&after={cursor}&limit={n}` | one page of post entries | short live |
+| `/v1/spaces/{space}/threads/{node}` | ancestor chain + first page of replies | short live |
+| `/v1/nodes/{node}` | canonical `WireNode` (envelope + payload, or purged) | revalidating |
+| `/v1/nodes/{node}/envelope` | header-only `WireNode` (`payload: null`) | immutable |
+| `/v1/keylogs/{principal}` | `AuthorEvidence` for one principal | immutable per head |
+| `/v1/spaces/{space}/labels?after={seq}` | signed label feed for the Space | label TTL |
+| `/v1/spaces/{space}/policy` | served moderation policy document | label TTL |
+
+`{space}`, `{node}` and `{principal}` are lowercase hex `bstr(32)`; `{topic}` is the 16-byte hex `TopicId` (RFC 001 §3.1). An unparsable identifier is the same `404` as an unknown one — a decode failure must never be distinguishable from absence.
+
+A thread read returns `[root: NodeId, ancestors: [* BoardEntry], replies: BoardPage]`: `ancestors` is the permalink's causal chain in causal order (parents before children, RFC 001 §4.2), capped at `MAX_THREAD_DEPTH` (proposed: 64) so one deep reply cannot unbound the response, and `replies` is an ordinary bounded page so a long thread pages exactly like a board. A permalink that resolves to a purged node still returns its ancestors and its position (`REQ-RDR-05`).
+
+**Board page.** A page is CBOR
+
+```text
+BoardPage = [space: SpaceId, epoch: u64, seq: u64, topic: TopicId / null,
+             next: Cursor / null, topics: [* TopicIndex], entries: [* BoardEntry],
+             evidence: [* EvidenceRef], policy_seq: u64, labels_seq: u64]
+Cursor    = [seq: u64, node: NodeId]         ; opaque resume point, strictly descending
+TopicIndex= [topic: TopicId, slug: tstr, default_lens: LensKind, leaves: [* NodeId], rhythm: TopicRhythm]
+BoardEntry= [node: NodeId, wire_node: bstr, home_topic: TopicId,
+             payload_state: PayloadState, labels: [* SignedLabel],
+             advisory_reply_count: u32 / null]
+PayloadState = [0] / [1]                     ; Present / Purged
+EvidenceRef  = [principal: PrincipalId, head_log_seq: u64]
+```
+
+- **Entries are exact signed bytes.** `wire_node` is the canonical CBOR of the stored `WireNode` (envelope plus payload, or `payload: null` when purged), never re-encoded — the same rule `HistoryBundle` entries follow (RFC 002 §3.2.1). This is not a convenience: a signature covers the exact bytes, so a hub that picked fields apart and re-serialized them would hand out something no reader could verify, and `REQ-WIRE-02` forbids normalizing a node in transit. `title`, `tags`, `summary` and `body` are therefore **not** separate response fields; a reader decodes them out of the verified payload after checking `payload_digest` and the signature. That is what makes `REQ-RDR-03` enforceable rather than aspirational, and it keeps the response to one representation of a node instead of two that could disagree.
+- **Bounded, not sequential.** `limit` defaults to `MAX_PAGE_POSTS` (proposed: 50) and is refused above it with a typed decode error (`REQ-WIRE-02`), never silently clamped down to something the caller did not ask for. `next` is present exactly when more entries exist. One page MUST be servable by one query — no per-post fan-out — so a reader hydrating a board issues `ceil(n/limit)` requests, not `n` (`REQ-RDR-01`).
+- **Cursor stability.** `Cursor = (seq, node)` orders by the Space's `seq` (RFC 003 §3.2) and breaks ties by `NodeId`, so a page is reproducible and a resumed page never repeats or skips an entry, even while new posts arrive (`REQ-RDR-01`). `epoch`/`seq` let a reader tell that its outer index is stale.
+- **Causal links.** `parents` is read from the decoded envelope, so a reader can place an entry against `topic.leaves` and detect a merge (`>= 2` parents, RFC 001 §2.4) without extra requests, and the bytes it read them from are the bytes it verified. `home_topic` is the resolved home (below), and a reader MUST NOT re-derive ownership from `parents` alone (`REQ-RDR-04`). Cross-topic merge *placement* — which parent a merge continues — is still #88's decision; the anchor is not in the envelope today, so a reader renders the served `home_topic` and MUST NOT guess a placement. The envelope carries both parents either way, so a client that later learns the anchor needs no refetch.
+- **Purged payload.** `payload_state = Purged` with `payload: null` inside `wire_node` and the envelope untouched: `NodeId`, signature, `parents`, and topic ownership all still validate (RFC 001 §2.2, `REQ-DAG-12`). A reader MUST keep the entry's position and causal role and label it removed (with the redaction `reason` if one is attached); it MUST NOT substitute placeholder prose, drop the entry, or renumber the thread (`REQ-RDR-05`).
+- **Author evidence is referenced, not inlined.** Inlining key logs would make every page pay for every author (below). A page names `(principal, head_log_seq)` pairs; the reader fetches `/v1/keylogs/{principal}` only for authors it does not already hold and only for entries it will actually verify. `head_log_seq` makes the response immutable, so one fetch per author per key-log revision is shared by every reader behind the same cache.
+- **Nothing unsigned is presented as fact.** A reader MUST render a decoded field only after the payload digest and signature check that produced it pass; `advisory_reply_count` and `rhythm` are advisory by construction and MUST NOT carry a verification mark (`REQ-RDR-03`, `REQ-RDR-08`).
+
+**Single-home attribution without a second resolver.** `home_topic` is the one field on a `BoardEntry` a reader cannot recompute (it needs the whole Space's origins, `merge_homes`, and move ledger). A Hub MUST therefore serve it from `passband_dag::ownership::resolve` — the same pure function reads, previews, carves and startup checks call (RFC 001 §3.2, AGENTS.md rule 2) — never from a bespoke query, and the fixture test in `REQ-RDR-10` compares every served value against that function's output. A reader treats it as the Hub's claim about placement, which is why `parents` rides beside it: a client that holds the same partition can disagree loudly instead of silently rendering a thread in the wrong topic, and `REQ-RDR-04` makes that disagreement a defect rather than a preference.
+
+**Author evidence.** `AuthorEvidence` is the replayed key log a reader needs to accept one author's signature:
+
+```text
+AuthorEvidence = [principal: PrincipalId, head_log_seq: u64, entries: [* KeyLogEntry]]
+```
+
+It is exactly `PrincipalKeyLog` (RFC 002 §2.5.3) with its head named, nothing more: no handle, no memberships, no Spaces. A reader replays the log from `Genesis`, refuses a log that does not replay (per §2.5.3), resolves `device_seq` from the entry, and only then verifies `passband:v1:node` (RFC 002 §2.5.2). Because the key log is public by construction, serving it leaks nothing about which Spaces the principal is in — and a reader MUST NOT be given more than the log, because anything else would be an out-of-band membership claim (`REQ-RDR-02`).
+
+**Signed moderation, served honestly.** A Space's community default labelers come from its governance head (RFC 004 §3.2), and `GovernancePayload` has no element for them today (OQ-RDR-1). So `/policy` serves:
+
+```text
+BoardPolicy = [space: SpaceId, policy_seq: u64, governance_head: NodeId,
+               labelers: [* PrincipalId], defaults: [* [tstr, LabelSeverity]],
+               authority: PolicyAuthority]
+PolicyAuthority = [0]                        ; Unverified: Hub-local defaults only
+                / [1, approvals: [* GovernanceApproval]]   ; steward-signed over governance_head
+```
+
+A reader MUST apply `defaults` only when `authority` is `[1]` and the approvals reach the prior threshold under RFC 002 §4 (`REQ-RDR-06`). `[0]` means the Hub has no verifiable policy: the reader applies **no** community defaults, honors only labels whose own `labeler` signature verifies (RFC 004 §3.3, `REQ-EXT-02`), and still enforces a `Hide` it can verify. Failing closed here means a missing policy never silently un-hides content and never silently hides it either.
+
+Labels are served as whole `SignedLabel` records, not pre-resolved severities, so the reader resolves layering itself (RFC 004 §3.2): newest `issued_at_ms` per `(labeler, target, code)`, `neg` withdraws, expiry drops. A Hub MUST NOT serve a resolved severity in place of the signed record (`REQ-RDR-06`).
+
+**Raw rhythm.** `TopicIndex.rhythm` is `TopicRhythm` (RFC 001 §4.1) with `window` and `basis`. A Tier 1 reader cannot see per-node receipt times, so it cannot recompute the block: treat it as advisory, and never as evidence about a node the reader also verifies (`REQ-RDR-08`). A reader that has verified its own nodes SHOULD recompute locally and prefer that.
+
+**Fail-closed non-public behavior.** For an `UnlistedAuthGated` Space, an `E2eePrivate` Space, or an unknown `SpaceId`, every path above MUST answer `404` with the identical empty body, the same headers, and no `Vary`/`Allow`/`WWW-Authenticate` hint — including the node permalink for a node that lives in that Space, and including `/policy` and `/labels` (`REQ-RDR-07`). A `TopicId` in a public Space that does not exist is the same `404`. The contract deliberately does **not** promise timing equalization: constant-time refusal is not achievable through a CDN and would be a false claim, so existence must not be observable through *content*, and operators who care about traffic analysis should front the Hub with a cache that answers `404`s itself. Serving a label feed for a non-public Space is a leak even if the labels are about public nodes, because the label set reveals membership.
+
+**Purge and moderation freshness.** Cache headers are part of the contract, because a stale cache would otherwise break both promises above:
+
+| Response | `Cache-Control` | Why |
+| --- | --- | --- |
+| board index / page / thread | `public, max-age=5, stale-while-revalidate=30` | live, cheap at the edge |
+| `/v1/nodes/{node}` with payload | `public, max-age=300, must-revalidate` | payload can be purged under the same `NodeId` |
+| `/v1/nodes/{node}/envelope` | `public, max-age=31536000, immutable` | header-only can never change |
+| `/v1/keylogs/{principal}` | `public, max-age=31536000, immutable` | immutable per `head_log_seq` |
+| `/labels`, `/policy` | `public, max-age=60, must-revalidate` | moderation changes must land promptly |
+
+- Purge is invisible to a cache that already holds an `immutable` copy, so a payload-bearing node MUST NOT be served `immutable` (`REQ-RDR-09`). Splitting `/envelope` off is what lets the header-only bytes be immutable while the purged state stays correct: after a purge, `/v1/nodes/{node}` returns `payload: null` with a **new** strong `ETag`, so a revalidating client learns about it within one `max-age`. Worst-case staleness is therefore 300 s for a purged body and 60 s for a label or policy change, and the contract pins those two numbers rather than "eventually" (`REQ-RDR-09`). A Hub SHOULD also purge its CDN on a takedown; it MUST NOT rely on the CDN having done so, which is exactly why the payload URL revalidates.
+- A moderation change (a new `Hide`, a retracted label, a new policy) MUST take effect within the label TTL. A page served under `max-age=5` embeds labels it saw at build time; a reader MUST re-read `/labels?after=` rather than trusting an embedded label set older than its own page load, and a reader that renders a `Hide` from an embedded label MUST accept the retraction path (`REQ-RDR-06`, `REQ-RDR-09`).
+- `304` on `If-None-Match` is required on every path, so the short TTLs cost a conditional request rather than a full transfer.
+
+**The 500-post board, concretely.** Take the fixture #106 requires: 500 top-level `Post`s across 3 topics, bodies averaging 200 bytes, 150 labels, 38 distinct authors, one purge, one cross-topic merge. With `limit = 50`, one post's canonical `WireNode` is ~525 bytes (envelope 245 with one parent + payload ~271), one `BoardEntry` ~528 bytes (its bytes plus a length prefix), one `SignedLabel` ~155 bytes, and one author's evidence ~9.0 KiB — dominated by the hybrid key log, because `Genesis` carries a 1,952-byte ML-DSA-65 key and 3,373-byte hybrid signature and each `DeviceCertIssue` signs hybrid too (§2.5.3). That single fact drives the whole design:
+
+| Cost | Bytes | Requests |
+| --- | --- | --- |
+| 1 board index + topic indexes | ~1.2 KiB | 1 |
+| 10 post pages × 50 entries | ~25.8 KiB each, ~258 KiB total | 10 |
+| 150 labels | ~23 KiB | 0 (embedded; `/labels` only for deltas) |
+| evidence, 38 distinct authors | **~335 KiB** | 1–38, cached immutably |
+| policy | ~0.2 KiB | 1 |
+| **cold total** | **~616 KiB** | **≤ 50, typically 13** |
+
+Thirteen requests on a 13-request budget is the point: the previous path was one request per parent edge, i.e. ~500 sequential round trips. Evidence is 54% of the bytes, so a reader is expected to fetch it lazily for the entries it verifies rather than eagerly for all 38, and that choice is what decides whether a first paint is possible:
+
+| Scope | Bytes | Line rate (1 Mbps) | Loss-based (69 KB/s) |
+| --- | --- | --- | --- |
+| first page + 8 authors' evidence (above the fold) | ~96 KiB | 0.79 s | 1.43 s |
+| all pages, no evidence (advisory render) | ~282 KiB | 2.3 s | 4.2 s |
+| full cold board, all 38 authors verified | ~616 KiB | 5.0 s | 9.1 s |
+
+What the protocol pins and what it does not: it pins the **byte floor and the request shape**. It does *not* pin a wall-clock number. The third row is why #14's "under 1.5 s on a 1 Mbps profile" cannot be met by transferring and verifying the whole board, and the first row is the only reading of that gate the bytes support — hence `REQ-RDR-03` forcing a visible distinction between verified and advisory rather than letting a reader claim the whole board verified at 1.5 s. That gate must be re-baselined explicitly (first meaningful paint above the fold, or advisory render with lazily verified provenance) instead of quietly relaxed. Every figure here is arithmetic over pinned field widths, **not a measurement**; only a throttled harness run measures a real Hub, and `REQ-RDR-10` exists so the harness and the spec share one fixture.
+
+**Acceptance fixture and the later Hub PR's tests.** #106 is spec-only; the implementation lands separately and must ship:
+
+```text
+crates/passband-hub/testdata/tier1/     sealed fixture, imported by the test harness
+  space_public/                         500 posts, 3 topics, 1 merge (2 parents), 1 purged payload
+  space_unlisted/                       same slugs and one identical node body, different SpaceId
+  space_e2ee/                           ciphertext rows only
+  authors/                              38 principals; one with 2 devices; one revoked device
+  labels/                               Inform, Warn, Blur, Collapse, Hide, one retracted, one expired
+  policy_signed/                        governance head + threshold approvals
+  policy_unsigned/                      same labels, authority [0]
+```
+
+| Test | Proves |
+| --- | --- |
+| `board_page_is_bounded_and_cursor_stable` | `limit > MAX_PAGE_POSTS` refused; paging a 500-post board in 10 requests yields 500 distinct nodes, no duplicates, byte-identical on replay | `REQ-RDR-01` |
+| `every_entry_authorship_verifies_from_evidence` | signature of all 500 entries verifies via `/v1/keylogs` replay; a tampered `device_seq`, a revoked device, and a truncated log are each rejected | `REQ-RDR-02` |
+| `advisory_fields_are_not_verified` | a Hub that lies about `advisory_reply_count`/`rhythm` cannot make a reader show a verification mark | `REQ-RDR-03` |
+| `merge_and_causal_order` | the merge entry carries both parents and its served `home_topic`; thread renders parents before children; a reader that recomputes ownership gets the Hub's `home_topic` | `REQ-RDR-04` |
+| `purged_payload_keeps_its_place` | purged entry serves `payload: null`, verifies, keeps thread position, and a purge after a cached read is visible within `max-age` | `REQ-RDR-05` |
+| `labels_honor_and_fail_closed` | `Hide` never reaches the reader's render tree; `Blur`/`Collapse` surface as severities; a policy with `authority: [0]` applies no defaults; an unsigned/forged label is dropped | `REQ-RDR-06` |
+| `non_public_reads_are_indistinguishable` | unlisted, E2EE, and unknown SpaceIds return identical status/body/headers on board, thread, node, labels and policy paths | `REQ-RDR-07` |
+| `rhythm_is_advisory_and_typed` | `TopicRhythm` carries `window`/`basis`; a wrong-arity array is a decode error; a reader never treats it as evidence | `REQ-RDR-08` |
+| `cache_headers_match_purge_and_moderation` | payload-bearing node is never `immutable`; envelope is; new ETag after purge; label TTL 60 s; `304` on every path | `REQ-RDR-09` |
+| `tier1_fixture_imports_cleanly` | the sealed fixture loads, and every derived home topic equals `passband_dag::ownership::resolve` output (no second resolver) | `REQ-RDR-10` |
+
+---
+
 ### 4.2 Onboarding Links ("Passband Starter Packs")
 Any user or community can mint a shareable, signed **Starter Pack** (`passband://pack/...` or HTTPS link handled by `apps/web`):
 - Bundles a curated set of recommended public **Spaces / Boards**, optional scoped **Invite Tokens** for `UnlistedAuthGated` spaces, suggested **Principals** (mutuals who already joined), and optional recommended **Labelers / Lenses / Recommenders**.
@@ -174,8 +311,39 @@ To keep chat feeling live and multiplayer without bloating Postgres or the signe
 > r[req-eco-09]
 > - **`REQ-ECO-09` Member-scoped Hub search:** A Hub search MUST return hits from an `UnlistedAuthGated` Space only to an authenticated current member of that Space. A `Hello::Guest` or non-member search naming that Space MUST be refused exactly as a read of it would be, with the same response whether or not any content matches. A search across several Spaces MUST omit hits from every Space the caller cannot read. Mirror Hubs MUST enforce the same rule.
 
+> r[req-rdr-01]
+> - **`REQ-RDR-01` Bounded public board reads:** A Tier 1 board or thread read MUST return at most `MAX_PAGE_POSTS` entries per response and MUST expose an opaque resume cursor. Hydrating a board of `n` posts MUST cost at most `ceil(n / MAX_PAGE_POSTS)` page requests plus a constant number of index, evidence, and policy requests — never one request per post or per parent edge. A `limit` above the maximum MUST be refused, not silently lowered. Resuming from a cursor MUST NOT repeat or skip an entry, and replaying the same cursor against unchanged state MUST return byte-identical bytes.
+
+> r[req-rdr-02]
+> - **`REQ-RDR-02` Reader-verified authorship:** A Tier 1 response MUST let a reader verify each entry's `passband:v1:node` signature from public evidence alone. The served evidence for a principal MUST be exactly its replayed key log (`PrincipalKeyLog`, head named by `head_log_seq`), with no handle, membership, or Space claim added. A reader MUST reject an entry whose `device_seq` is not issued, is expired, or is revoked at the record's timestamp (RFC 002 §2.5.2, §2.5.4), and MUST reject a key log that does not replay.
+
+> r[req-rdr-03]
+> - **`REQ-RDR-03` No advisory-as-verified:** A Tier 1 reader MUST NOT render a verification mark, badge, or "signed by" attribution from any field the reader did not verify itself. Display fields (title, tags, summary, body, reply counts, rhythm) MUST be presented only after verification, or presented as advisory without a verification claim. A Hub MUST NOT mark Hub-computed aggregates as verified.
+
+> r[req-rdr-04]
+> - **`REQ-RDR-04` Causal links and single-home attribution:** Every board and thread entry MUST carry the envelope's own `parents` and the resolved home topic, so a reader reconstructs merges (`>= 2` parents) and causal order without extra requests. The served home topic MUST equal `passband_dag::ownership::resolve` output; a Hub MUST NOT serve a home topic that a second, parallel ownership rule produced. A reader MUST NOT re-derive ownership from `parents` alone, and MUST NOT guess a cross-topic merge placement that the contract does not carry.
+
+> r[req-rdr-05]
+> - **`REQ-RDR-05` Purged payloads keep their place:** A purged entry MUST be served with its envelope intact, `payload: null`, and an explicit purged marker, and its `NodeId`, signature, parents, and topic ownership MUST still verify (`REQ-DAG-12`). A reader MUST keep the entry's position and causal role, MUST label it removed rather than dropping or renumbering it, and MUST NOT substitute placeholder prose for the purged body.
+
+> r[req-rdr-06]
+> - **`REQ-RDR-06` Signed moderation only:** A Tier 1 reader MUST resolve moderation from `SignedLabel` records whose `labeler` signature verifies (RFC 004 §3.3), applying newest `issued_at_ms` per `(labeler, target, code)`, `neg` withdrawal, and expiry. A Hub MUST NOT serve a pre-resolved severity in place of the signed record. Community default labelers MUST apply only when the served policy carries steward approvals reaching the prior threshold (RFC 002 §4); a policy without verifiable authority MUST apply no defaults, and a reader MUST still honor every label it can verify itself.
+
+> r[req-rdr-07]
+> - **`REQ-RDR-07` Fail-closed non-public reads:** For an `UnlistedAuthGated` Space, an `E2eePrivate` Space, or an unknown identifier, every Tier 1 read path — board, page, thread, node, envelope, key log, labels, and policy — MUST answer with an identical status, body, and header set, with no hint distinguishing "exists but forbidden" from "does not exist". An unparsable identifier MUST be answered identically to an absent one. A label or policy feed for a non-public Space MUST NOT be served, even when its labels target public nodes.
+
+> r[req-rdr-08]
+> - **`REQ-RDR-08` Raw rhythm is advisory:** A Tier 1 board index MUST carry the raw `TopicRhythm` inputs with an explicit measurement window and basis, and MUST NOT carry a pre-computed liveness score. A reader that cannot observe per-node receipt times MUST treat the block as advisory and MUST NOT use it as evidence about a node it verifies; a reader that has verified its own nodes SHOULD compute liveness locally and prefer that. A `TopicRhythm` array of the wrong arity is a decode error.
+
+> r[req-rdr-09]
+> - **`REQ-RDR-09` Purge and moderation cache freshness:** A Tier 1 response carrying a still-present payload MUST NOT be served `immutable`; only the header-only envelope MAY be. After a payload purge the payload URL MUST return the purged form with a new strong `ETag`, so a revalidating reader observes the purge within the payload `max-age` (300 s). A label or policy change MUST be observable within the label `max-age` (60 s). Every Tier 1 path MUST answer `304` to a matching `If-None-Match`. A Hub MUST NOT depend on its CDN having purged, and SHOULD also purge the CDN on a takedown.
+
+> r[req-rdr-10]
+> - **`REQ-RDR-10` Reader fixture and single source of truth:** The implementation MUST ship one sealed fixture readable by a credential-free guest that contains a merge, a purged payload, blur/collapse/hide policies, and matching non-public Spaces, and MUST prove every served home topic equals `passband_dag::ownership::resolve` output for it. The fixture MUST be the data a reader-timing gate exercises, so a browser timing claim is measured against the same bytes the contract describes.
+
 ## 11. Open Questions
 
+- **OQ-RDR-1 Governance-carried default labelers.** §4.1.1's `/policy` can only prove authority through `GovernanceApproval` records over the governance head, because `GovernancePayload` (RFC 002 §4) has no element for a community's default Labeler list or severity defaults. Two ways out: add a governance payload field (moves every governance `NodeId`, so it needs a version and a migration), or keep the list off-chain and accept that the approvals alone bind it. Until this is decided, a Hub serving `authority: [0]` is conformant, and a reader applies no community defaults (`REQ-RDR-06`).
 - **OQ-ECO-1 Push Relay federation & rate limits.** Define how official iOS builds discover/verify the default `passband-push-relay` endpoint and how Hubs authenticate to it (e.g. proof-of-delivery token issued by the client's device) to prevent relay spam.
 - **OQ-ECO-2 Privacy Pass / blind-token anti-abuse.** Evaluate optional Privacy Pass (RFC 9576) issuance for Hubs wanting stronger Sybil resistance than adaptive PoW without phone numbers.
 - **OQ-ECO-3 Visibility changes.** `GovernancePayload.visibility` is carried on every governance node, so a later node could move a Space to another tier. Decide whether that is allowed and what happens to existing history. Moving `PublicSigned` to `UnlistedAuthGated` cannot recall copies already sent to guests or the firehose, and moving either non-E2EE tier to `E2eePrivate` leaves earlier plaintext on the Hub. *Recommendation:* fix visibility at genesis and treat a tier change as a fork (`forked_from`). §2 already clears search vectors if a head ever sets `E2eePrivate`.

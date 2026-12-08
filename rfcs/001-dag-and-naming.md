@@ -210,6 +210,12 @@ pub struct TopicRhythm {
     pub median_gap_ms: i64,
     pub gap_count: u32,
     pub log_gap_histogram: Option<Vec<(u8, u32)>>, // 60 sparse log buckets (~25% res), optional upgrade
+    // Appended before any client depends on this type: it has no committed
+    // golden vector and does not ride in a frame yet, so there is no older
+    // wire form to stay compatible with. Decoding is exact-arity, so these two
+    // fields land together with the reader contract that needs them.
+    pub window: RhythmWindow,                      // AllGaps | LastN(n)
+    pub basis: RhythmBasis,                        // HubReceipt | AuthorClamped
 }
 ```
 Clients compute liveness relative to the topic's own historical pace:
@@ -218,7 +224,9 @@ Clients compute liveness relative to the topic's own historical pace:
 - Deeply quiet topics fold into an expandable section (or Community Map graveyard).
 - **Invariant:** The system NEVER auto-dissolves a named topic.
 
-The `log_gap_histogram` buckets MUST be pinned in `passband-proto` (base unit, ratio, and an overflow bucket) before clients depend on them. At ~25% resolution, 60 buckets span only a ×652,530 range: about 11 minutes from a 1 ms base, or about 7.6 days from a 1 s base. So the base has to suit chat-to-board gap lengths, and the last bucket must absorb every longer gap. `median_gap_ms` MUST state its window (all gaps, or the last N). Hubs SHOULD compute rhythm from hub-sequenced receipt time, or `min(authored_at_ms, receipt)`: `authored_at_ms` is client-asserted, and a skewed or malicious clock could otherwise keep a topic looking alive.
+The `log_gap_histogram` buckets MUST be pinned in `passband-proto` (base unit, ratio, and an overflow bucket) before clients depend on them. At ~25% resolution, 60 buckets span only a ×652,530 range: about 11 minutes from a 1 ms base, or about 7.6 days from a 1 s base. So the base has to suit chat-to-board gap lengths, and the last bucket must absorb every longer gap.
+
+`window` and `basis` are on the wire so a reader can interpret the numbers instead of guessing. `RhythmWindow` is `[0]` for every gap the topic has, or `[1, n: u32]` for the last `n` gaps; `RhythmBasis` is `[0]` for hub-sequenced receipt time or `[1]` for `min(authored_at_ms, receipt)`. All four numbers are computed on one basis: `last_authored_ms`, `median_gap_ms`, `gap_count`, and the histogram. A verifier that cannot see the receipt time of a node (a Tier 1 reader, RFC 008 §4.1.1) cannot recompute the rhythm block and MUST treat it as advisory (RFC 008 `REQ-RDR-08`), never as evidence about a node it also verifies. Hubs SHOULD prefer `[1]` (`AuthorClamped`): `authored_at_ms` is client-asserted, and a skewed or malicious clock could otherwise keep a topic looking alive, while pure receipt time makes an imported history read as a burst of activity at import.
 
 ### 4.2 Raw Linear Read Completeness
 A client that ignores all naming, graph geometry, and custom lenses and reads a topic as a flat topological stream MUST still display every message in causal order (parents before children) without missing content.
