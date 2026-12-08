@@ -52,9 +52,21 @@ divergence [`REQ-SYN-02`](../rfcs/003-hubs-sync-and-mirrors.md) exists to forbid
 and it is the reason this needs a wire decision rather than a client-side
 workaround.
 
-Somebody has to decide **which room a cross-topic message belongs to, and how
-every other copy learns that choice without trusting the Hub.** That is this
-document.
+There is a second, quieter way the copies drift apart, and it is not about the
+merge at all: **a copy has to replay the Hub's history in the Hub's order.** A Hub
+numbers every event in one sequence, and that sequence *is* the order it applied
+them. Today the replay code instead sorts naming ops by the authoring device's
+clock. A device whose clock is a few seconds behind is enough to make a fresh copy
+put a carve before the thing it carves, skip it, and end up with a different set
+of rooms than the Hub it copied. The same goes for when a message and a carve land
+next to each other. Nothing reports it. That code gap is tracked as #131, and the
+contract below now says plainly what it has to do: replay in the Hub's sequence
+order, and only fall back to clock order for a Space that has lost its sequence
+altogether.
+
+Somebody has to decide **which room a cross-topic message belongs to, how every
+other copy learns that choice without trusting the Hub, and in what order the
+copies replay it.** That is this document.
 
 ---
 
@@ -136,7 +148,9 @@ currently-reachable bug. The "fresh mirror" column is measured on
 The last row is the serious one. `passband-dag`'s replay deliberately **skips an
 op that no longer satisfies §3.4 rather than corrupting the partition**
 (RFC 001 §3.6, `crates/passband-dag/src/replay.rs`), so the mirror does not error
-out and retry — it accepts a lower Layer 2 state and moves on. The two copies now
+out for the user — it accepts a lower Layer 2 state and moves on. (Core does
+re-offer that stored-but-unapplied op on each later batch, but the state never
+gains the anchor, so it is skipped every time.) The two copies now
 disagree about the *set of topics*, permanently, with every signature valid.
 
 This is also why the existing regression test
@@ -314,8 +328,8 @@ general `Vec<VerifiedNamingOp>`. That is small but it is not free, and it is wha
 makes the op atomic with the node it places.
 
 None of this weakens (a). It means (a) is a *contract* with a known
-implementation bill: #69 for admission, #78 for live writes, plus the two
-catch-all conversions and the `PostPlan` widening.
+implementation bill: #69 for admission, #78 for live writes, #131 for `seq`-order
+replay, plus the two catch-all conversions and the `PostPlan` widening.
 
 ### 3.2 What the op looks like
 
@@ -341,81 +355,209 @@ Three invariants the op must enforce on both live apply and replay:
 A `PlaceMerge` whose anchor is already set to a different parent is refused at
 admission with a new typed code, `RefusalCode::MergeAnchorConflict` (tag `16`;
 `0`–`13` and `15` are taken, `14` is the Proposal sub-code), rather than
-last-write-wins. On replay, if a log somehow contains two, the one with the lower
-`(authored_at_ms, op_id)` wins and the other is skipped — so the outcome cannot
-depend on arrival order.
+last-write-wins. On replay, if a stream somehow contains two (a `HealPush` or a
+seed can carry an op the live Hub never admitted), the **first one in space `seq`
+order wins** and the later one is skipped. That is exactly what the live Hub did
+when it applied them: an earlier draft of this section said "the lower
+`(authored_at_ms, op_id)` tuple wins", and that is wrong, because client
+timestamps are not submission order (RFC 001 §2.5 keeps old timestamps valid) and
+a timestamp winner can disagree with the anchor the Hub actually holds. §3.3 has
+the details.
 
 ### 3.3 Replay, precisely
 
-This is the part the issue asks to define, and the good news is that no new
-ordering rule is needed.
+This is the part the issue asks to define. An earlier draft said no new ordering
+rule was needed and leaned on the `(prev_op_id, authored_at_ms, op_id)` order. The
+round-3 review showed that was wrong. The fix needs no new rule either, because
+**RFC 001 §3.6 already fixes the order.** `prev_op_id` is an *"optional causal
+hint; total order is fixed by space seq or recovery replay"*
+([line 183](../rfcs/001-dag-and-naming.md)), and the
+`(prev_op_id causal edges, authored_at_ms, op_id)` order is reserved for a Space
+*"rebuilt post-hoc from a union of client caches **without an unbroken `seq`
+stream**"* (line 201). The code uses the recovery order everywhere, even where a
+`seq` stream exists. That code gap is filed as **#131**, and this proposal
+depends on it: it is an implementation prerequisite alongside #69 and #78 (§3.4).
 
-- **Ordering.** `PlaceMerge` sorts by the existing
-  `(prev_op_id causal edges, authored_at_ms, op_id)` rule (RFC 001 §3.6) with no
-  special case.
-- **Ahead of its node.** The op names a node that may not have arrived yet —
-  delta frames are `seq`-ordered while ops are emitted after nodes, and a
-  frontier diff can legitimately send the op in an earlier batch. `passband-core`
-  already has the exact mechanism: an op whose referenced node is absent is
-  stored unapplied (`unapplied_op_count`) and retried once the batch is complete
-  (`retry_unapplied_ops`, `crates/passband-core/src/sync.rs`). `PlaceMerge` uses
-  that path unchanged.
-- **Before the carve that depends on it.** A `Name`/`Move` that lands on an
-  already-split node must run *after* its anchor exists. Because the anchor is
-  part of the state the pure functions read, this falls out of ordering for free:
-  an earlier `PlaceMerge` applies, a later one does not, and a carve that arrives
-  first is skipped-and-retried rather than applied against missing state — the
-  same treatment an op ahead of its node already gets.
-- **Idempotence, and the exact contract the replay arm owes.** Applying the same
-  log twice is a no-op, because setting `merge_homes[node] = continued_parent`
-  when it already holds that value changes nothing. That is a property of the
-  *return value*, not of the mutation, so the arm at
-  `crates/passband-dag/src/replay.rs:77` must return:
+#### 3.3.1 Why timestamp order fails where a `seq` exists
 
-  | state it finds | return | consequence |
-  | --- | --- | --- |
-  | `merge_homes[node]` already `== continued_parent` | `Ok(false)` | not in `report.applied`; a second pass adds nothing |
-  | row absent, node present, parents split | `Ok(true)` after inserting | op recorded in `report.applied`, Layer 2 rewritten once |
-  | node absent from the state | `Err(RefusalCode::UnknownNode)` | lands in `report.skipped`, `applied` stays `0`, retried when the node arrives |
-  | a *different* anchor already set | `Err(RefusalCode::MergeAnchorConflict)` after §3.2's ordering rule | skipped, so arrival order cannot decide the winner |
+On `origin/main`, `passband_dag::replay` is a single pass
+(`crates/passband-dag/src/replay.rs:46-71`) that always re-sorts by
+`deterministic_order` (`:51`, fn at `:133`). Core signs every naming op with
+`prev_op_id: None` (`crates/passband-core/src/engine.rs:609`), so the client
+clock is the only ordering signal left. `HubStore::seed_naming` replays its stored
+log plus the fresh ops exactly once (`crates/passband-hub/src/store/naming.rs:477`).
+Now take the two-topic case with one skewed clock, which is legal: RFC 001 §2.5
+rule 5 keeps old timestamps valid.
 
-  `Ok(true)` unconditionally is the failure mode to avoid: it would put the op in
-  `report.applied` on every pass, rewrite Layer 2 for an unchanged partition, and
-  break the assertion `crates/passband-dag/tests/sequence.rs:366` makes about
-  `Rename` ("an already-applied Rename is skipped"). One honest side effect of
-  `Ok(false)`, which I measured rather than reasoned about: the op stays at
-  `applied = 0` in the client's `naming_ops` table forever, so
-  `unapplied_op_count` stays above zero and `replay_naming_log` re-replays the
-  whole log on every later batch. In a probe that ingests a `CreateTopic` and
-  then a `Rename` to the slug the topic already has, the `Rename` returns
-  `Ingest::Skipped`, `unapplied_op_count` reads `1`, and
-  `retry_unapplied_ops` returns `Ok(0)` while the count stays at `1` — idle cost,
-  not a wrong partition. That is also today's behaviour for a `Rename` whose slug
-  is already equal and an `Unname` of an already-dissolved topic
-  (`replay.rs:111`, `:123`), which is why the `Rename` test above passes rather
-  than looping. Matching it is the conservative choice; special-casing
-  `PlaceMerge` to mark itself applied would put it out of step with the two ops
-  it behaves like — and §3.5's cost bound assumes one op per merge, not a
-  per-batch re-replay.
-- **Interaction with `prune_merge_homes` — the one real trap.** Ownership
-  maintenance drops a `merge_homes` row whenever the node's parents stop spanning
-  topics, and repairs one whose anchor has left the node's home (`ops.rs:601`,
-  `REQ-DAG-04`). `PlaceMerge` must therefore be *ordered*, not *re-asserted*.
-  Ordering is enough: an op's `authored_at_ms` is the post time, which is
-  necessarily earlier than any carve that later moves the node, so a from-scratch
-  replay applies `PlaceMerge` first and then lets §3.4's "already split before the
-  carve" arm re-point the anchor — which is exactly what the engine does when it
-  places a merge. What
-  must *not* happen is a second, conflicting `PlaceMerge` arriving for the same
-  node at a later time and overwriting the carve's re-pointing: that is what
-  `MergeAnchorConflict` (§3.2) refuses, and it is why I put the conflict rule in
-  the op rather than relying on ordering alone. A defensive "re-assert the anchor
-  on every replay pass" would be wrong for the same reason — it would undo a
-  legitimate carve on the Hub, where `REQ-DAG-06` currently holds.
-- **Determinism.** The op carries no clock and no ordering hint beyond
-  `authored_at_ms`, and the anchor is *inside* the signed bytes, so two mirrors
-  replaying the same log cannot derive different partitions. This is the property
-  (d) could not offer.
+| space `seq` | event | `authored_at_ms` |
+| --- | --- | --- |
+| `n` | `Post m` + `PlaceMerge { m, a }` | 2000 |
+| `n+1` | `Name(tops=[m])` → `C` (author's clock is behind) | 1000 |
+
+The live Hub applies them in `seq` order and ends with `{A, B, C}`. A replay that
+re-sorts by timestamp runs `Name` first. `m` has no anchor yet, so `Name` fails
+with `UnknownNode` and is skipped. Then `PlaceMerge` applies, and the one pass
+ends with `{A, B}` plus a skipped op. Conflicts go the same way: if `Q`
+(t=2000) was sequenced before a conflicting `P` (t=1000), the Hub keeps `Q`, an
+incremental replay that already applied `Q` keeps `Q`, and a fresh replay keeps
+`P`. None of this is specific to `PlaceMerge`. A `Rename` whose timestamp sorts
+before the `Name` that created its topic hits `UnknownTopic` at
+`replay.rs:116` and is skipped the same way today.
+
+#### 3.3.2 The rule: replay the stream in `seq` order
+
+Wherever an unbroken `seq` stream exists, Layer 2 is replayed in **space `seq`
+order** and never re-sorted. That covers Mirror sync, client delta and
+frontier catch-up, and the stored prefix in `HubStore::seed_naming`. `seq` order
+is exactly the order the live Hub applied, so fresh replay and incremental replay
+are the same computation by construction, whatever any clock says. The §3.3.1
+case replays as `PlaceMerge` then `Name`, and every copy ends with `{A, B, C}`.
+
+**"`seq` order" means the stream, not only the op log.** This is a finding from
+this round, measured with a throwaway `passband-dag` probe (deleted). It needs no
+`PlaceMerge` at all. Take one topic `general` with root `a` and two replies `x` and
+`m`. In `seq` order, `Name(tops=[m])` creates `c`, and then a merge `q` with
+`parents = [m, x]` is posted into `general`:
+
+| how the copy applies it | `home(q)` | `merge_homes[q]` | skipped ops | defects |
+| --- | --- | --- | --- | --- |
+| live, nodes and ops at their `seq` | `general` | `x` | — | 0 |
+| op log replayed over the full node set (every replay today) | **`c`** | **`m`** | 0 | 0 |
+| replay with nodes and ops interleaved by `seq` | `general` | `x` | 0 | 0 |
+
+When `q` is already present as `Name` runs, `q` is not yet split. The descendant
+closure therefore takes it into `c`, and §3.4 rule 3 records anchor `m`. Nothing
+is skipped and no defect is reported: the node silently ends up in the wrong room.
+Today's live Hub cannot reach this state, because `q` is a cross-topic merge and
+gets `UnattachedReply` (§2.5). So it is latent, exactly like `m`. It becomes
+reachable the moment #69 lands. Under this proposal, `q`'s own
+`PlaceMerge { q, x }`, committed with it right after its node, would then fail
+with `MergeAnchorConflict` on the replaying copy. A replay that sorts only the
+*ops* by `seq` still diverges, so **nodes must be inserted at their `seq` too.** The Hub
+already numbers both from one sequence (`dag_nodes.seq` and `space_events.seq`,
+RFC 003 §3.1, both from `next_seq`). #131's current text says "takes ops in seq
+order", and I have flagged this on it.
+
+What a copy needs in order to do that, on `origin/main`:
+
+- **Hub:** has the order. The naming log reads `ORDER BY seq`
+  (`store/sync.rs:29`, `store/naming.rs:794`), and so do the node reads.
+- **Client cache:** does not keep it. `naming_ops` has no `seq` column and
+  reloads `ORDER BY rowid` (`crates/passband-core/src/lib.rs:953`). That is
+  first-insert order, and it differs from `seq` for an op the client authored
+  before the Hub sequenced it.
+- **Frontier diff:** delivers nodes and the naming log as two separate lists
+  (`FrontierReply`), and `causal_order` places every op after every node
+  (`crates/passband-core/src/sync.rs:165`). That is the full-node-set shape in
+  the middle row above.
+
+Carrying the interleaving is #131's to design. The contract here only needs the
+rule.
+
+#### 3.3.3 What `ReplayReport` means on the `seq` path
+
+Each op has exactly one outcome at its `seq` position, and that outcome is
+**final**:
+
+| outcome | when | final? |
+| --- | --- | --- |
+| applied (`Ok(true)`) | the op changed Layer 2 | yes |
+| no-op (`Ok(false)`) | the state already matched the op's postcondition (§3.3.5) | yes |
+| skipped (`Err`, in `report.skipped`) | the op fails §3.4 *at its position* | yes. Every copy holds the same state at that position, so every copy skips it. It is never retried later, because applying it later is an out-of-order apply, which is the §3.3.1 divergence. |
+| *not an outcome:* referenced node absent | the copy holds an incomplete prefix | Under `seq` order a node always precedes any op that names it, so an absent node means a gap. The replayer stops at that `seq` and resumes there once the gap is filled; the fetch path has to fill the gap rather than hand over a later batch. It MUST NOT mark the op skipped and continue past it. |
+
+So `ReplayReport.skipped` is final for the pass and for that prefix, and no retry
+loop is needed. On the `seq` path this replaces two behaviours. The first is
+Core's store-unapplied-then-retry mechanism (`applied = 0`, `retry_unapplied_ops`
+at `lib.rs:773`, `replay_naming_log` at `:908`), which re-applies a stored op
+after ops sequenced later. The second is this document's own earlier claim that a
+carve arriving before its anchor is "skipped-and-retried". Both stay legitimate
+on the recovery path (§3.3.6), where there is no order to violate.
+
+#### 3.3.4 Conflicts and pre-existing anchors
+
+Under `seq` order the **first-sequenced** placement wins. A later conflicting
+`PlaceMerge` is `Err(MergeAnchorConflict)`: skipped and final on replay, and
+refused at admission when it is live. The outcomes match. No arrival-order
+independence is claimed for the `seq` path, because none is needed: a `seq`
+stream has exactly one order. A `PlaceMerge` compares against whatever anchor the
+state holds at its position. An equal anchor gives `Ok(false)`, and a different
+one is a conflict. That holds whether the anchor came from an earlier
+`PlaceMerge` or from a carve that re-pointed it (§3.4 rule 3), so a late or
+retroactive op can never undo a carve.
+
+#### 3.3.5 The replay arm's contract
+
+Applying the same stream twice is a no-op, because setting
+`merge_homes[node] = continued_parent` when it already holds that value changes
+nothing. That is a property of the *return value*, not of the mutation, so the
+arm at `crates/passband-dag/src/replay.rs:77` must return:
+
+| state it finds | return | consequence |
+| --- | --- | --- |
+| `merge_homes[node]` already `== continued_parent` | `Ok(false)` | not in `report.applied`; a second pass adds nothing |
+| row absent, node present, parents split | `Ok(true)` after inserting | op recorded in `report.applied`, Layer 2 rewritten once |
+| node absent from the state | `Err(RefusalCode::UnknownNode)` | on the `seq` path this is a gap: stop and resume (§3.3.3); on the recovery path it is skipped |
+| a *different* anchor already set | `Err(RefusalCode::MergeAnchorConflict)` | skipped and final; the first-sequenced placement stands (§3.3.4) |
+
+Returning `Ok(true)` unconditionally is the failure mode to avoid. It would put
+the op in `report.applied` on every pass, rewrite Layer 2 for an unchanged
+partition, and break the assertion that `crates/passband-dag/tests/sequence.rs:366`
+makes about `Rename` ("an already-applied Rename is skipped"). One side effect of
+`Ok(false)` on today's code, measured in round 3: the op stays at `applied = 0` in
+the client's `naming_ops` table, so `unapplied_op_count` stays above zero and
+`replay_naming_log` re-replays the whole log on every later batch. In the probe, a
+`Rename` to the slug the topic already had returned `Ingest::Skipped`,
+`unapplied_op_count` read `1`, and `retry_unapplied_ops` returned `Ok(0)`. That is
+idle cost, not a wrong partition, and it is today's behaviour for an equal-slug
+`Rename` and for an already-dissolved `Unname` too. It is also a symptom of the
+retry loop §3.3.3 retires on the `seq` path. Once every outcome is final, nothing
+waits at `applied = 0`.
+
+**Interaction with `prune_merge_homes`.** Ownership maintenance drops a
+`merge_homes` row whenever the node's parents stop spanning topics. It also
+repairs a row whose anchor has left the node's home (`ops.rs:601`,
+`REQ-DAG-04`). So `PlaceMerge` must be *ordered*, not *re-asserted*, and `seq`
+supplies the order. `PlaceMerge` commits in the same transaction as its `Post`
+(§3.1 item 3), so its `seq` is adjacent to the node's. It therefore precedes every
+op that can name the node, since no carve can reference `m` before `m` is in the
+stream. That holds regardless of `authored_at_ms`. An earlier draft argued this
+from the timestamp ("necessarily earlier than any carve"), and that argument was
+wrong (§3.3.1). After `PlaceMerge`, §3.4's "already split before the carve" arm
+re-points the anchor exactly as the engine does live. A defensive "re-assert the
+anchor on every replay pass" would undo a legitimate carve on the Hub, where
+`REQ-DAG-06` holds.
+
+**Determinism.** The anchor sits *inside* the signed bytes, and the order is the
+Hub's `seq`. Neither depends on a client clock, so two copies replaying the same
+stream cannot derive different partitions. Option (d) could not offer this.
+
+#### 3.3.6 The `seq`-less recovery path is best-effort, and §4 does not cover it
+
+A Space rebuilt without an unbroken `seq` stream replays by
+`(prev_op_id causal edges, authored_at_ms, op_id)`, skipping any op that no longer
+satisfies §3.4 (RFC 001 §3.6, line 201). That covers RFC 003 §1.4 resurrection
+from client caches in Import/Seed mode. Under that order a skewed clock can still
+skip a dependent carve, as in the §3.3.1 example. Core signs `prev_op_id: None`,
+so no causal hint rescues it. **A rebuilt Space may therefore legitimately differ
+from the Hub it replaces, and §4's convergence check covers `seq` replay only.**
+This proposal changes no `prev_op_id` writer and adds no fixed-point loop. Two
+consequences are worth writing down rather than leaving for an implementer to
+discover:
+
+- **A stream must record the order it was applied in.** Any Hub stream that
+  copies will later replay by `seq` has to be one whose `seq` order reproduces the
+  Layer 2 rows the Hub committed. Today `seed_naming` breaks that: it replays the
+  combined log in timestamp order (`store/naming.rs:477`) and then appends the
+  fresh ops with new `seq`s in *upload* order (`:501-503`). For a live Hub merging
+  a `HealPush`, the natural fix is to replay the stored prefix in `seq` order,
+  apply the healed suffix after it in recovery order, and assign the suffix's
+  `seq`s in the order it was applied. Seed mode is harder. Every stored op there
+  is itself recovered, and today's re-replay of the whole log in recovery order is
+  what keeps uploads order-independent. The choice is between sequencing in
+  applied order on each upload and re-sequencing when the Hub leaves seed mode.
+  That belongs to #131 and the owner (§7), not to this document.
+- **`REQ-SYN-10`'s wording is ambiguous on exactly this point** (§7).
 
 ### 3.4 Backward compatibility
 
@@ -447,8 +589,8 @@ Recommended handling, in order:
    peers cannot decline gracefully.
 
 **Prerequisites, stated as issues rather than implied.** Adopting (a) is not
-implementable until two open issues land, and the owner should weigh them as part
-of the decision:
+implementable until these open issues land, and the owner should weigh them as
+part of the decision:
 
 - **#69** — the admission gap. `Frame` has no `target_topic`, so `layer2::admit`
   cannot be told the anchor and refuses the merge (§2.5). Without this, no Hub
@@ -456,18 +598,40 @@ of the decision:
   nothing to record.
 - **#78** — the live-write gap. `hub.rs:582` refuses *every* live `NamingOp` with
   `DisconnectedRun`, so even a perfect `PlaceMerge` cannot be submitted today.
+- **#131** — the replay-order gap. `passband_dag::replay` re-sorts by client
+  timestamp even where a `seq` stream exists, and a Mirror, a seed or a catch-up
+  therefore does not reproduce the Hub's own application order (§3.3.1). Every
+  convergence claim in §4 rests on `seq`-order replay, so this is a prerequisite
+  of the *guarantee*, not just of the op. It also owns carrying the node/op
+  interleaving to a copy and making a stream's `seq` order match the order it was
+  applied in (§3.3.6).
 
-Both are pre-existing and independently motivated; recording them here is about
-not letting a reader conclude the only missing piece is a CBOR tag.
+All three are pre-existing and independently motivated; recording them here is
+about not letting a reader conclude the only missing piece is a CBOR tag.
 
-**Already-mirrored spaces heal, once the op can be posted.** A `PlaceMerge` may be
-posted *retroactively* for a node that is already unplaced — a mirror that synced
-before the fix, or a node that arrived through a `HealPush`/seed without its anchor.
-Replay then repairs the partition on every copy, and `replay_naming_log` leaves a
-skipped op at `applied = 0` so it is retried on the next pass rather than lost. That
-makes the change additive: no migration, no re-sync, no `epoch` bump. This is the
-one place the prerequisites bite — a retroactive op is itself a live `NamingOp`, so
-it needs #78 to be submittable at all.
+**Already-mirrored spaces heal only from the op's `seq` forward, and that is worth
+being exact about.** A `PlaceMerge` may be posted *retroactively* for a node that
+is already unplaced — a mirror that synced before the fix, or a node that arrived
+through a `HealPush`/seed without its anchor. On the `seq` path that op takes the
+next `seq`, so:
+
+- A node that is merely **unplaced** gets its anchor, and every copy that replays
+  the stream applies the op at that position. From there on the copies agree, and
+  a later carve of the node works. So it is additive: no migration, no re-sync, no
+  `epoch` bump. This is the common case today — nothing on `origin/main` can create
+  such an anchor live (§2.5), so the nodes needing one are exactly the unplaced
+  ones.
+- A carve that was **already skipped** because the anchor did not exist at its
+  `seq` stays skipped and final (§3.3.3). A late op cannot retroactively apply it,
+  because that is precisely the out-of-order apply §3.3.1 shows diverging. The
+  repair is a new signed op (re-running the `Name`) at a fresh `seq`, which is
+  ordinary Layer 2 traffic, not a special case. An earlier draft claimed replay
+  "leaves a skipped op at `applied = 0` so it is retried on the next pass"; that
+  was true of the timestamp path, where a late-sorting anchor could rescue it by
+  accident, and it is not the contract `seq` order gives.
+
+Either way the prerequisites bite: a retroactive op is itself a live `NamingOp`,
+so it needs #78 to be submittable at all.
 
 ### 3.5 Cost
 
@@ -508,38 +672,80 @@ signature, not of this decision.
 
 ## 4. The convergence check this decision has to pass
 
-The acceptance test for whatever the owner picks — expressed as the two-topic
-case from §2.3, with the fix in place:
+The acceptance test for whatever the owner picks. It is the two-topic case from
+§2.3 with the fix in place, **replayed in space `seq` order** (§3.3.2).
+
+**Case 1 — the merge, then a carve, then a reversal.**
 
 ```text
-A = general (root a)   B = nix (root b)   m.parents = [b, a]
+A = general (root a)   B = nix (root b)   m.parents = [b, a]   m.authored_at_ms = 2000
 
-1. Post a → NewTopic(A)                    Hub: A.origins={a}
-2. Post b → NewTopic(B)                    Hub: B.origins={b}
-3. Post m, target_topic=A, + PlaceMerge{m, a}
-                                           Hub: merge_homes[m]=a, home(m)=A,
-                                                A.leaves={m}
-4. Name(tops=[m], slug="merged", id=C)     Hub: Ok → C
-5. Unname(C)                               Hub: m returns to A  (NOT B)
+seq n+0  Post a → NewTopic(A)                Hub: A.origins={a}
+seq n+1  Post b → NewTopic(B)                Hub: B.origins={b}
+seq n+2  Post m, target_topic=A, + PlaceMerge{m, a}
+                                             Hub: merge_homes[m]=a, home(m)=A,
+                                                  A.leaves={m}
+seq n+3  Name(tops=[m], slug="merged", id=C) Hub: Ok → C
+seq n+4  Unname(C)                           Hub: m returns to A  (NOT B)
 
-A fresh mirror replaying 1–5 through passband-dag MUST reach:
+A fresh mirror replaying the stream through passband-dag MUST reach:
    home(m) = A, merge_homes[m] = a,
    A.leaves/B.leaves byte-identical to the Hub,
-   topics == {A, B} after step 5,
+   topics == {A, B} after the Unname,
    zero OwnershipDefect entries,
    and zero skipped ops in ReplayReport.
 ```
 
-The clause today's code fails is not the last one — a *mirror* fails at step 4
-(`Name` skipped), while a *live Hub* never reaches step 3 at all (`UnattachedReply`,
-§2.5). Both belong in the check, because "the Hub accepted it" is itself part of
-what has to be true before a mirror can converge. I would want this as a
-conformance test with both halves asserted (`REQ-SYN-04` for the mirror half,
-`REQ-DAG-04` for the row), and the Hub half is what makes it fail *loudly* rather
-than silently passing on a mirror that never got the merge. Step 5 is the
-`parents[0]` trap from §2.4 — a mirror that re-derives the anchor lands `m` in `B`
-and would pass a naive "did the node come back?" check while being in the wrong
-room.
+**Case 2 — the same stream, with the carve's clock behind the merge's.** This is
+the round-3 defect, and it is legal: RFC 001 §2.5 rule 5 accepts old timestamps, so
+`Name` at the later `seq` can carry an earlier `authored_at_ms`. Nothing about the
+expected result changes, which is the point.
+
+```text
+seq n+2  PlaceMerge{m, a}      authored_at_ms = 2000
+seq n+3  Name(tops=[m]) → C    authored_at_ms = 1000    (author's clock is behind)
+
+seq-order replay: PlaceMerge applies at n+2, Name applies at n+3  → {A, B, C}
+timestamp replay: Name runs first, skipped for UnknownNode, then PlaceMerge
+                  → {A, B} plus a skipped op                      ← the defect
+```
+
+**Case 3 — a merge posted after a carve, so the node/op interleaving matters.**
+This one needs no `PlaceMerge`, and it reproduces today in the pure engine
+(`ops::post` with `target_topic`), which is how §3.3.2 measured it. On a live Hub it
+is latent for the `§2.5` reason: `q` is itself a cross-topic merge. It fails if a
+copy replays the op log over the whole node set instead of interleaving nodes and
+ops by `seq`.
+
+```text
+seq k+0  Post a → NewTopic(general)
+seq k+1  Post x, parents=[a] into general
+seq k+2  Post m, parents=[a] into general
+seq k+3  Name(tops=[m]) → c
+seq k+4  Post q, parents=[m, x], into general   (m is already in c by now)
+
+MUST reach: home(q) = general, merge_homes[q] = x
+Replaying only the ops over the full node set instead gives home(q) = c and
+merge_homes[q] = m — with zero skipped ops and zero defects, i.e. silent.
+```
+
+Today's code fails Case 1 at the `Name` on a *mirror* (`Name` skipped) and at step 3
+on a *live Hub* (`UnattachedReply`, §2.5). Cases 2 and 3 fail for a different,
+upstream reason: the replay is not in `seq` order at all (#131). All three belong
+in the check, because "the Hub accepted it" and "the copy replayed it in the Hub's
+order" are both part of what has to be true before a mirror can converge. I would
+want this as a conformance test with each half asserted (`REQ-SYN-04` for the
+mirror half, `REQ-DAG-04` for the row), and the Hub half is what makes it fail
+*loudly* rather than silently passing on a mirror that never got the merge. The
+`Unname` is the `parents[0]` trap from §2.4: a mirror that re-derives the anchor
+lands `m` in `B` and would pass a naive "did the node come back?" check while being
+in the wrong room.
+
+**What this section deliberately does not cover.** A Space rebuilt without an
+unbroken `seq` stream (RFC 003 §1.4, Import/Seed) is replayed in recovery order
+and may legitimately differ from the Hub it replaces. Cases 1–3 are claims about a
+`seq` stream, and the recovery path is out of scope by RFC 001 §3.6's own wording
+(§3.3.6).
 
 ---
 
@@ -574,6 +780,26 @@ the verified `SignedNamingOp` suffix" currently reads as sufficient:
 > (`REQ-DAG-15`); a `merge_homes` row derived from a request field is not
 > reproducible from the log and MUST NOT be served as Layer 2 state.
 
+**No new ordering requirement is needed, and that is deliberate.** RFC 001 §3.6
+already says the total order "is fixed by space seq or recovery replay"
+(line 183), and reserves the timestamp order for a rebuild without an unbroken
+`seq` stream (line 201). §3.3 is an application of that sentence, not an addition
+to it: the defect is #131 implementing only the second half. One clarifying
+sentence in §3.6 would still help an implementer, because "fixed by space seq"
+does not say that nodes and ops interleave on the same sequence (§3.3.2):
+
+> Within a Space that has an unbroken `seq` stream, Mirror sync, client catch-up
+> and Hub recovery MUST replay Layer 2 in space `seq` order with nodes and ops
+> interleaved as they were sequenced, and MUST NOT re-sort that stream. An op that
+> fails §3.4 at its position is skipped permanently. The
+> `(prev_op_id, authored_at_ms, op_id)` order applies only to a Space rebuilt
+> without an unbroken `seq` stream (RFC 003 §1.4), whose result may legitimately
+> differ from the Hub it replaces.
+
+This proposal does **not** change any `prev_op_id` writer. Core's
+`prev_op_id: None` (`engine.rs:609`) is fine under `seq` order, and no timestamp
+is treated as submission order anywhere in §3.
+
 ---
 
 ## 6. What this PR does not do
@@ -582,8 +808,9 @@ the verified `SignedNamingOp` suffix" currently reads as sufficient:
   `layer2::admit` change. This is the contract decision the issue asks for, and
   the code follows it in its own PR. I did *temporarily* add the variant three
   times — to measure §3.5, to make the compiler enumerate every dispatch site in
-  §3.1, and to probe the `Ok(false)` / `applied = 0` behaviour in §3.3 — and every
-  probe was reverted; the tree carries only this document.
+  §3.1, and to probe the `Ok(false)` / `applied = 0` behaviour in §3.3 — and I ran
+  one throwaway pure-`passband-dag` test for the node/op interleaving in §3.3.2;
+  every probe was reverted and the tree carries only this document.
 - **No guessed placements.** I did not add a "pick the lowest topic id" fallback
   anywhere, and I am not proposing one: §3.4 is explicit that a guessed anchor
   moves a node on reversal.
@@ -619,12 +846,31 @@ the verified `SignedNamingOp` suffix" currently reads as sufficient:
    replay time. That is the smaller op and it matches `merge_homes`'s own shape
    (RFC 001 §3.1: "which parent, not which topic"). The cost is that if a carve
    later moves that parent to another topic, the op no longer says which room the
-   merge was posted into. §3.3 argues ordering covers this, but the owner should
-   confirm the derived form is intended, since naming a topic as well would be
-   redundant *most* of the time and authoritative exactly once.
-6. **Should the two gaps ship as one decision or two?** §2.5 shows admission (#69)
-   and transmission (#78) are separate code paths with separate issues. Treating
-   this document as the transmission half and #69 as its sibling keeps each PR
-   reviewable; folding them together would put a `Frame` change and a naming-op
-   change in one diff. *Recommendation:* keep them separate, but land the RFC text
-   for both together so the contract is never half-true.
+   merge was posted into. §3.3.5 argues the op's `seq` position covers this — it
+   precedes every carve that can move the parent — but the owner should confirm
+   the derived form is intended, since naming a topic as well would be redundant
+   *most* of the time and authoritative exactly once.
+6. **Should the gaps ship as one decision or several?** §2.5 shows admission (#69)
+   and transmission (#78) are separate code paths with separate issues, and
+   replay order (#131) is a third. Treating this document as the transmission
+   half, #69 as its sibling and #131 as the harness both convergence claims rest
+   on keeps each PR reviewable; folding them together would put a `Frame` change,
+   a naming-op change and a replay-entry-point change in one diff.
+   *Recommendation:* keep them separate, but land the RFC text for all of them
+   together so the contract is never half-true.
+7. **Seed-mode sequencing (§3.3.6).** A Hub in Import/Seed mode must end up with a
+   stream whose `seq` order reproduces the Layer 2 rows it committed, so a later
+   Mirror can replay it. Today it appends recovered ops in upload order while
+   applying them in timestamp order. Does the owner want `seq`s assigned in applied
+   order on each upload, or a re-sequencing pass when the Hub leaves seed mode?
+   *Recommendation:* undecided — it depends on whether seed mode may rewrite
+   `seq`, which is the same question RFC 003 §2.3's `epoch` bump answers for
+   failover. It belongs to #131.
+8. **`REQ-SYN-10`'s "identical" (§3.3.6).** As written, a client-seeded
+   replacement MUST "reconstruct an identical DAG and single-home topic partition
+   for all recovered nodes". Read strictly, that is unachievable on the recovery
+   path, whose order is best-effort and may legitimately differ from the lost Hub.
+   *Recommendation:* scope "identical" to the recovered op set (every copy of the
+   same caches agrees, and every signature verifies) and state separately that the
+   result may differ from the lost Hub. That is a decision for the owner, and this
+   document does not assume it in §4.
