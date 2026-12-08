@@ -1,0 +1,154 @@
+import Foundation
+
+// MARK: - Recognising a governance row
+
+/// Which `NodeKind` a governance row is, by wire discriminant (RFC 001 §2.3).
+///
+/// A separate type rather than four `== 5`/`== 8` comparisons, because the
+/// stream, the inspector and the proposal projection all have to agree about
+/// which rows are governance and which are ordinary messages.
+enum GovernanceNodeKind: UInt16, CaseIterable {
+    case proposal = 5
+    case governance = 6
+    case crystallize = 7
+    case proposalDecision = 8
+    case vote = 9
+
+    init?(rowKind: UInt16) { self.init(rawValue: rowKind) }
+}
+
+// MARK: - Governance rows in the stream
+
+extension StreamRow {
+    /// The governance kind of this row, when it is one.
+    var governanceKind: GovernanceNodeKind? { GovernanceNodeKind(rowKind: kind) }
+
+    /// Whether this row is a proposal a card describes.
+    var isProposal: Bool { governanceKind == .proposal }
+    var isProposalDecision: Bool { governanceKind == .proposalDecision }
+    var isVote: Bool { governanceKind == .vote }
+    var isCrystallize: Bool { governanceKind == .crystallize }
+    var isGovernanceEvent: Bool { governanceKind == .governance }
+
+    /// A governance row's own words, or the honest reason it has none.
+    ///
+    /// `FfiEntry.text` decodes messages, posts and system events. Everything
+    /// else arrives with `text == nil` *and* `payloadPresent == true`, which the
+    /// generic row renders as "Body unavailable on this device" — true, but
+    /// useless. A governance row is not a broken message, so it says what it is.
+    var governanceLine: String? {
+        guard let kind = governanceKind else { return nil }
+        switch kind {
+        case .proposal:
+            return "A proposal. Its details do not reach this device yet, so the card shows the "
+                + "signer, the time and whether you could decide it."
+        case .proposalDecision:
+            return "A decision on a proposal."
+        case .vote:
+            return "A ballot."
+        case .crystallize:
+            return "A link from a board post to the messages it was written from."
+        case .governance:
+            return "A change to this room's settings."
+        }
+    }
+}
+
+// MARK: - Projection
+
+/// Builds the proposal cards a room holds, from rows core already returned.
+///
+/// This is a projection, not a decoder: it reads `kind`, `author`,
+/// `authoredAtMs`, `parents` and `id`, all of which `FfiEntry` carries. It
+/// deliberately does **not** read `text`, because `FfiEntry.text` is empty for
+/// every proposal — so the card's `content` is `.unreadable` and the card says
+/// so. When a proposal payload reaches the app, this is the one place that
+/// changes; the gate, the views and the tests all read `ProposalCard`.
+///
+/// No decision is attributed to a proposal: `ProposalDecision.proposal` is
+/// payload data, out of reach here, so inventing a "pending"/"approved" state
+/// from row order would be exactly the kind of guess RFC 005 §4 rules out.
+enum ProposalProjection {
+    /// The cards for a room, in the stream's order.
+    static func cards(
+        rows: [StreamRow],
+        people: PeopleDirectory,
+        agents: [Data: AgentIdentity] = [:],
+        now: Date
+    ) -> [ProposalCard] {
+        rows.compactMap { row in
+            guard row.isProposal else { return nil }
+            return card(row: row, people: people, agents: agents, now: now)
+        }
+    }
+
+    static func card(
+        row: StreamRow,
+        people: PeopleDirectory,
+        agents: [Data: AgentIdentity] = [:],
+        now: Date
+    ) -> ProposalCard? {
+        guard row.isProposal else { return nil }
+        // The authority this device can honestly claim for the reader: no grant
+        // has reached it (`PeopleDirectory` knows of none), so nothing is held.
+        return ProposalCard(
+            id: row.id,
+            author: authorship(signer: row.author, people: people),
+            authored: row.authoredAt,
+            content: .unreadable,
+            // A proposal's expiry is part of its payload (RFC 005 §4), which is
+            // not readable here. `nil` means "not known", never "never expires".
+            expiresAt: nil,
+            // No decision is attributable from the rows this device holds, and
+            // the clock cannot close a proposal whose expiry is unreadable, so
+            // every proposal this build can build is open.
+            phase: .proposed,
+            authority: .none,
+            agent: agents[row.author]
+        )
+    }
+
+    /// Who signed it. A delegation is payload data (`on_behalf_of`), so this
+    /// build never has one to verify and says so by having none.
+    ///
+    /// A principal this device cannot name is reported as such here rather than as
+    /// `people.name(of:)`'s fallback: the card is about provenance, and
+    /// "Unknown 00d3dd5d" on a proposal's signer reads like a broken id instead of
+    /// like a person this device has no name for.
+    static func authorship(signer: Data, people: PeopleDirectory) -> ProposalAuthorship {
+        ProposalAuthorship(
+            signer: signer,
+            signerName: people.hasName(for: signer) ? people.name(of: signer) : "Someone not in this device's people",
+            onBehalfOf: nil,
+            unverifiedClaim: nil
+        )
+    }
+}
+
+// MARK: - Advisory and poll cards
+
+extension ProposalCard {
+    /// What the card leads with when it has contents to describe, else what this
+    /// build can say about a proposal it cannot read.
+    var cardTitle: String {
+        if case .unreadable = content { return "A proposal this build cannot read" }
+        return title
+    }
+
+    /// The gate for this card, in this build's honest state.
+    ///
+    /// A thin convenience over `ProposalGate.gate` that supplies the two walls
+    /// the app really has (`GovernanceAvailability`) and no reviewer state, so a
+    /// card with no preview reports `previewRequired` rather than a claim.
+    func defaultGate(viewer: Data, now: Date, decision: ProposalReview.Decision) -> ApprovalGate {
+        ProposalGate.gate(
+            card: self,
+            review: nil,
+            viewer: viewer,
+            now: now,
+            decision: decision,
+            trust: GovernanceAvailability.digestTrust,
+            endpoint: GovernanceAvailability.endpoint
+        )
+    }
+}

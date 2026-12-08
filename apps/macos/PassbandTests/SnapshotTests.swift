@@ -252,6 +252,8 @@ final class SnapshotTests: XCTestCase {
             RefusalNoteSnapshot(), named: "14-refusals-inline",
             size: NSSize(width: 560, height: 620), into: dir
         )
+
+        try await renderGovernanceFrames(into: dir)
     }
 }
 
@@ -356,5 +358,211 @@ private struct UnreadModesSnapshot: View {
         .padding(Theme.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Roles.canvas)
+    }
+}
+
+// MARK: - M1-13d frames
+
+/// The proposal, badge and Duplex frames.
+///
+/// A real store cannot hold a proposal (nothing can enqueue one), so the proposal
+/// frames are rendered from hand-built cards at the sizes a person reads them —
+/// the same view the pane draws, with the same gate. The Duplex frames are a real
+/// session over a real seeded room.
+extension SnapshotTests {
+    private func governanceCard(
+        _ content: ProposalCard.Content,
+        authority: ProposalAuthority = ProposalAuthority(canDecide: true, holdsAction: false),
+        author: ProposalAuthorship? = nil,
+        agent: AgentIdentity? = nil,
+        expires: Date? = nil
+    ) -> ProposalCard {
+        ProposalCard(
+            id: Data(repeating: 0x7A, count: 32),
+            author: author ?? ProposalAuthorship(
+                signer: Data.demoID("person:Ines"), signerName: "Ines"
+            ),
+            authored: Date(timeIntervalSince1970: 1_700_000_000),
+            content: content,
+            expiresAt: expires,
+            phase: .proposed,
+            authority: authority,
+            agent: agent
+        )
+    }
+
+    private func agentIdentity() -> AgentIdentity {
+        AgentIdentity(
+            principal: Data.demoID("agent:curator"),
+            badge: AgentIdentity.Badge(label: "Agent", modelHint: "local"),
+            runtime: .mcpBridge,
+            requested: [.propose],
+            operatorDisclosure: OperatorDisclosure.operatorDisclosure(
+                principal: Data.demoID("person:Ellie"), name: "Ellie", verified: true
+            )
+        )
+    }
+
+    func renderGovernanceFrames(into dir: URL) async throws {
+        // 1. A delegated carve proposal: signer, "on behalf of", the action's
+        //    capability, and the gate's reasons in reading order.
+        let model = try await seededModel()
+        let delegated = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [model.rows[1].id, model.rows[2].id])),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                onBehalfOf: .init(principal: Data.demoID("person:Ines"), name: "Ines")
+            ),
+            agent: agentIdentity(),
+            expires: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(delegated, model)]),
+            named: "1-proposal-card-delegated", size: NSSize(width: 620, height: 700), into: dir
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(delegated, model)]),
+            named: "1b-proposal-card-delegated-dark", dark: true,
+            size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 2. An advisory, which can never be approved, and a poll with a masked
+        //    tally until you vote — including the note that it is not secret.
+        let advisory = governanceCard(
+            .advisory(
+                AdvisoryContent(
+                    title: "Second mirror in Frankfurt",
+                    details: "A mirror closer to the EU members would cut sync time to under a second.",
+                    assignees: [.init(principal: Data.demoID("person:Ada"), name: "Ada")]
+                )
+            ),
+            authority: .none
+        )
+        let poll = governanceCard(
+            .poll(
+                PollContent(
+                    question: "Move design review to Thursdays?",
+                    options: ["Thursday", "Keep Tuesday"],
+                    multiSelect: false,
+                    allowChangeUntilClose: true,
+                    closesAt: Date(timeIntervalSince1970: 1_800_000_000),
+                    ballotPermission: GovernanceAvailability.ballotPermission
+                )
+            ),
+            authority: .none
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(advisory, model), (poll, model)]),
+            named: "2-advisory-and-poll", size: NSSize(width: 620, height: 900), into: dir
+        )
+
+        // 3. The agent identity card, with and without a verified operator.
+        let unverified = AgentIdentity(
+            principal: Data.demoID("agent:quiet"), badge: .init(label: "Agent", modelHint: nil),
+            runtime: .quickPrompt, requested: [.propose, .react],
+            operatorDisclosure: .withheld
+        )
+        try renderView(
+            AgentCardSnapshot(identities: [
+                ("with a verified operator", agentIdentity()),
+                ("no attestation this device can verify", unverified),
+            ]),
+            named: "3-agent-identity-card", size: NSSize(width: 420, height: 420), into: dir
+        )
+
+        // 4. The Duplex split over a real seeded room: sources, a draft, and a
+        //    citation pointing at an exact span.
+        let duplex = try await seededModel()
+        duplex.toggleSelectionMode()
+        _ = await duplex.select(duplex.rows[1])
+        _ = duplex.beginDuplex()
+        if let session = duplex.duplexSession, let source = duplex.rows.first(where: { session.sources.contains($0.id) }),
+           let text = source.text {
+            let words = text.split(separator: " ").prefix(4).joined(separator: " ")
+            if let range = text.utf8Range(of: words) {
+                _ = duplex.citeInDuplex(
+                    QuoteSpan(node: source.id, start: range.lowerBound, end: range.upperBound)
+                )
+            }
+            duplex.updateDuplex(
+                title: "Sessions reconnect on their own",
+                body: "After the hub upgrade, existing sessions came back without a restart. "
+                    + "Drafts survive too: they are signed when queued, so a retry sends the same node."
+            )
+        }
+        // The inspector is closed for this frame: the split is the subject.
+        duplex.inspectorPresented = false
+        try render(duplex, named: "4-duplex-split", into: dir)
+        if let session = duplex.duplexSession {
+            // The pane on its own, in a frame it cannot grow out of: this is how
+            // to tell a pane that overflows from a split that mis-sizes it.
+            try renderView(
+                FixedPane { DuplexPane(session: session, model: duplex) {} },
+                named: "4z-duplex-alone-560", size: NSSize(width: 560, height: 700), into: dir
+            )
+        }
+        try render(duplex, named: "4b-duplex-split-dark", dark: true, into: dir)
+        duplex.closeDuplex()
+        try render(duplex, named: "5-duplex-closed-stream-restored", into: dir)
+    }
+}
+
+/// One or more proposal cards, at the width the Structure pane gives them.
+private struct ProposalCardSnapshot: View {
+    let cards: [(ProposalCard, AppModel)]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                ForEach(Array(cards.enumerated()), id: \.offset) { _, entry in
+                    ProposalCardView(card: entry.0, model: entry.1)
+                }
+            }
+            .padding(Theme.Spacing.lg)
+        }
+        .frame(width: 620, height: cards.count > 1 ? 900 : 700, alignment: .topLeading)
+        .background(Roles.canvas)
+    }
+}
+
+/// The identity card, for two agents with different attestation states.
+private struct AgentCardSnapshot: View {
+    let identities: [(String, AgentIdentity)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            ForEach(Array(identities.enumerated()), id: \.offset) { _, entry in
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text(entry.0)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                    AgentCard(identity: entry.1, name: entry.1.badge.label)
+                }
+                .padding(Theme.Spacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Roles.card))
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(width: 420, height: 420, alignment: .topLeading)
+        .background(Roles.canvas)
+    }
+}
+
+
+/// A view pinned to a known size, so a snapshot of it cannot grow to its
+/// intrinsic height (which is how `maxHeight: .infinity` in an `NSHostingView`
+/// once produced a 1120x14212 frame).
+private struct FixedPane<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .frame(width: 560, height: 700, alignment: .topLeading)
+            .background(Roles.canvas)
     }
 }

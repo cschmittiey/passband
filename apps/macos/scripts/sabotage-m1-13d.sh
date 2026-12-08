@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# Sabotage sweep for M1-13d: every mutation must make at least one test fail.
+#
+# Run from anywhere; paths resolve from this file's own location, and it reuses a
+# single build directory (a run is ~26 x 20s, not 26 full builds).
+#
+# Three rules, each learned the hard way on this repo:
+#
+#   1. **A mutation must provably change the file.** Each one is its own Python
+#      file under $work, and the applied-check compares a checksum before and
+#      after. On 13c two mutations silently applied nothing through a heredoc
+#      escaping slip, and "no failures" then read as a coverage gap.
+#   2. **A build failure is BROKEN, not CAUGHT.** Counting a non-compiling tree
+#      as caught reports a typo as coverage.
+#   3. **A run that executed no tests is BROKEN.** A renamed test filter can run
+#      zero tests and exit 0, which looks like a MISSED mutation.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+cd "$ROOT"
+
+APP=apps/macos
+B=Passband
+GOV=$APP/$B/Model/Governance.swift
+PRES=$APP/$B/Model/GovernancePresentation.swift
+DECK=$APP/$B/Model/CommandDeck.swift
+MODEL=$APP/$B/Model/AppModel.swift
+ROLES=$APP/$B/Theme/ThemeRoles.swift
+EXTRA=("$APP/$B/Model/ProposalCard.swift" "$APP/$B/Model/ProposalRefusal.swift"
+       "$APP/$B/Views/ProposalCardView.swift" "$APP/$B/Views/StreamRowView.swift")
+FILES=("$GOV" "$PRES" "$DECK" "$MODEL" "$ROLES" "${EXTRA[@]}")
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/pb-sabotage-13d.XXXXXX")
+for file in "${FILES[@]}"; do
+  mkdir -p "$work/backup/$(dirname "$file")"
+  cp "$file" "$work/backup/$file"
+done
+
+restore() { for file in "${FILES[@]}"; do cp "$work/backup/$file" "$file"; done; }
+trap 'restore; rm -rf "$work"' EXIT
+
+caught=0; missed=0; broken=0; notapplied=0
+
+# run <number> <name> <path-var>   (mutation is $work/<number>.py)
+run() {
+  local step="$1" name="$2" path="$3"
+  local before after out
+  before=$(shasum "$path" | cut -d' ' -f1)
+  if ! python3 "$work/$step.py" "$path"; then
+    echo "BROKEN  $name  <-- the mutation script failed"
+    broken=$((broken + 1)); restore; return
+  fi
+  after=$(shasum "$path" | cut -d' ' -f1)
+  if [ "$before" = "$after" ]; then
+    echo "NOT-APPLIED  $name  <-- the mutation matched nothing"
+    notapplied=$((notapplied + 1)); restore; return
+  fi
+  out="$(xcodebuild -project "$APP/Passband.xcodeproj" -scheme Passband \
+    -destination 'platform=macOS' test 2>&1)"
+  if grep -qE 'Failing tests:|TEST FAILED' <<<"$out"; then
+    echo "CAUGHT  $name"; caught=$((caught + 1))
+  elif grep -qE '^[^ ]*error: |TEST BUILD FAILED|TEST EXECUTE FAILED' <<<"$out"; then
+    echo "BROKEN  $name  <-- the mutation did not build"; broken=$((broken + 1))
+  elif ! grep -qE 'Executed [0-9]+ tests' <<<"$out"; then
+    echo "BROKEN  $name  <-- no test ran at all"; broken=$((broken + 1))
+  else
+    echo "MISSED  $name  <-- no test bites"; missed=$((missed + 1))
+  fi
+  restore
+}
+
+# 1. Approve needs a Preview first
+cat > "$work/1.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""            } else {
+                blocks.append(.previewRequired)
+            }""", """            } else {
+                pass
+            }""")
+p.write_text(s)
+PYEOF
+run 1 "Approve needs a Preview first" "$GOV"
+
+# 2. a preview goes stale when the room changes
+cat > "$work/2.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""if reviewForCard.isStale(for: card.id) {""", """if false, reviewForCard.isStale(for: card.id) {""")
+p.write_text(s)
+PYEOF
+run 2 "a preview goes stale when the room changes" "$GOV"
+
+# 3. the author cannot approve their own proposal
+cat > "$work/3.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""let selfApproval = card.author.selfApprovalPrincipals().contains(viewer)""", """let selfApproval = false""")
+p.write_text(s)
+PYEOF
+run 3 "the author cannot approve their own proposal" "$GOV"
+
+# 4. the represented delegator cannot approve either
+cat > "$work/4.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        if let onBehalfOf { principals.insert(onBehalfOf.principal) }""", """        _ = onBehalfOf""")
+p.write_text(s)
+PYEOF
+run 4 "the represented delegator cannot approve either" "$GOV"
+
+# 5. approval needs the action capability too (REQ-AGT-08)
+cat > "$work/5.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""            } else if !card.authority.holdsAction, let capability = card.actionCapability {
+                blocks.append(.missingActionCapability(capability))
+            }""", """            }""")
+p.write_text(s)
+PYEOF
+run 5 "approval needs the action capability too (REQ-AGT-08)" "$GOV"
+
+# 6. an advisory has nothing to approve
+cat > "$work/6.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        if card.isAdvisory, decision == .approve {
+            blocks.append(.advisoryHasNothingToApprove)
+        }""", """        _ = isStewardOrAssignee""")
+p.write_text(s)
+PYEOF
+run 6 "an advisory has nothing to approve" "$GOV"
+
+# 7. an expired proposal is closed by the clock
+cat > "$work/7.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        if let expires = card.expiresAt, now >= expires {
+            blocks.append(.notOpen(.expired))
+            return ApprovalGate(blocks: blocks)
+        }""", """        if card.phase == .expired { blocks.append(.notOpen(.expired)) }""")
+p.write_text(s)
+PYEOF
+run 7 "an expired proposal is closed by the clock" "$GOV"
+
+# 8. a later ballot replaces the earlier one when the poll allows
+cat > "$work/8.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""            if poll.allowChangeUntilClose, newer {""", """            if false, newer {""")
+p.write_text(s)
+PYEOF
+run 8 "a later ballot replaces the earlier one when the poll allows" "$GOV"
+
+# 9. a ballot cast after close does not count
+cat > "$work/9.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""            if ballot.authored > poll.closesAt {""", """            if false, ballot.authored > poll.closesAt {""")
+p.write_text(s)
+PYEOF
+run 9 "a ballot cast after close does not count" "$GOV"
+
+# 10. tallies are masked until you vote
+cat > "$work/10.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""            let voted = ballots.contains { $0.principal == viewer && $0.authored <= poll.closesAt }
+            return voted ? .shown(tally) : .masked(count: tally.ballotsCounted)""", """            return .shown(tally)""")
+p.write_text(s)
+PYEOF
+run 10 "tallies are masked until you vote" "$GOV"
+
+# 11. an unverified attestation names no operator (REQ-AGT-06)
+cat > "$work/11.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""verified ? OperatorDisclosure(principal: principal, name: name) : .withheld""", """OperatorDisclosure(principal: principal, name: name)""")
+p.write_text(s)
+PYEOF
+run 11 "an unverified attestation names no operator (REQ-AGT-06)" "$GOV"
+
+# 12. the split does not open without a run
+cat > "$work/12.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        guard !sources.isEmpty else { return false }""", """        _ = sources""")
+p.write_text(s)
+PYEOF
+run 12 "the split does not open without a run" "$MODEL"
+
+# 13. opening the split must not touch the stream rows
+cat > "$work/13.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        StreamLayout(items: streamItems, duplex: duplexSession)"
+assert old in s
+# The bug class: the stream gains an item *because* the split is open.
+s = s.replace(old, "        StreamLayout(items: duplexSession == nil ? streamItems : streamItems + [.newDivider(count: 99, boundaryLost: false)], duplex: duplexSession)")
+p.write_text(s)
+PYEOF
+run 13 "opening the split must not touch the stream rows" "$MODEL"
+
+# 14. Esc closes the split first
+cat > "$work/14.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        } else if duplex.isOpen {
+            closeDuplex()""", """        } else if false {
+            closeDuplex()""")
+p.write_text(s)
+PYEOF
+run 14 "Esc closes the split first" "$MODEL"
+
+# 15. inline agent badges are off by default
+cat > "$work/15.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""    var isEnabled: Bool { self == .on }""", """    var isEnabled: Bool { true }""")
+p.write_text(s)
+PYEOF
+run 15 "inline agent badges are off by default" "$PRES"
+
+# 16. a proposal refusal lands on its card, not the error strip
+cat > "$work/16.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        proposalRefusal = (card.id, refusal)"
+assert old in s
+s = s.replace(old, "        _ = (card.id, refusal)\n        lastError = \"refused\"")
+p.write_text(s)
+PYEOF
+run 16 "a proposal refusal lands on its card, not the error strip" "$MODEL"
+
+# 17. a closed proposal cannot be decided
+cat > "$work/17.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        if !card.isOpen {
+            blocks.append(.notOpen(card.phase))
+            return ApprovalGate(blocks: blocks)
+        }""", """        if false { blocks.append(.notOpen(card.phase)) }""")
+p.write_text(s)
+PYEOF
+run 17 "a closed proposal cannot be decided" "$GOV"
+
+# 18. the dismissal explanation is about dismissing
+cat > "$work/18.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        if case .noEndpoint = self, decision != .approve {
+            return "There is no Hub connection yet, so dismissing could not be recorded where it "
+                + "counts. A dismissal here would change nothing and look like it had."
+        }
+        return detail"""
+assert old in s
+s = s.replace(old, "        return detail")
+p.write_text(s)
+PYEOF
+run 18 "the dismissal explanation is about dismissing" "$GOV"
+
+# 19. the card header does not repeat the action line
+cat > "$work/19.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        case let .action(action): action.kindLabel""", """        case let .action(action): action.summary""")
+p.write_text(s)
+PYEOF
+run 19 "the card header does not repeat the action line" "$GOV"
+
+# 20. a missing action capability is not phrased as an impossibility
+cat > "$work/20.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+i = s.index("        case let .missingActionCapability(capability):")
+j = s.index("        case .advisoryHasNothingToApprove:", i)
+s = s[:i] + "        case let .missingActionCapability(capability):\n            \"You cannot do that.\"\n" + s[j:]
+p.write_text(s)
+PYEOF
+run 20 "a missing action capability is not phrased as an impossibility" "$GOV"
+
+# 21. copy on a warning panel keeps AA in both appearances
+cat > "$work/21.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""    static let inkOnWarning = P.ink.color""", """    static let inkOnWarning = Color.appearance(light: P.ink, dark: P.inkInverse)""")
+p.write_text(s)
+PYEOF
+run 21 "copy on a warning panel keeps AA in both appearances" "$ROLES"
+
+# 22. the unpinned digest does not block a dismissal
+cat > "$work/22.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        if decision == .approve, let reason = trust.reason {""", """        if let reason = trust.reason {""")
+p.write_text(s)
+PYEOF
+run 22 "the unpinned digest does not block a dismissal" "$GOV"
+
+# 23. propose names the gap that really exists
+cat > "$work/23.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case .carve, .move, .crystallize:
+            nil
+        case .propose:
+            GovernanceGap.authoringUnavailable.message"""
+assert old in s
+s = s.replace(old, """        case .carve, .move, .crystallize, .propose:
+            nil""")
+p.write_text(s)
+PYEOF
+run 23 "propose names the gap that really exists" "$DECK"
+
+# 24. crystallize opens the split
+cat > "$work/24.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        case .carve, .move, .crystallize:\n            nil"
+assert old in s
+s = s.replace(old, "        case .carve, .move:\n            nil\n        case .crystallize:\n            \"not built yet\"", 1)
+p.write_text(s)
+PYEOF
+run 24 "crystallize opens the split" "$DECK"
+
+# 25. a tie has no winner
+cat > "$work/25.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = s.replace("""        guard best > 0, counts.filter({ $0 == best }).count == 1 else { return nil }
+        return counts.firstIndex(of: best)""", """        guard best > 0 else { return nil }
+        return counts.firstIndex(of: best)""")
+p.write_text(s)
+PYEOF
+run 25 "a tie has no winner" "$GOV"
+
+echo
+echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"
+if [ "$broken" -ne 0 ] || [ "$missed" -ne 0 ] || [ "$notapplied" -ne 0 ]; then
+  echo "$((broken + missed + notapplied)) mutation(s) did not prove coverage" >&2
+  exit 1
+fi

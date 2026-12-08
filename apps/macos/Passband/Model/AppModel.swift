@@ -598,6 +598,23 @@ final class AppModel {
     private(set) var selection = CarveSelection()
     /// The Preview → Approve state machine for the Structure pane.
     var carveFlow = CarveFlow()
+    /// The proposal reviews this session has opened, keyed by proposal id. A
+    /// review is bound to the proposal it describes (see `ProposalReview`), so a
+    /// card can never borrow another proposal's preview.
+    private(set) var proposalReviews: [Data: ProposalReview] = [:]
+    /// The decision selected on the proposal card on screen.
+    var proposalDecision: ProposalReview.Decision = .approve
+    /// A refusal from a proposal decision, attached to the card that caused it
+    /// (the `undoRefusal(for:)` pattern — never the page-wide read strip).
+    private(set) var proposalRefusal: (proposal: Data, reason: FfiRefusal)?
+    /// Inline agent badges are opt-in and off by default (ui-direction §1.4).
+    /// Session state, like every other display toggle here: the read-state file
+    /// is about unread, and inventing a second persisted schema for one switch
+    /// would be more moving parts than the switch is worth.
+    var inlineAgentBadges: InlineAgentBadges = .off
+    /// The transient Duplex split (ui-direction §2). `.closed` until invoked,
+    /// and never a `StreamItem`, so closing it restores the stream exactly.
+    private(set) var duplex: DuplexState = .closed
     /// The departure stubs this session has stubs for, newest last, so a person
     /// can see where a run went and undo it (ui-direction §4).
     private(set) var departures: [DepartureStub] = []
@@ -1123,6 +1140,231 @@ final class AppModel {
     }
 
 
+    // MARK: Governance — proposals, Duplex (RFC 005 §4, ui-direction §1.4, §2)
+
+    /// The proposal cards in the room on screen, newest last, in the stream's
+    /// own order.
+    ///
+    /// A projection over rows core already returned: no extra FFI call and no
+    /// graph walk. Each card carries what the node already says (signer, time,
+    /// identity) and `.unreadable` for what a shell cannot decode, which is what
+    /// keeps this build from drawing an empty proposal.
+    var proposalCards: [ProposalCard] {
+        ProposalProjection.cards(
+            rows: rows, people: people, agents: agentIdentities, now: Date()
+        )
+    }
+
+    /// Agent identities this device holds, keyed by principal. Empty in this
+    /// build — `PeopleDirectory` owns them, and it can only hold ones whose
+    /// attestation someone verified (`REQ-AGT-06`).
+    var agentIdentities: [Data: AgentIdentity] {
+        var out: [Data: AgentIdentity] = [:]
+        for principal in rows.map(\.author) where out[principal] == nil {
+            if let identity = people.identity(of: principal) { out[principal] = identity }
+        }
+        return out
+    }
+
+    /// Whether a row's name should wear an inline agent badge.
+    ///
+    /// Two independent conditions, both required: the setting is on (opt-in,
+    /// default off — ui-direction §1.4) *and* the principal really is an agent
+    /// this device knows. The profile badge is not gated on the setting.
+    func showsInlineAgentBadge(for row: StreamRow) -> Bool {
+        inlineAgentBadges.isEnabled && people.isAgent(row.author)
+    }
+
+    /// The identity a profile card shows for a principal, agent or not.
+    func agentIdentity(for principal: Data) -> AgentIdentity? {
+        people.identity(of: principal)
+    }
+
+    /// The authority this device can honestly report for the reader in a room.
+    func authority(in room: Data, action: GovernanceCapability?) -> ProposalAuthority {
+        people.authority(in: room, action: action)
+    }
+
+    /// The gate for one card, read by the buttons and by the tests.
+    ///
+    /// It supplies the two walls this build really has — an unpinned approval
+    /// digest and nowhere to record a decision — so a card that is otherwise
+    /// ready still says why Approve is closed. Those two are properties of the
+    /// build, not of the proposal, which is why they are not on the card.
+    func gate(
+        for card: ProposalCard,
+        decision: ProposalReview.Decision? = nil,
+        now: Date = Date()
+    ) -> ApprovalGate {
+        ProposalGate.gate(
+            card: card,
+            review: proposalReviews[card.id],
+            viewer: people.me,
+            now: now,
+            decision: decision ?? proposalDecision,
+            trust: GovernanceAvailability.digestTrust,
+            endpoint: GovernanceAvailability.endpoint,
+            isStewardOrAssignee: isStewardOrAssignee(of: card)
+        )
+    }
+
+    /// Whether the reader is one of an advisory's assignees (RFC 005 §4.3: an
+    /// advisory is closed by a steward or an assignee).
+    ///
+    /// The gate reads the assignee list from the card itself, so this only carries
+    /// the *steward* half — a fact this build has no source for, and therefore
+    /// does not claim. An assignee is recognised either way, which is why an
+    /// advisory assigned to the reader is closeable here.
+    func isStewardOrAssignee(of card: ProposalCard) -> Bool {
+        false
+    }
+
+    /// Records a preview for a proposal.
+    ///
+    /// Preview-before-Approve, as a state transition rather than view order: the
+    /// plan is bound to the basis (`PlanBasis`) it was computed against, and
+    /// `gate(for:)` refuses Approve when that basis no longer describes the
+    /// room. Called by the pane once the solver has answered; there is no path
+    /// that unlocks a decision without it.
+    func recordProposalPreview(
+        _ card: ProposalCard, basis: PlanBasis, summary: String, at now: Date = Date()
+    ) {
+        var review = proposalReviews[card.id] ?? ProposalReview(proposal: card.id)
+        review.record(ReviewedPlan(basis: basis, summary: summary, computedAt: now))
+        proposalReviews[card.id] = review
+        proposalRefusal = nil
+    }
+
+    /// Sends the person to the one surface that can preview a proposal's action.
+    ///
+    /// A carve proposal's plan is core's containment + descendant-closure answer
+    /// over the rows it names, and M1-13c already runs that flow: selection mode
+    /// over the run, then Preview. So there is no second solver here and no
+    /// second "preview" concept — this selects those rows and resolves them
+    /// through core, and the pane's own Preview produces the plan the card then
+    /// shows (`recordProposalPreview`). A build that could compute a plan here
+    /// would be the second implementation `AGENTS.md` rule 2 forbids.
+    @discardableResult
+    func beginProposalPreview(_ card: ProposalCard) async -> Bool {
+        guard case let .action(action) = card.content,
+              let tops = action.previewableTops, !tops.isEmpty
+        else { return false }
+        let held = Set(rows.map(\.id))
+        guard tops.allSatisfy(held.contains), selectedRoomID != nil else { return false }
+        if !selectionMode { toggleSelectionMode() }
+        selection.setTops(tops)
+        carveFlow.verb = action.carveVerb ?? .name
+        if case let .nameTopic(slug, _) = action { carveFlow.slug = slug }
+        inspectorMode = .structure
+        inspectorPresented = true
+        selectedRowID = tops.first
+        return await resolveSelection()
+    }
+
+    /// The review on screen for a proposal, if one was opened.
+    func review(for card: ProposalCard) -> ProposalReview? { proposalReviews[card.id] }
+
+    /// Marks a review stale against the room as it is now.
+    ///
+    /// The model cannot re-solve a proposal it cannot read, so this only records
+    /// the basis the pane was told; when the two differ the gate's `planStale`
+    /// says so with both counts.
+    func noteCurrentBasis(_ basis: PlanBasis, for card: ProposalCard) {
+        guard var review = proposalReviews[card.id] else { return }
+        review.current = basis
+        proposalReviews[card.id] = review
+    }
+
+    /// Attaches a proposal refusal to the card that caused it.
+    ///
+    /// A proposal refusal (`AlreadyApproved`, `GraphStale`, `SelfApproval`, …)
+    /// belongs on the proposal, beside the control that was pressed — the same
+    /// rule that moved a refused Undo onto its departure stub, and the reason
+    /// `lastError` is not used here (that strip is for reads that failed).
+    func noteProposalRefusal(_ refusal: FfiRefusal, on card: ProposalCard) {
+        proposalRefusal = (card.id, refusal)
+    }
+
+    /// The refusal to draw on one card, when it has one.
+    func refusalToShow(for card: ProposalCard) -> ProposalRefusalExplanation? {
+        guard let refusal = proposalRefusal, refusal.proposal == card.id else { return nil }
+        return refusal.reason.proposalExplanation
+    }
+
+    /// Dismisses a card's refusal without changing anything else.
+    func dismissProposalRefusal() {
+        proposalRefusal = nil
+    }
+
+    /// The row a card belongs to, so "show in the stream" has a scroll target.
+    func rowID(for card: ProposalCard) -> Data? {
+        rows.contains { $0.id == card.id } ? card.id : nil
+    }
+
+    // MARK: Duplex (ui-direction §2, §3)
+
+    /// Opens the split pane for a crystallization, from the resolved selection.
+    ///
+    /// The only entry point on purpose: a room shows no pane until this runs, and
+    /// it runs only with a non-empty run, so "opens only when invoked" is a
+    /// property of the model rather than a hidden condition in a view. The
+    /// session holds the run's *members* — what a carve would take — not the
+    /// clicked tops, because those are the messages the post cites.
+    @discardableResult
+    func beginDuplex() -> Bool {
+        guard let room = selectedRoomID else { return false }
+        let sources = selection.isResolved ? selection.members : selection.tops
+        guard !sources.isEmpty else { return false }
+        duplex = .split(DuplexSession(room: room, sources: sources))
+        return true
+    }
+
+    /// Closes the pane. The stream is untouched: the session was never a row, so
+    /// dropping it restores exactly what was on screen (`StreamLayout`).
+    func closeDuplex() {
+        duplex = .closed
+    }
+
+    /// The open session, when it belongs to the room on screen.
+    var duplexSession: DuplexSession? {
+        guard let room = selectedRoomID else { return nil }
+        return duplex.session(for: room)
+    }
+
+    /// Writes into the open draft. A no-op with no session, so a view cannot
+    /// edit a post that is not there.
+    func updateDuplex(title: String? = nil, body: String? = nil) {
+        guard var session = duplex.session else { return }
+        if let title { session.draft.title = title }
+        if let body { session.draft.body = body }
+        duplex = .split(session)
+    }
+
+    /// Cites a span of one of the draft's sources.
+    @discardableResult
+    func citeInDuplex(_ span: QuoteSpan) -> Bool {
+        guard var session = duplex.session else { return false }
+        let cited = session.draft.cite(span)
+        duplex = .split(session)
+        return cited
+    }
+
+    /// Why the draft is not a post, or `nil` if it somehow were complete. In this
+    /// build it always ends at `publishingUnavailable`, which is the truth.
+    func duplexGap() -> CrystallizationGap? {
+        guard let session = duplex.session else { return nil }
+        return session.draft.gap(rows: rows)
+    }
+
+    /// The stream's rows plus whatever sits beside them.
+    ///
+    /// The one place a view asks what to draw. `items` is `streamItems`
+    /// unchanged — the single splice point 13b/13c established — and `duplex` is
+    /// separate state, so toggling it cannot reorder a row.
+    var streamLayout: StreamLayout {
+        StreamLayout(items: streamItems, duplex: duplexSession)
+    }
+
     // MARK: Hub
 
     func setHubOnline(_ online: Bool) async {
@@ -1224,11 +1466,18 @@ final class AppModel {
     // MARK: Navigation
 
     /// Esc pops the innermost transient layer (ui-direction §4): the Command
-    /// Deck, reply targets, then the inspector, then the row selection.
+    /// Deck, the Duplex split, reply targets, then the inspector, then the row
+    /// selection.
+    ///
+    /// The split is in the ladder because it is a transient layer by
+    /// definition — "opens only when invoked, and restores the stream unchanged
+    /// on close" — so Esc is the expected way out of it.
     @discardableResult
     func popTransientLayer() -> Bool {
         if deckPresented {
             closeDeck()
+        } else if duplex.isOpen {
+            closeDuplex()
         } else if !replies.isEmpty {
             replies.clear()
         } else if inspectorPresented {
@@ -1289,7 +1538,22 @@ final class AppModel {
                     toggleSelectionMode()
                 }
                 carveFlow.verb = verb == .carve ? .name : .move
-            case .crystallize, .propose:
+            case .crystallize:
+                // Opens the Duplex split from the run already selected, and says
+                // so when there is nothing selected instead of opening an empty
+                // pane. The pane is the draft; publishing is not built, and the
+                // pane's own gap line says that.
+                if beginDuplex() {
+                    inspectorMode = .structure
+                    inspectorPresented = true
+                } else {
+                    inspectorMode = .structure
+                    inspectorPresented = true
+                    if !selectionMode {
+                        toggleSelectionMode()
+                    }
+                }
+            case .propose:
                 break
             }
             return true
@@ -1310,7 +1574,14 @@ final class AppModel {
     }
 
     /// A reply never spans rooms, and a row selection belongs to its room.
+    ///
+    /// The Duplex split belongs to a room too. It cannot simply be closed on a
+    /// room change (its session is keyed by room and `duplexSession` only draws
+    /// in its own room), but leaving it open would keep a draft alive behind a
+    /// different room's stream, which reads as a bug. Closing it here is the one
+    /// place that decides.
     func roomSelectionDidChange() {
+        closeDuplex()
         selectedRowID = nil
         replies.clear()
         // A room is "arrived in" once per visit. The rail's selection binding

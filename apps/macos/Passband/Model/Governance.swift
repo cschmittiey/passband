@@ -1,0 +1,1154 @@
+import CryptoKit
+import Foundation
+
+// MARK: - Capabilities (RFC 005 §2.1)
+
+/// One `Capability` discriminant, as RFC 005 §2.1's closed enum defines it.
+///
+/// The raw values are the wire values (`passband_proto::Capability`), so a
+/// capability that reaches the app as `FfiRefusal.permissionDenied(capability:)`
+/// can be named instead of numbered. The set is closed on purpose: RFC 005 §2.1
+/// replaced the old blanket `Execute` verb with one per operation, and a
+/// proposal's approval is paired against a *specific* one (`REQ-AGT-08`).
+enum GovernanceCapability: UInt16, CaseIterable, Identifiable {
+    case post = 0
+    case react
+    case nameTopic
+    case moveRun
+    case renameTopic
+    case unnameTopic
+    case crystallize
+    case applyLabel
+    case moderate
+    case updatePrompt
+    case propose
+    case decideProposals
+    case speak
+    case video
+    case screenShare
+    case invite
+    case manageCapabilities
+
+    var id: UInt16 { rawValue }
+
+    /// The capability a person would recognise, in the words the app uses.
+    var title: String {
+        switch self {
+        case .post: "Send messages"
+        case .react: "React"
+        case .nameTopic: "Start a topic"
+        case .moveRun: "Move messages between topics"
+        case .renameTopic: "Rename a topic"
+        case .unnameTopic: "Dissolve a topic"
+        case .crystallize: "Publish to the board"
+        case .applyLabel: "Apply labels"
+        case .moderate: "Moderate"
+        case .updatePrompt: "Edit a room's instructions"
+        case .propose: "Propose changes"
+        case .decideProposals: "Decide proposals"
+        case .speak: "Speak"
+        case .video: "Share video"
+        case .screenShare: "Share your screen"
+        case .invite: "Invite people"
+        case .manageCapabilities: "Manage permissions"
+        }
+    }
+
+    init?(wire: UInt16) {
+        self.init(rawValue: wire)
+    }
+}
+
+// MARK: - Authority (REQ-AGT-08, REQ-AGT-05)
+
+/// What the person reading a proposal may do about it.
+///
+/// RFC 005 §2.1 (`REQ-AGT-08`) is a pairing rule, not a single check: approving
+/// an action needs **both** `DecideProposals` and the capability for the action
+/// itself. Keeping the two apart here — rather than one `canApprove` flag — is
+/// what lets the card say *which* half is missing, which is the difference
+/// between a dead button and a sentence someone can act on.
+///
+/// The action's own capability is not stored here: it comes from the card's
+/// `ProposalAction` (`ProposalCard.actionCapability`), which is total over the
+/// enum. A card therefore cannot claim a paired approval while naming no action
+/// capability, and there is no `nil` that could be read as "allowed".
+struct ProposalAuthority: Equatable {
+    /// Whether this person holds `DecideProposals` in the target scope.
+    var canDecide: Bool
+    /// Whether this person holds the capability the proposal's action needs.
+    var holdsAction: Bool
+
+    /// Both halves present, for a real action capability.
+    func isPaired(with capability: GovernanceCapability?) -> Bool {
+        canDecide && holdsAction && capability != nil
+    }
+
+    /// The half that is missing, when one is.
+    func missing(with capability: GovernanceCapability?) -> GovernanceCapability? {
+        if !canDecide { return .decideProposals }
+        if !holdsAction { return capability }
+        return nil
+    }
+
+    /// Nothing known: the honest default when no grant has reached this device.
+    static let none = ProposalAuthority(canDecide: false, holdsAction: false)
+
+    /// For an action that changes nothing on the hub, which needs only the
+    /// right to decide (an `Advisory`; RFC 005 §4.3).
+    static func deciding(_ canDecide: Bool) -> ProposalAuthority {
+        ProposalAuthority(canDecide: canDecide, holdsAction: true)
+    }
+}
+
+/// Who signed a proposal, and who they say they are acting for.
+///
+/// RFC 005 §4.2 keeps the two facts separate on purpose: `Node.author` and the
+/// signature always belong to the submitter, and a delegation is an extra claim
+/// that only counts when a `DelegationCert` verifies. So a delegation this
+/// device cannot check is *not* discarded — losing it would hide that the
+/// proposal claims to act for someone — but it is never shown as "on behalf of".
+struct ProposalAuthorship: Equatable {
+    /// The 32-byte `Node.author`.
+    let signer: Data
+    let signerName: String
+    /// A delegation backed by a verified, unrevoked certificate.
+    let onBehalfOf: Delegator?
+    /// A claimed delegation this device could not verify. Rendered as a claim,
+    /// never as provenance, and it grants nothing.
+    let unverifiedClaim: Delegator?
+
+    struct Delegator: Equatable {
+        let principal: Data
+        let name: String
+    }
+
+    init(
+        signer: Data, signerName: String,
+        onBehalfOf: Delegator? = nil, unverifiedClaim: Delegator? = nil
+    ) {
+        self.signer = signer
+        self.signerName = signerName
+        self.onBehalfOf = onBehalfOf
+        self.unverifiedClaim = unverifiedClaim
+    }
+
+    /// `nil` for a plain proposal; `"jade (on behalf of Ellie)"` otherwise.
+    ///
+    /// RFC 005 §4.2 requires both principals be rendered transparently, and
+    /// never the delegate hidden behind the delegator.
+    var line: String {
+        guard let onBehalfOf else { return signerName }
+        return "\(signerName) (on behalf of \(onBehalfOf.name))"
+    }
+
+    /// The principals that may not approve this proposal (`REQ-AGT-05`): the
+    /// author, and the delegator it represents.
+    func selfApprovalPrincipals() -> Set<Data> {
+        var principals: Set<Data> = [signer]
+        if let onBehalfOf { principals.insert(onBehalfOf.principal) }
+        return principals
+    }
+}
+
+// MARK: - What a proposal asks for
+
+/// The actions RFC 005 §4 enumerates, in the app's terms.
+///
+/// Carrying `tops` (not only a count) is deliberate: a preview of a carve needs
+/// the exact starting rows, so the app can ask `passband-core`'s solver the same
+/// question `Name` would. A count could not be previewed, only described.
+enum ProposalAction: Equatable {
+    case nameTopic(slug: String, tops: [Data])
+    case moveRun(tops: [Data], destination: String)
+    case renameTopic(topic: String)
+    case unnameTopic(topic: String)
+    case crystallize(board: String, nodes: Int, title: String)
+    case applyLabel(code: String)
+    case moderate(reason: String)
+    case updatePrompt(topic: String)
+    case knockToJoin
+
+    /// The capability paired with `DecideProposals` for this action
+    /// (`REQ-AGT-08`). Every arm is named; a new protocol action has to land
+    /// here before it can be approved, which is the point.
+    var capability: GovernanceCapability {
+        switch self {
+        case .nameTopic: .nameTopic
+        case .moveRun: .moveRun
+        case .renameTopic: .renameTopic
+        case .unnameTopic: .unnameTopic
+        case .crystallize: .crystallize
+        case .applyLabel: .applyLabel
+        case .moderate: .moderate
+        case .updatePrompt: .updatePrompt
+        case .knockToJoin: .invite
+        }
+    }
+
+    /// The action's kind, as a short label. The card's header uses this so the
+    /// header and the "would do" line are two different sentences rather than the
+    /// same one printed twice.
+    var kindLabel: String {
+        switch self {
+        case let .nameTopic(slug, _): "A new topic · #\(slug)"
+        case let .moveRun(_, destination): "Move messages · #\(destination)"
+        case let .renameTopic(topic): "Rename · #\(topic)"
+        case let .unnameTopic(topic): "Dissolve · #\(topic)"
+        case let .crystallize(board, _, title): "Publish “\(title)” · #\(board)"
+        case let .applyLabel(code): "Apply the label “\(code)”"
+        case .moderate: "Moderation"
+        case let .updatePrompt(topic): "Change #\(topic)'s instructions"
+        case .knockToJoin: "Let someone join"
+        }
+    }
+
+    /// What approving it would do, in one line.
+    var summary: String {
+        switch self {
+        case let .nameTopic(slug, tops):
+            "Start #\(slug) from \(Self.count(tops.count))"
+        case let .moveRun(tops, destination):
+            "Move \(Self.count(tops.count)) into #\(destination)"
+        case let .renameTopic(topic): "Rename #\(topic)"
+        case let .unnameTopic(topic): "Dissolve #\(topic)"
+        case let .crystallize(board, nodes, title):
+            "Publish “\(title)” to #\(board) from \(nodes) message\(nodes == 1 ? "" : "s")"
+        case let .applyLabel(code): "Label a message “\(code)”"
+        case let .moderate(reason): "Moderate: \(reason)"
+        case let .updatePrompt(topic): "Change #\(topic)'s instructions"
+        case .knockToJoin: "Let someone join"
+        }
+    }
+
+    /// The rows a preview must run over, for the actions this build can preview.
+    var previewableTops: [Data]? {
+        switch self {
+        case let .nameTopic(_, tops), let .moveRun(tops, _): tops
+        default: nil
+        }
+    }
+
+    /// The naming verb this action corresponds to, so a preview runs the same
+    /// solver the commit would (`passband-core`'s `preview_carve`). `nil` for an
+    /// action this app has no carve surface for.
+    var carveVerb: NamingVerb? {
+        switch self {
+        case .nameTopic: .name
+        case .moveRun: .move
+        case .renameTopic: .rename
+        case .unnameTopic: .unname
+        case .crystallize, .applyLabel, .moderate, .updatePrompt, .knockToJoin: nil
+        }
+    }
+
+    private static func count(_ nodes: Int) -> String {
+        nodes == 1 ? "1 message" : "\(nodes) messages"
+    }
+}
+
+/// The parts of an `Advisory` proposal a card needs (RFC 005 §4.3).
+///
+/// An advisory changes nothing on the hub: it is closed by a steward or an
+/// assignee marking it enacted or dismissed. There is no action to approve.
+struct AdvisoryContent: Equatable {
+    let title: String
+    let details: String
+    let assignees: [Assignee]
+
+    struct Assignee: Equatable {
+        let principal: Data
+        let name: String
+    }
+}
+
+/// A poll's question and its rules (RFC 005 §4.3, `REQ-AGT-09`).
+///
+/// `closesAt` is part of the proposal's own payload, so "closed" is a fact
+/// about the clock, not something a client remembers.
+struct PollContent: Equatable {
+    let question: String
+    let options: [String]
+    let multiSelect: Bool
+    /// When true, the latest ballot before close wins; otherwise the first
+    /// stands. Both are one ballot per principal either way.
+    let allowChangeUntilClose: Bool
+    let closesAt: Date
+    /// Who may cast a ballot. RFC 005 does not fix this, so it is a value that
+    /// can say so rather than a guess.
+    let ballotPermission: BallotPermission
+
+    enum BallotPermission: Equatable {
+        case pinned(GovernanceCapability)
+        case unpinned(reason: String)
+    }
+}
+
+// MARK: - The card
+
+/// One proposal, as a card draws it.
+///
+/// Everything here is a fact the store gave the app, never a guess: the signer,
+/// the (verified) delegation, the expiry, the phase, and the authority this
+/// device believes the reader holds. `content` is `.unreadable` when core holds
+/// a proposal whose payload this build cannot decode — which is the state every
+/// proposal is in today, and saying so is the whole point.
+struct ProposalCard: Identifiable, Equatable {
+    enum Content: Equatable {
+        case action(ProposalAction)
+        case advisory(AdvisoryContent)
+        case poll(PollContent)
+        /// Core holds the node and its payload, but this build cannot decode a
+        /// proposal's contents. Never rendered as an empty proposal.
+        case unreadable
+    }
+
+    enum Phase: Equatable {
+        case proposed
+        case approved(by: String?, at: Date?)
+        case dismissed(by: String?, at: Date?)
+        case enacted(by: String?, at: Date?, note: String?)
+        /// Closed by the clock: `expiresAt` has passed.
+        case expired
+    }
+
+    /// 32-byte `NodeId` of the proposal (RFC 005 §4: `ProposalId := NodeId`).
+    let id: Data
+    let author: ProposalAuthorship
+    let authored: Date
+    let content: Content
+    let expiresAt: Date?
+    let phase: Phase
+    let authority: ProposalAuthority
+    /// The agent identity behind the signer, when this device has one (see
+    /// `AgentIdentity`). `nil` is the normal state: identity documents are not
+    /// on the wire to a shell yet.
+    let agent: AgentIdentity?
+
+    /// Closed to new decisions: everything but `.proposed`.
+    var isOpen: Bool { phase == .proposed }
+
+    /// The label the card puts at its top: the kind of change asked for, or the
+    /// advisory's own title or the poll's question. Never the action's sentence,
+    /// which is what "Would do" is for.
+    var title: String {
+        switch content {
+        case let .action(action): action.kindLabel
+        case let .advisory(advisory): advisory.title
+        case let .poll(poll): poll.question
+        case .unreadable: "Proposal"
+        }
+    }
+
+    /// The action's capability, when the proposal has one to pair.
+    var actionCapability: GovernanceCapability? {
+        guard case let .action(action) = content else { return nil }
+        return action.capability
+    }
+
+    /// Whether an advisory is the kind that is never "approved".
+    var isAdvisory: Bool {
+        if case .advisory = content { return true }
+        return false
+    }
+}
+
+// MARK: - Preview, staleness, and the approval gate
+
+/// What a preview was computed against.
+///
+/// The fingerprint is **this device's** reading of the plan, not a hub-signed
+/// digest: `DigestTrust` says whether anyone else could check an approval over
+/// it. Keeping the two ideas apart is what stops the app from presenting a
+/// local hash as the thing a hub would verify.
+struct PlanBasis: Equatable {
+    /// The rows the plan would act on, in the solver's order.
+    let nodes: [Data]
+
+    var summary: String {
+        nodes.count == 1 ? "1 message" : "\(nodes.count) messages"
+    }
+
+    /// A stable local fingerprint of the node set. Order-independent, because
+    /// two solvers naming the same set in a different order describe one plan.
+    var fingerprint: Data {
+        let sorted = nodes.map(\.hex).sorted().joined(separator: ",")
+        return Data(SHA256.hash(data: Data("passband.plan.v1:\(sorted)".utf8)))
+    }
+}
+
+/// Whether an approval over a `PlanBasis` fingerprint is checkable elsewhere.
+///
+/// RFC 005 §4 says an approval carries the `plan_digest` the approver was shown,
+/// and the encoding of that digest is still being settled across the protocol.
+/// Until it is, a decision signed here could not be verified by another client,
+/// so this build refuses to present Approve as available — with this reason,
+/// in a person's words.
+enum DigestTrust: Equatable {
+    /// Every approval therefore carries a digest only this device can compute.
+    case unpinned(reason: String)
+    /// The encoding is settled; a decision over a fingerprint is verifiable.
+    case pinned
+
+    var isPinned: Bool { self == .pinned }
+
+    var reason: String? {
+        if case let .unpinned(reason) = self { return reason }
+        return nil
+    }
+}
+
+/// Whether a decision can be recorded anywhere.
+///
+/// A proposal decision is a signed node the hub stores and executes atomically
+/// (RFC 005 §4). There is no live hub write path for one in this build, so a
+/// local "approval" would change nothing while looking like it did.
+enum DecisionEndpoint: Equatable {
+    case none(reason: String)
+    case live
+
+    var reason: String? {
+        if case let .none(reason) = self { return reason }
+        return nil
+    }
+}
+
+/// A preview that has rendered, bound to the plan basis it described.
+struct ReviewedPlan: Equatable {
+    /// What the solver said would change.
+    let basis: PlanBasis
+    /// One sentence for the card, in the app's words.
+    let summary: String
+    /// When it was computed, so a card can say how old the preview is.
+    let computedAt: Date
+
+    /// The fingerprint an approval would carry. Shown on the card as *this
+    /// device's* reading of the plan.
+    var digest: Data { basis.fingerprint }
+}
+
+/// The reviewer's flow: what has been previewed, and which decision is chosen.
+///
+/// This is the proposal counterpart of `CarveFlow`: a `ReviewedPlan` is bound to
+/// the basis it was computed against, and nothing in the view can unlock Approve
+/// on its own. It deliberately holds no `approve()` — there is nothing honest to
+/// call, so the gate's job is to say why (see `ProposalGate`).
+struct ProposalReview: Equatable {
+    /// The proposal this review is about. A review cannot outlive that.
+    let proposal: Data
+    /// The plan that rendered, or `nil` before one has.
+    private(set) var plan: ReviewedPlan?
+    /// The decision the person has selected. Choosing is not approving.
+    var chosen: Decision = .approve
+    /// The current basis, supplied by whoever can answer it (the model, from
+    /// core). Comparing it with the plan's is the one staleness definition.
+    var current: PlanBasis?
+
+    enum Decision: Equatable {
+        case approve
+        case dismiss
+        case enacted(note: String)
+
+        var title: String {
+            switch self {
+            case .approve: "Approve"
+            case .dismiss: "Dismiss"
+            case .enacted: "Mark enacted"
+            }
+        }
+    }
+
+    init(proposal: Data) {
+        self.proposal = proposal
+    }
+
+    mutating func record(_ plan: ReviewedPlan) {
+        self.plan = plan
+        current = plan.basis
+    }
+
+    /// Drops the preview. Called when the thing it described changes, so a stale
+    /// plan can never be the one an approval refers to.
+    mutating func invalidate() {
+        plan = nil
+    }
+
+    /// Whether the preview still describes the room. A changed basis, a changed
+    /// proposal or no plan at all is not a plan for what would happen now.
+    func isStale(for proposal: Data) -> Bool {
+        guard let plan else { return false }
+        guard proposal == self.proposal else { return true }
+        guard let current else { return false }
+        return current != plan.basis
+    }
+}
+
+/// Why Approve (or Dismiss / Enacted) is not available, one reason per line.
+///
+/// Ordered: the first block is the one the card leads with. Every case is a real
+/// state, and each names what it is waiting for, because "disabled" with no
+/// reason is the thing ui-direction §3 forbids.
+enum ApprovalBlock: Equatable {
+    /// This build cannot read the proposal's contents at all.
+    case contentsUnavailable
+    /// The proposal is already closed, or was closed by the clock.
+    case notOpen(ProposalCard.Phase)
+    /// No preview has rendered for this proposal.
+    case previewRequired
+    /// The preview described something else.
+    case planStale(reviewed: PlanBasis, now: PlanBasis)
+    /// The reader is the author, or the delegator it represents.
+    case selfApproval(name: String, delegator: String?)
+    /// `DecideProposals` is missing.
+    case missingDecideProposals
+    /// The action's own capability is missing (`REQ-AGT-08`'s other half).
+    case missingActionCapability(GovernanceCapability)
+    /// An advisory has nothing to approve: it is enacted or dismissed.
+    case advisoryHasNothingToApprove
+    /// The digest an approval would carry cannot be checked elsewhere.
+    case digestUnpinned(reason: String)
+    /// There is nowhere to record a decision.
+    case noEndpoint(reason: String)
+    /// A poll's ballot permission is not fixed by the protocol.
+    case ballotPermissionUnpinned(reason: String)
+
+    /// One short line for the card's disabled state.
+    var summary: String {
+        switch self {
+        case .contentsUnavailable: "Can't be reviewed here"
+        case let .notOpen(phase):
+            switch phase {
+            case .proposed: "Open"  // unreachable: `.proposed` is open
+            case .approved: "Already approved"
+            case .dismissed: "Already dismissed"
+            case .enacted: "Already enacted"
+            case .expired: "Expired"
+            }
+        case .previewRequired: "Preview first"
+        case .planStale: "The preview is out of date"
+        case .selfApproval: "You can't approve your own proposal"
+        case .missingDecideProposals: "You can't decide proposals here"
+        case let .missingActionCapability(capability):
+            "Approving needs “\(capability.title)” too"
+        case .advisoryHasNothingToApprove: "Nothing to approve"
+        case .digestUnpinned: "Approvals can't be checked yet"
+        case .noEndpoint: "Decisions can't be recorded yet"
+        case .ballotPermissionUnpinned: "Voting rules aren't settled"
+        }
+    }
+
+    /// The sentence under it, for the decision it blocks.
+    ///
+    /// A dismissal's panel must not restate the approval's paragraph: it is a
+    /// different decision behind the same wall, so it gets its own sentence.
+    func detail(for decision: ProposalReview.Decision) -> String {
+        if case .noEndpoint = self, decision != .approve {
+            return "There is no Hub connection yet, so dismissing could not be recorded where it "
+                + "counts. A dismissal here would change nothing and look like it had."
+        }
+        return detail
+    }
+
+    /// The sentence under it: what stands in the way, and what would clear it.
+    var detail: String {
+        switch self {
+        case .contentsUnavailable:
+            "This build can read the proposal's node, signer and time, but not what it asks for. "
+                + "The full card appears when proposal contents can be read on this device."
+        case let .notOpen(phase):
+            switch phase {
+            case .proposed: ""
+            case .approved:
+                "A proposal is decided once (RFC 005 §6). Approving an approved proposal changes "
+                    + "nothing."
+            case .dismissed: "It was dismissed, and a dismissal is final for this proposal."
+            case .enacted: "It was recorded as enacted, which closed it."
+            case .expired:
+                "Its expiry passed, so it can no longer be decided. The author can propose it again."
+            }
+        case .previewRequired:
+            "Preview shows exactly what approving would change, and an approval refers to the "
+                + "plan you saw. Run it before deciding."
+        case let .planStale(reviewed, now):
+            "The preview covered \(reviewed.summary); the room now holds \(now.summary). "
+                + "Preview again so the approval refers to what would really happen."
+        case let .selfApproval(name, delegator):
+            if let delegator {
+                "\(name) signed it on behalf of \(delegator). Neither of you may approve it: a "
+                    + "proposal needs a second person (RFC 005 §4)."
+            } else {
+                "\(name) signed it. A proposal needs a second person to approve it (RFC 005 §4)."
+            }
+        case .missingDecideProposals:
+            "Approving any proposal needs the right to decide proposals in this room, and this "
+                + "device has not been granted it."
+        case let .missingActionCapability(capability):
+            "Approving carries the change out, so it needs the right to “\(capability.title)” as "
+                + "well as the right to decide proposals — and this device has not been granted "
+                + "the first (RFC 005 §2.1)."
+        case .advisoryHasNothingToApprove:
+            "An advisory changes nothing on the hub, so there is nothing to approve. A steward or "
+                + "an assignee closes it by marking it enacted or dismissed (RFC 005 §4.3)."
+        case let .digestUnpinned(reason): reason
+        case let .noEndpoint(reason): reason
+        case let .ballotPermissionUnpinned(reason): reason
+        }
+    }
+}
+
+/// The gate's answer: every reason Approve is unavailable, in reading order.
+struct ApprovalGate: Equatable {
+    let blocks: [ApprovalBlock]
+
+    var isOpen: Bool { blocks.isEmpty }
+    var primary: ApprovalBlock? { blocks.first }
+
+    /// What a card shows beside a disabled button: the first reason, and how
+    /// many more there are. Never an empty "disabled".
+    var line: String {
+        guard let primary else { return "Ready" }
+        if blocks.count == 1 { return primary.summary }
+        return "\(primary.summary) · and \(blocks.count - 1) more"
+    }
+}
+
+/// The single place a proposal becomes (or fails to become) approvable.
+///
+/// Read by the card's buttons and by the tests. There is no second definition of
+/// "may approve" anywhere in the app, so a view cannot offer a control the model
+/// would refuse — the rule M1-13c established for carving, applied here.
+enum ProposalGate {
+    /// Whether `viewer` is one of an advisory's assignees. Read from the card so
+    /// the gate cannot be told a different answer than the payload gives.
+    static func isAssignee(of card: ProposalCard, viewer: Data) -> Bool {
+        guard case let .advisory(advisory) = card.content else { return false }
+        return advisory.assignees.contains { $0.principal == viewer }
+    }
+
+    /// `viewer` is the principal reading the card; a self-approval is decided
+    /// against the *author and delegator*, never against a name.
+    static func gate(
+        card: ProposalCard,
+        review: ProposalReview?,
+        viewer: Data,
+        now: Date,
+        decision: ProposalReview.Decision,
+        trust: DigestTrust,
+        endpoint: DecisionEndpoint,
+        isStewardOrAssignee: Bool = false
+    ) -> ApprovalGate {
+        var blocks: [ApprovalBlock] = []
+
+        // 1. A proposal this build cannot read has no gate at all.
+        if case .unreadable = card.content {
+            return ApprovalGate(blocks: [.contentsUnavailable])
+        }
+        // 2. Closed proposals stay closed: already decided, or the clock ran out.
+        if !card.isOpen {
+            blocks.append(.notOpen(card.phase))
+            return ApprovalGate(blocks: blocks)
+        }
+        if let expires = card.expiresAt, now >= expires {
+            blocks.append(.notOpen(.expired))
+            return ApprovalGate(blocks: blocks)
+        }
+        // 3. An advisory has no action to approve; only enactment or dismissal.
+        if card.isAdvisory, decision == .approve {
+            blocks.append(.advisoryHasNothingToApprove)
+        }
+        // 4. Preview before Approve, and a preview that still describes the room.
+        //    An advisory is exempt on purpose: RFC 005 §4.3 closes it by
+        //    enactment or dismissal, so there is no plan for it to refer to.
+        let reviewForCard = review.flatMap { $0.proposal == card.id ? $0 : nil }
+        if !card.isAdvisory, decision == .approve {
+            if let reviewForCard {
+                if reviewForCard.isStale(for: card.id) {
+                    let reviewed = reviewForCard.plan?.basis ?? PlanBasis(nodes: [])
+                    blocks.append(
+                        .planStale(reviewed: reviewed, now: reviewForCard.current ?? reviewed)
+                    )
+                }
+            } else {
+                blocks.append(.previewRequired)
+            }
+        }
+        // 5. No self-approval, and no approval by the represented delegator.
+        let selfApproval = card.author.selfApprovalPrincipals().contains(viewer)
+        if selfApproval, decision == .approve {
+            blocks.append(
+                .selfApproval(
+                    name: card.author.signerName,
+                    delegator: card.author.onBehalfOf?.name
+                )
+            )
+        }
+        // 6. Paired authority (`REQ-AGT-08`), or the advisory's steward path.
+        //    RFC 005 §4.3: an advisory is closed by "a steward or an assignee",
+        //    and the card itself carries its assignees — so the rule is read
+        //    here rather than trusted from a caller that could claim either.
+        if card.isAdvisory {
+            let assignee = isAssignee(of: card, viewer: viewer)
+            if !isStewardOrAssignee && !assignee && !card.authority.canDecide {
+                blocks.append(.missingDecideProposals)
+            }
+        } else if decision == .approve {
+            if !card.authority.canDecide {
+                blocks.append(.missingDecideProposals)
+            } else if !card.authority.holdsAction, let capability = card.actionCapability {
+                blocks.append(.missingActionCapability(capability))
+            }
+        }
+        // 7. A poll's ballots need a permission the protocol has not fixed.
+        if case let .poll(poll) = card.content, case let .unpinned(reason) = poll.ballotPermission {
+            blocks.append(.ballotPermissionUnpinned(reason: reason))
+        }
+        // 8. The two walls this build really has: an unverifiable digest, and
+        //    nowhere to record the decision. Both name what they wait for.
+        //
+        //    The digest wall applies to an *approval* only. RFC 005 §4 puts the
+        //    `plan_digest` in the decision because an approval applies a plan; a
+        //    dismissal applies nothing and carries no plan, so quoting the
+        //    approval-digest reason beside a disabled Dismiss would explain the
+        //    wrong decision.
+        if decision == .approve, let reason = trust.reason {
+            blocks.append(.digestUnpinned(reason: reason))
+        }
+        if let reason = endpoint.reason {
+            blocks.append(.noEndpoint(reason: reason))
+        }
+        return ApprovalGate(blocks: blocks)
+    }
+}
+
+// MARK: - Polls (REQ-AGT-09)
+
+/// One signed ballot (`NodeKind::Vote`, RFC 001 §2.3, RFC 005 §4.3).
+struct PollBallot: Equatable {
+    /// 32-byte `PrincipalId` of the voter.
+    let principal: Data
+    /// Indices into the poll's options.
+    let choices: [UInt16]
+    let abstain: Bool
+    /// The ballot's own `authored_at_ms`, which is what "before close" means.
+    let authored: Date
+}
+
+/// A poll's tally, counted the one way RFC 005 §4.3 allows.
+///
+/// `REQ-AGT-09` is precise: at most one valid ballot per `PrincipalId`; the
+/// latest one before `closes_at_ms` supersedes the rest *only* when the poll
+/// allows changes; ballots cast after close are ignored. The counts below are
+/// derived from those rules and nothing else, so a mask, a card and a test all
+/// agree on what a poll currently says.
+struct PollTally: Equatable {
+    /// One count per option.
+    let counts: [Int]
+    /// Ballots that counted and chose nothing.
+    let abstained: Int
+    /// Distinct principals that cast a ballot that counted.
+    let ballotsCounted: Int
+    /// Ballots dropped because they arrived after close (reported, not silent:
+    /// a person whose ballot did not count deserves to know why).
+    let ballotsAfterClose: Int
+    /// Ballots dropped because a later one from the same principal replaced them.
+    let ballotsSuperseded: Int
+    /// Whether the poll is closed, from the clock alone.
+    let closed: Bool
+
+    static func tally(_ poll: PollContent, ballots: [PollBallot], now: Date) -> PollTally {
+        let closed = now >= poll.closesAt
+        var inTime: [(index: Int, ballot: PollBallot)] = []
+        var afterClose = 0
+        for (index, ballot) in ballots.enumerated() {
+            if ballot.authored > poll.closesAt {
+                afterClose += 1
+            } else {
+                inTime.append((index, ballot))
+            }
+        }
+        // One ballot per principal. With changes allowed the latest in-time
+        // ballot wins; otherwise the first one cast stands, and the rest are
+        // reported as superseded rather than silently averaged.
+        var kept: [Data: (index: Int, ballot: PollBallot)] = [:]
+        var superseded = 0
+        for entry in inTime {
+            let principal = entry.ballot.principal
+            guard let existing = kept[principal] else {
+                kept[principal] = entry
+                continue
+            }
+            superseded += 1
+            let newer = (entry.ballot.authored, entry.index) > (existing.ballot.authored, existing.index)
+            if poll.allowChangeUntilClose, newer {
+                kept[principal] = entry
+            }
+        }
+        var counts = [Int](repeating: 0, count: poll.options.count)
+        var abstained = 0
+        for entry in kept.values {
+            if entry.ballot.abstain {
+                abstained += 1
+                continue
+            }
+            for choice in Set(entry.ballot.choices) where Int(choice) < counts.count {
+                counts[Int(choice)] += 1
+            }
+        }
+        return PollTally(
+            counts: counts, abstained: abstained, ballotsCounted: kept.count,
+            ballotsAfterClose: afterClose, ballotsSuperseded: superseded, closed: closed
+        )
+    }
+
+    /// The leading option, or `nil` on a tie or an empty poll — a poll is not an
+    /// election, and picking a "winner" out of equal counts would be inventing a
+    /// result.
+    var leading: Int? {
+        let best = counts.max() ?? 0
+        guard best > 0, counts.filter({ $0 == best }).count == 1 else { return nil }
+        return counts.firstIndex(of: best)
+    }
+
+    var isTie: Bool {
+        let best = counts.max() ?? 0
+        return best > 0 && counts.filter { $0 == best }.count > 1
+    }
+}
+
+/// Whether the tallies are on screen yet.
+///
+/// RFC 005 §4.3 allows a client to mask live tallies until the reader votes or
+/// until the poll closes. That is a courtesy, not secrecy: ballots are signed
+/// `PrincipalId`s, and the note beside the mask has to say so (`MUST NOT claim
+/// cryptographic ballot secrecy`).
+enum TallyReveal: Equatable {
+    /// Tallies appear once you have voted, or once the poll closes.
+    case afterYouVote
+    /// Tallies are always visible.
+    case always
+
+    /// The caption that must accompany a mask. It never claims secrecy.
+    static let privacyNote =
+        "Ballots are signed, so anyone can check a tally. Hiding it until you vote is a courtesy, "
+        + "not a secret ballot."
+}
+
+/// What a poll card draws for its results.
+enum TallyDisplay: Equatable {
+    /// Feeding the numbers would spoil a poll you have not answered yet.
+    case masked(count: Int)
+    case shown(PollTally)
+
+    /// `voted` is whether this principal already cast a counting ballot.
+    static func display(
+        _ poll: PollContent, ballots: [PollBallot], viewer: Data, policy: TallyReveal, now: Date
+    ) -> TallyDisplay {
+        let tally = PollTally.tally(poll, ballots: ballots, now: now)
+        if tally.closed { return .shown(tally) }
+        switch policy {
+        case .always:
+            return .shown(tally)
+        case .afterYouVote:
+            let voted = ballots.contains { $0.principal == viewer && $0.authored <= poll.closesAt }
+            return voted ? .shown(tally) : .masked(count: tally.ballotsCounted)
+        }
+    }
+
+    /// One line for the mask, so a hidden tally is never just a blank space.
+    ///
+    /// `canVote` is false when this build cannot record a ballot. The line then
+    /// must not promise "results after you vote": voting is impossible here, so
+    /// the tallies would never appear and the mask would be a promise the app
+    /// cannot keep.
+    func maskLine(canVote: Bool = true) -> String? {
+        guard case let .masked(count) = self else { return nil }
+        let who = count == 1 ? "1 person has voted" : "\(count) people have voted"
+        return canVote ? "\(who). Results appear after you vote." : "\(who)."
+    }
+}
+
+// MARK: - Agent identity (REQ-AGT-06, ui-direction §1.4)
+
+/// The operator a person may see, and only with a verified attestation.
+///
+/// `REQ-AGT-06` is a display rule with teeth: an agent whose `operator` has no
+/// valid `OperatorAttestation` is shown with **no operator**, not with an
+/// unverified one. Encoding that as a type — this value cannot hold a name
+/// unless it was built by `verified` — means a view cannot leak an unverified
+/// operator by reading an optional. This build verifies no attestations (none
+/// reach a shell), so every identity it can build is `.withheld`.
+struct OperatorDisclosure: Equatable {
+    /// The operator's 32-byte principal. `nil` when withheld.
+    let principal: Data?
+    /// The operator's display name. `nil` when withheld.
+    let name: String?
+
+    static let withheld = OperatorDisclosure(principal: nil, name: nil)
+
+    /// The only way to name an operator: an attestation that verified. Passing
+    /// `verified: false` yields `.withheld` even with a principal in hand, so an
+    /// unverified claim has nowhere to be stored and therefore nowhere to show.
+    static func operatorDisclosure(
+        principal: Data, name: String, verified: Bool
+    ) -> OperatorDisclosure {
+        verified ? OperatorDisclosure(principal: principal, name: name) : .withheld
+    }
+
+    var isWithheld: Bool { principal == nil }
+}
+
+/// An agent principal's declared identity (RFC 005 §2, RFC 002 §2.3).
+///
+/// All of it lives in the agent's genesis key-log entry, which is why
+/// `operator` cannot change without a new principal. Nothing here is on the wire
+/// to a shell yet; the app builds one only when something that *can* verify it
+/// supplies it (see `PeopleDirectory`), so the badge and its rule are in place
+/// before the data is.
+struct AgentIdentity: Equatable {
+    /// `RuntimeKind` (RFC 005 §2): closed, not free text.
+    enum Runtime: UInt8, CaseIterable {
+        case mcpBridge = 0
+        case quickPrompt = 1
+        case externalClient = 2
+
+        var title: String {
+            switch self {
+            case .mcpBridge: "Connected agent"
+            case .quickPrompt: "Quick prompt"
+            case .externalClient: "External client"
+            }
+        }
+    }
+
+    /// `AgentBadge`: a short label, plus an optional model hint.
+    struct Badge: Equatable {
+        /// 1...32 bytes on the wire, and what the badge shows.
+        let label: String
+        /// 1...64 bytes when present.
+        let modelHint: String?
+    }
+
+    let principal: Data
+    let badge: Badge
+    let runtime: Runtime
+    /// The capabilities the identity requested, in ascending order.
+    let requested: [GovernanceCapability]
+    /// Shown only when an attestation verified (`REQ-AGT-06`).
+    let operatorDisclosure: OperatorDisclosure
+
+    /// The badge's words: the label, with the model hint when it is short
+    /// enough to sit on a name's line.
+    var badgeText: String {
+        guard let hint = badge.modelHint, !hint.isEmpty else { return badge.label }
+        return "\(badge.label) · \(hint)"
+    }
+
+    /// The operator line for a profile card, or `nil` when it must not show.
+    var operatorLine: String? {
+        guard let name = operatorDisclosure.name else { return nil }
+        return "Run by \(name)"
+    }
+
+    /// Why there is no operator line, for the card's small print.
+    static let operatorWithheldNote =
+        "No verified operator attestation, so no operator is shown (RFC 005 §2)."
+}
+
+// MARK: - Crystallization (ui-direction §2, RFC 005 §4)
+
+/// A citation on a crystallized post: an exact span of one immutable source.
+///
+/// The span is a `QuoteSpan` on purpose — it is the app's only byte↔index
+/// boundary (RFC 001 §2.2), so a citation can never drift from the words it
+/// cites by counting characters instead of bytes.
+struct CrystalCitation: Equatable {
+    let span: QuoteSpan
+}
+
+/// The editorial post being written from a run of messages.
+///
+/// "Immutable sources left, living post with citations right": the sources are
+/// read-only ids, and every citation points back into one of them. Nothing here
+/// rewrites a source, and nothing claims the post updates when the chat does.
+struct CrystallizationDraft: Equatable {
+    /// The rows the post is being written from. Immutable for the session.
+    let sources: [Data]
+    var title = ""
+    var body = ""
+    var tags: [String] = []
+    private(set) var citations: [CrystalCitation] = []
+
+    init(sources: [Data]) {
+        self.sources = sources
+    }
+
+    /// Cites a span of one of the sources. Refused when the span is not in a
+    /// source, so a post cannot cite words it was not written from.
+    @discardableResult
+    mutating func cite(_ span: QuoteSpan) -> Bool {
+        guard sources.contains(span.node) else { return false }
+        guard !citations.contains(where: { $0.span == span }) else { return true }
+        citations.append(CrystalCitation(span: span))
+        return true
+    }
+
+    func citations(of node: Data) -> [CrystalCitation] {
+        citations.filter { $0.span.node == node }
+    }
+
+    /// The sources no citation points at yet.
+    var uncitedSources: [Data] {
+        sources.filter { citations(of: $0).isEmpty }
+    }
+
+    /// What stands between this draft and a post, or `nil` when it is complete.
+    ///
+    /// Publishing is the one gap that never clears in this build: there is no
+    /// way to submit a `Crystallize` node, and the pane says so instead of
+    /// offering a Save that would quietly drop the work.
+    func gap(rows: [StreamRow]) -> CrystallizationGap? {
+        if sources.isEmpty { return .nothingSelected }
+        if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .missingTitle }
+        if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .missingBody }
+        let held = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for source in sources where held[source] == nil { return .sourceNotHeld(source) }
+        for citation in citations {
+            guard let row = held[citation.span.node], let text = row.text else {
+                return .sourceNotHeld(citation.span.node)
+            }
+            guard citation.span.text(in: text) != nil else {
+                return .citationNotFound(node: citation.span.node, span: citation.span)
+            }
+        }
+        if !uncitedSources.isEmpty { return .uncitedSources(uncitedSources.count) }
+        return .publishingUnavailable
+    }
+}
+
+/// Why a draft is not a post yet.
+enum CrystallizationGap: Equatable {
+    case nothingSelected
+    case missingTitle
+    case missingBody
+    case sourceNotHeld(Data)
+    case citationNotFound(node: Data, span: QuoteSpan)
+    /// Sources the post does not cite. A board post is a claim about a run, so
+    /// every source should be visible in it.
+    case uncitedSources(Int)
+    /// Complete, and still unpublishable in this build.
+    case publishingUnavailable
+
+    /// The pane's line. `publishingUnavailable` is the only one that is not the
+    /// writer's to fix, and it says so.
+    var message: String {
+        switch self {
+        case .nothingSelected: "Select the messages the post is written from (S)."
+        case .missingTitle: "Give the post a headline."
+        case .missingBody: "Write the post."
+        case .sourceNotHeld: "One of the sources is no longer on this device."
+        case .citationNotFound: "A citation no longer points at the words it came from."
+        case let .uncitedSources(count):
+            count == 1
+                ? "One source message is not cited yet."
+                : "\(count) source messages are not cited yet."
+        case .publishingUnavailable:
+            "This build cannot publish a board post yet. Nothing here is saved, so copy it if you "
+                + "want to keep it."
+        }
+    }
+
+    /// Whether the writer can clear it, or whether it is a missing capability of
+    /// the app itself.
+    var isWritersToFix: Bool { self != .publishingUnavailable }
+}
+
+/// An open Duplex split: the run on the left, the post being written on the
+/// right, and nothing in the stream changed while it is up.
+struct DuplexSession: Equatable {
+    let room: Data
+    let sources: [Data]
+    var draft: CrystallizationDraft
+
+    init(room: Data, sources: [Data]) {
+        self.room = room
+        self.sources = sources
+        draft = CrystallizationDraft(sources: sources)
+    }
+
+    /// What the pane says while it is open: it is a draft, and it is not a post.
+    static let headline = "Crystallize a run into a board post"
+
+    static let honesty =
+        "The messages on the left are immutable. The post on the right is a draft that cites them; "
+        + "it does not change when they do, and editing it is a new revision rather than a rewrite."
+}
+
+// MARK: - What this build can honestly offer
+
+/// The three walls between this build and a working proposal card, in one place
+/// so the card, the structure pane and the tests cannot disagree about them.
+///
+/// Each is a real, current fact, and each names what would clear it. None is a
+/// stand-in for work this card could have done: reading a proposal's payload,
+/// pinning the approval digest and recording a decision are protocol and Hub
+/// work, not view work. The issue numbers live in `apps/macos/README.md`
+/// (ui-review-checklist rule 6: a person's surface does not cite them).
+enum GovernanceAvailability {
+    /// Core holds a proposal node and its payload; `FfiEntry` decodes text for
+    /// messages, posts and system events only, so a proposal's contents never
+    /// reach a shell. Signer, kind and time do (`FfiEntry`).
+    static let contentsReason =
+        "This build can show a proposal's signer, time and identity, but not what it asks for. "
+        + "Proposal contents do not reach this device yet, so there is no action to preview or "
+        + "approve here."
+
+    /// RFC 005 §4: an approval carries the `plan_digest` the approver was shown.
+    /// The encoding of that digest is not settled across the protocol yet, which
+    /// is why a fingerprint this device computes is not an approval.
+    static let digestReason =
+        "An approval has to carry a digest of the plan it approved, and how that digest is written "
+        + "is still being settled for every client. One computed here could not be checked by "
+        + "anyone else, so it would not mean an approval."
+
+    /// RFC 005 §4: a proposal decision is a signed node the Hub stores and acts
+    /// on atomically. The app has no live Hub session, so nothing would land.
+    static let endpointReason =
+        "There is no Hub connection yet, so a decision could not be recorded where it counts. "
+        + "A decision here would change nothing and look like it had."
+
+    /// RFC 005 §4.3: a ballot is a `Vote` node detached from any topic. Its
+    /// target is payload data, and a payload cannot be read here, so this build
+    /// can neither send a ballot nor tell whose ballot a node is.
+    static let ballotReason =
+        "Polls cannot be voted in yet: a ballot has to name the proposal it answers, and this "
+        + "build cannot read that from a vote yet."
+
+    /// Tallies stay hidden until you vote, which is the courtesy RFC 005 §4.3
+    /// allows. It is not secrecy, and the note beside the mask says so.
+    static let tallyReveal: TallyReveal = .afterYouVote
+
+    /// RFC 005 does not say which capability lets a principal vote in a poll
+    /// (it fixes one ballot per principal, not a gate). Rather than assume
+    /// `React` or `Post`, a poll card says the rule is unset.
+    static let ballotPermission: PollContent.BallotPermission = .unpinned(
+        reason: "Who may vote in a poll is not settled in the protocol yet, so this build does not "
+            + "guess at it."
+    )
+
+    /// Whether a ballot can be cast at all. A ballot is a `Vote` naming its
+    /// proposal, and this build cannot express one, so a poll must not say
+    /// "results appear after you vote".
+    enum BallotEndpoint: Equatable {
+        case none(reason: String)
+        case live
+
+        var isLive: Bool { self == .live }
+    }
+
+    static let ballotEndpoint = BallotEndpoint.none(reason: ballotReason)
+
+    /// What every card in this build must report, until the digest encoding is
+    /// pinned and a Hub session exists.
+    static var digestTrust: DigestTrust { .unpinned(reason: digestReason) }
+    static var endpoint: DecisionEndpoint { .none(reason: endpointReason) }
+}

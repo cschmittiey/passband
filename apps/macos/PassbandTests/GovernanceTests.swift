@@ -1,0 +1,958 @@
+@testable import Passband
+import XCTest
+
+/// M1-13d: proposal cards, the approval gate, agent display, polls, and the
+/// transient Duplex split.
+///
+/// Two kinds of test live here, kept apart on purpose:
+///
+/// - **Against a real core database** (`test…InARealStore`), for the things this
+///   build can really do: read a row's envelope, project it, open and close the
+///   split, and prove the stream is unchanged across it.
+/// - **On values**, for the rules a store cannot yet produce a proposal to
+///   exercise — no client can enqueue a `Proposal` over the FFI. Those build a
+///   `ProposalCard` by hand and assert the gate, so the rule is pinned now and
+///   starts biting the day a real proposal exists.
+@MainActor
+final class GovernanceTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("passband-governance-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private var database: URL { directory.appendingPathComponent("core.sqlite") }
+    private var readStateURL: URL { directory.appendingPathComponent("read-state.json") }
+
+    private func makeModel(world: DemoWorld, hub: DemoHub) async throws -> AppModel {
+        let model = AppModel(
+            client: try CoreClient(databaseURL: database, signer: world.me), hub: hub,
+            people: world.people, rooms: world.rooms,
+            readStore: ReadStateStore(url: readStateURL)
+        )
+        await model.load()
+        return model
+    }
+
+    private func seededModel() async throws -> (AppModel, DemoWorld) {
+        let world = try DemoWorld()
+        let hub = DemoHub()
+        try await world.seed(databaseURL: database, hub: hub)
+        return (try await makeModel(world: world, hub: hub), world)
+    }
+
+    // MARK: - Fixtures
+
+    private func people(_ extra: [AgentIdentity] = []) throws -> PeopleDirectory {
+        PeopleDirectory(
+            me: try DemoSigner(name: "You"),
+            others: try ["Ada"].map { try DemoSigner(name: $0) },
+            agents: extra
+        )
+    }
+
+    private func agent(
+        name: String = "Curator", verifiedOperator: String? = nil, requested: [GovernanceCapability] = [.propose]
+    ) -> AgentIdentity {
+        let principal = Data.demoID("agent:\(name)")
+        let operatorPrincipal = Data.demoID("operator:\(verifiedOperator ?? "none")")
+        return AgentIdentity(
+            principal: principal,
+            badge: AgentIdentity.Badge(label: "Agent", modelHint: "local model"),
+            runtime: .mcpBridge,
+            requested: requested,
+            operatorDisclosure: OperatorDisclosure.operatorDisclosure(
+                principal: operatorPrincipal,
+                name: verifiedOperator ?? "",
+                // The rule under test: an unverified attestation cannot name an
+                // operator, so passing `false` here must yield `.withheld`.
+                verified: verifiedOperator != nil
+            )
+        )
+    }
+
+    /// A card for a proposal with a real action, by default approvable in every
+    /// way except this build's two walls — so a test can remove one wall at a
+    /// time and see the gate open.
+    private func card(
+        action: ProposalAction = .nameTopic(slug: "tangent", tops: [Data(repeating: 1, count: 32)]),
+        author: ProposalAuthorship? = nil,
+        phase: ProposalCard.Phase = .proposed,
+        expiresAt: Date? = nil,
+        authority: ProposalAuthority = ProposalAuthority(canDecide: true, holdsAction: true),
+        content: ProposalCard.Content? = nil,
+        agent: AgentIdentity? = nil
+    ) -> ProposalCard {
+        ProposalCard(
+            id: Data(repeating: 0xAB, count: 32),
+            author: author ?? ProposalAuthorship(
+                signer: Data.demoID("person:Ada"), signerName: "Ada"
+            ),
+            authored: Date(timeIntervalSince1970: 1_700_000_000),
+            content: content ?? .action(action),
+            expiresAt: expiresAt,
+            phase: phase,
+            authority: authority,
+            agent: agent
+        )
+    }
+
+    private let pinned = DigestTrust.pinned
+    private let live = DecisionEndpoint.live
+    private let me = Data.demoID("person:You")
+
+    private func gate(
+        _ card: ProposalCard, review: ProposalReview? = nil, viewer: Data? = nil,
+        now: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        decision: ProposalReview.Decision = .approve,
+        trust: DigestTrust? = nil, endpoint: DecisionEndpoint? = nil,
+        steward: Bool = false
+    ) -> ApprovalGate {
+        ProposalGate.gate(
+            card: card, review: review, viewer: viewer ?? me, now: now, decision: decision,
+            trust: trust ?? pinned, endpoint: endpoint ?? live, isStewardOrAssignee: steward
+        )
+    }
+
+    /// A review that has previewed exactly `nodes` and still matches.
+    private func reviewed(_ card: ProposalCard, nodes: [Data]) -> ProposalReview {
+        var review = ProposalReview(proposal: card.id)
+        review.record(
+            ReviewedPlan(
+                basis: PlanBasis(nodes: nodes), summary: "\(nodes.count) messages",
+                computedAt: Date(timeIntervalSince1970: 1_700_000_100)
+            )
+        )
+        return review
+    }
+
+    // MARK: - Preview before Approve (ui-direction §3)
+
+    /// The header names the kind of change and the "would do" line states it, so
+    /// the two are different sentences (a card that prints one sentence twice
+    /// reads as a rendering bug).
+    func testTheCardHeaderDoesNotRepeatTheActionLine() {
+        let card = self.card(action: .nameTopic(slug: "release-notes", tops: []))
+        XCTAssertEqual(card.title, "A new topic · #release-notes")
+        if case let .action(action) = card.content {
+            XCTAssertEqual(action.summary, "Start #release-notes from 0 messages")
+            XCTAssertNotEqual(card.title, action.summary)
+        } else {
+            XCTFail("expected an action")
+        }
+    }
+
+    /// The acceptance rule: the approval control is unreachable before a Preview
+    /// has rendered, whatever else is true.
+    func testApproveIsUnreachableUntilAPreviewRendered() {
+        let card = self.card()
+        let noPreview = gate(card, review: nil)
+        XCTAssertFalse(noPreview.isOpen)
+        XCTAssertEqual(noPreview.primary, .previewRequired)
+
+        let nodes = [Data(repeating: 1, count: 32)]
+        let previewed = gate(card, review: reviewed(card, nodes: nodes))
+        XCTAssertTrue(previewed.isOpen, "every other condition is met, so only the preview gated it")
+        XCTAssertEqual(previewed.line, "Ready")
+    }
+
+    /// A preview that no longer describes the room blocks the decision, and says
+    /// which plan it described and what is there now — "plan_digest staleness"
+    /// with a cause, not a silent disabled button.
+    func testAPreviewGoesStaleWhenTheRoomChangesUnderIt() {
+        let card = self.card()
+        let reviewedNodes = [Data(repeating: 1, count: 32)]
+        var review = reviewed(card, nodes: reviewedNodes)
+        review.current = PlanBasis(nodes: reviewedNodes + [Data(repeating: 2, count: 32)])
+
+        let stale = gate(card, review: review)
+        XCTAssertFalse(stale.isOpen)
+        guard case let .planStale(reviewedBasis, nowBasis)? = stale.primary else {
+            return XCTFail("expected planStale, got \(String(describing: stale.primary))")
+        }
+        XCTAssertEqual(reviewedBasis.nodes.count, 1)
+        XCTAssertEqual(nowBasis.nodes.count, 2)
+        XCTAssertTrue(stale.primary?.detail.contains("1 message") ?? false)
+        XCTAssertTrue(stale.primary?.detail.contains("2 messages") ?? false)
+    }
+
+    /// A review of *another* proposal never unlocks this one.
+    func testAReviewBelongsToItsProposal() {
+        let card = self.card()
+        var foreign = ProposalReview(proposal: Data(repeating: 0x11, count: 32))
+        foreign.record(
+            ReviewedPlan(basis: PlanBasis(nodes: [1].map { Data(repeating: UInt8($0), count: 32) }), summary: "1 message", computedAt: Date())
+        )
+        XCTAssertFalse(gate(card, review: foreign).isOpen)
+        XCTAssertEqual(gate(card, review: foreign).primary, .previewRequired)
+    }
+
+    /// A dismissal needs no preview: there is no plan to refer to when nothing
+    /// would be applied.
+    func testDismissDoesNotRequireAPreview() {
+        let card = self.card()
+        let dismiss = gate(card, decision: .dismiss)
+        XCTAssertTrue(dismiss.isOpen, "dismissing applies nothing, so no plan is involved")
+    }
+
+    /// But a dismissal is still a decision: where none can be recorded, it is
+    /// closed for the same reason Approve is. A card that offers an enabled
+    /// Dismiss while saying decisions cannot be recorded is the defect this
+    /// pins.
+    func testDismissIsClosedWhenNoDecisionCanBeRecorded() {
+        let card = self.card()
+        let dismiss = gate(card, decision: .dismiss, endpoint: GovernanceAvailability.endpoint)
+        XCTAssertFalse(dismiss.isOpen)
+        XCTAssertEqual(dismiss.primary, .noEndpoint(reason: GovernanceAvailability.endpointReason))
+    }
+
+    /// The unpinned digest is an **approval's** wall: RFC 005 §4 puts the
+    /// `plan_digest` in the decision because an approval applies a plan. A
+    /// dismissal applies nothing and carries no plan, so quoting the approval
+    /// reason beside a disabled Dismiss would explain the wrong decision.
+    func testTheDigestWallBlockADismissalNever() {
+        let card = self.card()
+        let dismiss = gate(card, decision: .dismiss, trust: GovernanceAvailability.digestTrust)
+        XCTAssertTrue(dismiss.isOpen, "a dismissal carries no plan digest")
+        let approve = gate(card, review: reviewed(card, nodes: [Data(repeating: 1, count: 32)]),
+                           trust: GovernanceAvailability.digestTrust)
+        XCTAssertEqual(approve.primary, .digestUnpinned(reason: GovernanceAvailability.digestReason))
+    }
+
+    // MARK: - Self-approval (REQ-AGT-05)
+
+    /// The author cannot approve, and the refusal comes *before* the preview
+    /// complaint so the person is told the real reason first.
+    func testTheAuthorCannotApproveAndIsToldWhy() {
+        let author = Data.demoID("person:Ada")
+        let card = self.card(
+            author: ProposalAuthorship(signer: author, signerName: "Ada")
+        )
+        let result = gate(card, review: reviewed(card, nodes: [Data(repeating: 1, count: 32)]), viewer: author)
+        XCTAssertFalse(result.isOpen)
+        guard case let .selfApproval(name, delegator)? = result.primary else {
+            return XCTFail("expected selfApproval, got \(String(describing: result.primary))")
+        }
+        XCTAssertEqual(name, "Ada")
+        XCTAssertNil(delegator)
+    }
+
+    /// A delegated proposal is self-approval for the delegator too (REQ-AGT-05:
+    /// "author **or represented delegator**"), which is the hole two-party review
+    /// exists to close.
+    func testTheDelegatorCannotApproveADelegatedProposal() {
+        let signer = Data.demoID("agent:Curator")
+        let delegator = Data.demoID("person:Ellie")
+        let card = self.card(
+            author: ProposalAuthorship(
+                signer: signer, signerName: "Curator",
+                onBehalfOf: .init(principal: delegator, name: "Ellie")
+            )
+        )
+        let nodes = [Data(repeating: 1, count: 32)]
+        // A third party may approve it.
+        XCTAssertEqual(gate(card, review: reviewed(card, nodes: nodes)).primary, nil)
+        // The signer may not…
+        let asSigner = gate(card, review: reviewed(card, nodes: nodes), viewer: signer)
+        XCTAssertEqual(asSigner.primary, .selfApproval(name: "Curator", delegator: "Ellie"))
+        // …and neither may the principal it represents.
+        let asDelegator = gate(card, review: reviewed(card, nodes: nodes), viewer: delegator)
+        guard case .selfApproval? = asDelegator.primary else {
+            return XCTFail("the represented delegator is a self-approval, got \(String(describing: asDelegator.primary))")
+        }
+    }
+
+    /// A delegation line names both principals and never hides the signer
+    /// (RFC 005 §4.2: "never hiding who actually signed the proposal").
+    func testADelegationLineNamesBothPrincipals() {
+        let authorship = ProposalAuthorship(
+            signer: Data.demoID("agent:Curator"), signerName: "Curator",
+            onBehalfOf: .init(principal: Data.demoID("person:Ellie"), name: "Ellie")
+        )
+        XCTAssertEqual(authorship.line, "Curator (on behalf of Ellie)")
+        XCTAssertEqual(authorship.selfApprovalPrincipals().count, 2)
+        XCTAssertEqual(ProposalAuthorship(signer: Data(), signerName: "Ada").line, "Ada")
+    }
+
+    // MARK: - Paired authority (REQ-AGT-08)
+
+    /// `DecideProposals` alone is not enough for a `NameTopic` proposal, and the
+    /// gate names the missing half rather than a generic refusal.
+    func testApprovalNeedsBothDecideAndTheActionCapability() {
+        let card = self.card(
+            action: .nameTopic(slug: "tangent", tops: [Data(repeating: 1, count: 32)]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: false)
+        )
+        let nodes = [Data(repeating: 1, count: 32)]
+        let result = gate(card, review: reviewed(card, nodes: nodes))
+        XCTAssertFalse(result.isOpen)
+        XCTAssertEqual(result.primary, .missingActionCapability(.nameTopic))
+        XCTAssertTrue(
+            result.primary?.summary.contains("Start a topic") ?? false,
+            "it names the capability the approval is paired with"
+        )
+        XCTAssertTrue(
+            result.primary?.detail.contains("as well as the right to decide proposals") ?? false,
+            "and it says the approval is what needs it, not that the proposal is impossible"
+        )
+        XCTAssertFalse(
+            result.primary?.detail.contains("only someone who may") ?? true,
+            "it must not read as \"nobody may approve this proposal\""
+        )
+
+        // With the action capability but no decide right, the other half is named.
+        let noDecide = self.card(authority: ProposalAuthority(canDecide: false, holdsAction: true))
+        XCTAssertEqual(gate(noDecide, review: reviewed(noDecide, nodes: nodes)).primary, .missingDecideProposals)
+    }
+
+    /// Every action names the capability paired with `DecideProposals`, so a new
+    /// action cannot slip through as "no capability needed".
+    func testEveryActionNamesItsPairedCapability() {
+        let actions: [ProposalAction] = [
+            .nameTopic(slug: "s", tops: []),
+            .moveRun(tops: [], destination: "d"),
+            .renameTopic(topic: "t"),
+            .unnameTopic(topic: "t"),
+            .crystallize(board: "b", nodes: 2, title: "T"),
+            .applyLabel(code: "spam"),
+            .moderate(reason: "r"),
+            .updatePrompt(topic: "t"),
+            .knockToJoin,
+        ]
+        for action in actions {
+            let capability = action.capability
+            let card = self.card(action: action, authority: ProposalAuthority(canDecide: true, holdsAction: false))
+            let nodes = action.previewableTops ?? [Data(repeating: 1, count: 32)]
+            let result = gate(card, review: reviewed(card, nodes: nodes))
+            XCTAssertEqual(
+                result.primary, .missingActionCapability(capability),
+                "\(action) must pair with \(capability)"
+            )
+        }
+    }
+
+    // MARK: - Closed proposals (REQ-AGT-02)
+
+    func testAClosedProposalCannotBeDecided() {
+        let cases: [(ProposalCard.Phase, String)] = [
+            (.approved(by: "Ada", at: nil), "Already approved"),
+            (.dismissed(by: "Ada", at: nil), "Already dismissed"),
+            (.enacted(by: "Ada", at: nil, note: nil), "Already enacted"),
+            (.expired, "Expired"),
+        ]
+        for (phase, expected) in cases {
+            let card = self.card(phase: phase)
+            let result = gate(card, review: reviewed(card, nodes: [Data(repeating: 1, count: 32)]))
+            XCTAssertFalse(result.isOpen, "\(phase) must not be decidable")
+            XCTAssertEqual(result.primary?.summary, expected)
+        }
+    }
+
+    /// Expiry is a fact about the clock, not about a client remembering: a card
+    /// whose expiry has passed is closed even while its phase still reads open.
+    func testAnExpiredProposalIsClosedByTheClock() {
+        let expiry = Date(timeIntervalSince1970: 1_700_000_500)
+        let card = self.card(expiresAt: expiry)
+        let nodes = [Data(repeating: 1, count: 32)]
+        let after = gate(card, review: reviewed(card, nodes: nodes), now: expiry.addingTimeInterval(1))
+        XCTAssertEqual(after.primary, .notOpen(.expired))
+        let before = gate(card, review: reviewed(card, nodes: nodes), now: expiry.addingTimeInterval(-1))
+        XCTAssertTrue(before.isOpen, "before expiry it is still open")
+    }
+
+    // MARK: - Advisory (RFC 005 §4.3)
+
+    /// An advisory has nothing to approve, ever — enacting or dismissing is the
+    /// only way it closes, and that is said rather than shown as a dead button.
+    func testAnAdvisoryHasNothingToApprove() {
+        let advisory = AdvisoryContent(
+            title: "Second mirror", details: "Spin up a mirror in Frankfurt.",
+            assignees: [.init(principal: Data.demoID("person:Ada"), name: "Ada")]
+        )
+        let card = self.card(authority: .deciding(true), content: .advisory(advisory))
+        let approve = gate(card, decision: .approve, steward: true)
+        XCTAssertEqual(approve.primary, .advisoryHasNothingToApprove)
+        XCTAssertTrue(approve.primary?.detail.contains("enacted or dismissed") ?? false)
+        // And it is the only reason: a reader who may decide has no capability gap
+        // to report, so the card is not padded with walls that do not apply.
+        XCTAssertEqual(approve.blocks.count, 1, "\(approve.blocks)")
+
+        // Enacting an advisory needs no plan: there is no automated action.
+        let enact = gate(card, decision: .enacted(note: "done"), steward: true)
+        XCTAssertTrue(enact.isOpen)
+    }
+
+    /// A steward or assignee may close an advisory even without `DecideProposals`,
+    /// which is exactly what RFC 005 §4.3 says; anyone else may not.
+    func testOnlyAStewardOrAssigneeClosesAnAdvisory() {
+        let advisory = AdvisoryContent(
+            title: "Schedule an event", details: "",
+            assignees: [.init(principal: me, name: "You")]
+        )
+        let card = self.card(authority: .none, content: .advisory(advisory))
+        XCTAssertTrue(gate(card, decision: .dismiss, steward: false).isOpen, "an assignee closes it")
+        // Not an assignee and no decide right: closed to them.
+        let stranger = self.card(authority: .none, content: .advisory(advisory))
+        XCTAssertEqual(
+            gate(stranger, viewer: Data.demoID("person:Someone"), decision: .dismiss, steward: false).primary,
+            .missingDecideProposals
+        )
+    }
+
+    /// A dismissal's explanation is about dismissing. The defect this pins: both
+    /// panels showed the approval's paragraph, so a disabled Dismiss explained a
+    /// decision the person was not making.
+    func testTheDismissalExplanationIsAboutDismissing() {
+        let card = self.card()
+        let dismiss = gate(card, decision: .dismiss, endpoint: GovernanceAvailability.endpoint)
+        let primary = try? XCTUnwrap(dismiss.primary)
+        guard let primary else { return XCTFail("expected a reason") }
+        let text = primary.detail(for: .dismiss)
+        XCTAssertFalse(text.contains("pproving"), "a dismissal panel must not mention approving: \(text)")
+        XCTAssertTrue(text.contains("ismiss"), "it must be about dismissing: \(text)")
+        // The approval's own paragraph is unchanged for the approval's panel.
+        XCTAssertTrue(primary.detail.contains("decision"))
+    }
+
+    // MARK: - Polls (REQ-AGT-09)
+
+    private func poll(allowChange: Bool, closesAt: Date, options: [String] = ["A", "B"]) -> PollContent {
+        PollContent(
+            question: "Which?", options: options, multiSelect: false,
+            allowChangeUntilClose: allowChange, closesAt: closesAt,
+            ballotPermission: .pinned(.react)
+        )
+    }
+
+    /// One principal, one ballot: the later vote replaces the earlier one *only*
+    /// when the poll allows changes, and the tally never counts a principal twice.
+    func testABallotCountsOncePerPrincipal() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let alice = Data.demoID("person:alice")
+        let bob = Data.demoID("person:bob")
+        let ballots = [
+            PollBallot(principal: alice, choices: [0], abstain: false, authored: closes.addingTimeInterval(-300)),
+            PollBallot(principal: alice, choices: [1], abstain: false, authored: closes.addingTimeInterval(-200)),
+            PollBallot(principal: bob, choices: [0], abstain: false, authored: closes.addingTimeInterval(-100)),
+        ]
+        let now = closes.addingTimeInterval(-50)
+
+        // Changes allowed: Alice's latest wins.
+        let changing = PollTally.tally(poll(allowChange: true, closesAt: closes), ballots: ballots, now: now)
+        XCTAssertEqual(changing.ballotsCounted, 2, "two principals, two ballots")
+        XCTAssertEqual(changing.counts, [1, 1], "Alice moved to B, Bob stays on A")
+        XCTAssertEqual(changing.ballotsSuperseded, 1)
+
+        // Changes not allowed: her first ballot stands, and the later one is
+        // reported rather than silently ignored.
+        let fixed = PollTally.tally(poll(allowChange: false, closesAt: closes), ballots: ballots, now: now)
+        XCTAssertEqual(fixed.counts, [2, 0], "the first ballot from each principal counts")
+        XCTAssertEqual(fixed.ballotsSuperseded, 1)
+        XCTAssertEqual(fixed.ballotsCounted, 2)
+    }
+
+    /// A ballot cast after close is ignored, and the count of those is reported:
+    /// a person whose ballot did not count is told.
+    func testBallotsAfterCloseDoNotCountAndAreReported() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let ballots = [
+            PollBallot(principal: Data.demoID("a"), choices: [0], abstain: false, authored: closes.addingTimeInterval(-60)),
+            PollBallot(principal: Data.demoID("b"), choices: [0], abstain: false, authored: closes.addingTimeInterval(60)),
+        ]
+        let tally = PollTally.tally(poll(allowChange: true, closesAt: closes), ballots: ballots, now: closes.addingTimeInterval(120))
+        XCTAssertEqual(tally.counts, [1, 0])
+        XCTAssertEqual(tally.ballotsAfterClose, 1)
+        XCTAssertTrue(tally.closed, "closed is a fact about the clock")
+    }
+
+    /// An abstention counts as a ballot (it is one principal voting) but not as
+    /// a choice.
+    func testAnAbstentionIsABallotAndNotAChoice() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let abstainer = PollBallot(
+            principal: Data.demoID("c"), choices: [], abstain: true,
+            authored: closes.addingTimeInterval(-10)
+        )
+        let tally = PollTally.tally(poll(allowChange: true, closesAt: closes), ballots: [abstainer], now: closes)
+        XCTAssertEqual(tally.counts, [0, 0])
+        XCTAssertEqual(tally.abstained, 1)
+        XCTAssertEqual(tally.ballotsCounted, 1)
+        XCTAssertNil(tally.leading, "an abstention is not a lead")
+    }
+
+    /// A tie has no winner: a poll is not an election, and picking one of two
+    /// equal counts would be inventing a result.
+    func testATieHasNoWinner() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let ballots = [
+            PollBallot(principal: Data.demoID("a"), choices: [0], abstain: false, authored: closes.addingTimeInterval(-9)),
+            PollBallot(principal: Data.demoID("b"), choices: [1], abstain: false, authored: closes.addingTimeInterval(-8)),
+        ]
+        let tally = PollTally.tally(poll(allowChange: true, closesAt: closes), ballots: ballots, now: closes)
+        XCTAssertTrue(tally.isTie)
+        XCTAssertNil(tally.leading)
+    }
+
+    /// Masked until you vote (RFC 005 §4.3), and the mask says how many people
+    /// have voted — a blank space is not a state.
+    func testTalliesAreMaskedUntilYouVote() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let now = closes.addingTimeInterval(-100)
+        let content = poll(allowChange: true, closesAt: closes)
+        let ballots = [
+            PollBallot(principal: Data.demoID("a"), choices: [0], abstain: false, authored: closes.addingTimeInterval(-500)),
+        ]
+        let masked = TallyDisplay.display(content, ballots: ballots, viewer: me, policy: .afterYouVote, now: now)
+        guard case let .masked(count) = masked else { return XCTFail("a live poll masks before you vote") }
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(masked.maskLine()?.contains("1 person has voted") ?? false)
+
+        // Once this principal has voted, the tallies show.
+        let voted = ballots + [
+            PollBallot(principal: me, choices: [1], abstain: false, authored: closes.addingTimeInterval(-400)),
+        ]
+        guard case .shown = TallyDisplay.display(content, ballots: voted, viewer: me, policy: .afterYouVote, now: now) else {
+            return XCTFail("voting reveals the tallies to you")
+        }
+        // A closed poll shows them to everyone.
+        guard case .shown = TallyDisplay.display(content, ballots: ballots, viewer: me, policy: .afterYouVote, now: closes) else {
+            return XCTFail("closing reveals the tallies")
+        }
+    }
+
+    /// The privacy note must never claim a secret ballot (RFC 005 §4.3).
+    func testThePollNoteNeverClaimsSecrecy() {
+        let note = TallyReveal.privacyNote
+        XCTAssertTrue(note.contains("not a secret ballot"))
+        XCTAssertFalse(note.contains("anonymous"))
+        XCTAssertFalse(note.contains("secret ballot,"), "it must not say ballots are secret")
+    }
+
+    /// This build has no ballot permission to assume, so a poll says so.
+    func testAPollWithoutASettledBallotRuleSaysSo() {
+        let content = PollContent(
+            question: "Which?", options: ["A"], multiSelect: false,
+            allowChangeUntilClose: false, closesAt: Date(timeIntervalSince1970: 1_800_000_000),
+            ballotPermission: GovernanceAvailability.ballotPermission
+        )
+        let card = self.card(authority: .deciding(false), content: .poll(content))
+        let result = gate(card, decision: .dismiss)
+        guard case let .ballotPermissionUnpinned(reason)? = result.primary else {
+            return XCTFail("expected the unsettled ballot rule, got \(String(describing: result.primary))")
+        }
+        XCTAssertEqual(reason, GovernanceAvailability.ballotPermission.reasonForTest)
+    }
+
+    /// A mask must not promise a reveal this build cannot deliver: voting is
+    /// impossible here, so "results appear after you vote" would never come true.
+    func testAMaskDoesNotPromiseAVoteThatCannotBeCast() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let content = poll(allowChange: true, closesAt: closes)
+        let ballots = [
+            PollBallot(principal: Data.demoID("a"), choices: [0], abstain: false,
+                       authored: closes.addingTimeInterval(-500)),
+        ]
+        let masked = TallyDisplay.display(
+            content, ballots: ballots, viewer: me, policy: .afterYouVote,
+            now: closes.addingTimeInterval(-100)
+        )
+        XCTAssertTrue(masked.maskLine(canVote: false)?.contains("1 person has voted") ?? false)
+        XCTAssertFalse(
+            masked.maskLine(canVote: false)?.contains("Results appear") ?? true,
+            "a build that cannot record a ballot must not promise the tallies will appear"
+        )
+        // Where voting is possible the promise is correct and stays.
+        XCTAssertTrue(masked.maskLine(canVote: true)?.contains("Results appear after you vote") ?? false)
+        XCTAssertFalse(GovernanceAvailability.ballotEndpoint.isLive, "this build cannot record a ballot")
+    }
+
+    /// An advisory's enact/dismiss is a decision too: with nowhere to record one,
+    /// both are closed — the same rule as Dismiss on a normal proposal.
+    func testAnAdvisorysEnactAndDismissAreGatedLikeAnyDecision() {
+        let advisory = AdvisoryContent(
+            title: "Second mirror", details: "", assignees: [.init(principal: me, name: "You")]
+        )
+        let card = self.card(authority: .none, content: .advisory(advisory))
+        let enact = gate(card, decision: .enacted(note: ""), endpoint: GovernanceAvailability.endpoint)
+        let dismiss = gate(card, decision: .dismiss, endpoint: GovernanceAvailability.endpoint)
+        XCTAssertFalse(enact.isOpen, "an enactment is a decision")
+        XCTAssertFalse(dismiss.isOpen, "a dismissal is a decision")
+        XCTAssertEqual(enact.primary, .noEndpoint(reason: GovernanceAvailability.endpointReason))
+    }
+
+    // MARK: - Operator attestation (REQ-AGT-06)
+
+    /// An unverified attestation cannot name an operator, and the badge still
+    /// draws. The type makes it impossible to store the name, not merely to
+    /// render it.
+    func testAnUnverifiedAttestationNamesNoOperator() {
+        let unverified = agent(verifiedOperator: nil)
+        XCTAssertTrue(unverified.operatorDisclosure.isWithheld)
+        XCTAssertNil(unverified.operatorDisclosure.name)
+        XCTAssertNil(unverified.operatorLine)
+        XCTAssertEqual(unverified.badge.label, "Agent", "the badge still says what it is")
+
+        let verified = agent(verifiedOperator: "Ellie")
+        XCTAssertFalse(verified.operatorDisclosure.isWithheld)
+        XCTAssertEqual(verified.operatorLine, "Run by Ellie")
+    }
+
+    /// Passing a principal with `verified: false` yields nothing: there is no
+    /// "unverified operator" state to leak.
+    func testDisclosureWithholdsAnUnverifiedPrincipal() {
+        let disclosure = OperatorDisclosure.operatorDisclosure(
+            principal: Data.demoID("op"), name: "Ellie", verified: false
+        )
+        XCTAssertEqual(disclosure, .withheld)
+        XCTAssertNil(disclosure.principal)
+    }
+
+    // MARK: - Inline badge is opt-in (ui-direction §1.4)
+
+    func testInlineBadgesAreOffByDefaultAndOptIn() async throws {
+        let (model, world) = try await seededModel()
+        XCTAssertEqual(model.inlineAgentBadges, .off, "the default is off, as ui-direction §1.4 says")
+        // The demo cast are people, so no row wears a badge either way.
+        XCTAssertTrue(model.rows.allSatisfy { !model.showsInlineAgentBadge(for: $0) })
+        model.inlineAgentBadges = .on
+        XCTAssertTrue(
+            model.rows.allSatisfy { !model.showsInlineAgentBadge(for: $0) },
+            "on still requires the principal to be an agent"
+        )
+        _ = world
+    }
+
+    /// With an agent in the directory, the setting decides — and the profile
+    /// identity is available regardless.
+    func testAnAgentGetsABadgeOnlyWhenTheSettingIsOn() throws {
+        let curator = agent()
+        let directory = try people([curator])
+        let row = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 3, count: 32), author: curator.principal,
+                authoredAtMs: 1_700_000_000_000, kind: 0, parents: [],
+                text: "hello", payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: directory, sending: false
+        )
+        XCTAssertTrue(directory.isAgent(row.author))
+        XCTAssertNotNil(directory.identity(of: row.author), "a profile can always show it")
+        XCTAssertEqual(InlineAgentBadges.off.isEnabled, false)
+        XCTAssertEqual(InlineAgentBadges.on.isEnabled, true)
+    }
+
+    // MARK: - Projection from a real store
+
+    /// The room's rows contain no proposal (nothing can enqueue one), so the
+    /// Proposals section is empty rather than showing a fabricated card.
+    func testARealRoomHasNoProposalCardsAndSaysSo() async throws {
+        let (model, _) = try await seededModel()
+        XCTAssertTrue(model.proposalCards.isEmpty)
+        XCTAssertFalse(GovernanceSurface.readingIsLive.isEmpty)
+    }
+
+    /// Every governance kind is recognised by its wire discriminant, so a row
+    /// cannot be half-governance.
+    func testGovernanceKindsMatchTheWireDiscriminants() {
+        XCTAssertEqual(GovernanceNodeKind.allCases.map(\.rawValue), [5, 6, 7, 8, 9])
+        XCTAssertEqual(GovernanceNodeKind(rowKind: 5), .proposal)
+        XCTAssertNil(GovernanceNodeKind(rowKind: 0), "a message is not governance")
+        for kind in GovernanceNodeKind.allCases {
+            let row = StreamRow(
+                entry: FfiEntry(
+                    nodeId: Data(repeating: 1, count: 32), author: Data(repeating: 2, count: 32),
+                    authoredAtMs: 0, kind: kind.rawValue, parents: [], text: nil,
+                    payloadPresent: true, quotes: [], status: .confirmed
+                ),
+                people: try! people(), sending: false
+            )
+            XCTAssertNotNil(row.governanceLine, "\(kind) says what it is instead of 'body unavailable'")
+            XCTAssertFalse(row.governanceLine?.contains("purged") ?? true)
+        }
+    }
+
+    /// A proposal row projects into a card with the signer and time core
+    /// really gave, and its contents are honestly unreadable.
+    func testAProposalRowProjectsItsEnvelopeAndAdmitsUnreadableContents() throws {
+        let ada = try DemoSigner(name: "Ada")
+        let directory = try people()
+        let row = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 0x55, count: 32), author: ada.principal,
+                authoredAtMs: 1_700_000_000_000, kind: 5, parents: [], text: nil,
+                payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: directory, sending: false
+        )
+        let card = try XCTUnwrap(ProposalProjection.card(row: row, people: directory, now: Date()))
+        XCTAssertEqual(card.id, row.id)
+        XCTAssertEqual(card.author.signerName, "Ada")
+        XCTAssertNil(card.author.onBehalfOf, "no delegation reaches this device, so none is claimed")
+        if case .unreadable = card.content {} else {
+            XCTFail("a proposal's contents cannot be read here, so the card must say so")
+        }
+        XCTAssertEqual(card.cardTitle, "A proposal this build cannot read")
+        // The gate's first reason, in the state this build is really in.
+        XCTAssertEqual(
+            card.defaultGate(viewer: me, now: Date(), decision: .approve).primary,
+            .contentsUnavailable
+        )
+    }
+
+    // MARK: - This build's two walls, named
+
+    /// With every proposal-side condition met, the two properties of this build
+    /// are what remain — and each says what it waits for, so the card is never a
+    /// dead button with no explanation.
+    func testTheBuildsOwnWallsAreNamedAfterEverythingElseIsMet() {
+        let card = self.card()
+        let nodes = [Data(repeating: 1, count: 32)]
+        let review = reviewed(card, nodes: nodes)
+
+        let trustOnly = gate(card, review: review, trust: GovernanceAvailability.digestTrust)
+        XCTAssertEqual(trustOnly.primary, .digestUnpinned(reason: GovernanceAvailability.digestReason))
+        XCTAssertTrue(trustOnly.primary?.detail.contains("digest") ?? false)
+
+        let endpointOnly = gate(card, review: review, endpoint: GovernanceAvailability.endpoint)
+        XCTAssertEqual(endpointOnly.primary, .noEndpoint(reason: GovernanceAvailability.endpointReason))
+
+        let both = gate(
+            card, review: review,
+            trust: GovernanceAvailability.digestTrust, endpoint: GovernanceAvailability.endpoint
+        )
+        XCTAssertEqual(both.blocks.count, 2)
+        XCTAssertTrue(both.line.hasSuffix("and 1 more"), both.line)
+    }
+
+    /// The build reports no capabilities of its own, so a real card says the
+    /// reader cannot decide rather than assuming they can.
+    func testTheBuildClaimsNoCapabilitiesForTheReader() async throws {
+        let (model, _) = try await seededModel()
+        let room = try XCTUnwrap(model.selectedRoomID)
+        XCTAssertEqual(model.authority(in: room, action: .nameTopic), .none)
+        XCTAssertNil(model.people.heldCapabilities(in: room), "no grant has reached this device")
+    }
+
+    // MARK: - Proposal refusals (RFC 005 §6)
+
+    func testEveryProposalRefusalHasWordsAndTheRightRecovery() throws {
+        for reason in ProposalRefusalReason.allCases {
+            let explanation = try XCTUnwrap(
+                FfiRefusal.proposal(reason: reason.rawValue).proposalExplanation
+            )
+            XCTAssertFalse(explanation.summary.isEmpty, "\(reason) has no summary")
+            XCTAssertFalse(explanation.detail.isEmpty, "\(reason) has no detail")
+        }
+        // The two that tell a card its state is out of date offer a real reload;
+        // the stale plan offers a new preview; a self-approval offers nothing,
+        // because there is nothing the author can do.
+        XCTAssertEqual(
+            FfiRefusal.proposal(reason: 0).proposalExplanation?.recovery, .refresh
+        )
+        XCTAssertEqual(
+            FfiRefusal.proposal(reason: 3).proposalExplanation?.recovery, .previewAgain
+        )
+        XCTAssertNil(FfiRefusal.proposal(reason: 4).proposalExplanation?.recovery)
+        XCTAssertEqual(
+            FfiRefusal.proposal(reason: 2).proposalExplanation?.phase, .expired
+        )
+    }
+
+    /// An unknown discriminant is not silently mapped to a known one.
+    func testAnUnknownProposalRefusalIsNotInvented() {
+        XCTAssertNil(FfiRefusal.proposal(reason: 200).proposalExplanation)
+        XCTAssertTrue(FfiRefusal.proposal(reason: 200).isProposalRefusal)
+        XCTAssertFalse(FfiRefusal.disconnectedRun.proposalExplanation != nil)
+    }
+
+    /// A proposal refusal attaches to the card that caused it, never the
+    /// page-wide strip (the M1-13c invariant, applied here).
+    func testAProposalRefusalLandsOnItsCardAndNotTheErrorStrip() async throws {
+        let (model, _) = try await seededModel()
+        let card = self.card()
+        model.noteProposalRefusal(.proposal(reason: 0), on: card)
+        XCTAssertNotNil(model.refusalToShow(for: card))
+        XCTAssertNil(model.lastError, "the error strip is for reads that failed")
+
+        // A *different* proposal's card: the refusal must not follow it.
+        let other = ProposalCard(
+            id: Data(repeating: 0xCD, count: 32), author: card.author,
+            authored: card.authored, content: .unreadable, expiresAt: nil,
+            phase: .proposed, authority: .none, agent: nil
+        )
+        XCTAssertNil(model.refusalToShow(for: other), "a refusal never appears on another card")
+        model.dismissProposalRefusal()
+        XCTAssertNil(model.refusalToShow(for: card))
+    }
+
+    // MARK: - Duplex: acceptance (ui-direction §2)
+
+    /// The acceptance criterion, against a real store: the split opens only when
+    /// invoked, and closing it restores the stream *unchanged*.
+    func testTheDuplexSplitOpensOnlyWhenInvokedAndRestoresTheStream() async throws {
+        let (model, _) = try await seededModel()
+
+        // Closed on arrival, with no session for any room.
+        XCTAssertEqual(model.duplex, .closed)
+        XCTAssertNil(model.duplexSession)
+        let before = model.streamLayout
+        XCTAssertEqual(before.rowIDs, model.rows.map(\.id))
+        XCTAssertNil(before.duplex)
+        // A real room has more items than rows (the opening conversation is one
+        // `New · N` boundary), so an *item count* is a second, structural check:
+        // comparing rows alone let a thrown-in divider pass, because
+        // `streamItems` happened to be empty in that fixture.
+        XCTAssertFalse(before.items.isEmpty, "the fixture must draw something")
+        XCTAssertEqual(before.rowIDs.count, model.rows.count)
+
+        // Invoked: select a run, then open it.
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        let sources = model.selection.members
+        XCTAssertFalse(sources.isEmpty)
+        XCTAssertTrue(model.beginDuplex())
+        let open = model.streamLayout
+        XCTAssertEqual(open.rowIDs, before.rowIDs, "opening the split must not touch the rows")
+        XCTAssertEqual(open.items, before.items, "nor the items around them")
+        XCTAssertEqual(open.items.count, before.items.count, "nor their number")
+        let session = try XCTUnwrap(open.duplex)
+        XCTAssertEqual(session.sources, sources, "the sources are the resolved run, not the tops")
+        XCTAssertEqual(session.room, model.selectedRoomID)
+
+        // Closed: exactly the stream that was there.
+        model.closeDuplex()
+        let after = model.streamLayout
+        XCTAssertEqual(after.rowIDs, before.rowIDs)
+        XCTAssertEqual(after.items, before.items)
+        XCTAssertEqual(after.items.count, before.items.count)
+        XCTAssertNil(after.duplex)
+    }
+
+    /// It does not open without a run: "opens only when invoked" includes not
+    /// opening by itself when someone presses the verb with nothing selected.
+    func testTheSplitDoesNotOpenWithoutARun() async throws {
+        let (model, _) = try await seededModel()
+        XCTAssertFalse(model.beginDuplex(), "nothing is selected")
+        XCTAssertEqual(model.duplex, .closed)
+        XCTAssertNil(model.duplexSession)
+    }
+
+    /// Esc closes the split first, because it is the innermost transient layer.
+    func testEscapeClosesTheSplitBeforeTheInspector() async throws {
+        let (model, _) = try await seededModel()
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        _ = model.beginDuplex()
+        model.inspectorPresented = true
+        XCTAssertTrue(model.popTransientLayer())
+        XCTAssertEqual(model.duplex, .closed)
+        XCTAssertTrue(model.inspectorPresented, "the split popped before the inspector")
+    }
+
+    /// A draft edits the open post and nothing else, and a citation is refused
+    /// unless the span really points into one of the sources.
+    func testTheDraftCitesOnlyItsOwnSourcesAndRefusesAStraySpan() async throws {
+        let (model, _) = try await seededModel()
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        _ = model.beginDuplex()
+        let session = try XCTUnwrap(model.duplexSession)
+        let source = try XCTUnwrap(model.rows.first { session.sources.contains($0.id) })
+        let body = try XCTUnwrap(source.text)
+
+        model.updateDuplex(title: "Headline", body: "The post.")
+        XCTAssertEqual(model.duplexSession?.draft.title, "Headline")
+        XCTAssertEqual(model.duplexSession?.draft.body, "The post.")
+
+        // A span in a source is accepted.
+        let range = try XCTUnwrap(body.utf8Range(of: String(body.prefix(6))))
+        let inSource = QuoteSpan(node: source.id, start: range.lowerBound, end: range.upperBound)
+        XCTAssertTrue(model.citeInDuplex(inSource))
+        XCTAssertEqual(model.duplexSession?.draft.citations.count, 1)
+        XCTAssertTrue(model.citeInDuplex(inSource), "the same span twice is still one citation")
+        XCTAssertEqual(model.duplexSession?.draft.citations.count, 1)
+
+        // A span in a row that is not a source is refused.
+        let stray = try XCTUnwrap(model.rows.first { !session.sources.contains($0.id) })
+        let straySpan = QuoteSpan(node: stray.id, start: 0, end: 1)
+        XCTAssertFalse(model.citeInDuplex(straySpan), "a post cannot cite outside its sources")
+        XCTAssertEqual(model.duplexSession?.draft.citations.count, 1)
+    }
+
+    /// Every gap is said, and only the publish wall is not the writer's to fix.
+    func testTheDraftSaysWhatItIsStillMissing() async throws {
+        let (model, _) = try await seededModel()
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        _ = model.beginDuplex()
+        XCTAssertEqual(model.duplexGap(), .missingTitle)
+
+        model.updateDuplex(title: "Headline")
+        XCTAssertEqual(model.duplexGap(), .missingBody)
+
+        // Complete but for citations, then complete but unpublishable.
+        let session = try XCTUnwrap(model.duplexSession)
+        model.updateDuplex(body: "The post.")
+        for source in model.rows where session.sources.contains(source.id) {
+            if let text = source.text {
+                model.citeInDuplex(QuoteSpan(node: source.id, start: 0, end: UInt32(text.utf8.count)))
+            }
+        }
+        XCTAssertEqual(model.duplexGap(), .publishingUnavailable)
+        XCTAssertEqual(model.duplexGap()?.isWritersToFix, false, "publishing is this build's gap")
+        XCTAssertTrue(CrystallizationGap.missingTitle.isWritersToFix)
+    }
+
+    /// A citation whose source has gone is reported, not silently kept: the post
+    /// would otherwise claim words nothing here can show.
+    func testAGapWithAMissingSourceIsReported() {
+        let gone = Data(repeating: 0xEE, count: 32)
+        var draft = CrystallizationDraft(sources: [gone])
+        draft.title = "T"
+        draft.body = "B"
+        XCTAssertEqual(draft.gap(rows: []), .sourceNotHeld(gone))
+    }
+
+    /// Switching rooms closes a split rather than leaving one room's draft alive
+    /// behind another room's stream.
+    func testChangingRoomsClosesTheSplit() async throws {
+        let (model, _) = try await seededModel()
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        _ = model.beginDuplex()
+        XCTAssertNotNil(model.duplexSession)
+        let other = try XCTUnwrap(model.rooms.first { $0.id != model.selectedRoomID && $0.hasStream })
+        model.selectRoom(other.id)
+        XCTAssertEqual(model.duplex, .closed)
+    }
+
+    // MARK: - Command Deck
+
+    /// `crystallize` really runs now, and `propose` still says plainly that it
+    /// does nothing — in a person's words, with no issue numbers.
+    func testCrystallizeIsAvailableAndProposeNamesItsGap() {
+        XCTAssertEqual(DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"])
+        XCTAssertNil(DeckVerb.crystallize.missing)
+        XCTAssertTrue(DeckVerb.crystallize.isAvailable)
+        let propose = DeckVerb.propose.missing ?? ""
+        XCTAssertFalse(propose.isEmpty)
+        XCTAssertTrue(propose.contains("not"), propose)
+        for leak in ["#", "passband-core", "FFI", "M1-", "RFC ", "enqueue"] {
+            XCTAssertFalse(propose.contains(leak), "propose leaks “\(leak)”: \(propose)")
+        }
+    }
+}
+
+private extension PollContent.BallotPermission {
+    /// The reason, for a test that asserts the gate quotes it.
+    var reasonForTest: String {
+        if case let .unpinned(reason) = self { return reason }
+        return ""
+    }
+}

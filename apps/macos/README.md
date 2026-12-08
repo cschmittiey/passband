@@ -32,7 +32,7 @@ is `tools/uniffi-bindgen`, a tiny crate pinned to the exact `uniffi` release
 The app stores its database in `~/Library/Application Support/Passband/Demo/`.
 Delete that folder to start over; set `PASSBAND_DATA_DIR` to use another one.
 
-## What this build is (M1-13a, M1-13b and M1-13c)
+## What this build is (M1-13a through M1-13d)
 
 The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 
@@ -116,19 +116,77 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 - **`⌘K` Command Deck.** A room navigator plus the typed verbs `carve`,
   `move`, `crystallize`, `propose`, the same vocabulary `passband-mcp` gives an
   agent (RFC 005 §5). `carve`/`move` open the Structure pane, where the flow
-  actually runs. `crystallize`/`propose` are listed with a plain reason and do
-  nothing when chosen; that reason is written for the person pressing ⌘K, and
-  the system that owns the gap is named in the table below (ui-review-checklist
-  rule 6). No fake action.
+  actually runs, and `crystallize` opens the Duplex split from the selected run.
+  `propose` is listed with a plain reason and does nothing when chosen; that
+  reason is written for the person pressing ⌘K, and the system that owns the gap
+  is named in the table below (ui-review-checklist rule 6). No fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
   `s` toggles carve selection mode (`r` adds the selected row to the selection
   while it is on), `q` quotes the selected row, `⌥↑`/`⌥↓` cycle rooms, `⌘K`
   opens the Command Deck, `⌥⌘I` toggles the inspector, `Esc` pops the innermost
-  layer (deck, reply, inspector, then selection). `⇧Return` adds a newline at
-  the end of the draft, not at the caret, for now. In the stream, a click
-  selects a row's run in selection mode and `⇧`-click selects a range.
+  layer (deck, the Duplex split, reply, inspector, then selection).
+  `⇧Return` adds a newline at the end of the draft, not at the caret, for now.
+  In the stream, a click selects a row's run in selection mode and `⇧`-click
+  selects a range.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
+
+### Proposals, agents and crystallization (M1-13d)
+
+- **Proposal cards** (`Views/ProposalCardView.swift`, `Model/Governance.swift`).
+  A card leads with what the proposal asks for, then who signed it — including
+  "on behalf of" when a delegation verified, and a claim rendered as a claim when
+  one did not — then the expiry, then a Preview, and only then the decisions.
+  Approve is drawn disabled whenever the gate blocks it, with the gate's own
+  sentence beside it: never a bright button that fails on press, and never a
+  disabled button with no reason.
+- **The gate is a rule of the model, not view order.** `ProposalGate.gate` is the
+  only definition of "may approve": no preview → `previewRequired`; a preview
+  whose plan no longer matches the room → `planStale` with both counts; the
+  author or the represented delegator → `selfApproval` (`REQ-AGT-05`); half of
+  the paired authority → `missingDecideProposals` or `missingActionCapability`
+  (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control
+  the model would refuse.
+- **Advisory and Poll** are drawn as what they are. An advisory has nothing to
+  approve — enact/dismiss by an assignee is the only close, and approving says so
+  (`REQ-AGT-09`). A poll's tally is counted only one way (`PollTally`): one ballot
+  per principal, latest-wins only when the poll allows changes, votes after close
+  ignored and *reported*. Tallies are masked until you vote, and the caption says
+  that is a courtesy rather than a secret ballot.
+- **Agent badges** (`Views/AgentBadge.swift`). The badge always appears on the
+  profile/identity card in Context, and inline beside a name only when the
+  Attention pane's switch is on — default **off** (ui-direction §1.4). An
+  operator is named only when an `OperatorAttestation` verified; an unverified
+  one cannot even be stored as a name (`REQ-AGT-06`).
+- **The Duplex split** (`Views/DuplexPane.swift`). Choosing `crystallize`, or
+  **Crystallize this run** in Structure, opens immutable sources on the left and
+  a living board post with exact citations on the right. It opens only from a
+  resolved run, `Esc` closes it first, and it is *not* a stream row — so closing
+  it restores the stream unchanged, which a test asserts.
+- **Governance refusals** (`Model/ProposalRefusal.swift`) go through one mapping
+  beside `Refusal.swift`: each `ProposalRefusal` gets a sentence, and the two
+  whose fix the card can run (`AlreadyApproved`/`AlreadyDismissed`/`Expired` →
+  reload, `GraphStale` → preview again) offer it. A refusal attaches to the card
+  that caused it, never the page-wide strip.
+
+#### What governance cannot do in this build, and why
+
+Three separate facts, each shown in the UI and named here:
+
+| Not available | Why |
+| --- | --- |
+| Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says the rest does not reach this device. That is also why there is no proposal *authoring*: a `Proposal` enqueue does not exist on the FFI. |
+| An approval that means anything | RFC 005 §4 has an approval carry the `plan_digest` the approver was shown, and how that digest is encoded is still being settled for every client. A fingerprint computed here could not be checked elsewhere, so the card says exactly that rather than signing one. |
+| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically, and there is no live Hub session yet. A ballot is a `Vote` whose target is payload data, which cannot be read here either. `passband-hub`'s live write path is #78, execution of approved proposals is #79; the digest encoding is #80. |
+
+`DeckVerb.propose` therefore stays listed-and-unavailable with a person's words,
+and `crystallize` is available because it really opens the split (what it cannot
+do — publish — is said in the pane).
+
+An unknown `ProposalRefusal` discriminant is not mapped onto a known one:
+`FfiRefusal.proposal(reason:)` carries the number, `ProposalRefusalExplanation`
+answers `nil` for one it does not know, and the app says so instead of inventing
+an explanation.
 
 ### The demo hub
 
@@ -173,7 +231,7 @@ for the visit only, so nothing is badged for a room you are looking at.
 | Rhythm sparkline | the numbers are on the FFI now (`topic_rhythm`, #113); the sparkline that draws them is M1-13b's remaining half, and the app will not compute liveness from timestamps |
 | Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
 | DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
-| Running `crystallize` / `propose` from the deck | this app has no proposal or crystallization surface yet (M1-13d); core can enqueue neither a Crystallize node nor a Proposal over the FFI (#92) |
+| Publishing a board post, and authoring a proposal | core cannot enqueue a Crystallize node or a Proposal over the FFI yet (#92). The Duplex draft and the proposal card are in this build; submitting either is not. |
 | `move` and `crystallize` as MCP tools | RFC 005 §5's tool list has `preview_carve` and `submit_proposal` but neither of these; the deck keeps ui-direction §2's names |
 | Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
@@ -263,6 +321,9 @@ swiftc -o /tmp/render-theme-samples \
   apps/macos/scripts/render-theme-samples.swift
 /tmp/render-theme-samples /tmp/theme-samples
 ```
+
+`m1-13d/` is a proposal card, the gate's disabled state, the agent badge and the
+Duplex split.
 
 The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
 window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed
