@@ -5,11 +5,14 @@ text is changed in this PR.**
 **Issue:** [#88](https://github.com/cschmittiey/passband/issues/88)
 **Touches, once accepted:** RFC 001 §2.4/§3.3/§3.6/§5, RFC 003 §2.3/§3.1
 **Why a standalone document:** [PR #83](https://github.com/cschmittiey/passband/pull/110)
-already edits RFC 003 §2.3 (line 45) and the `merge_homes` row in RFC 003 §3.1
-(line 68), which are exactly the two lines this decision has to change. Landing
-the amendment in a second PR that rewrites the same paragraphs would make both
-unreviewable, so the contract change is spelled out here and left for the owner
-to apply — or to reject — as one piece.
+already rewrites RFC 003 §2.3 line 45 — the "It MUST also deliver Layer 2 state
+as the verified `SignedNamingOp` suffix" paragraph, which is exactly the sentence
+the §5 clarification below has to amend. Landing a second rewrite of that
+paragraph in another PR would make both unreviewable, so the contract change is
+spelled out here and left for the owner to apply — or to reject — as one piece.
+(#83's other RFC 003 hunk starts at line 68 but changes `mls_key_packages` and
+`mls_messages`; the `merge_homes` row on lines 66-68 is untouched context there.
+No open PR edits RFC 001 §5.)
 
 ---
 
@@ -260,23 +263,38 @@ all three before accepting:
 
 **1. The capability must be `Post`, and half the code will *not* do that by
 default.** Placing a message is not carving a topic, so the op belongs behind
-`Capability::Post` in the destination topic. I checked this by adding the variant
-and letting the compiler enumerate every site: three of five are exhaustive and
-force the decision, two have a catch-all that a new variant would silently
-inherit as `NameTopic` — the opposite of the intended rule:
+`Capability::Post` in the destination topic. I checked this the only way that
+counts: added the variant and compiled the whole workspace with
+`--all-targets --keep-going`, then read every `E0004`. Six sites fail; five are
+exhaustive `src` matches that force the decision, and two *live-write* sites have
+a catch-all the compiler never sees:
 
 | site | shape today | what a new variant does |
 | --- | --- | --- |
-| `seed.rs:302` `capability_for_naming` | exhaustive, no `_` | compiler forces the decision |
-| `store/naming.rs:127` `Layer2Allowance::from_ops` | exhaustive, no `_` | compiler forces the decision |
-| `proposals/mod.rs:951` `apply_naming` | exhaustive, no `_` | compiler forces the decision |
-| `fanout.rs:469` `authorize_inbound` | `_ => Capability::NameTopic` | silently `NameTopic` — wrong |
-| `sync.rs:179` `admit_naming` (default) | refuses with `NameTopic` | silently `NameTopic` — wrong |
+| `crates/passband-dag/src/replay.rs:77` (`apply`, fn at `:76`) | exhaustive, no `_` | compiler forces the decision |
+| `crates/passband-core/src/engine.rs:1161` (`apply_naming`, fn at `:1156`) | exhaustive, no `_` | compiler forces the decision |
+| `crates/passband-hub/src/proposals/mod.rs:951` (`apply_naming`) | exhaustive, no `_` | compiler forces the decision |
+| `crates/passband-hub/src/store/naming.rs:130` (`Layer2Allowance::from_ops`, fn at `:127`) | exhaustive, no `_` | compiler forces the decision |
+| `crates/passband-hub/src/seed.rs:303` (`capability_for_naming`, fn at `:302`) | exhaustive, no `_` | compiler forces the decision |
+| `crates/passband-hub/src/fanout.rs:469` (`authorize_inbound`) | `_ => Capability::NameTopic` | silently `NameTopic` — wrong |
+| `crates/passband-hub/src/sync.rs:179` (`admit_naming` default) | refuses with `NameTopic` | silently `NameTopic` — wrong |
 
-The compiler catches the read and seed paths; the two that matter for a *live*
-write (`fanout`, `admit_naming`) are exactly the two it does not. Adopting this
-contract therefore includes converting those catch-alls to explicit arms gated on
-`Post`, and that is a code change this PR does not make.
+`crates/passband-dag/tests/sequence.rs:99` also fails to compile, but it is a test
+sweep that panics on any op that is not a carve, so it needs an arm and no
+decision; it is excluded from the count above for that reason.
+
+The compiler catches five, and that is the good news the previous draft
+understated: the two **replay** paths (`dag/src/replay.rs`,
+`core/src/engine.rs`) are among them, so the pure path this proposal routes every
+mirror through cannot silently inherit the wrong arm — it will not build until
+someone decides. The two that matter for a *live* write (`fanout`,
+`admit_naming`) are exactly the two it does not, and those are the ones that
+would ship the wrong capability. Adopting this contract therefore includes
+converting both catch-alls to explicit arms gated on `Post`, and that is a code
+change this PR does not make. (`seed.rs`'s two `admit_naming` impls at `:157` and
+`:276` delegate to `capability_for_naming`, so they inherit the decision for free;
+`store/naming.rs:623`'s `let NamingOpKind::CreateTopic { .. } = … else` does not
+participate, because it is a `let`-`else`, not a match.)
 
 **2. The live naming path is closed today.** `hub.rs:582` refuses *every* live
 `NamingOp` unconditionally with `RefusalCode::DisconnectedRun`, naming #78 as the
@@ -344,9 +362,37 @@ ordering rule is needed.
   an earlier `PlaceMerge` applies, a later one does not, and a carve that arrives
   first is skipped-and-retried rather than applied against missing state — the
   same treatment an op ahead of its node already gets.
-- **Idempotence.** Applying the same log twice is a no-op, because setting
-  `merge_homes[node] = continued_parent` when it already holds that value
-  changes nothing. This matches how `Rename`/`Unname` already behave.
+- **Idempotence, and the exact contract the replay arm owes.** Applying the same
+  log twice is a no-op, because setting `merge_homes[node] = continued_parent`
+  when it already holds that value changes nothing. That is a property of the
+  *return value*, not of the mutation, so the arm at
+  `crates/passband-dag/src/replay.rs:77` must return:
+
+  | state it finds | return | consequence |
+  | --- | --- | --- |
+  | `merge_homes[node]` already `== continued_parent` | `Ok(false)` | not in `report.applied`; a second pass adds nothing |
+  | row absent, node present, parents split | `Ok(true)` after inserting | op recorded in `report.applied`, Layer 2 rewritten once |
+  | node absent from the state | `Err(RefusalCode::UnknownNode)` | lands in `report.skipped`, `applied` stays `0`, retried when the node arrives |
+  | a *different* anchor already set | `Err(RefusalCode::MergeAnchorConflict)` after §3.2's ordering rule | skipped, so arrival order cannot decide the winner |
+
+  `Ok(true)` unconditionally is the failure mode to avoid: it would put the op in
+  `report.applied` on every pass, rewrite Layer 2 for an unchanged partition, and
+  break the assertion `crates/passband-dag/tests/sequence.rs:366` makes about
+  `Rename` ("an already-applied Rename is skipped"). One honest side effect of
+  `Ok(false)`, which I measured rather than reasoned about: the op stays at
+  `applied = 0` in the client's `naming_ops` table forever, so
+  `unapplied_op_count` stays above zero and `replay_naming_log` re-replays the
+  whole log on every later batch. In a probe that ingests a `CreateTopic` and
+  then a `Rename` to the slug the topic already has, the `Rename` returns
+  `Ingest::Skipped`, `unapplied_op_count` reads `1`, and
+  `retry_unapplied_ops` returns `Ok(0)` while the count stays at `1` — idle cost,
+  not a wrong partition. That is also today's behaviour for a `Rename` whose slug
+  is already equal and an `Unname` of an already-dissolved topic
+  (`replay.rs:111`, `:123`), which is why the `Rename` test above passes rather
+  than looping. Matching it is the conservative choice; special-casing
+  `PlaceMerge` to mark itself applied would put it out of step with the two ops
+  it behaves like — and §3.5's cost bound assumes one op per merge, not a
+  per-batch re-replay.
 - **Interaction with `prune_merge_homes` — the one real trap.** Ownership
   maintenance drops a `merge_homes` row whenever the node's parents stop spanning
   topics, and repairs one whose anchor has left the node's home (`ops.rs:601`,
@@ -530,14 +576,19 @@ the verified `SignedNamingOp` suffix" currently reads as sufficient:
 
 - **No code.** No `PlaceMerge` variant, no refusal code, no test, and no
   `layer2::admit` change. This is the contract decision the issue asks for, and
-  the code follows it in its own PR. I did *temporarily* add the variant to
-  measure §3.5 and to make the compiler enumerate the dispatch sites in §3.1; both
-  probes were reverted and the tree carries only this document.
+  the code follows it in its own PR. I did *temporarily* add the variant three
+  times — to measure §3.5, to make the compiler enumerate every dispatch site in
+  §3.1, and to probe the `Ok(false)` / `applied = 0` behaviour in §3.3 — and every
+  probe was reverted; the tree carries only this document.
 - **No guessed placements.** I did not add a "pick the lowest topic id" fallback
   anywhere, and I am not proposing one: §3.4 is explicit that a guessed anchor
   moves a node on reversal.
-- **No RFC edits.** Deliberately none, to keep clear of #83 on the two exact
-  lines involved (§3.1 above). The draft text in §5 is for the owner.
+- **No RFC edits.** Deliberately none. The one hard reason is RFC 003 §2.3
+  line 45, which #83 is rewriting in place right now; the `merge_homes` row is
+  *not* edited by #83 (its second hunk starts at line 68 but changes the MLS
+  tables), and no open PR touches RFC 001 §5 — those could have been edited
+  directly in a smaller diff, and the note at the top says so rather than
+  overstating the collision. The draft text in §5 is for the owner.
 - **No claim that sync is implemented.** It is not, for this node shape; the
   defect is reported and pinned by a passing test, which is the honest state. I
   also do not claim the Hub *creates* the anchor — it refuses the merge (§2.5).
