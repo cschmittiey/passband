@@ -201,8 +201,8 @@ crates/passband-hub/testdata/tier1/     sealed fixture, imported by the test har
   policy_unsigned/                      same labels, authority [0]
 ```
 
-| Test | Proves |
-| --- | --- |
+| Test | Proves | Requirement |
+| --- | --- | --- |
 | `board_page_is_bounded_and_cursor_stable` | `limit > MAX_PAGE_POSTS` refused; paging a 500-post board in 10 requests yields 500 distinct nodes, no duplicates, byte-identical on replay; the whole read costs `ceil(n/50) + 2 + d` requests for exactly `d` distinct authors (50 cold / 12 warm on the fixture), with one key-log fetch per author regardless of how many of its posts the reader verified | `REQ-RDR-01` |
 | `every_entry_authorship_verifies_from_evidence` | signature of all 500 entries verifies via `/v1/keylogs/{principal}/{head_log_seq}` replay; a tampered `device_seq`, a revoked device, and a truncated log are each rejected; after a new `DeviceCertIssue` the board names the new head and the reader accepts the newly issued device on its first read | `REQ-RDR-02` |
 | `advisory_fields_are_not_verified` | a Hub that lies about `advisory_reply_count`/`rhythm` cannot make a reader show a verification mark | `REQ-RDR-03` |
