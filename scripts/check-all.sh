@@ -31,8 +31,9 @@ cargo fmt --all -- --check
 # decoder, checks it against the declared shape and the section's cross-field
 # rules, and checks that the normative prose still agrees with them: acceptance
 # criteria 6 and 10, §3.4.10's exemption header, §3.4.7's refusal and hash
-# rules, §3.4.4's two key-package refusal triggers, and OQ-CRY-11's decided
-# state. Pure stdlib, no build required.
+# rules, §3.4.4's two key-package refusal triggers, OQ-CRY-11's decided
+# state, and §3.4.14's `invited` join role (one role, two frames, REQ-CRY-20).
+# Pure stdlib, no build required.
 step "RFC 002 §3.4.11 vectors and prose match the §3.4.3 grammar"
 python3 "$ROOT/scripts/check-mls-vectors.py"
 

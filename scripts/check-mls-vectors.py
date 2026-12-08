@@ -631,30 +631,77 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
         checker.check(False, "acceptance criterion 4: not found in §3.4.13")
     else:
         checker.check(
-            "hint names the caller's own device" in criterion4,
-            "acceptance criterion 4 still refuses every no-role `MlsWelcomeFetch`, including "
-            "the hinted joiner, whom criterion 5 requires to succeed; it must carve the "
-            "hinted case out explicitly",
+            "`invited`" in criterion4 and "§3.4.14" in criterion4,
+            "acceptance criterion 4 must assert the joiner through the `invited` role of §3.4.14; "
+            "without it criterion 4 refuses the very publish and Welcome fetch criterion 5 needs",
         )
         checker.check(
-            "§3.4.14" in criterion4 or "3.4.14" in criterion4,
-            "acceptance criterion 4 refuses `MlsKeyPackagePublish` to a device with no role "
-            "while a joiner must publish before the Add; the unresolved join path must be "
-            "pointed at (§3.4.14) rather than silently contradicting criterion 5",
+            "cannot yet assert" not in criterion4 and "join path is unresolved" not in criterion4,
+            "acceptance criterion 4 still describes the join path as unresolved, but the owner "
+            "decided it on 2026-12-08 (§3.4.14, the `invited` role)",
+        )
+        checker.check(
+            "purged" in criterion4 and "lapses" in criterion4,
+            "acceptance criterion 4 must assert both ends of the `invited` role (§3.4.14): the "
+            "purge of unconsumed packages after the first successful Welcome fetch, and the "
+            "refusal after the invite lapses",
         )
 
-    # F1: the gap has to be written down somewhere, not left as a hole.
+    # F1: the join path is decided — one pre-membership role, two frames.
     checker.check(
         "#### 3.4.14" in text,
-        "§3.4 has no subsection recording that a no-role joiner cannot publish the KeyPackages "
-        "an `Add` requires; F1 is a real hole in the join path and must be stated, even when "
-        "the shape chosen is an owner decision",
+        "§3.4 has no subsection defining how a joiner publishes the KeyPackages an `Add` "
+        "requires; F1 was decided as the `invited` role and must be specified",
     )
     join = _section(text, "#### 3.4.14", "\n## ")
     checker.check(
-        "OQ-CRY-12" in join or "Owner decision" in join,
-        "§3.4.14 must record the join path as an open owner decision (OQ-CRY-12), not present "
-        "one shape as though it had been chosen",
+        "`invited`" in join and "exactly **two frames**" in join,
+        "§3.4.14 must define the single pre-membership `invited` role and state that it permits "
+        "exactly two frames (own-device `MlsKeyPackagePublish`, `MlsWelcomeFetch`)",
+    )
+    for phrase, why in (
+        ("#71", "must leave invite *issuance* to #71 rather than specify it"),
+        ("RFC 008 §7.1", "must name RFC 008 §7.1's access modes as the sources of the role"),
+        ("purged", "must purge the device's unconsumed packages in the Space when the role ends"),
+        ("Ending `invited` grants nothing", "must say ending the role does not make the Hub promote the device to member"),
+        ("byte-identical", "must state that no frame or vector byte changes"),
+    ):
+        checker.check(phrase in join, f"§3.4.14 {why}")
+    checker.check(
+        "Owner decision" not in join and "owner decision**" not in join
+        and "cannot yet say" not in join,
+        "§3.4.14 still presents the join path as an open owner decision; it was decided on "
+        "2026-12-08 as the `invited` role",
+    )
+    req20 = re.search(r"\*\*`REQ-CRY-20`[^\n]*", text)
+    if req20 is None:
+        checker.check(False, "REQ-CRY-20: not found in §5")
+    else:
+        checker.check(
+            "`invited`" in req20.group(0) and "exactly two frames" in req20.group(0)
+            and "exactly one exemption" not in req20.group(0),
+            "REQ-CRY-20 must state the announce exception as the `invited` role reaching exactly "
+            "two frames, not as a single `MlsWelcomeFetch` exemption",
+        )
+    oq12 = re.search(r"(?m)^- \*\*OQ-CRY-12[^\n]*", text)
+    if oq12 is None:
+        checker.check(False, "OQ-CRY-12: not found in §6 Open Questions")
+    else:
+        checker.check(
+            "Hub-wide" in oq12.group(0) and "vector row 1" in oq12.group(0),
+            "OQ-CRY-12 must record the deferred per-device Hub-wide KeyPackage storage "
+            "(publish without `space_id`, which changes vector row 1), not the decided join path",
+        )
+    checker.check(
+        "whatever its role state" not in text,
+        "criterion 5 still serves a hinted Welcome \"whatever its role state\"; the role check "
+        "precedes the hint lookup, so a hinted caller with no role gets `Mls(NotEncryptedSpace)` "
+        "(§3.4.5)",
+    )
+    checker.check(
+        "but the caller holds no role" in welcome,
+        "§3.4.5's matrix must have a row for a hinted caller with no role (a lapsed invite) "
+        "answered with the uniform `Mls(NotEncryptedSpace)`, or a dead invite becomes an oracle",
     )
 
     # F5: idempotency key and per-kind equality.
@@ -789,6 +836,11 @@ SELF_TEST_CASES = (
     "idempotency keyed without the device (round-5 defect 5)",
     "a history put with no reply at all (round-5 defect 7)",
     "an enumeration claim comparing a device to a Space (round-5 defect 6)",
+    "the join path reverted to an open gap (round-6 F1)",
+    "the announce exception widened back to a bare exemption (round-6 F1)",
+    "an `invited` role that never ends (round-6 F1)",
+    "a hinted Welcome served to a caller with no role (round-6 F1/F2)",
+    "OQ-CRY-12 still asking the decided join-path question (round-6 F1)",
 )
 
 
@@ -915,11 +967,52 @@ def _self_test(path: Path) -> int:
         ),
         "an enumeration claim comparing a device to a Space (round-5 defect 6)": text.replace(
             "A fetch for a device whose fresh stock is exhausted, a fetch for a `device_seq` that "
-            "is unknown to this Space, and a fetch for a `(principal, device_seq)` that never "
-            "published here MUST all return the same well-formed `MlsKeyPackageBatch`",
+            "is unknown to this Space, a fetch for a `(principal, device_seq)` that never "
+            "published here, and a fetch for a device that holds neither `invited` nor a member "
+            "role in this Space — including one whose invite has ended (§3.4.14) — MUST all "
+            "return the same well-formed `MlsKeyPackageBatch`",
             "A fetch for a device with no packages MUST be indistinguishable from a fetch for a "
             "device in a Space the caller may not read, and returns the same well-formed "
             "`MlsKeyPackageBatch`",
+        ),
+        # --- round 6: the owner's join-path decision, the `invited` role ------
+        "the join path reverted to an open gap (round-6 F1)": text.replace(
+            "#### 3.4.14 The join path: one pre-membership role, `invited`",
+            "#### 3.4.14 The join path: what this contract cannot yet say",
+        ).replace(
+            "The role permits exactly **two frames** in `S`",
+            "An owner decision may permit some frames in `S`",
+        ),
+        "the announce exception widened back to a bare exemption (round-6 F1)": text.replace(
+            "with exactly one exception, and it is a role rather than a frame-level carve-out: a "
+            "device holding the single pre-membership `invited` role (§3.4.14) has no cursor to "
+            "announce, so it may reach exactly two frames in that Space",
+            "with exactly one exemption: `MlsWelcomeFetch`, gated on a hint, and any device may "
+            "also reach",
+        ),
+        "an `invited` role that never ends (round-6 F1)": text.replace(
+            "At that moment the device's **unconsumed** packages in `S` are purged",
+            "After that the device's packages in `S` stay available",
+        ).replace(
+            "Assert the expiry path separately with a second device whose invite lapses before "
+            "any fetch",
+            "The invite has no expiry path to assert for a second device",
+        ),
+        "a hinted Welcome served to a caller with no role (round-6 F1/F2)": text.replace(
+            "the hinted D gets `MlsWelcomeBatch` while it holds `invited` or a member role",
+            "the hinted D gets `MlsWelcomeBatch` whatever its role state",
+        ).replace(
+            "  - **A hint names the session's own device, but the caller holds no role in the "
+            "Space** →",
+            "  - **A hint names the session's own device, with or without a role** →",
+        ),
+        "OQ-CRY-12 still asking the decided join-path question (round-6 F1)": text.replace(
+            "- **OQ-CRY-12 Per-device Hub-wide KeyPackage storage.** Per-device Hub-wide KeyPackage "
+            "storage (publish without `space_id`), fetched under the same invited/member gate. "
+            "Matches rule 2's global consumption and OQ-CRY-6's cross-Hub fetch; deferred because "
+            "it changes the publish frame and vector row 1.",
+            "- **OQ-CRY-12 The pre-membership join path.** Owner decision required before any "
+            "implementation of criterion 5 can be written.",
         ),
     }
 
