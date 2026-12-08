@@ -77,7 +77,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use passband_crypto::{
     AdmissionView, CryptoError, DeviceResolver, IdentityLookup, NodeVerifier, Verifier,
-    verify_delegation_cert, verify_delegation_revoke,
+    verify_delegation_cert, verify_delegation_revoke, verify_delegation_revoke_signature,
 };
 use passband_proto::{
     DelegationCert, DelegationRevoke, GovernancePayload, Node, NodeId, PrincipalId,
@@ -87,6 +87,19 @@ use passband_proto::{
 use crate::agents::{GrantBook, GrantError};
 use crate::modlog::ModlogEntry;
 use crate::proposals::{Evidence, ProposalEngine, ProposalError, ProposalStatus};
+
+/// How many revocations one delegator may have pending against certificates this
+/// Hub has not been shown.
+///
+/// RFC 002 §2.5.5 keeps a revoke for an unknown certificate so it applies when the
+/// certificate arrives. That is necessary for a reordered stream and dangerous as
+/// storage: `load_authority` re-reads and re-admits the whole record log on every
+/// governance write, so N pending revokes are N signature verifications on every
+/// later write of the Space. A delegator signs its own revocations, so the bound
+/// is per delegator rather than per Space, and a revocation beyond it is refused
+/// rather than stored — the delegator re-sends it once the certificate is present,
+/// which is the one case where it can be checked in full.
+pub const MAX_PENDING_REVOKES_PER_DELEGATOR: usize = 64;
 
 /// What a Space's governance head says its quorum is.
 ///
@@ -256,6 +269,21 @@ impl SpaceAuthority {
         &self.revokes
     }
 
+    /// How many revocations this Hub holds that name a certificate it does not.
+    ///
+    /// Bounded by [`MAX_PENDING_REVOKES_PER_DELEGATOR`] per delegator, so a member
+    /// cannot turn an unverifiable-cert case into unbounded storage.
+    #[must_use]
+    pub fn pending_revokes_for(&self, delegator: PrincipalId) -> usize {
+        self.revokes
+            .iter()
+            .filter(|revoke| {
+                revoke.delegator == delegator
+                    && !self.certs.iter().any(|cert| cert.cert_id == revoke.cert_id)
+            })
+            .count()
+    }
+
     /// One `Evidence` bundle for the pure engines.
     ///
     /// `now_ms` is always the caller's admission clock, never a signer's
@@ -326,17 +354,44 @@ impl SpaceAuthority {
                 );
             },
             SignedRecord::DelegationRevoke { revoke } => {
-                // A revoke names its certificate, so it can only be checked
-                // against a certificate the Hub holds. One for an unknown cert is
-                // kept anyway: RFC 002 §2.5.5 says it applies when the cert
-                // arrives, and dropping it would let a reordered stream resurrect
-                // a revoked delegation.
-                if let Some(cert) = self
+                // A revoke names its certificate, but only the *delegator* half of
+                // its check needs that certificate: the device rule and the
+                // signature do not (RFC 002 §2.5.5: a revoke "names `delegator` and
+                // its device, so a verifier can check it before it holds the
+                // cert"). So the signature is verified **first and always**, and a
+                // revoke for a certificate the Hub does not hold is kept only once
+                // it is a properly signed record from its own delegator. Doing this
+                // after the `find` made every unknown-cert revoke an unauthenticated
+                // row any member could append.
+                verify_delegation_revoke_signature(revoke, devices, admission)?;
+                let cert = self
                     .certs
                     .iter()
-                    .find(|cert| cert.cert_id == revoke.cert_id)
-                {
+                    .find(|cert| cert.cert_id == revoke.cert_id);
+                if let Some(cert) = cert {
+                    // The delegator comparison: a revoke naming a different
+                    // delegator than the certificate it cites is a forgery by a
+                    // third party, not a revocation (RFC 002 §2.5.5).
                     verify_delegation_revoke(revoke, cert, devices, admission)?;
+                } else {
+                    // Growth bound. A revoke for a certificate the Hub does not hold
+                    // is kept because it applies when the certificate arrives (RFC 002
+                    // §2.5.5), and the signature above is what makes keeping it safe.
+                    // What it must not become is unlimited storage: `load_authority`
+                    // re-reads and re-admits this whole log on every governance write,
+                    // so N rows is N signature verifications on every later write. A
+                    // delegator can only revoke certificates it issued, so the pending
+                    // set per delegator is bounded and a flood is refused rather than
+                    // kept.
+                    let already_held = self.revokes.iter().any(|held| {
+                        held.cert_id == revoke.cert_id && held.revoked_at_ms == revoke.revoked_at_ms
+                    });
+                    if !already_held
+                        && self.pending_revokes_for(revoke.delegator)
+                            >= MAX_PENDING_REVOKES_PER_DELEGATOR
+                    {
+                        return Err(AdmissionError::TooManyPendingRevokes);
+                    }
                 }
                 if !self.revokes.iter().any(|held| {
                     held.cert_id == revoke.cert_id && held.revoked_at_ms == revoke.revoked_at_ms
@@ -461,6 +516,10 @@ pub enum AdmissionError {
     /// The record type carries no capability in a Space stream.
     #[error("this record type is not part of a space's authority")]
     NotSpaceAuthority,
+    /// A revoke for a certificate the Hub does not hold, beyond the per-delegator
+    /// bound ([`MAX_PENDING_REVOKES_PER_DELEGATOR`]).
+    #[error("too many revocations pending against unknown certificates")]
+    TooManyPendingRevokes,
 }
 
 impl From<CryptoError> for AdmissionError {

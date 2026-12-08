@@ -401,10 +401,21 @@ impl World {
     /// Issues a nonce from `hub` first, because the possession proof is over a nonce the
     /// Hub minted for this connection (RFC 003 §2.3 step 1).
     pub fn hello_for(&self, hub: &LiveHub, who: &Who, space: SpaceId) -> Hello {
+        self.hello_for_spaces(hub, who, &[space])
+    }
+
+    /// A `Hello` declaring a subscription to each Space in `spaces`.
+    ///
+    /// One nonce and one possession proof cover the whole connection, exactly as a real
+    /// client's would.
+    pub fn hello_for_spaces(&self, hub: &LiveHub, who: &Who, spaces: &[SpaceId]) -> Hello {
         let nonce = hub.issue_nonce(EXPORTER);
         let signature = sign_possession(&nonce, EXPORTER, |message| who.sign_message(message));
         Hello::Authenticated {
-            space_cursors: vec![(space, WireCursor { epoch: 0, seq: 0 })],
+            space_cursors: spaces
+                .iter()
+                .map(|space| (*space, WireCursor { epoch: 0, seq: 0 }))
+                .collect(),
             device_cert: Box::new(DeviceCert {
                 principal: who.id,
                 device_seq: DEVICE_SEQ,
@@ -533,6 +544,21 @@ impl World {
         stewards: &[PrincipalId],
         threshold: u8,
     ) -> NodeId {
+        self.governance_head_in(store, SPACE, stewards, threshold)
+            .await
+    }
+
+    /// A governance node for `space`, installed as that Space's head.
+    ///
+    /// A record's landing place is resolved from the Spaces a session reads, so a test
+    /// about that needs authority in more than one Space.
+    pub async fn governance_head_in(
+        &self,
+        store: &HubStore,
+        space: SpaceId,
+        stewards: &[PrincipalId],
+        threshold: u8,
+    ) -> NodeId {
         let payload = GovernancePayload {
             visibility: SpaceVisibility::PublicSigned,
             steward_threshold: threshold,
@@ -543,7 +569,7 @@ impl World {
         };
         let node = signed_node(
             &self.steward,
-            SPACE,
+            space,
             None,
             T0,
             0,
@@ -554,12 +580,12 @@ impl World {
         let verified = passband_hub::store::VerifiedNode::verify(&node_cbor, &verifier)
             .expect("the governance node verifies");
         store
-            .append_node(SPACE, &verified)
+            .append_node(space, &verified)
             .await
             .expect("it stores");
         let id = node_id(&node.envelope);
         store
-            .set_governance_head(SPACE, id)
+            .set_governance_head(space, id)
             .await
             .expect("the head installs");
         id
@@ -757,4 +783,52 @@ pub struct Graph {
     pub a: NodeId,
     pub b: NodeId,
     pub c: NodeId,
+}
+
+/// A `DelegationCert` from `delegator` to `delegate`, signed by the delegator.
+///
+/// `cert_id` is derived the way RFC 002 §2.5.5 pins it, so the record a test sends is
+/// one a real signer could produce rather than a shape the decoder would reject.
+pub fn delegation_cert(
+    delegator: &Who,
+    delegate: PrincipalId,
+    space_scope: Option<SpaceId>,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+) -> passband_proto::DelegationCert {
+    use passband_proto::DelegatedAction;
+    let mut cert = passband_proto::DelegationCert {
+        cert_id: passband_proto::DelegationId::from_bytes([0; 32]),
+        delegator: delegator.id,
+        delegator_device_seq: DEVICE_SEQ,
+        delegate,
+        space_scope,
+        allowed_actions: [DelegatedAction::Propose {
+            action_kind: passband_proto::ProposedActionKind::NameTopic,
+        }]
+        .into(),
+        issued_at_ms,
+        expires_at_ms,
+        delegator_signature: Signature::Ed25519([0; 64]),
+    };
+    cert.cert_id = passband_proto::DelegationId::from_bytes(cert.compute_cert_id());
+    cert.delegator_signature = delegator.sign(&cert);
+    cert
+}
+
+/// A `DelegationRevoke` naming `cert_id`, signed by `delegator`.
+pub fn delegation_revoke(
+    delegator: &Who,
+    cert_id: passband_proto::DelegationId,
+    revoked_at_ms: i64,
+) -> passband_proto::DelegationRevoke {
+    let mut revoke = passband_proto::DelegationRevoke {
+        cert_id,
+        delegator: delegator.id,
+        delegator_device_seq: DEVICE_SEQ,
+        revoked_at_ms,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    revoke.signature = delegator.sign(&revoke);
+    revoke
 }

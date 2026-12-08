@@ -705,4 +705,24 @@ impl SignedRecord {
             Self::GovernanceApproval { approval } => approval.signing_message(),
         }
     }
+
+    /// The principal whose device signed this record (RFC 002 §2.5.2).
+    ///
+    /// The signer is per record type and is what a receiver authenticates a
+    /// submitted record against: a connection may only append a record it signed.
+    /// `KeyLogEntry` and `HandleClaim` are signed by root keys rather than by a
+    /// delegated device, and an `OperatorAttestation` names its operator, so each
+    /// returns the principal the corresponding context is checked for.
+    #[must_use]
+    pub const fn signer(&self) -> PrincipalId {
+        match self {
+            Self::KeyLogEntry { principal, .. } => *principal,
+            Self::HandleClaim { claim } => claim.principal,
+            Self::OperatorAttestation { attestation } => attestation.operator,
+            Self::DelegationCert { cert } => cert.delegator,
+            Self::DelegationRevoke { revoke } => revoke.delegator,
+            Self::CapabilityGrant { grant } => grant.issued_by,
+            Self::GovernanceApproval { approval } => approval.steward,
+        }
+    }
 }

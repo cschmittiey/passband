@@ -63,7 +63,21 @@ fn hub(store: HubStore, world: &World) -> LiveHub {
 /// Built that way rather than by hand so the session's cursor and subscription are the
 /// real ones a dispatched frame is checked against.
 async fn session_for(hub: &LiveHub, world: &World, who: &Who) -> Session {
-    let hello = world.hello_for(hub, who, SPACE);
+    session_for_spaces(hub, world, who, &[SPACE]).await
+}
+
+/// A member session subscribed to every Space in `spaces`.
+///
+/// `Frame::Record` names no Space, so a record's landing place has to be resolved from
+/// what the session actually reads — which means a test about that needs a session with
+/// more than one subscription.
+async fn session_for_spaces(
+    hub: &LiveHub,
+    world: &World,
+    who: &Who,
+    spaces: &[SpaceId],
+) -> Session {
+    let hello = world.hello_for_spaces(hub, who, spaces);
     let (session, _reaction) = hub
         .hello(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -988,7 +1002,10 @@ async fn a_grant_that_arrives_on_the_stream_authorizes_the_next_write(pool: PgPo
         })
     );
 
-    // The grant lands as a `Record`, in the stream.
+    // The grant lands as a `Record`, in the stream. Submitted by its own signer — the
+    // steward — because a record is only accepted from the principal whose device
+    // signed it, or from a member holding `ManageCapabilities`.
+    let mut steward_session = session_for(&hub, &world, &world.steward.clone()).await;
     let grant = world.grant_record(
         &namer,
         CapabilityScope::Space { id: SPACE },
@@ -997,7 +1014,7 @@ async fn a_grant_that_arrives_on_the_stream_authorizes_the_next_write(pool: PgPo
     let records_before = store.records(SPACE).await.unwrap().len();
     assert_eq!(
         hub.dispatch(
-            &mut session,
+            &mut steward_session,
             Frame::Record(SignedRecord::CapabilityGrant { grant })
         )
         .await,
@@ -1049,6 +1066,392 @@ async fn a_grant_from_a_non_governor_is_refused(pool: PgPool) {
     );
     assert_eq!(counts(&pool).await, before);
     assert_eq!(store.records(SPACE).await.unwrap().len(), records_before);
+}
+
+// ---------------------------------------------------------------------------
+// Records of every kind: who may submit one, and where it lands
+// ---------------------------------------------------------------------------
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_revoke_naming_an_unknown_certificate_is_verified_before_it_is_kept(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x41);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &member).await;
+
+    // A revoke for a certificate this Hub has never seen — the ordinary case for a
+    // revocation that arrives before its certificate — but signed by nobody. Before
+    // the fix this was stored with no verification at all: the certificate lookup
+    // skipped the check and the row landed anyway.
+    let unsigned = SignedRecord::DelegationRevoke {
+        revoke: passband_proto::DelegationRevoke {
+            cert_id: passband_proto::DelegationId::from_bytes([0x0A; 32]),
+            delegator: world.steward.id,
+            delegator_device_seq: DEVICE_SEQ,
+            revoked_at_ms: T0 + 5_000,
+            signature: passband_proto::Signature::Ed25519([0x11; 64]),
+        },
+    };
+    let before = store.records(SPACE).await.unwrap().len();
+    assert_eq!(
+        hub.dispatch(&mut session, Frame::Record(unsigned)).await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "a revoke whose signature does not verify is not a revocation"
+    );
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        before,
+        "nothing durable was written"
+    );
+
+    // A properly signed one from its own delegator is kept, because it applies when
+    // the certificate arrives (RFC 002 §2.5.5). Sent by the steward, whose device
+    // signed it.
+    let mut steward_session = session_for(&hub, &world, &world.steward.clone()).await;
+    let signed = delegation_revoke(
+        &world.steward.clone(),
+        passband_proto::DelegationId::from_bytes([0x0B; 32]),
+        T0 + 5_000,
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut steward_session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke: signed })
+        )
+        .await,
+        empty(),
+        "a signed revoke for an unknown certificate is admitted"
+    );
+    assert_eq!(store.records(SPACE).await.unwrap().len(), before + 1);
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_record_must_be_submitted_by_its_own_signer(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x42);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &member).await;
+
+    // A real, correctly signed grant — but issued by the steward, submitted by a
+    // member. The bytes verify; the connection does not own them.
+    let grant = world.grant_record(
+        &member,
+        CapabilityScope::Space { id: SPACE },
+        &[Capability::NameTopic],
+    );
+    let before = store.records(SPACE).await.unwrap().len();
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "a session may not append a record someone else signed"
+    );
+    assert_eq!(store.records(SPACE).await.unwrap().len(), before);
+
+    // The steward's own session submitting it is admitted.
+    let mut steward_session = session_for(&hub, &world, &world.steward.clone()).await;
+    let own = world.grant_record(
+        &member,
+        CapabilityScope::Space { id: SPACE },
+        &[Capability::NameTopic],
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut steward_session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant: own })
+        )
+        .await,
+        empty()
+    );
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_revoke_lands_in_every_space_the_session_reads(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x43);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    // Subscribed to both Spaces. `Frame::Record` names neither.
+    let mut session = session_for_spaces(&hub, &world, &member, &[SPACE, OTHER_SPACE]).await;
+
+    let revoke = delegation_revoke(
+        &member.clone(),
+        passband_proto::DelegationId::from_bytes([0x0C; 32]),
+        T0 + 6_000,
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke })
+        )
+        .await,
+        empty()
+    );
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        1,
+        "the first Space has the revocation"
+    );
+    assert_eq!(
+        store.records(OTHER_SPACE).await.unwrap().len(),
+        1,
+        "and so does the second — RFC 002 §2.5.4 says every Space, not the lowest id"
+    );
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_grant_scoped_to_the_higher_keyed_space_still_lands(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x44);
+    let store = prepared(&pool, &world).await;
+    // A governance head in `OTHER_SPACE` too, so its authority can admit a grant.
+    world
+        .governance_head_in(&store, OTHER_SPACE, &[world.steward.id], 1)
+        .await;
+    let hub = hub(store.clone(), &world);
+    let mut session =
+        session_for_spaces(&hub, &world, &world.steward.clone(), &[SPACE, OTHER_SPACE]).await;
+
+    // Scoped to `OTHER_SPACE`, which sorts *after* `SPACE`. Picking one Space by key
+    // order refused this wholesale even though its own Space's authority admits it.
+    let grant = world.grant_record_for(
+        &member,
+        CapabilityScope::Space { id: OTHER_SPACE },
+        &[Capability::NameTopic],
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant })
+        )
+        .await,
+        empty(),
+        "a grant for the Space that is not the lowest key still has a home"
+    );
+    assert_eq!(store.records(OTHER_SPACE).await.unwrap().len(), 1);
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        0,
+        "and does not land in the Space it was not scoped to"
+    );
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_delegation_cert_arrives_and_admits_idempotently(pool: PgPool) {
+    let mut world = World::new();
+    let delegator = world.member(0x45);
+    let delegate = world.member(0x46);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &delegator).await;
+
+    let cert = delegation_cert(
+        &delegator,
+        delegate.id,
+        Some(SPACE),
+        T0 + 1_000,
+        T0 + 100_000,
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationCert { cert: cert.clone() })
+        )
+        .await,
+        empty()
+    );
+    // Re-uploading the same certificate is not a second certificate.
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationCert { cert })
+        )
+        .await,
+        empty()
+    );
+    let records = store.records(SPACE).await.unwrap();
+    assert_eq!(records.len(), 1, "one certificate, one row");
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_revoke_for_a_held_certificate_must_name_its_delegator(pool: PgPool) {
+    let mut world = World::new();
+    let delegator = world.member(0x47);
+    let delegate = world.member(0x48);
+    let impostor = world.member(0x49);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut delegator_session = session_for(&hub, &world, &delegator).await;
+    let mut impostor_session = session_for(&hub, &world, &impostor).await;
+
+    let cert = delegation_cert(
+        &delegator,
+        delegate.id,
+        Some(SPACE),
+        T0 + 1_000,
+        T0 + 100_000,
+    );
+    hub.dispatch(
+        &mut delegator_session,
+        Frame::Record(SignedRecord::DelegationCert { cert: cert.clone() }),
+    )
+    .await;
+
+    // A third party revoking someone else's delegation by naming its `cert_id` is
+    // refused: it is a correctly signed record, by its own signer, about a certificate
+    // that is not its own (RFC 002 §2.5.5). The refusal is the delegator mismatch,
+    // which has no wire code of its own in v1 and maps to `DisconnectedRun`.
+    let malicious = delegation_revoke(&impostor, cert.cert_id, T0 + 30_000);
+    let before = store.records(SPACE).await.unwrap().len();
+    assert_eq!(
+        hub.dispatch(
+            &mut impostor_session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke: malicious })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "the delegator comparison is what stops a third party cancelling a delegation"
+    );
+    assert_eq!(store.records(SPACE).await.unwrap().len(), before);
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn a_signed_revoke_naming_a_stranger_as_delegator_is_refused(pool: PgPool) {
+    let mut world = World::new();
+    let outsider = world.member(0x4C);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &outsider).await;
+
+    // The exact shape the review reproduced: a revoke naming the **steward** as its
+    // delegator, signed (badly) by whoever sent it. Before the fix this was stored with
+    // no verification — the certificate lookup skipped the check and the row landed.
+    let mut revoke = delegation_revoke(
+        &world.steward.clone(),
+        passband_proto::DelegationId::from_bytes([0x0D; 32]),
+        T0 + 9_000,
+    );
+    revoke.signature = passband_proto::Signature::Ed25519([0x22; 64]);
+    let before = store.records(SPACE).await.unwrap().len();
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "naming a delegator you cannot sign for does not make you its revocation"
+    );
+    assert_eq!(store.records(SPACE).await.unwrap().len(), before);
+}
+
+// r[verify req-cry-10]
+#[sqlx::test(migrations = false)]
+async fn pending_revokes_for_unknown_certificates_are_bounded_per_delegator(pool: PgPool) {
+    let mut world = World::new();
+    let delegator = world.member(0x4A);
+    let store = prepared(&pool, &world).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &delegator).await;
+
+    // Each is a real record from its own delegator naming a certificate the Hub does
+    // not hold, so each is admitted until the per-delegator bound is reached. Before
+    // the bound this was unbounded storage that `load_authority` re-verifies on every
+    // governance write.
+    let bound = passband_hub::authority::MAX_PENDING_REVOKES_PER_DELEGATOR;
+    for n in 0..bound {
+        let mut digest = [0u8; 32];
+        digest[0] = u8::try_from(n % 256).unwrap();
+        digest[1] = u8::try_from(n / 256).unwrap();
+        let revoke = delegation_revoke(
+            &delegator.clone(),
+            passband_proto::DelegationId::from_bytes(digest),
+            T0 + 5_000,
+        );
+        assert_eq!(
+            hub.dispatch(
+                &mut session,
+                Frame::Record(SignedRecord::DelegationRevoke { revoke })
+            )
+            .await,
+            empty(),
+            "revoke {n} is inside the bound"
+        );
+    }
+    let before = store.records(SPACE).await.unwrap().len();
+    let revoke = delegation_revoke(
+        &delegator.clone(),
+        passband_proto::DelegationId::from_bytes([0xFF; 32]),
+        T0 + 5_000,
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::DelegationRevoke { revoke })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "past the bound the frame is refused rather than stored"
+    );
+    assert_eq!(store.records(SPACE).await.unwrap().len(), before);
+}
+
+// r[verify req-agt-01]
+#[sqlx::test(migrations = false)]
+async fn a_grant_into_a_space_with_no_governance_head_is_refused(pool: PgPool) {
+    let mut world = World::new();
+    let member = world.member(0x4B);
+    let store = prepared(&pool, &world).await;
+    // A third Space with no governance head, so it has no stewards and roots nobody.
+    // This is the "empty authority" case, and it must be a refusal rather than a
+    // first-come self-authorization.
+    const HEADLESS: SpaceId = SpaceId([0x7A; 32]);
+    store
+        .create_space(HEADLESS, SpaceVisibility::PublicSigned, 7)
+        .await
+        .expect("a headless Space exists");
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for_spaces(&hub, &world, &member, &[HEADLESS]).await;
+
+    let grant = world.grant_record_for(
+        &member,
+        CapabilityScope::Space { id: HEADLESS },
+        &[Capability::ManageCapabilities],
+    );
+    assert_eq!(
+        hub.dispatch(
+            &mut session,
+            Frame::Record(SignedRecord::CapabilityGrant { grant })
+        )
+        .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "a Space with no quorate governance roots nobody, so no grant admits"
+    );
+    assert_eq!(store.records(HEADLESS).await.unwrap().len(), 0);
 }
 
 // ---------------------------------------------------------------------------

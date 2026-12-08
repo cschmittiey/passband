@@ -242,6 +242,12 @@ impl DeliveryStream {
 #[derive(Debug)]
 pub struct Session {
     role: SessionRole,
+    /// The principal this session authenticated as, when it did.
+    ///
+    /// `None` for a guest. This is the principal the possession proof was
+    /// verified for, not a claim a frame carries: a frame that names an author
+    /// has to agree with it, or a session could sign records for someone else.
+    principal: Option<passband_proto::PrincipalId>,
     /// Spaces this session reads, with the cursor it has been brought to.
     spaces: BTreeMap<SpaceId, StreamCursor>,
     /// Spaces whose recovery is still owed a frontier exchange (RFC 003 §2.3
@@ -289,6 +295,13 @@ impl Session {
             Hello::Guest { .. } => SessionRole::Guest,
             Hello::Authenticated { .. } => SessionRole::Member,
         };
+        // The principal the possession proof was made for. `admit_member` verifies
+        // that proof against the Hub's device table before this is trusted, so a
+        // session's own principal is never a frame's claim about itself.
+        let principal = match hello {
+            Hello::Authenticated { device_cert, .. } => Some(device_cert.principal),
+            Hello::Guest { .. } => None,
+        };
         let mut allowed: Vec<SpaceId> = match hello {
             Hello::Guest { .. } => match host.admit_guest(peer, hello).await {
                 Ok(spaces) => spaces,
@@ -321,6 +334,7 @@ impl Session {
         }
         let mut session = Self {
             role,
+            principal,
             spaces: BTreeMap::new(),
             pending: BTreeSet::new(),
             streams,
@@ -391,6 +405,15 @@ impl Session {
     #[must_use]
     pub const fn role(&self) -> SessionRole {
         self.role
+    }
+
+    /// The principal this session authenticated as, or `None` for a guest.
+    ///
+    /// The value comes from the verified possession proof in `Hello`, so it is the
+    /// Hub's view of who is connected rather than anything a frame asserts.
+    #[must_use]
+    pub const fn principal(&self) -> Option<passband_proto::PrincipalId> {
+        self.principal
     }
 
     /// Spaces this session reads, in stable id order.

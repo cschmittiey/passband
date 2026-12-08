@@ -33,10 +33,10 @@
 
 use std::sync::Arc;
 
-use passband_crypto::NodeVerifier;
+use passband_crypto::{CryptoError, NodeVerifier};
 use passband_proto::{
-    Capability, NamingOpKind, NodeKind, NodePayload, ProposalDecision, ProposalRefusal,
-    RefusalCode, SignedNamingOp, SignedRecord, SpaceId,
+    Capability, CapabilityScope, NamingOpKind, NodeKind, NodePayload, ProposalDecision,
+    ProposalRefusal, RefusalCode, SignedNamingOp, SignedRecord, SpaceId,
 };
 
 use crate::admission::ClaimedDevice;
@@ -44,7 +44,7 @@ use crate::authority::AdmissionError;
 use crate::hub::{LiveHub, clock_ms};
 use crate::prompts::PromptBook;
 use crate::proposals::{ProposalError, Targets};
-use crate::session::Reaction;
+use crate::session::{Reaction, Session};
 use crate::store::{
     DecisionCommit, LoadedAuthority, LoadedDecision, NamingPlan, RefChanges, SignatureVerifier,
     StoreError, VerifiedNamingOp, VerifiedNode, naming_capability, naming_scope,
@@ -402,30 +402,110 @@ impl LiveHub {
     /// *live* evidence rather than the replay fallback: this is where "a Hub that
     /// already holds a revocation MUST refuse every covered record it has not yet
     /// admitted" is enforced.
-    pub(crate) async fn dispatch_record(&self, space: SpaceId, record: &SignedRecord) -> Reaction {
+    ///
+    /// # Which Space
+    ///
+    /// `Frame::Record` carries no `space_id` (RFC 002 §2.5.8), while a record is
+    /// verified against the Space it joins. RFC 002 §2.5.4 requires a revocation in
+    /// the ordered stream of **every** Space the affected principal holds membership
+    /// in, so the record is offered to every Space this session reads and stored in
+    /// each one whose authority admits it. That is the only rule that both lands a
+    /// revocation everywhere §2.5.4 says and lets a grant scoped to one Space arrive
+    /// through a session subscribed to several. A record no Space admits is refused
+    /// with the refusal the first Space gave, so a member sees why.
+    ///
+    /// # Who
+    ///
+    /// The record must be submitted by its own signer. The session's principal comes
+    /// from the verified possession proof in `Hello`, so this is the Hub's view of
+    /// the connection rather than a claim the frame makes. Without it a session could
+    /// append records naming any principal, which is the shape the review reproduced.
+    pub(crate) async fn dispatch_record(
+        &self,
+        session: &Session,
+        record: &SignedRecord,
+    ) -> Reaction {
+        let Some(submitter) = session.principal() else {
+            // A guest has no principal to sign a record with, and
+            // `authorize_inbound` already refuses `Frame::Record` for a guest.
+            return Reaction::refuse(RefusalCode::PermissionDenied {
+                capability: Capability::ManageCapabilities,
+            });
+        };
         let devices = Verified::new(self.devices.clone());
         let now_ms = clock_ms();
-        let mut loaded = match self.store.load_authority(space, &devices).await {
-            Ok(loaded) => loaded,
-            Err(error) => return refusal(error),
-        };
+        let mut accepted = 0;
+        let mut first_refusal: Option<Reaction> = None;
+        for space in session.spaces().collect::<Vec<_>>() {
+            match self
+                .admit_record_in_space(space, record, submitter, &devices, now_ms)
+                .await
+            {
+                Ok(()) => accepted += 1,
+                Err(reaction) => {
+                    first_refusal.get_or_insert(reaction);
+                },
+            }
+        }
+        if accepted == 0 {
+            // No Space admitted it: report the first refusal, or — when the session
+            // reads none — the capability every record frame needs.
+            return first_refusal.unwrap_or_else(|| {
+                Reaction::refuse(RefusalCode::PermissionDenied {
+                    capability: Capability::ManageCapabilities,
+                })
+            });
+        }
+        Reaction::default()
+    }
+
+    /// Admits one record into one Space, or names why not.
+    async fn admit_record_in_space(
+        &self,
+        space: SpaceId,
+        record: &SignedRecord,
+        submitter: passband_proto::PrincipalId,
+        devices: &Verified,
+        now_ms: i64,
+    ) -> Result<(), Reaction> {
+        let mut loaded = self
+            .store
+            .load_authority(space, devices)
+            .await
+            .map_err(refusal)?;
+        // Who may hand this record to this Hub. Two answers, and only two: the
+        // record's own signer, or a holder of `ManageCapabilities` in this Space (which
+        // is how a relay or an operator forwards authority it did not mint).
+        //
+        // The session's principal comes from the verified possession proof, so a
+        // connection cannot claim to be someone else. Without this rule a session could
+        // append records naming any principal at all — the shape the review reproduced
+        // with an unsigned revoke naming the steward.
+        if record.signer() != submitter {
+            loaded
+                .authority
+                .require(
+                    submitter,
+                    &CapabilityScope::Space { id: space },
+                    Capability::ManageCapabilities,
+                    now_ms,
+                )
+                .map_err(Reaction::refuse)?;
+        }
         let evidence = loaded.authority.evidence().clone();
         // The seq this record is about to occupy, so its own position is part of the
         // evidence a later record is judged against.
         let seq = loaded.cursor.seq + 1;
-        if let Err(error) = loaded
+        loaded
             .authority
-            .admit_record(record, seq, &devices, &evidence, now_ms)
-        {
-            return admission_refusal(error);
-        }
-        match self.store.append_record(space, record).await {
-            Ok(_) => {
-                self.announce(space).await;
-                Reaction::default()
-            },
-            Err(error) => refusal(error),
-        }
+            .admit_record(record, seq, devices, &evidence, now_ms)
+            .map_err(admission_refusal)?;
+        self.store
+            .append_record(space, record)
+            .await
+            .map_err(refusal)?;
+        self.announce(space).await;
+        Ok(())
     }
 
     /// Admits a live `NamingOp` (RFC 005 §2.1, `REQ-AGT-01`).
@@ -569,11 +649,24 @@ pub(crate) fn proposal_refusal(error: ProposalError) -> Reaction {
 fn admission_refusal(error: AdmissionError) -> Reaction {
     let code = match error {
         AdmissionError::Grant(crate::agents::GrantError::Refused(code)) => code,
+        // A revoke that is correctly signed but names a delegator other than the
+        // certificate's own is not a forgery of its signature: it is a refusal to let
+        // one principal cancel another's delegation (RFC 002 §2.5.5).
+        AdmissionError::Forged(CryptoError::DelegationRevokeDelegatorMismatch { .. }) => {
+            RefusalCode::PermissionDenied {
+                capability: Capability::ManageCapabilities,
+            }
+        },
         AdmissionError::Grant(_) | AdmissionError::Forged(_) => RefusalCode::PermissionDenied {
             capability: Capability::ManageCapabilities,
         },
         AdmissionError::WrongSpace | AdmissionError::NotSpaceAuthority => {
             RefusalCode::DisconnectedRun
+        },
+        // A record for a certificate the Hub does not hold, past the per-delegator
+        // bound: the frame is refused and nothing is stored.
+        AdmissionError::TooManyPendingRevokes => RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities,
         },
     };
     Reaction::refuse(code)

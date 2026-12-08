@@ -247,6 +247,11 @@ fn describe(error: &crate::authority::AdmissionError) -> &'static str {
         crate::authority::AdmissionError::NotSpaceAuthority => {
             "a record type that carries no space authority is in the space stream"
         },
+        // Replay has no submitter to authenticate against; a stored revocation past the
+        // pending bound can only mean the bound was lowered on an existing log.
+        crate::authority::AdmissionError::TooManyPendingRevokes => {
+            "a stored log exceeds the pending-revocation bound"
+        },
     }
 }
 

@@ -618,17 +618,13 @@ impl FrameService for LiveHub {
                 self.dispatch_naming(space, &op).await
             },
             // A `SignedRecord` is authority arriving on the stream (RFC 002 §2.5.4,
-            // §2.5.8). The frame carries no `space_id`, so it is admitted into a Space
-            // this session already subscribes to — a record is verified against the
-            // Space it joins, never against one it names.
-            Frame::Record(record) => {
-                let Some(space) = session.spaces().next() else {
-                    return Reaction::refuse(RefusalCode::PermissionDenied {
-                        capability: passband_proto::Capability::ManageCapabilities,
-                    });
-                };
-                self.dispatch_record(space, &record).await
-            },
+            // §2.5.8). The frame carries no `space_id`, so it is offered to every
+            // Space this session reads and stored in each one whose authority admits
+            // it — §2.5.4 requires a revocation in the stream of *every* Space the
+            // affected principal holds membership in, and picking one Space by key
+            // order would both drop the others and refuse a grant scoped to a Space
+            // that was not the lowest.
+            Frame::Record(record) => self.dispatch_record(session, &record).await,
             Frame::HealPush(push) => self.heal(session, &push).await,
             Frame::ImportSeed(seed) => {
                 if !self.mode.accepts_import() {

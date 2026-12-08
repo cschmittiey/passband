@@ -191,6 +191,34 @@ pub fn can_delegate(
     Ok(())
 }
 
+/// Verifies the half of a `DelegationRevoke` that needs no certificate.
+///
+/// Device rule plus signature, at `revoked_at_ms` (the record's own timestamp,
+/// RFC 002 §2.5.2). The delegator check is the *only* part that needs the
+/// certificate, and RFC 002 §2.5.5 says a revoke "names `delegator` and its
+/// device, so a verifier can check it before it holds the cert" — so a receiver
+/// that has not seen the certificate yet can still refuse a forged revoke
+/// instead of storing unauthenticated bytes.
+///
+/// # Errors
+///
+/// The device-rule variants for the signing device, and the signature refusals
+/// of [`crate::verify_signature`].
+pub fn verify_delegation_revoke_signature(
+    revoke: &DelegationRevoke,
+    devices: &dyn DeviceResolver,
+    admission: &dyn AdmissionView,
+) -> Result<(), CryptoError> {
+    let device = authorize_device_at(
+        devices,
+        admission,
+        revoke.delegator,
+        revoke.delegator_device_seq,
+        revoke.revoked_at_ms,
+    )?;
+    verify_signed_object(&device.signer, revoke, &revoke.signature)
+}
+
 /// Verifies one `DelegationRevoke` against the certificate it names.
 ///
 /// A revoke travels as a `SignedRecord` (RFC 002 §2.5.8), so a receiver holding
@@ -199,7 +227,9 @@ pub fn can_delegate(
 /// principal from cancelling another's delegation by naming its `cert_id`.
 ///
 /// The revoke's signer is authorized at `revoked_at_ms`, the record's own
-/// timestamp (RFC 002 §2.5.2).
+/// timestamp (RFC 002 §2.5.2). A caller with no certificate in hand uses
+/// [`verify_delegation_revoke_signature`], which is this function minus the
+/// delegator comparison.
 ///
 /// # Errors
 ///
