@@ -480,9 +480,11 @@ on the recovery path (§3.3.6), where there is no order to violate.
 
 Under `seq` order the **first-sequenced** placement wins. A later conflicting
 `PlaceMerge` is `Err(MergeAnchorConflict)`: skipped and final on replay, and
-refused at admission when it is live. The outcomes match. No arrival-order
-independence is claimed for the `seq` path, because none is needed: a `seq`
-stream has exactly one order. A `PlaceMerge` compares against whatever anchor the
+refused at admission when it is live. The outcomes match, and they match **from
+empty and over an already-replayed state alike**, because a copy's state at `seq`
+`n` is the same either way: it is the result of the same prefix. No arrival-order
+independence is claimed for the `seq` path, because none is needed: a `seq` stream
+has exactly one order. A `PlaceMerge` compares against whatever anchor the
 state holds at its position. An equal anchor gives `Ok(false)`, and a different
 one is a conflict. That holds whether the anchor came from an earlier
 `PlaceMerge` or from a carve that re-pointed it (§3.4 rule 3), so a late or
@@ -543,9 +545,12 @@ from client caches in Import/Seed mode. Under that order a skewed clock can stil
 skip a dependent carve, as in the §3.3.1 example. Core signs `prev_op_id: None`,
 so no causal hint rescues it. **A rebuilt Space may therefore legitimately differ
 from the Hub it replaces, and §4's convergence check covers `seq` replay only.**
-This proposal changes no `prev_op_id` writer and adds no fixed-point loop. Two
-consequences are worth writing down rather than leaving for an implementer to
-discover:
+So this proposal deliberately adds **no causal-ancestry requirement** for dependent
+carves and **no fixed-point loop**: the `seq` is the dependency, `prev_op_id` stays
+an optional hint, and every `prev_op_id: None` writer stays as it is. Adding a
+causal edge for carves would be a writer change on every client, and a fixed-point
+loop would paper over an order that already exists. Two consequences are worth
+writing down rather than leaving for an implementer to discover:
 
 - **A stream must record the order it was applied in.** Any Hub stream that
   copies will later replay by `seq` has to be one whose `seq` order reproduces the
