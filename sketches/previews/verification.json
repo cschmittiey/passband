@@ -1,0 +1,62 @@
+{
+  "001-palimpsest": {
+    "desktop": {
+      "scroll": 1440,
+      "client": 1440,
+      "height": 1004
+    },
+    "mobile": {
+      "scroll": 390,
+      "client": 390,
+      "height": 1331
+    }
+  },
+  "002-constellation": {
+    "desktop": {
+      "scroll": 1440,
+      "client": 1440,
+      "height": 1002
+    },
+    "mobile": {
+      "scroll": 390,
+      "client": 390,
+      "height": 1906
+    }
+  },
+  "003-resonance": {
+    "desktop": {
+      "scroll": 1440,
+      "client": 1440,
+      "height": 1414
+    },
+    "mobile": {
+      "scroll": 390,
+      "client": 390,
+      "height": 2721
+    }
+  },
+  "004-open-edition": {
+    "desktop": {
+      "scroll": 1440,
+      "client": 1440,
+      "height": 2535
+    },
+    "mobile": {
+      "scroll": 390,
+      "client": 390,
+      "height": 4986
+    }
+  },
+  "005-signal-commons": {
+    "desktop": {
+      "scroll": 1440,
+      "client": 1440,
+      "height": 2453
+    },
+    "mobile": {
+      "scroll": 390,
+      "client": 390,
+      "height": 4843
+    }
+  }
+}
