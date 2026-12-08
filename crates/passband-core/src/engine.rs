@@ -30,8 +30,8 @@ use std::sync::Arc;
 use passband_dag::ownership::{leaves_for, resolve};
 use passband_proto::{
     Frame, NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, RefusalCode,
-    Signature, SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, WireNode,
-    canonical_cbor, node_id, payload_digest,
+    Signature, SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, TopicRhythm,
+    WireNode, canonical_cbor, node_id, payload_digest,
 };
 
 use crate::error::CoreError;
@@ -670,6 +670,34 @@ impl Core {
             .into_values()
             .map(|topic| (topic.topic_id, topic.slug))
             .collect())
+    }
+
+    /// The raw liveness inputs of one topic (RFC 001 §4.1), from the state the
+    /// cache already rebuilds.
+    ///
+    /// This is [`passband_dag::rhythm`] and nothing else: the same function a
+    /// Hub or Mirror would run, so a shell cannot drift from the protocol's
+    /// definition of a topic's pace by computing its own. `now_ms` is the
+    /// **caller's** clock — this crate never reads one (`rhythm` takes it as a
+    /// parameter for exactly that reason) — and it is recorded beside the result
+    /// rather than folded into history: a liveness read must depend on authored
+    /// content only, or the same topic would answer differently at two moments.
+    ///
+    /// A topic with no topology nodes answers with zeros and no histogram; a
+    /// topic with exactly one answers `gap_count == 0` and an empty (not absent)
+    /// histogram, because it has been measured and has no gaps yet.
+    ///
+    /// # Errors
+    /// [`CoreError::Sqlite`] on a failed read. An unknown topic is not an
+    /// error: it has no evidence, which is a fact and not a failure.
+    pub fn topic_rhythm(
+        &self,
+        space: SpaceId,
+        topic: TopicId,
+        now_ms: i64,
+    ) -> Result<TopicRhythm, CoreError> {
+        let state = self.cache.space_state(space)?;
+        Ok(passband_dag::rhythm(&state, topic, now_ms))
     }
 
     /// Signs and queues a detached annotation: `Edit`, `Redact`, `Reaction`,
