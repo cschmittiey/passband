@@ -226,7 +226,7 @@ To keep Passband's codebase lean while letting anyone connect agents immediately
 
 - **OQ-AGT-1** *(Resolved → §2.1, `REQ-AGT-08`)*: Closed per-operation `Capability` enum (dropping blanket `Execute`) granted via signed `CapabilityGrant` records scoped to Space or Topic, with paired `DecideProposals` + action capability on approval.
 - **OQ-AGT-2 Moderation operations.** Define `ModerationOp` (for example hide, redact, lock topic, mute, kick, ban, slow mode) and how it relates to redaction (RFC 001 §2.2/§2.3) and to labels (RFC 004 §3).
-- **OQ-AGT-3 … OQ-AGT-10** *(proposed, not resolved)*: the seven questions from issue #80 plus the ballot-timing aggregate. Each is a decision this section drafts an answer for and an owner has to accept, change or reject; see §8.13.
+- **OQ-AGT-3 … OQ-AGT-14** *(proposed, not resolved)*: the seven questions from issue #80 plus the follow-ups this section found while drafting — `Preview` on the wire, prompt records, ballot grace, staleness versus being behind, quorum, advisory self-dealing, the refusal split, timestamp equality, `NameTopic`'s missing id, prompt replication, admission position, and where the grace lives. Each is a decision this section drafts an answer for and an owner has to accept, change or reject; see §8.13.
 
 ## 8. Proposed Amendment: Shared Signing and Ballot Contract (for review, issue #80)
 
@@ -316,13 +316,13 @@ plan_digest = BLAKE3( "passband:v1:plan-digest" || canonical_cbor( [1, action, e
 
 | action | `effect` | why that is the whole effect |
 | --- | --- | --- |
-| `NameTopic { tops, slug, default_lens }` | `[0, carve]` | the carve plus the new topic is the entire mutation; `slug` and `default_lens` are in `action` |
+| `NameTopic { tops, slug, default_lens }` | `[0, carve]` | the carve plus the new topic is the entire mutation; `slug` and `default_lens` are in `action`. **The new topic's own id is not bound** — `ProposedAction::NameTopic` has no `topic_id` field, because the actor picks it when applying (see below) |
 | `MoveRun { tops, dest_topic }` | `[1, carve, source_survives]` | `dest_topic` is in `action`; `source_survives` is the RFC 001 §3.3 rule that a carved source which loses its last node is consumed, and it flips the outcome from "relocate" to "relocate and delete" |
 | `RenameTopic { topic_id, slug }` | `[2, current_slug]` | only the slug changes, so only the slug's value at preview time can make the plan stale |
 | `UnnameTopic { topic_id }` | `[3, [[run_root, destination_topic]…]]` | one entry per run leaving the dissolved topic, ascending by `run_root`; this is exactly RFC 001 §3.3's "one destination per run" |
 | `CrystallizeToBoard { source_nodes, … }` | `[4, [node…]]` | the source set as given, in `action` order, so a cite list that lost a node is stale |
 | `ApplyLabel`, `Moderate` | `[5, …]` / `[6, …]` | shape deferred: both depend on `ModerationOp` (`OQ-AGT-2`), which is still undefined, so the payload after the tag is not pinned here |
-| `UpdateTopicPrompt { topic_id, new_prompt }` | `[7, base_version]` | the prompt book version the proposal was drafted against; a prompt that moved makes the text stale, message traffic does not |
+| `UpdateTopicPrompt { topic_id, new_prompt }` | `[7]` | no graph facts are reachable: a client's store holds no prompt text and no prompt version, so there is nothing an approver could compute. This deliberately makes a prompt proposal non-staleable; see the note below |
 | `KnockToJoin` | `[8]` | no graph facts |
 | `Advisory` | `[9]` | no graph facts, so it can never be stale |
 | `Poll` | `[10]` | no graph facts, so it can never be stale |
@@ -330,6 +330,11 @@ plan_digest = BLAKE3( "passband:v1:plan-digest" || canonical_cbor( [1, action, e
 The leading number is the action's own `ProposedAction` tag (`passband-proto`'s `ProposedActionKind`). Reusing it rather than minting a second enumeration is deliberate: a reader can decode the effect without a lookup table, and a new action cannot acquire an effect tag that disagrees with its wire tag. These numbers are not wire tags themselves — nothing here is added to `passband-proto` — and a future `ProposedAction` variant gets the same treatment for free.
 
 `carve` is always the plan the action would apply, never the post-action state: `home` is the source topic, `run_root` and `nodes` are what travels. So the digest is a function of `(action, plan)` and of nothing else.
+
+Two entries in that table are honest gaps rather than complete effects, and both need to be read as gaps:
+
+- **`NameTopic` does not bind the new topic's id.** `ProposedAction::NameTopic` is `{ tops, slug, default_lens }`; the id is chosen by the acting device when it signs the `SignedNamingOp` (`passband_dag::name(space, tops, slug, lens, ctx, topic_id)` takes it as an argument), so it is not in the proposal at all. The digest therefore binds *what is carved* and *under which slug* but not *which id the new topic receives*. Two approvals of one proposal that designate different `topic_id`s produce the same digest. §8.5's field-for-field equality check does not close this either, because it has nothing to compare against. The options are to add `topic_id` to the action (a wire change to `passband-proto`, so not this card), or to accept it and say so — and accepting it is defensible only if the reader understands what it costs: the approver is signing "carve this run out under this slug", not "…into this id". Because `SignedNamingOp::validate` requires the id to be UUIDv7 and `ensure_slug_free`/`insert` refuse an existing id, the landing id is at least constrained to a fresh topic; it is not attacker-chosen among existing ones. This section records the gap and recommends adding the field (OQ-AGT-11), rather than claiming coverage it does not have.
+- **`UpdateTopicPrompt` has no computable effect.** The action carries `new_prompt` but no base version, and nothing a client can reach carries one: `passband-core`'s store has no prompt table and no prompt text at all (`grep -c prompt` over `ffi.rs` and `lib.rs` is zero), no frame carries prompt text or a version, and the Hub's `PromptBook` is in-memory and constructed only in tests. So an approver cannot compute a prompt-sharing digest, which means the effect cannot be anything but the bare tag. The consequence is stated plainly instead of hidden: **a prompt proposal can never be graph-stale**, and approving one is a statement about who may edit the text, not about what the text currently is. That is coherent only alongside §8.6 Option A, which is where a version first exists — but note the ordering: Option A's record does *not* by itself give approvers a usable preimage, because an approver would still need the record for `topic_id` from its own replicated state. Making prompt proposals staleable at all is therefore a follow-up that depends on §8.6 resolving to A *and* on prompt records reaching clients (OQ-AGT-4 and OQ-AGT-12). This section does not pretend the dependency is already satisfied.
 
 #### 8.3.2 Concrete examples
 
@@ -405,20 +410,20 @@ effect    8203838258201111111111111111111111111111111111111111111111111111111111
 digest    611aa5113b93cf5bef95be0ca3417d1b3aef37e7d140ec96bb54c0ea11de4ffb
 ```
 
-**I. `UpdateTopicPrompt` drafted against prompt version 3.**
+**I. `UpdateTopicPrompt` on `H`. The effect is the bare tag, because a client holds no prompt text and no prompt version, so there is nothing to make stale.**
 
 ```text
 action    8307500192f3a45b6c7d8e9f0123456789abcd783c696e2023627567732c2070726f706f7365206372797374616c6c697a696e6720636f6e6669726d656420726f6f742d63617573652074687265616473
-effect    820703
-digest    95798d758f69478e4306e228438d485f47c064806ef38cf0ce4bf60eac72b968
+effect    8107
+digest    256995072c4841fd7edf9f5e21b8f89aa58d80aaf3f060c3885dfd5afd527287
 ```
 
-**J. The same text drafted against prompt version 4. The action is identical; only the base version differs, so a prompt edited while the proposal sat open is stale and message traffic is not.**
+**J. The same proposal after the topic's prompt was edited in between — identical bytes, identical digest.** The effect is the bare tag in both cases, because a client holds no prompt text and no prompt version, so a prompt proposal cannot go stale. An approver is approving *authority to change the text*, not the text's current value. This is the one pair in this section that a stale plan does not catch, and it is why §8.3.1 records the gap rather than claiming the effect is complete.
 
 ```text
 action    8307500192f3a45b6c7d8e9f0123456789abcd783c696e2023627567732c2070726f706f7365206372797374616c6c697a696e6720636f6e6669726d656420726f6f742d63617573652074687265616473
-effect    820704
-digest    05c706f23973eef9c40fb3522b17915c8475289a18dcc6f8b97a2689d9d873ad
+effect    8107
+digest    256995072c4841fd7edf9f5e21b8f89aa58d80aaf3f060c3885dfd5afd527287
 ```
 
 **K. `Advisory`. The effect is the bare tag, which is why an advisory can never be stale.**
@@ -445,7 +450,7 @@ effect    8204825820111111111111111111111111111111111111111111111111111111111111
 digest    2a608fdf29a926da46191d218058b73255d1b32172d051b4a5fc139729914942
 ```
 
-The pairs that matter are the ones where the action is identical and only the effect moves: A versus B, C versus D, E versus F, G versus H, I versus J. Those are the cases a stale plan must catch, and each one is a real change in what the approval would do. A reply landing in a renamed topic moves neither A nor B, which is the property that makes the digest usable: it tracks the plan, not the room's traffic.
+The pairs that matter are the ones where the action is identical and only the effect moves: A versus B, C versus D, E versus F, G versus H. Those are the cases a stale plan must catch, and each one is a real change in what the approval would do. A reply landing in a renamed topic moves neither A nor B, which is the property that makes the digest usable: it tracks the plan, not the room's traffic. I versus J is the exception, and is included on purpose: it is a pair the digest *cannot* separate today, because a prompt proposal has no computable effect (§8.3.1).
 
 #### 8.3.3 Where a client gets the plan
 
@@ -507,7 +512,7 @@ RFC 005 §4 says only "The Hub executes protocol-level actions atomically with r
 Two things must be pinned or two clients will disagree about what a valid approval looks like:
 
 - the signer of the execution record (the approver, not the Hub, not the proposal author);
-- whether the execution record is required to be *equal* to the proposed action, or merely *equivalent* to it. Equality is the only rule that cannot be gamed: a newer `SignedNamingOp` for the same action with a different `topic_id` would change where the carve lands while still "matching the proposal".
+- whether the execution record is required to be *equal* to the proposed action, or merely *equivalent* to it. Equality is the only rule that cannot be gamed: a newer `SignedNamingOp` for the same action with a different `topic_id` would change where the carve lands while still "matching the proposal". **This argument does not hold for `NameTopic` as the type stands**, and the section says so below rather than leaving the claim in place.
 
 #### Proposed decision
 
@@ -519,6 +524,8 @@ Replace §4's sentence with: *the approver signs the execution record; the Hub h
 4. the modlog row carrying `signer`, `on_behalf_of`, `approver`, `decision` and `plan_digest`.
 
 `UpdateTopicPrompt` takes no naming op (the Hub applies it into the prompt book); `Advisory` and `Poll` take none and execute nothing.
+
+**Where "field for field" is not yet enforceable.** The rule above is written as if the proposal and the execution record carry the same fields. They do not, for one action: `ProposedAction::NameTopic` is `{ tops, slug, default_lens }` while `NamingOpKind::Name` is `{ topic_id, tops, slug, default_lens }`. The Hub's `check_execution` matches the four shared fields and its `NamingOpKind::Name { .. }` pattern lets `topic_id` through unchecked, so today an execution record that lands the carve in a *different* fresh topic than the approver intended still passes. That is the exact failure the paragraph above describes, in the one action the paragraph claims to have closed. The fix is a field on the action (OQ-AGT-11), not a stricter comparison in the Hub — there is nothing to compare until the proposal names the id. Until then, the honest reading of the equality rule is: **equal on every field the proposal carries**, which for `NameTopic` excludes the landing id.
 
 One point is settled by §8.3 and needs no decision: the equivalence rules cannot be loosened without reopening the digest, because the digest pins the action's fields. Two things remain open:
 
@@ -585,7 +592,7 @@ That is a defensible set of answers, but none of them is written down anywhere a
 - `choices` must be empty for any target that is not a `Poll`. This should be a decode-time or admission-time rule, not a tally-time one, so a malformed ballot is refused at the door rather than silently ignored later. (Today it is tally-time only; the node is admitted and then discarded, which means it appears in every client's DAG forever as a vote that counted for nothing.)
 - `abstain = true` is the only other legal ballot. A non-`Poll` ballot therefore has exactly two meanings, support or abstain, and that is the entire vocabulary. No severity, no score, no integer weight — an integer weight on a signed ballot is a Sybil amplifier.
 - A temperature check's tally is a **snapshot** and is labelled as one. It has no `closed` transition of its own, because it has no close time. It stops changing when the proposal it targets reaches a terminal status, and until then a client must render it as "current count", never as a result.
-- First-valid-ballot-stands stays, and is measured against **admission order** for consistency with §8.8.
+- First-valid-ballot-stands stays, and is measured against the **signed total order** `(authored_at_ms, node_id)` — the same order §8.8 settles on, and the order the Hub already implements (`tally_votes` sorts by `(at_ms, node)`). An earlier draft of this section said "admission order"; that was wrong on two counts, and §8.8 explains why.
 - **Open:** whether a temperature check should instead honour `allow_change_until_close`. It cannot today, because the flag lives on `Poll` and not on `VotePayload`. Adding it to `VotePayload` is a wire change, so this section does not propose it; it records that the asymmetry exists and that a client cannot express "let people change their mind" about a non-poll.
 
 ### 8.8 Question 6 — close, and whose clock decides
@@ -634,14 +641,19 @@ Resulting tallies:
 
 The middle rule changes the outcome from `[2, 2, 1]` to `[1, 2, 1]` — option 1 goes from tied to winning. That is the size of the decision.
 
+The `admitted` column is illustrative, not verifiable by a reader of this RFC: as the next subsection says, admission position is Hub-local today, so two clients could fill that column differently for `bo`, `cy` and `ivy` and reach different finals. The arithmetic is sound; the input is not yet shared. That is precisely what makes this question a wire decision rather than a formatting one.
+
 #### Proposed decision
 
-- A ballot counts when **both** hold: its signed `authored_at_ms <= closes_at_ms`, and it was admitted at or before `closes_at_ms + ballot_grace`. Admission time is the Hub's ordered stream position, so every Mirror that replicates the same stream agrees without a second clock.
-- `ballot_grace_ms` is **space policy**, not a constant, and its default is 24 h. A space that wants strictness sets it to zero; a space with satellite members sets it higher. It is a policy field, so it appears on the governance record and not in `passband-proto`'s constants.
-- A poll has three phases rather than today's boolean: `accepting` until `closes_at_ms`, `provisional` between close and close plus grace, and `final` after. A tally taken in the first two phases is non-final and must say so, so a UI cannot present `[1, 2, 1]` as a result while `bo`'s ballot is still in flight.
-- Within a principal, ordering is **admission order**, not signed order. The tie-break within one admission batch stays `(seq, node_id)`.
+- A ballot counts when **both** hold: its signed `authored_at_ms <= closes_at_ms`, and it was admitted at or before `closes_at_ms + ballot_grace`. The first half is the signer's clock; the second half is the Hub's, and it needs a per-record admission position **delivered to and stored by clients**, which no frame and no client table carries today (see the next bullet).
+- **Admission position is not currently available to a client, and the previous draft of this section was wrong to claim it was shared.** What actually exists: `dag_nodes.seq` is durable and monotonic **per space** on the Active Hub, assigned under a per-space single-writer lock (RFC 003 §2.1), with `UNIQUE (space_id, seq)` — so for one epoch it is a genuine total order that every Mirror *could* agree on. What is missing is the delivery and the storage of it: `seq` is **not carried in `Node`** (`{ version, space_id, parents, author, device_seq, authored_at_ms, kind, target, payload_digest, payload_len, client_nonce, signature }` — `device_seq` is the author's own counter, unrelated), no frame returns it per record (`FrontierReply` gives `missing_from_client: Vec<NodeId>` in stream order plus `current: StreamCursor`, and live `Node` frames give nothing), so a client can only infer position from the order it happened to receive frames; `passband-core`'s `nodes` table has no position column at all, only a per-space `sync_cursors` high-water mark; and `epoch` is re-minted on failover (RFC 003 §2.2), so positions restart and a `HealPush`ed ballot is assigned a *new* position under the new epoch. Two clients that reach the same leaves by different paths — live delta, frontier diff, `HealPush` — can therefore hold the same ballots in different inferred orders, and both are legitimately "replicating the same stream". So the grace rule as stated is a **proposal that depends on a wire change**, and it is priced accordingly below (OQ-AGT-5, OQ-AGT-13).
+- Because of that, the grace half is only implementable in one of two ways, and this section states both rather than assuming one: **(a)** carry an admission position on the wire (a new field on the node envelope, or a Hub-signed admission receipt), which makes the rule portable and makes every Mirror agree; or **(b)** define "admitted" as *the first time the ballot appears in the receiving client's own applied stream*, which needs no wire change but is per-client, so two clients can render different final tallies for the same poll. **(a)** is recommended and **(b)** is the fallback that costs agreement. Neither is in this card.
+- `ballot_grace_ms` is a **space-policy value, not a constant**, and its default is 24 h. A space that wants strictness sets it to zero; a space with satellite members sets it higher. **There is no field for it anywhere today**: `SpacePolicy` is a Hub-local `struct` in `passband-hub::proposals` with one boolean (`delegated_proposals`), and `GovernancePayload` carries `visibility`, `steward_threshold`, `stewards`, `active_hubs`, `mirror_hubs`, `forked_from` — no policy map. Putting `ballot_grace_ms` on the governance record is therefore a **new signed-record field**, which is a wire change and is not made here. This is the one place in §8.10 that the wire-impact column previously got wrong.
+- A client that predates the field must **refuse to tally a poll with a grace policy it does not understand**, rather than assume a grace of zero. Assuming zero silently disenfranchises exactly the offline voters the rule exists for, and it does so invisibly.
+- A poll has three phases rather than today's boolean: `accepting` until `closes_at_ms`, `provisional` between close and close plus grace, and `final` after. A tally taken in the first two phases is non-final and must say so, so a UI cannot present `[1, 2, 1]` as a result while `bo`'s ballot is still in flight. `VoteTally::closed` is a single `bool` today and would need to become this three-value state — another additive change, in the Hub's own type rather than the wire.
+- Within a principal, ordering is the **signed total order** `(authored_at_ms, node_id)`. That is what `tally_votes` already does (`ordered.sort_by_key(|b| (b.at_ms, b.node))`), so this half is a description of shipped behaviour being pinned, not a change. An earlier draft said "admission order", which contradicted both the code and the fact that admission position is Hub-local.
 - Close is inclusive: a ballot signed exactly at `closes_at_ms` counts; one millisecond later does not.
-- Nothing changes for grants, delegation expiry or decisions: they stay at admission time, for the reason in §8.8's second paragraph. This section explicitly does *not* unify the two clocks, and says why rather than leaving the difference to be discovered.
+- Nothing changes for grants, delegation expiry or decisions: they stay at admission time, for the reason in §8.8's second paragraph. This section explicitly does *not* unify the two clocks, and says why rather than leaving the difference to be discovered. Note the asymmetry this leaves: ballots are ordered by the signer's clock but gated by the Hub's.
 
 **Open:** the grace value itself (24 h is a default, not a decision), and whether a space may have a per-poll override on top of the space policy. This section recommends space policy only, because a per-poll knob is a knob an author can use to shorten the window on a poll that is going their way.
 
@@ -671,25 +683,29 @@ The middle rule changes the outcome from `[2, 2, 1]` to `[1, 2, 1]` — option 1
 
 | change | wire impact | who breaks |
 | --- | --- | --- |
-| `plan_digest` preimage (§8.3) | none — it is a digest, computed on both sides | every client that took a digest from a Hub's dry run. The value has never been pinned and no released client persists one, and `passband-core` has no proposal FFI at all yet (`enqueue_*` covers messages, annotations, reactions, edits and redactions only), so nothing in the tree stores a digest today. This is a hard cutover that is cheap exactly once — before an approval UI ships — and expensive afterwards. |
+| `plan_digest` preimage (§8.3) | none — it is a digest, computed on both sides | every client that took a digest from a Hub's dry run. The value has never been pinned and no released client persists one, and `passband-core` has no proposal FFI at all yet (`enqueue_*` covers messages, annotations, reactions, edits and redactions only), so nothing in the tree stores a digest today. This is a hard cutover that is cheap exactly once — before an approval UI ships — and expensive afterwards. Note that two effects in §8.3.1 are incomplete (§8.3.1's gap note): `NameTopic`'s landing id and `UpdateTopicPrompt`'s absent prompt state. Adopting this preimage does not fix those; it only stops them being invisible. |
 | `AlreadyEnacted` (§8.4) | new `ProposalRefusal` value | a client that switches on the five codes exhaustively. `passband-core` flattens it to a `u8`, so the Swift/Kotlin surface needs no change beyond the mapping. |
-| execution signer (§8.5) | none — it pins behaviour that already exists | nobody, unless a client assumed the Hub signs, which it cannot. |
+| execution signer (§8.5) | none — it pins behaviour that already exists | nobody, unless a client assumed the Hub signs, which it cannot. The `NameTopic` id gap is a `passband-proto` change only if OQ-AGT-11 is accepted; otherwise it is a documented hole and no client breaks. |
 | prompt record (§8.6) | new `SignedRecord` variant, tag unassigned | additive; a client that ignores the variant keeps working and loses verification, which is the status quo. |
 | temperature-check ballots (§8.7) | none for `choices` (it is a decode rule), one for `allow_change_until_close` if adopted | a client that sends `choices` on a non-poll starts being refused at admission instead of being silently ignored. That is the intended break. |
-| close rule (§8.8) | none | a client that renders a tally as final at close. Under this rule the answer keeps moving for up to the grace period. |
+| close rule (§8.8) | **two changes, both deferred**: deliver and store a per-record admission position, and add `ballot_grace_ms` to the signed governance record | a client that renders a tally as final at close: under this rule the answer keeps moving for up to the grace period. A client that does not know the field must **refuse to tally** rather than default the grace to zero. `VoteTally::closed` becoming a three-phase state is a Hub-type change, not a wire change. |
 | advisory lifecycle (§8.9) | none | a client that pre-checks staleness for `Enacted` locally would refuse a close the Hub now accepts; the local check is advisory anyway. |
 
-Nothing in this section changes an existing tag, field order or discriminant. The two additions it names (`ProposalRefusal`, `SignedRecord`) are both additive and both explicitly deferred.
+The previous draft of this table said the close rule had no wire impact. It has two: an admission position (durable on the Hub, but carried in no frame and stored in no client column) and `ballot_grace_ms` (which has no home — `SpacePolicy` is Hub-local and `GovernancePayload` carries no policy map). Both are additive and both are explicitly deferred, but a table that called them "none" would have let a second implementer build against a rule the wire cannot express.
+
+Nothing in this section changes an existing tag, field order or discriminant. The four additions it names (`ProposalRefusal`, `SignedRecord`, an admission position, and `ballot_grace_ms` on the governance record) are all additive and all explicitly deferred to their own changes. Every one of them is out of scope for this card, which edits no Rust and no wire type.
 
 ### 8.11 Offline trade-offs, collected
 
 The section's choices trade different things, and it is worth seeing them side by side:
 
 - **Digest computed locally** buys verification and costs a full local graph. A cold thin client cannot approve until it syncs. Recommended, and the alternative (a `Preview` frame) is open in §8.13.
-- **Ballot close at signed time *and* admitted within grace** buys offline voters their vote and costs a final tally that is not known at close. The room sees a number that is still moving for up to a day. Recommended, with the state made visible rather than hidden.
+- **Ballot close at signed time *and* admitted within grace** buys offline voters their vote and costs a final tally that is not known at close. The room sees a number that is still moving for up to a day. Recommended, with the state made visible rather than hidden — and priced honestly: it needs an admission position that no frame carries today, so until that lands the rule is either unportable or per-client (§8.8).
 - **Prompt record as a hash chain** buys a client the ability to detect a dropped or reordered version. It costs a second signature path and one more failure mode (a broken chain) that clients have to render.
 - **Single approver, no quorum** buys simplicity and costs the ability to require two people. Open.
 - **Refusing `choices` on a non-poll at admission** buys an unambiguous ballot and costs a client that was sending them a hard error instead of a silent no-op.
+- **Leaving `NameTopic`'s landing id unbound** buys no wire change to `passband-proto` and costs a real guarantee: an approver cannot tell two executions of the same approval apart when they land in different fresh topics (§8.3.1, §8.5). Listed here rather than buried because it is the one place this section's completeness claim was false.
+- **Leaving `UpdateTopicPrompt` non-staleable** buys a digest an approver can actually compute and costs the staleness rule entirely for prompt edits. It is a consequence of there being no prompt state on the wire, not a design preference.
 
 ### 8.12 What this section deliberately does not do
 
@@ -710,4 +726,8 @@ Each of these is a real fork, listed with the recommendation this section makes 
 - **OQ-AGT-8 — advisory self-dealing.** Recommended: extend the no-self-approval rule to `Enacted`, so an author cannot close their own advisory. This is the only item here that closes a hole rather than settling a preference.
 - **OQ-AGT-9 — `AlreadyApproved` versus `AlreadyEnacted`.** Recommended: add the sixth payload-free code (§8.4). Alternative is one parameterised code, which is a larger wire change.
 - **OQ-AGT-10 — same timestamp for decision and execution.** Recommended: require equality when a naming op is admitted through a decision.
+- **OQ-AGT-11 — does `NameTopic` gain a `topic_id`?** Recommended: **yes**, add the field to `ProposedAction::NameTopic` so the digest and the execution check bind the landing topic. Accepting the other option (leave the type alone) means §8.5 cannot claim field-for-field equality for carves, and an approver's approval does not name the topic it creates. Either way this is a `passband-proto` change and belongs to its own card, not this one.
+- **OQ-AGT-12 — do prompt records reach clients at all?** Option A's signed record (§8.6) only helps an approver if a client can *read* the current record for a topic from its own replicated state. Today no store table, frame or FFI call carries prompt text or a version, so even under Option A the `UpdateTopicPrompt` effect stays the bare tag until a prompt record is replicated to clients. Recommended: yes, replicate the record and add a read path, and only then make prompt proposals staleable — the ordering matters, because a version an approver cannot obtain is not a staleness check.
+- **OQ-AGT-13 — how is a ballot's admission position represented?** Recommended: (a), deliver the Active Hub's durable `seq` (or an equivalent position) to clients and store it, so Mirrors agree within an epoch. Accepting (b) instead means "admitted before close + grace" is evaluated per client and two clients may show different final tallies for the same poll. Zero-choice option: drop the grace half entirely and judge at signed time only, which is the status quo and disenfranchises nobody who signed in time but leaves late-arriving ballots counted — that is what the ten-ballot example measures. Note that whichever is chosen must say what happens across an epoch change, where positions restart.
+- **OQ-AGT-14 — where does `ballot_grace_ms` live?** Recommended: a field on the signed governance record, defaulted and explicit, with clients that do not know it refusing to tally. Alternative: a Hub-local `SpacePolicy` field, which is cheaper but means a client cannot tell what grace a poll was tallied under and two Hubs in one space can disagree.
 
