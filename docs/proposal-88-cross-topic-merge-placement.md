@@ -5,17 +5,19 @@ text is changed in this PR.**
 **Issue:** [#88](https://github.com/cschmittiey/passband/issues/88)
 **Touches, once accepted:** RFC 001 §2.4/§3.3/§3.6/§5, RFC 003 §2.3/§3.1
 **Why a standalone document:** [PR #83](https://github.com/cschmittiey/passband/pull/110)
-already rewrites RFC 003 §2.3 line 45 — the "It MUST also deliver Layer 2 state
-as the verified `SignedNamingOp` suffix" paragraph, which is exactly the sentence
+already rewrites RFC 003 §2.3's "It MUST also deliver Layer 2 state as the
+verified `SignedNamingOp` suffix" paragraph in place, which is exactly the sentence
 the §5 clarification below has to amend. Landing a second rewrite of that
 paragraph in another PR would make both unreviewable, so the contract change is
 spelled out here and left for the owner to apply — or to reject — as one piece.
 This is the *only* line that forces the separation, and it is worth being exact
-about the rest: #83's other RFC 003 hunk starts at line 68 but changes
-`mls_key_packages` and `mls_messages`, so the `merge_homes` row on lines 66-68 is
-untouched context there; and #83's one RFC 001 hunk is at line 169 (§4,
-refusals), not in §5 (234-280), which is where this decision's requirement text
-would land.
+about the rest, because offsets in a sibling PR move on every one of its commits
+so the citations below are by quoted text and PR head rather than by line number
+(#83 head `a83e6fd`): #83's other RFC 003 hunk rewrites the `mls_key_packages`
+and `mls_messages` rows of §2.3's schema list, so the `merge_homes` row beside
+them is untouched context there; and #83's one RFC 001 hunk is the `Refusals
+outside the naming layer` sentence in §4 (`Mls` and its sub-codes), not §5, which
+is where this decision's requirement text would land.
 
 ---
 
@@ -110,8 +112,8 @@ Three independent checks, all on `origin/main`:
 | `FrontierReply.naming_ops` / `Frame::NamingOp` | No. `NamingOpKind`'s five variants (`CreateTopic`, `Name`, `Move`, `Rename`, `Unname`) are all *carvers*. None records a post-time placement. |
 | `Frame::HelloAck` / `SyncStatus` | No. Cursors and status only. |
 
-RFC 003 §2.3 (line 45) already requires that a frontier diff *"MUST also deliver
-Layer 2 state as the verified `SignedNamingOp` suffix (or snapshot plus suffix)"*.
+RFC 003 §2.3 already requires that a frontier diff *"MUST also deliver Layer 2
+state as the verified `SignedNamingOp` suffix (or snapshot plus suffix)"*.
 The Hub satisfies that requirement literally — it ships the whole op log
 (`crates/passband-hub/src/store/sync.rs`, `NAMING_LOG`) — and it still cannot
 convey the anchor, because **the anchor is not a naming op.** That is the gap:
@@ -415,26 +417,51 @@ are the same computation by construction, whatever any clock says. The §3.3.1
 case replays as `PlaceMerge` then `Name`, and every copy ends with `{A, B, C}`.
 
 **"`seq` order" means the stream, not only the op log.** This is a finding from
-this round, measured with a throwaway `passband-dag` probe (deleted). It needs no
-`PlaceMerge` at all. Take one topic `general` with root `a` and two replies `x` and
-`m`. In `seq` order, `Name(tops=[m])` creates `c`, and then a merge `q` with
-`parents = [m, x]` is posted into `general`:
+round 4, measured with a throwaway `passband-dag` probe (deleted). It is a
+**pure-engine defect probe for #131's node/op interleaving, not an acceptance
+stream**: it posts `q` without a `PlaceMerge`, which is exactly the unsigned
+`target_topic` re-derivation this proposal rejects for a real copy, so a
+conforming mirror could *not* obtain the good row from this stream. Its only job
+is to isolate the ordering bug with the op under test absent. Take one topic
+`general` with root `a` and two replies `x` and `m`. In `seq` order,
+`Name(tops=[m])` creates `c`, and then a merge `q` with `parents = [m, x]` is
+posted into `general`:
 
-| how the copy applies it | `home(q)` | `merge_homes[q]` | skipped ops | defects |
-| --- | --- | --- | --- | --- |
-| live, nodes and ops at their `seq` | `general` | `x` | — | 0 |
-| op log replayed over the full node set (every replay today) | **`c`** | **`m`** | 0 | 0 |
-| replay with nodes and ops interleaved by `seq` | `general` | `x` | 0 | 0 |
+| how the copy applies it | `home(q)` | `merge_homes[q]` | skipped ops |
+| --- | --- | --- | --- |
+| live, nodes and ops at their `seq` | `general` | `x` | — |
+| op log replayed over the full node set (every replay today) | **`c`** | **`m`** | 0 |
+| replay with nodes and ops interleaved by `seq` | `general` | `x` | 0 |
 
 When `q` is already present as `Name` runs, `q` is not yet split. The descendant
 closure therefore takes it into `c`, and §3.4 rule 3 records anchor `m`. Nothing
 is skipped and no defect is reported: the node silently ends up in the wrong room.
 Today's live Hub cannot reach this state, because `q` is a cross-topic merge and
 gets `UnattachedReply` (§2.5). So it is latent, exactly like `m`. It becomes
-reachable the moment #69 lands. Under this proposal, `q`'s own
-`PlaceMerge { q, x }`, committed with it right after its node, would then fail
-with `MergeAnchorConflict` on a copy that had mis-applied the earlier `Name` — a
-second visible symptom on the same divergence. A replay that sorts only the
+reachable the moment #69 lands.
+
+**The conforming version of the same stream carries `PlaceMerge { q, x }`, and it
+is the one §4's Case 3 asserts.** Collected with the same probe, applying the
+proposal's own contract at `seq` order:
+
+| copy state | `home(q)` | `merge_homes[q]` |
+| --- | --- | --- |
+| `q` inserted at its `seq`, unplaced (the shape a mirror has *before* the op) | **none** — not in the partition at all, while `general` still owns 2 of the 3 nodes | none |
+| `PlaceMerge { q, x }` applied by the arm (§3.3.5) | `general` | `x` |
+
+The first row is the important one, and it corrects an earlier claim in this
+document. A copy that arrives at `seq k+4` the way a mirror actually can — the
+node inserted from the stream, the anchor withheld until the op is seen — does not
+land `q` in `c`; `ownership::resolve` leaves `q` **unplaced** until an anchor
+exists, because both `c` and `general` are legal homes for it and it refuses to
+guess. So the divergence a wrong replay produces is the *whole* difference
+between `{home: c, anchor: m}` and `{home: general, anchor: x}`, and the correct
+one is reached by inserting exactly one row. `PlaceMerge` therefore does not need
+to undo a mis-applied carve on a conforming copy: it supplies the only row that
+was ever missing. The temptation to undo a carve only appears on a copy that
+already mis-applied an op — which is the middle row above, i.e. a #131 defect,
+and is where a second symptom shows up: an anchor that cannot be written
+without re-pointing a node a carve already moved. A replay that sorts only the
 *ops* by `seq` still diverges, so **nodes must be inserted at their `seq` too.** The Hub
 already numbers both from one sequence (`dag_nodes.seq` and `space_events.seq`,
 RFC 003 §3.1, both from `next_seq`). #131's current text says "takes ops in seq
@@ -500,7 +527,7 @@ arm at `crates/passband-dag/src/replay.rs:77` must return:
 | state it finds | return | consequence |
 | --- | --- | --- |
 | `merge_homes[node]` already `== continued_parent` | `Ok(false)` | not in `report.applied`; a second pass adds nothing |
-| row absent, node present, parents split | `Ok(true)` after inserting | op recorded in `report.applied`, Layer 2 rewritten once |
+| row absent, node present, parents split | `Ok(true)` after inserting | op recorded in `report.applied`, Layer 2 rewritten once — measured: the node goes from **unplaced** to its anchor's topic (Case 3) |
 | node absent from the state | `Err(RefusalCode::UnknownNode)` | on the `seq` path this is a gap: stop and resume (§3.3.3); on the recovery path it is skipped |
 | a *different* anchor already set | `Err(RefusalCode::MergeAnchorConflict)` | skipped and final; the first-sequenced placement stands (§3.3.4) |
 
@@ -718,23 +745,36 @@ timestamp replay: Name runs first, skipped for UnknownNode, then PlaceMerge
 ```
 
 **Case 3 — a merge posted after a carve, so the node/op interleaving matters.**
-This one needs no `PlaceMerge`, and it reproduces today in the pure engine
-(`ops::post` with `target_topic`), which is how §3.3.2 measured it. On a live Hub it
-is latent for the `§2.5` reason: `q` is itself a cross-topic merge. It fails if a
-copy replays the op log over the whole node set instead of interleaving nodes and
-ops by `seq`.
+`q` at `seq k+4` has `parents = [m, x]` with `m` already carried into `c` by the
+carve at `k+3` and `x` still home in `general`. So its parents span topics, and
+draft `REQ-DAG-15` requires its anchor to travel as `PlaceMerge { q, x }`; the
+stream below is written that way. What a mirror must get out of it is
+`merge_homes[q] = x`, and it faces a different failure from Cases 1 and 2: before
+`PlaceMerge` lands, `q` is a legal member of *either* `c` or `general`, so
+`ownership::resolve` leaves it **unplaced** rather than guessing (measured in
+§3.3.2). A copy that replays the whole ops log over the full node set resolves it
+the wrong way *before* the op arrives, and the anchor then has to re-point a node
+a carve already moved. That is the interleaving bug (#131).
 
 ```text
 seq k+0  Post a → NewTopic(general)
 seq k+1  Post x, parents=[a] into general
 seq k+2  Post m, parents=[a] into general
 seq k+3  Name(tops=[m]) → c
-seq k+4  Post q, parents=[m, x], into general   (m is already in c by now)
+seq k+4  Post q, parents=[m, x], into general  + PlaceMerge{q, x}
+                                               (m is already in c by now)
 
 MUST reach: home(q) = general, merge_homes[q] = x
-Replaying only the ops over the full node set instead gives home(q) = c and
-merge_homes[q] = m — with zero skipped ops and zero defects, i.e. silent.
 ```
+
+For comparison only, the same stream **with the `PlaceMerge` removed** is the
+pure-engine defect probe from §3.3.2: replaying only the ops over the full node
+set then gives `home(q) = c`, `merge_homes[q] = m` — with zero skipped ops and
+zero defects, i.e. silent. That stream is not an acceptance case: a real mirror
+could only obtain `merge_homes[q] = x` from it by re-deriving the anchor from the
+unsigned `target_topic`, which is the option this proposal rejects. It stays in
+the document because it is the only measured evidence for #131's interleaving
+bug, not because a conforming copy may produce it.
 
 Today's code fails Case 1 at the `Name` on a *mirror* (`Name` skipped) and at step 3
 on a *live Hub* (`UnattachedReply`, §2.5). Cases 2 and 3 fail for a different,
@@ -764,8 +804,12 @@ the decision is accepted, then `tracey bump`-ed.
 
 > **`REQ-DAG-15` Merge placement is on the wire:** A multi-parent node whose
 > parents span topics MUST have its `merge_homes` anchor carried as an
-> actor-signed `SignedNamingOp::PlaceMerge`, submitted with the `Post` that
-> created it and replayed by every Mirror and client. An implementation that
+> actor-signed `SignedNamingOp` whose `op` is
+> `NamingOpKind::PlaceMerge { node, continued_parent }`, replayed by every Mirror
+> and client. A new node's op MUST be submitted with the `Post` that created it, in
+> the same transaction; a node already unplaced MAY instead carry a later
+> `PlaceMerge`, which places it retroactively from that op's `seq` forward (§3.4)
+> and never re-applies a carve that was already skipped. An implementation that
 > derives the anchor from an unsigned request field MUST NOT claim `REQ-DAG-04`
 > for such a node.
 
@@ -780,7 +824,7 @@ have to record:
 > conformant once `PlaceMerge` exists, because it makes `REQ-DAG-15`'s anchor
 > impossible to produce.
 
-And one clarifying sentence for RFC 003 §2.3 (line 45), whose "Layer 2 state as
+And one clarifying sentence for RFC 003 §2.3, whose "Layer 2 state as
 the verified `SignedNamingOp` suffix" currently reads as sufficient:
 
 > Layer 2 state delivered under this rule includes every `PlaceMerge` op
@@ -821,12 +865,14 @@ is treated as submission order anywhere in §3.
 - **No guessed placements.** I did not add a "pick the lowest topic id" fallback
   anywhere, and I am not proposing one: §3.4 is explicit that a guessed anchor
   moves a node on reversal.
-- **No RFC edits.** Deliberately none. The one hard reason is RFC 003 §2.3
-  line 45, which #83 is rewriting in place right now; the `merge_homes` row is
-  *not* edited by #83 (its second hunk starts at line 68 but changes the MLS
-  tables), and no open PR touches RFC 001 §5 — those could have been edited
-  directly in a smaller diff, and the note at the top says so rather than
-  overstating the collision. The draft text in §5 is for the owner.
+- **No RFC edits.** Deliberately none. The one hard reason is RFC 003 §2.3's
+  "It MUST also deliver Layer 2 state as the verified `SignedNamingOp` suffix"
+  paragraph, which #83 is rewriting in place right now (head `a83e6fd`); the
+  `merge_homes` row is *not* edited by #83 (its other §2.3 hunk rewrites the
+  `mls_key_packages`/`mls_messages` rows of the schema list), and no open PR
+  touches RFC 001 §5 — those could have been edited directly in a smaller diff,
+  and the note at the top says so rather than overstating the collision. The draft
+  text in §5 is for the owner.
 - **No claim that sync is implemented.** It is not, for this node shape; the
   defect is reported and pinned by a passing test, which is the honest state. I
   also do not claim the Hub *creates* the anchor — it refuses the merge (§2.5).
