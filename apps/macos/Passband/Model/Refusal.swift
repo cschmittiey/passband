@@ -7,17 +7,23 @@ import Foundation
 /// `RefusalRecovery` is that click. It is data, not a closure, so the inspector
 /// and the tests can agree on which recovery a code offers without rendering
 /// anything (and so a recovery the app cannot actually perform has no case).
+///
+/// Every case is run by `AppModel.recover(from:)`; a case this app could not
+/// perform would be a button that lies, so there are none.
 enum RefusalRecovery: Equatable {
     /// `StrandedReply`: include the named reply in the selection so the carve's
-    /// descendant-closure holds again. Resolves inside the flow.
+    /// descendant-closure holds again. Resolves inside the flow, without leaving
+    /// it (RFC 001 §3.4).
     case includeNode(Data)
-    /// `WholeTopic`: the selection is the whole topic, so offer a rename of that
-    /// topic instead of a carve.
+    /// `WholeTopic` / `TopLevelTopic`: the selection is the whole topic (or the
+    /// topic cannot be dissolved), so offer a rename of that topic instead of a
+    /// carve.
     case renameTopic(Data)
     /// `DuplicateSlug`: the slug is taken; the live validator says so while the
     /// field is still being typed.
     case changeSlug(String)
-    /// `UnattachedReply`: the parents live in `suggested`, so re-target there.
+    /// `UnattachedReply` / `EmptyParentsOnNonEmptyTopic`: the parents live in
+    /// `suggested`, so re-target there.
     case retargetTopic(Data?)
 
     /// The button's words. Short, and the same words the inspector uses.

@@ -188,8 +188,9 @@ private struct QuoteFacts: View {
             }
         } else {
             Text(
-                "Select text in a message, then Quote in reply. The span travels as UTF-8 bytes of "
-                    + "that message (RFC 001 §2.2), so it stays exact through emoji and accents."
+                "Select text in a message, then Quote in reply. The quote records exactly the "
+                    + "characters you picked, counted by bytes, so it stays exact through emoji "
+                    + "and accents."
             )
             .themeFont(Theme.TypeScale.bodySm)
             .foregroundStyle(Roles.inkSecondary)
@@ -198,22 +199,27 @@ private struct QuoteFacts: View {
     }
 }
 
-/// Which rows a carve would take, and why that cannot be resolved yet.
+/// Which rows a carve would take, and what core said about them.
 private struct SelectionFacts: View {
     let model: AppModel
 
     var body: some View {
         if model.selectionMode {
-            Fact(label: "Selected", value: "\(model.selection.count)")
-            if !model.canResolveCarveSelection {
+            Fact(
+                label: "Selected",
+                value: model.selection.isResolved
+                    ? "\(model.selection.count) in the run"
+                    : "\(model.selection.count) starting \(model.selection.count == 1 ? "row" : "rows")"
+            )
+            if model.selection.isResolved {
                 Text(
-                    "Clicking a row should add it and everything below it in the same topic, and "
-                        + "Shift-click should add a range. That closure is the carve solver's job "
-                        + "(RFC 001 §3.4), not this app's, and core does not expose it — so a click "
-                        + "records the row without guessing the run."
+                    "Clicking a row selects it and everything below it in the same topic; Shift-click "
+                        + "extends the range. The run is read from the topic itself, not guessed by this "
+                        + "app, so a branch that passes through another topic is left out rather than "
+                        + "made up."
                 )
-                .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.warning)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
             }
             Button("Done selecting") { model.toggleSelectionMode() }
@@ -222,63 +228,295 @@ private struct SelectionFacts: View {
         } else {
             Button("Select messages to carve (S)") { model.toggleSelectionMode() }
                 .themeFont(Theme.TypeScale.bodyMd)
-            Text("Selection mode: click a message, Shift-click to extend. System events select like any other row.")
-                .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "Selection mode: click a message, Shift-click to extend the range. System events select "
+                    + "like any other row."
+            )
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(Roles.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
-/// Preview → Approve, with each refusal's recovery inline.
+/// Preview → Approve, with each refusal's recovery inline and clickable.
 private struct CarveFacts: View {
     let model: AppModel
 
     var body: some View {
-        if !CarveFlowAvailability.isAvailable {
-            // The honest reason: no topics exist in a client store, so no carve
-            // can be previewed. Naming the missing FFI call is more useful than
-            // a disabled button with no explanation.
-            Text(CarveFlowAvailability.missing)
-                .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.warning)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        if let refusal = model.selection.refusal ?? model.carveFlow.refusal {
-            let explanation = refusal.explanation
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text(explanation.summary)
-                    .themeFont(Theme.TypeScale.titleBar)
-                    .foregroundStyle(Roles.warning)
-                Text(explanation.detail)
-                    .themeFont(Theme.TypeScale.bodySm)
-                    .foregroundStyle(Roles.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let recovery = explanation.recovery {
-                    // The one-click fix, attached to the offending node rather
-                    // than a toast (ui-direction §3.5). It is offered only where
-                    // the app can really perform it.
-                    Button(recovery.title) { }
-                        .themeFont(Theme.TypeScale.bodySm)
-                        .disabled(true)
-                        .help("Recovery runs once the carve flow can preview a selection.")
-                }
+        // The verb picker is the flow's own switch: it decides what Preview will
+        // answer and what a commit would do.
+        Picker("Verb", selection: Bindable(model).carveFlow.verb) {
+            ForEach(NamingVerb.allCases) { verb in
+                Text(verb.rawValue).tag(verb)
             }
         }
-        if !model.selection.isEmpty, CarveFlowAvailability.isAvailable {
-            TextField("New topic name", text: Bindable(model).carveFlow.slug)
-                .textFieldStyle(.roundedBorder)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        Text(model.carveFlow.verb.detail)
+            .themeFont(Theme.TypeScale.bodySm)
+            .foregroundStyle(Roles.inkSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        switch model.carveFlow.verb {
+        case .name, .move:
+            SlugOrDestination(model: model)
+        case .rename:
+            RenameFields(model: model)
+        case .unname:
+            DissolveFields(model: model)
+        }
+
+        // The refusal, attached to the offending node: summary, sentence, and the
+        // one click that resolves it (ui-direction §3.5 — never a toast).
+        if let refusal = model.selection.refusal ?? model.carveFlow.refusal {
+            InlineRefusal(explanation: refusal.explanation, model: model)
+        }
+
+        // Preview is primary ahead of Approve: Preview can be pressed whenever the
+        // verb has its inputs, Approve only once a Preview has answered with a plan
+        // for exactly those inputs. `Rename` and `Dissolve` carry their own commit
+        // button in their own section, so this pair is the carve verbs' alone.
+        if model.carveFlow.verb.previewSource == .carve {
             HStack(spacing: Theme.Spacing.sm) {
                 Button("Preview") {
                     Task { await model.previewCarve() }
                 }
+                .disabled(!canPreview)
                 Button("Approve") {
-                    Task { await model.apply(model.carveFlow.verb) }
+                    Task {
+                        await model.apply(
+                            model.carveFlow.verb, slug: model.carveFlow.slug,
+                            destination: model.carveFlow.destination
+                        )
+                    }
                 }
                 .disabled(!model.canCommitCarve)
             }
             .themeFont(Theme.TypeScale.bodySm)
+
+            if let plan = model.carveFlow.plan, model.canCommitCarve {
+                Fact(
+                    label: "Would move",
+                    value: "\(plan.nodes.count) \(plan.nodes.count == 1 ? "message" : "messages")"
+                )
+            }
+            if model.selection.isEmpty {
+                Text("Select the run to carve first (S).")
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkTertiary)
+            }
         }
+        if model.carveFlow.verb == .rename || model.carveFlow.verb == .unname {
+            Text(
+                "Rename and Dissolve act on a whole topic, so they need no selection — pick the topic "
+                    + "from a row's home in the stream, or from the run you were looking at."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var canPreview: Bool {
+        switch model.carveFlow.verb.previewSource {
+        case .carve: !model.selection.isEmpty
+        case .ownership: model.carveFlow.topic != nil
+        case .none: false
+        }
+    }
+}
+
+/// The `Name` slug field and the `Move` destination picker, each with the live
+/// check ui-direction §4 asks for.
+private struct SlugOrDestination: View {
+    let model: AppModel
+    @State private var check: SlugCheck = .empty
+    @State private var topics: [FfiTopic] = []
+
+    /// A binding into the flow, so picking a destination invalidates any preview
+    /// it made stale — the same rule every other input follows.
+    private var destination: Binding<Data?> {
+        Binding(
+            get: { model.carveFlow.destination },
+            set: { model.carveFlow.destination = $0 }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            if model.carveFlow.verb == .name {
+                TextField("New topic name", text: Bindable(model).carveFlow.slug)
+                    .textFieldStyle(.roundedBorder)
+                if let message = check.message {
+                    Text(message)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Picker("Destination", selection: destination) {
+                    Text("Choose a topic").tag(Data?.none)
+                    ForEach(topics, id: \.topicId) { topic in
+                        Text("#\(topic.slug)").tag(Data?.some(topic.topicId))
+                    }
+                }
+                .pickerStyle(.menu)
+                if topics.isEmpty {
+                    Text(
+                        "This Space has no other topic to move into yet. Name one first — a move "
+                            + "relocates a run into a topic that already exists."
+                    )
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        // The live check, re-run as the field changes: a `DuplicateSlug` must be
+        // visible before submit, not after (RFC 001 §3.5).
+        .task(id: model.carveFlow.slug) {
+            check = await model.slugCheck()
+            topics = (model.topicsByRoom[model.selectedRoomID ?? Data()] ?? [])
+                .filter { $0.topicId != model.selection.home }
+        }
+        .onAppear {
+            topics = (model.topicsByRoom[model.selectedRoomID ?? Data()] ?? [])
+                .filter { $0.topicId != model.selection.home }
+        }
+    }
+}
+
+/// `Rename`: a topic, and a new name checked against the Space's real slugs.
+private struct RenameFields: View {
+    let model: AppModel
+    @State private var check: SlugCheck = .empty
+    @State private var topics: [FfiTopic] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Picker("Topic", selection: Bindable(model).carveFlow.topic) {
+                Text("Choose a topic").tag(Data?.none)
+                ForEach(topics, id: \.topicId) { topic in
+                    Text("#\(topic.slug)").tag(Data?.some(topic.topicId))
+                }
+            }
+            .pickerStyle(.menu)
+            TextField("New name", text: Bindable(model).carveFlow.slug)
+                .textFieldStyle(.roundedBorder)
+            if let message = check.message {
+                Text(message)
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(
+                "A rename changes a topic's name and nothing else, so it needs no Preview. "
+                    + "Keeping the topic's own name is not a collision."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: Theme.Spacing.sm) {
+                Button("Rename") {
+                    Task { await model.apply(.rename, slug: model.carveFlow.slug) }
+                }
+                .disabled(model.carveFlow.topic == nil || !check.isUsable)
+            }
+            .themeFont(Theme.TypeScale.bodySm)
+        }
+        .task(id: Pair(model.carveFlow.slug, model.carveFlow.topic)) {
+            topics = model.topicsByRoom[model.selectedRoomID ?? Data()] ?? []
+            check = await model.slugCheck()
+        }
+    }
+
+    /// `.task(id:)` needs an `Equatable` id; two optionals of the same shape are not
+    /// one value without a wrapper.
+    private struct Pair: Equatable {
+        let slug: String
+        let topic: Data?
+        init(_ slug: String, _ topic: Data?) {
+            self.slug = slug
+            self.topic = topic
+        }
+    }
+}
+
+/// `Dissolve`: which topic goes, and what core says leaves it.
+private struct DissolveFields: View {
+    let model: AppModel
+    @State private var topics: [FfiTopic] = []
+
+    var body: some View {
+        Picker("Topic", selection: Bindable(model).carveFlow.topic) {
+            Text("Choose a topic").tag(Data?.none)
+            ForEach(topics, id: \.topicId) { topic in
+                Text("#\(topic.slug)").tag(Data?.some(topic.topicId))
+            }
+        }
+        .pickerStyle(.menu)
+        if let dissolve = model.carveFlow.dissolve {
+            Fact(
+                label: "#\(dissolve.slug)",
+                value: dissolve.members.count == 1
+                    ? "1 message goes back to its topic"
+                    : "\(dissolve.members.count) messages go back to their topics"
+            )
+            Text(
+                "Each run goes back to the topic it was carved out of, which is recorded in the signed "
+                    + "history. A top-level topic has no such home and cannot be dissolved."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        HStack(spacing: Theme.Spacing.sm) {
+            Button("Preview") {
+                Task { await model.previewCarve() }
+            }
+            Button("Dissolve") {
+                Task { await model.apply(.unname) }
+            }
+            .disabled(!model.canCommitCarve)
+        }
+        .themeFont(Theme.TypeScale.bodySm)
+        .task(id: model.carveFlow.topic) {
+            topics = model.topicsByRoom[model.selectedRoomID ?? Data()] ?? []
+        }
+    }
+}
+
+/// A refusal, inline, with its one click.
+///
+/// The recovery is a real action (`AppModel.recover(from:)`), not a disabled
+/// button: `StrandedReply`'s "Include it" adds the stranded reply to the selection
+/// and re-solves, so the flow continues where it was.
+private struct InlineRefusal: View {
+    let explanation: RefusalExplanation
+    let model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Text(explanation.summary)
+                .themeFont(Theme.TypeScale.titleBar)
+                .foregroundStyle(Roles.warning)
+            Text(explanation.detail)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let recovery = explanation.recovery {
+                Button(recovery.title) {
+                    Task { await model.recover(from: recovery) }
+                }
+                .themeFont(Theme.TypeScale.bodySm)
+            }
+        }
+        .padding(Theme.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(explanation.summary). \(explanation.detail)")
     }
 }
 
@@ -317,10 +555,10 @@ private struct AttentionPane: View {
             .foregroundStyle(Roles.inkSecondary)
             .fixedSize(horizontal: false, vertical: true)
             Text(
-                "Nothing on the wire says which message mentions you yet (#92), so inside a room the "
+                "Nothing on the wire says which message mentions you yet, so inside a room the "
                     + "count is unread messages, not mentions. Direct messages are all encrypted and "
                     + "do not open in this build, so no mention number appears yet — the rule is in "
-                    + "place for when they do (M1-13e)."
+                    + "place for when they do."
             )
             .themeFont(Theme.TypeScale.caption)
             .foregroundStyle(Roles.inkTertiary)
@@ -396,7 +634,7 @@ private struct ReadPositionFacts: View {
                 label: "Last read",
                 value: boundaryText(room: room)
             )
-            Text("This position is kept on this device only. Shared multi-device read cursors arrive with the Saved Vault (RFC 008 §5).")
+            Text("This position is kept on this device only. Shared, multi-device read positions arrive with the Saved Vault.")
                 .themeFont(Theme.TypeScale.caption)
                 .foregroundStyle(Roles.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)

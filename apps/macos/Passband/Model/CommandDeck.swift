@@ -34,32 +34,24 @@ enum DeckVerb: String, CaseIterable, Identifiable {
     /// whichever gap is convenient — claiming core cannot carve would be as
     /// dishonest as offering a carve that does nothing.
     ///
-    /// `carve` and `move` used to blame this app's missing selection surface,
-    /// then core's missing `CreateTopic`. Both exist now (the Structure pane,
-    /// and core's own card for this), so what is left is this app not having
-    /// wired the flow: its own follow-up, and the reason says so instead of
-    /// blaming core.
+    /// `carve` and `move` are available now. They were blocked first on this app's
+    /// missing Structure pane, then on core's missing `CreateTopic`; both exist, and
+    /// the Structure inspector runs the flow, so the verbs point at it instead of
+    /// naming a gap that is closed.
+    ///
+    /// The two that remain are this app's own missing surfaces (M1-13d), and each
+    /// reason says so in a person's words — the call names and issue numbers live in
+    /// `apps/macos/README.md` (ui-review-checklist rule 6).
     var missing: String? {
         switch self {
-        case .carve:
-            CarveFlowAvailability.isAvailable
-                ? nil
-                : "The Structure pane can select and preview, and core can now open and name a "
-                    + "topic (CreateTopic, carveClosure, nodeHomes). This build has not wired that "
-                    + "flow yet, so its database has no topics and preview_carve still answers "
-                    + "UnknownNode for any selection (this app's carve follow-up card)."
-        case .move:
-            CarveFlowAvailability.isAvailable
-                ? nil
-                : "A move needs a topic to move into. Core can open one, but this build does not "
-                    + "call CreateTopic yet, so the store has none (same card as carve)."
+        case .carve, .move:
+            nil
         case .crystallize:
-            "passband-core cannot enqueue a Crystallize node with citations yet (#92, other kinds). "
-                + "The FFI only queues text messages and annotations, so the deck will not pretend "
-                + "to crystallize."
+            "Crystallizing a run into a board post is not built yet: the app can only send "
+                + "messages and annotations so far, and it will not pretend to crystallize."
         case .propose:
-            "passband-core cannot enqueue a Proposal or report the caller's capabilities yet (#92, "
-                + "other kinds). Until then the deck cannot tell whether a proposal is even possible."
+            "Proposals are not built yet: the app cannot send one or tell whether you are "
+                + "allowed to, so this does nothing rather than guessing."
         }
     }
 

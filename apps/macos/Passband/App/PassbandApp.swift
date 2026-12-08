@@ -42,14 +42,14 @@ private struct BootstrapView: View {
     var body: some View {
         switch bootstrap.phase {
         case .starting:
-            ProgressView("Opening passband-core…")
+            ProgressView("Opening your conversation…")
                 .themeFont(Theme.TypeScale.bodyMd)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case let .ready(model):
             RootView(model: model)
         case let .failed(reason):
             ContentUnavailableView {
-                Label("passband-core did not open", systemImage: "exclamationmark.triangle")
+                Label("Passband could not open its local store", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(reason).themeFont(Theme.TypeScale.mono)
             }

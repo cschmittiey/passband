@@ -62,11 +62,30 @@ actor CoreClient {
     /// This is the same solver `Name` runs, so a preview cannot disagree with
     /// the commit that follows. It is deliberately **not** used as a containment
     /// primitive: it post-processes with `WholeTopic`/`ParentlessRoot`, so it
-    /// answers with a refusal where a selection needs a node set. Asking core
-    /// for that closure is the FFI gap this build is blocked on (see
-    /// `CarveFlowAvailability`).
+    /// answers with a refusal where a selection needs a node set — that is what
+    /// `carveClosure` is for.
     func previewCarve(space: Data, tops: [Data]) throws -> FfiCarvePreview {
         try core.previewCarve(space: space, tops: tops)
+    }
+
+    /// The run a selection would carve, from the same solver `Preview` runs, but
+    /// without the two refusals that only concern committing (`WholeTopic`,
+    /// `ParentlessRoot`) — RFC 001 §3.4 containment plus descendant-closure.
+    ///
+    /// A click in selection mode needs the node set even when the carve would be
+    /// refused, so it can outline the rows and attach the reason to them. It is
+    /// core's walk, never a parent walk in Swift (AGENTS.md rule 2).
+    func carveClosure(space: Data, tops: [Data]) throws -> FfiCarveSelection {
+        try core.carveClosure(space: space, tops: tops)
+    }
+
+    /// Which topic owns every node in the Space, annotations flagged, from the
+    /// one ownership resolver (RFC 001 §3.2, `REQ-DAG-01`).
+    ///
+    /// Deriving a row's home here would be a second ownership pass, which
+    /// `AGENTS.md` rule 2 forbids.
+    func nodeHomes(space: Data) throws -> [FfiNodeHome] {
+        try core.nodeHomes(space: space)
     }
 
     /// Applies one naming operation to this device's derived partition.

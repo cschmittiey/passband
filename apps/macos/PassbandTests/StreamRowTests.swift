@@ -115,26 +115,45 @@ final class StreamRowTests: XCTestCase {
         XCTAssertFalse(replies.isMerge)
     }
 
-    /// RFC 001 §2.5: only the first message in a room may be parentless.
+    /// RFC 001 §2.5: only the first message in a room may be parentless, and a
+    /// plain message continues the *topic's* frontier rather than the newest row
+    /// this device happens to hold.
     @MainActor
     func testPlainMessagesContinueTheStreamAndRepliesNameTheirParents() {
-        XCTAssertEqual(AppModel.parents(replyingTo: ReplySet(), after: []), [], "an empty room takes a root")
+        XCTAssertEqual(
+            AppModel.parents(replyingTo: ReplySet(), frontier: [], fallback: []), [],
+            "an empty room takes a root"
+        )
 
         let older = entry(id: 1)
         let newest = entry(status: .pending(attempts: 0), id: 2)
         let refused = entry(status: .refused(refusal: .wholeTopic(topic: Data(repeating: 1, count: 16))), id: 3)
         XCTAssertEqual(
-            AppModel.parents(replyingTo: ReplySet(), after: [older, newest]), [newest.nodeId],
-            "a queued row is a valid parent"
+            AppModel.parents(replyingTo: ReplySet(), frontier: [], fallback: [older, newest]),
+            [newest.nodeId],
+            "a queued row is a valid fallback parent when core cannot name a frontier"
         )
         XCTAssertEqual(
-            AppModel.parents(replyingTo: ReplySet(), after: [older, newest, refused]), [newest.nodeId],
+            AppModel.parents(replyingTo: ReplySet(), frontier: [], fallback: [older, newest, refused]),
+            [newest.nodeId],
             "a refused draft never becomes a parent"
+        )
+        // Core's frontier wins over the newest row: the newest row this device holds
+        // can be a queued draft in a different topic, and naming it would place the
+        // message where the person did not mean.
+        XCTAssertEqual(
+            AppModel.parents(replyingTo: ReplySet(), frontier: [older.nodeId], fallback: [older, newest]),
+            [older.nodeId],
+            "the topic's derived frontier is the parent set, not the newest visible row"
         )
 
         var replies = ReplySet()
         replies.reply(to: StreamRow(entry: older, people: people, sending: false), adding: false)
-        XCTAssertEqual(AppModel.parents(replyingTo: replies, after: [older, newest]), [older.nodeId])
+        XCTAssertEqual(
+            AppModel.parents(replyingTo: replies, frontier: [newest.nodeId], fallback: [older, newest]),
+            [older.nodeId],
+            "a named reply's parents beat the frontier"
+        )
     }
 
     /// ui-direction §1.3: the three short strings, exactly.

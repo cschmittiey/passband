@@ -36,15 +36,16 @@ enum UnreadMode: String, Codable, CaseIterable, Identifiable {
 ///
 /// RFC 001 §4.1 lets a client render liveness only from a topic's raw rhythm
 /// inputs (`TopicRhythm`: last authored time, median gap, gap count, optional
-/// log histogram). `passband-core` does not expose them over the FFI yet
-/// (#92 item 12, though `passband-dag::rhythm` already computes them), and
-/// ui-direction §3.6 forbids the app from inventing a decay score in Swift —
-/// `authored_at_ms` is client-asserted, so a skewed clock would keep a topic
-/// looking alive — so the mode is offered and explained rather than faked.
+/// log histogram). `passband_core.topic_rhythm` returns exactly those, so the
+/// numbers are reachable now; the sparkline that draws them is M1-13b's Rhythm
+/// surface. ui-direction §3.6 forbids the app from inventing a decay score in
+/// Swift — `authored_at_ms` is client-asserted, so a skewed clock would keep a
+/// topic looking alive — so the mode is offered and explained rather than faked.
 enum RhythmAvailability {
     static let reason =
-        "Activity rhythm needs the TopicRhythm inputs (RFC 001 §4.1) from passband-core; "
-        + "they are not on the FFI yet (#92). Nothing here is computed from timestamps."
+        "Activity rhythm is not drawn yet. The app can ask core for a topic's pace, "
+        + "but the sparkline itself is not built, and nothing here is guessed from "
+        + "timestamps."
 }
 
 /// Who has something new in a room. Counted on this device from rows the app
@@ -351,12 +352,15 @@ enum StreamItem: Identifiable, Equatable {
     /// room rather than on whatever is selected when they are pressed.
     case catchUp(CatchUpSummary, room: Data)
     case newDivider(count: Int, boundaryLost: Bool)
+    /// A committed naming operation's departure stub (ui-direction §4).
+    case departure(DepartureStub)
     case row(StreamRow)
 
     var id: String {
         switch self {
         case .catchUp: "catch-up"
         case .newDivider: "new-divider"
+        case let .departure(stub): "departure:\(stub.id.hex):\(stub.kind.rawValue)"
         case let .row(row): "row:\(row.id.hex)"
         }
     }

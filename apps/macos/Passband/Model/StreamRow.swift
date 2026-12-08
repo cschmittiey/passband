@@ -117,11 +117,16 @@ struct StreamRow: Identifiable, Equatable {
     let parents: [Data]
     /// Partial quotes this body carries, as UTF-8 spans of their targets.
     let quotes: [FfiPartialQuote]
+    /// The topic that owns this node, from core's one ownership pass
+    /// (`nodeHomes`, RFC 001 §3.2). `nil` when the partition cannot place it —
+    /// a node whose topic was never opened on this device. Never derived here:
+    /// a second ownership pass is what `AGENTS.md` rule 2 forbids.
+    let home: Data?
 
     /// `NodeKind::SystemEvent` (RFC 001 §2.3, REQ-DAG-14).
     static let systemEventKind: UInt16 = 10
 
-    init(entry: FfiEntry, people: PeopleDirectory, sending: Bool) {
+    init(entry: FfiEntry, people: PeopleDirectory, sending: Bool, home: Data? = nil) {
         id = entry.nodeId
         author = entry.author
         authorName = people.name(of: entry.author)
@@ -131,6 +136,7 @@ struct StreamRow: Identifiable, Equatable {
         text = entry.text
         parents = entry.parents
         quotes = entry.quotes
+        self.home = home
         if entry.kind == Self.systemEventKind {
             presentation = .systemEvent
         } else if entry.text == nil {
