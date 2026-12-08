@@ -264,13 +264,14 @@ through `passband-dag`'s single pure path, and idempotence by `op_id`
 Three things §3.1 previously implied were ready are not, and the owner should see
 all three before accepting:
 
-**1. The capability must be `Post`, and half the code will *not* do that by
+**1. The capability must be `Post`, and the live paths will *not* do that by
 default.** Placing a message is not carving a topic, so the op belongs behind
 `Capability::Post` in the destination topic. I checked this the only way that
 counts: added the variant and compiled the whole workspace with
-`--all-targets --keep-going`, then read every `E0004`. Six sites fail; five are
-exhaustive `src` matches that force the decision, and two *live-write* sites have
-a catch-all the compiler never sees:
+`--all-targets --keep-going`, then read every `E0004`. Six sites fail to compile,
+and five of those are exhaustive `src` matches that force the decision; the table
+below adds two live-write sites that fail *silently* instead, because each has a
+catch-all the compiler never sees:
 
 | site | shape today | what a new variant does |
 | --- | --- | --- |
