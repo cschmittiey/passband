@@ -31,6 +31,14 @@ while keeping official apps copyleft.
   `SPDX-License-Identifier: AGPL-3.0-only`. The crates they link are
   `Apache-2.0 OR MIT`; a combined official binary is AGPL-3.0-only, which the
   upstream dual license permits without relicensing the crates themselves.
+- **Interface craft before interface decoration.** Any UI change runs the review
+  gate in [`../docs/ui-review-checklist.md`](../docs/ui-review-checklist.md)
+  before review: reuse the existing component, name the user's task, check the
+  state matrix in `docs/ui-direction.md` §3.7, and record how each visual claim
+  was verified. When UI rules conflict, the order is RFC correctness and honest
+  state > platform accessibility and native behaviour > the user's task > local
+  visual taste. A screenshot cannot show VoiceOver, focus order, key events,
+  Reduce Motion, or hover — say so rather than passing it.
 - **Lenses and handlers stay sandboxed.** Shells render `passband_sdk_lens`
   `LensNode` trees with first-party controls and run `passband_sdk_handler`
   extractors in the sandbox; neither may be given ambient network or filesystem
