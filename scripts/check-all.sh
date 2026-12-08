@@ -33,6 +33,12 @@ cargo fmt --all -- --check
 step "RFC 002 §3.4.11 vectors match the §3.4.3 grammar"
 python3 "$ROOT/scripts/check-mls-vectors.py"
 
+# The check above is only useful if a defect comes out as a named rule rather
+# than a Python traceback, so its own error handling is tested: each known
+# defect class is reintroduced in memory and must yield a `FAIL` line.
+step "RFC 002 §3.4.11 vector checker reports defects instead of crashing"
+python3 "$ROOT/scripts/check-mls-vectors.py" --self-test
+
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 

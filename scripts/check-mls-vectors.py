@@ -23,7 +23,14 @@ Checks performed on every row:
     monotone and the last chunk completes `total_len` (§3.4.8 rules 2 and 3).
 
 Usage: scripts/check-mls-vectors.py [path/to/002-identity-and-crypto.md]
-Exit status 0 when every row passes, 1 otherwise.
+       scripts/check-mls-vectors.py --self-test
+
+Exit status 0 when every row passes, 1 otherwise. A defect is always reported
+as a `FAIL` line naming the rule it breaks; the script never lets a malformed
+row raise through, because a traceback tells a contributor which Python line
+broke, not which part of §3.4 their vector contradicts. `--self-test` proves
+that property by mutating the committed table in memory and asserting each
+known defect class produces a message instead of an exception.
 """
 
 from __future__ import annotations
@@ -127,7 +134,10 @@ TABLE_END = "Row byte lengths are the CBOR body only."
 
 
 def load_rows(path: Path) -> dict[int, tuple[str, int, str]]:
-    text = path.read_text(encoding="utf-8")
+    return load_rows_from(path.read_text(encoding="utf-8"))
+
+
+def load_rows_from(text: str) -> dict[int, tuple[str, int, str]]:
     start = text.index(TABLE_HEADER)
     end = text.index(TABLE_END)
     rows: dict[int, tuple[str, int, str]] = {}
@@ -363,9 +373,9 @@ class Checker:
             )
 
 
-def main(argv: list[str]) -> int:
-    path = Path(argv[1]) if len(argv) > 1 else DEFAULT_RFC
-    rows = load_rows(path)
+def run(text: str) -> tuple[int, list[str], dict[int, tuple[str, int, str]]]:
+    """Check the vector table in `text`. Returns (exit, failures, rows)."""
+    rows = load_rows_from(text)
     checker = Checker()
     checker.check(len(rows) == 32, f"expected 32 vectors in the table, found {len(rows)}")
 
@@ -398,104 +408,310 @@ def main(argv: list[str]) -> int:
         if isinstance(value, list):
             decoded[number] = value
 
-    if len(decoded) == len(rows):
-        checker = _cross_field(checker, decoded)
+    checker = _cross_field(checker, decoded)
+    return (1 if checker.failures else 0), checker.failures, rows
 
-    for failure in checker.failures:
+
+SELF_TEST_CASES = (
+    "a bare-integer stream (round-1 defect 2)",
+    "a deleted table row",
+    "a non-contiguous sync batch (round-1 defect 3)",
+    "a blob chunk at the wrong offset (round-1 defect 4)",
+    "a commit ack carrying the destination epoch (round-1 defect 5)",
+    "a Welcome that disagrees with addressed (round-1 defect 6)",
+    "the acceptance criterion's tag range",
+)
+
+
+def _self_test(path: Path) -> int:
+    """Prove each known defect class yields a `FAIL` line, never a traceback.
+
+    The property under test is not "these vectors pass" but "a contributor who
+    reintroduces a named defect is told which rule they broke". So every case
+    here mutates the committed table, and the assertion is that the run returns
+    1 with at least one failure message and no exception.
+    """
+    text = path.read_text(encoding="utf-8")
+    rows = load_rows_from(text)
+    base_exit, base_failures, _ = run(text)
+    problems = []
+    if base_exit != 0 or base_failures:
+        problems.append(f"the committed table does not pass: {base_failures}")
+    print(f"baseline: exit {base_exit}, {len(base_failures)} failure(s)")
+
+    def replace_row(number: int, value: list) -> str:
+        name, _, old_hex = rows[number]
+        raw = encode(value)
+        return text.replace(
+            f"| {number} | `{name}` | {len(bytes.fromhex(old_hex))} | `{old_hex}` |",
+            f"| {number} | `{name}` | {len(raw)} | `{raw.hex()}` |",
+        )
+
+    # 1. bare-int `stream`: row 11's cursor replaced by its seq (round-1 defect 2)
+    row11 = decode(bytes.fromhex(rows[11][2]))[0]
+    stream = row11[1][1]
+
+    def payload_of(number: int) -> list:
+        value = decode(bytes.fromhex(rows[number][2]))[0]
+        assert isinstance(value, list) and isinstance(value[1], list)
+        return value[1]
+
+    cases = {
+        "a bare-integer stream (round-1 defect 2)": replace_row(
+            11, [19, [row11[1][0], stream[1], row11[1][2]]]
+        ),
+        "a deleted table row": "".join(
+            line for line in text.splitlines(keepends=True) if not line.startswith("| 17 |")
+        ),
+        "a non-contiguous sync batch (round-1 defect 3)": replace_row(
+            13, [20, [row11[1][0], [0, 40], [[0, 41, 7, b"\xc0\xff\xee\x01"],
+                                             [1, 43, 8, b"\xde\xad\xbe\xef"]]]]
+        ),
+        "a blob chunk at the wrong offset (round-1 defect 4)": replace_row(
+            18, [24, [*payload_of(18)[:2], 196608, 262144, b"Z" * 16, True]]
+        ),
+        "a commit ack carrying the destination epoch (round-1 defect 5)": replace_row(
+            7, [16, [*payload_of(7)[:4], 8, *payload_of(7)[5:]]]
+        ),
+        # `welcome: null` while `addressed` still names a device: §3.4.6 rule 7
+        "a Welcome that disagrees with addressed (round-1 defect 6)": replace_row(
+            4, [14, [*payload_of(4)[:4], None, payload_of(4)[5]]]
+        ),
+    }
+
+    for label, mutated in cases.items():
+        if mutated == text:
+            problems.append(f"{label}: the mutation did not change the table")
+            continue
+        try:
+            code, failures, _ = run(mutated)
+        except Exception as exc:  # noqa: BLE001 - a raise is the defect under test
+            problems.append(f"{label}: raised {type(exc).__name__}: {exc}")
+            continue
+        if code != 1 or not failures:
+            problems.append(f"{label}: exit {code} with {len(failures)} failure(s), expected 1 and >=1")
+            continue
+        print(f"  ok  {label}: {len(failures)} FAIL line(s) — {failures[0]}")
+
+    # 7. the acceptance criterion must enumerate the whole MLS tag range
+    criterion = re.search(r"\*\*Golden vectors\.\*\*(.*?)\n", text, re.S)
+    if criterion is None:
+        problems.append("acceptance criterion 13: not found in the RFC")
+    else:
+        cited = re.findall(r"tags (\d+)\D+(\d+)", criterion.group(1))
+        if cited != [("11", "27")]:
+            problems.append(
+                f"acceptance criterion 13 cites tag ranges {cited}, expected [('11', '27')] — "
+                f"§3.4.3 says tags 11–27 are the MLS range"
+            )
+        else:
+            print("  ok  the acceptance criterion's tag range: 11–27")
+
+    for problem in problems:
+        print(f"FAIL {problem}", file=sys.stderr)
+    print(f"{len(SELF_TEST_CASES)} self-test case(s), {len(problems)} failure(s)")
+    return 1 if problems else 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) > 1 and argv[1] == "--self-test":
+        return _self_test(Path(argv[2]) if len(argv) > 2 else DEFAULT_RFC)
+    path = Path(argv[1]) if len(argv) > 1 else DEFAULT_RFC
+    code, failures, rows = run(path.read_text(encoding="utf-8"))
+    for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
-    print(f"{len(rows)} vectors checked, {len(checker.failures)} failure(s)")
-    return 1 if checker.failures else 0
+    print(f"{len(rows)} vectors checked, {len(failures)} failure(s)")
+    return code
+
+
+def _row(checker: Checker, d: dict[int, list], number: int, tag: int, fields: int):
+    """The payload of row `number`, when it is a `[tag, payload]` frame whose
+    payload has `fields` fields; otherwise a `FAIL` and `None`.
+
+    A row that is absent or structurally wrong is itself the defect this script
+    exists to name (§3.4.3), so it is reported and its rule is skipped. Nothing
+    here may raise: a traceback names a Python line, not the rule broken.
+    """
+    value = d.get(number)
+    if value is None:
+        checker.check(False, f"row {number}: absent from the table, so the rule anchored on it cannot be checked")
+        return None
+    if not isinstance(value, list) or len(value) != 2:
+        checker.check(False, f"row {number}: a frame is [tag, payload], got {value!r}")
+        return None
+    if value[0] != tag:
+        checker.check(False, f"row {number}: expected frame tag {tag}, got {value[0]!r}")
+        return None
+    payload = value[1]
+    if not isinstance(payload, list) or len(payload) != fields:
+        got = len(payload) if isinstance(payload, list) else type(payload).__name__
+        checker.check(False, f"row {number}: tag {tag} payload must carry {fields} fields, got {got}")
+        return None
+    return payload
+
+
+def _stream_cursor(value):
+    """`value` when it is a `[epoch: u64, seq: u64]` StreamCursor, else None.
+
+    Silent: `check_frame` already reports a malformed `stream` per row with the
+    §3.4.3 wording, so reporting it again here would only duplicate the message.
+    """
+    if (
+        isinstance(value, list) and len(value) == 2
+        and Checker.is_u64(value[0]) and Checker.is_u64(value[1])
+    ):
+        return value
+    return None
+
+
+def _events(value):
+    """`value` when it is a list of `MlsEvent`s with a u64 seq, else None."""
+    if not isinstance(value, list) or not value:
+        return None
+    if not all(isinstance(e, list) and len(e) == 4 and Checker.is_u64(e[1]) for e in value):
+        return None
+    return value
 
 
 def _cross_field(checker: Checker, d: dict[int, list]) -> Checker:
-    """The rules the section states about the vectors' relationships."""
-    request = d[11][1]
-    stream, after_seq = request[1], request[1][1]
-    for number in (12, 13):
-        batch = d[number][1]
-        checker.check(
-            batch[1] == stream,
-            f"row {number}: stream {batch[1]!r} does not match the request's {stream!r}",
-        )
-        seqs = [event[1] for event in batch[2]]
-        checker.check(
-            bool(seqs) and seqs[0] == after_seq + 1,
-            f"row {number}: batch starts at seq {seqs[:1]}, so it skips or replays "
-            f"(cursor was {after_seq}); §3.4.2 rule 1 forbids a gap",
-        )
-        checker.check(
-            bool(seqs) and seqs == list(range(seqs[0], seqs[0] + len(seqs))),
-            f"row {number}: seqs {seqs} are not contiguous; §3.4.2 rule 1 forbids a gap",
-        )
+    """The rules the section states about the vectors' relationships.
 
-    commit_source = d[4][1][1]
-    for number in (7, 8):
-        ack = d[number][1]
-        checker.check(ack[3] == 0, f"row {number}: kind must be 0 (commit)")
-        checker.check(
-            ack[4] == commit_source,
-            f"row {number}: commit ack carries epoch {ack[4]}, but §3.4.6 says the source "
-            f"epoch ({commit_source}); row 4 submitted exactly that",
-        )
-    message_epoch = d[5][1][1]
-    acknowledgement = d[6][1]
-    checker.check(acknowledgement[3] == 1, "row 6: kind must be 1 (message)")
-    checker.check(
-        acknowledgement[4] == message_epoch,
-        f"row 6: message ack carries epoch {acknowledgement[4]}, not the group epoch {message_epoch}",
-    )
-
-    for number, value in d.items():
-        if value[0] == 14:
-            payload = value[1]
-            has_welcome = payload[4] is not None
+    Every access goes through `_row`/`_stream_cursor`/`_events`, so a row that
+    is missing or shaped wrong is reported as the defect it is and its rule is
+    skipped. Two of these rules used to raise instead: a bare-integer `stream`
+    gave `TypeError` at the cursor unpack and a deleted table row gave
+    `KeyError`, both with zero `FAIL` lines on the way out.
+    """
+    request = _row(checker, d, 11, 19, 3)
+    cursor = _stream_cursor(request[1]) if request is not None else None
+    after_seq = cursor[1] if cursor is not None else None
+    if cursor is not None:
+        for number in (12, 13):
+            batch = _row(checker, d, number, 20, 3)
+            if batch is None:
+                continue
+            batch_cursor = _stream_cursor(batch[1])
             checker.check(
-                has_welcome == (len(payload[5]) > 0),
-                f"row {number}: a Welcome and its addressed devices must agree "
-                f"(welcome={has_welcome}, {len(payload[5])} addressed); §3.4.6 rule 7",
+                batch_cursor == cursor,
+                f"row {number}: stream {batch[1]!r} does not match the request's {cursor!r}",
+            )
+            seqs = [event[1] for event in _events(batch[2]) or []]
+            if not seqs:
+                checker.check(False, f"row {number}: events must be a non-empty list of MlsEvent; §3.4.2 rule 1")
+                continue
+            checker.check(
+                seqs[0] == after_seq + 1,
+                f"row {number}: batch starts at seq {seqs[:1]}, so it skips or replays "
+                f"(cursor was {after_seq}); §3.4.2 rule 1 forbids a gap",
+            )
+            checker.check(
+                seqs == list(range(seqs[0], seqs[0] + len(seqs))),
+                f"row {number}: seqs {seqs} are not contiguous; §3.4.2 rule 1 forbids a gap",
             )
 
-    first, last = d[17][1], d[18][1]
-    checker.check(
-        first[0] == last[0] and first[1] == last[1],
-        "rows 17/18: the two chunks name different (space, ciphertext_hash)",
-    )
-    checker.check(first[2] == 0, f"row 17: the first chunk must be at offset 0, got {first[2]}")
-    accepted = first[2] + len(first[4])
-    checker.check(
-        last[2] == accepted,
-        f"row 18: offset {last[2]} but {accepted} byte(s) were accepted; §3.4.8 rule 2 requires "
-        f"offset == accepted",
-    )
-    checker.check(
-        first[3] == last[3],
-        f"rows 17/18: total_len disagrees ({first[3]} vs {last[3]})",
-    )
-    checker.check(not first[5], "row 17: last must be false")
-    checker.check(last[5], "row 18: last must be true")
-    checker.check(
-        last[2] + len(last[4]) == last[3],
-        f"row 18: last chunk ends at {last[2] + len(last[4])} but total_len is {last[3]}; "
-        f"§3.4.8 rule 3 requires the last chunk to complete the declared length",
-    )
+    commit = _row(checker, d, 4, 14, 6)
+    commit_source = commit[1] if commit is not None and Checker.is_u64(commit[1]) else None
+    if commit_source is not None:
+        for number in (7, 8):
+            ack = _row(checker, d, number, 16, 7)
+            if ack is None:
+                continue
+            checker.check(ack[3] == 0, f"row {number}: kind must be 0 (commit), got {ack[3]!r}")
+            if ack[3] == 0 and Checker.is_u64(ack[4]):
+                checker.check(
+                    ack[4] == commit_source,
+                    f"row {number}: commit ack carries epoch {ack[4]}, but §3.4.6 says the source "
+                    f"epoch ({commit_source}); row 4 submitted exactly that",
+                )
+    message = _row(checker, d, 5, 15, 4)
+    message_epoch = message[1] if message is not None and Checker.is_u64(message[1]) else None
+    acknowledgement = _row(checker, d, 6, 16, 7)
+    if acknowledgement is not None:
+        checker.check(
+            acknowledgement[3] == 1, f"row 6: kind must be 1 (message), got {acknowledgement[3]!r}"
+        )
+        if acknowledgement[3] == 1 and message_epoch is not None and Checker.is_u64(acknowledgement[4]):
+            checker.check(
+                acknowledgement[4] == message_epoch,
+                f"row 6: message ack carries epoch {acknowledgement[4]}, not the group epoch {message_epoch}",
+            )
 
-    checker.check(
-        d[19][1][2] == d[21][1][2],
-        "rows 19/21: CiphertextBlobData must echo the offset its get named",
-    )
-    checker.check(
-        d[20][1][2] == last[3],
-        f"row 20: received {d[20][1][2]} should equal the completed total_len {last[3]}",
-    )
-    checker.check(
-        d[24][1][1][1:] == [commit_source + 1, commit_source],
-        "row 24: EpochChanged carries {expected, got} = {epoch to re-stage from, epoch submitted}; "
-        f"expected {[commit_source + 1, commit_source]}, found {d[24][1][1][1:]}",
-    )
-    checker.check(
-        d[31][1][1][1] == last[2],
-        f"row 31: ChunkOutOfOrder should name the expected offset {last[2]}",
-    )
+    for number, value in d.items():
+        if not isinstance(value, list) or len(value) != 2 or value[0] != 14:
+            continue
+        payload = value[1]
+        if not isinstance(payload, list) or len(payload) != 6 or not isinstance(payload[5], list):
+            continue  # check_frame owns the arity/type message for this row
+        has_welcome = payload[4] is not None
+        checker.check(
+            has_welcome == (len(payload[5]) > 0),
+            f"row {number}: a Welcome and its addressed devices must agree "
+            f"(welcome={has_welcome}, {len(payload[5])} addressed); §3.4.6 rule 7",
+        )
+
+    first = _row(checker, d, 17, 24, 6)
+    last = _row(checker, d, 18, 24, 6)
+    if first is not None and last is not None:
+        checker.check(
+            first[0] == last[0] and first[1] == last[1],
+            "rows 17/18: the two chunks name different (space, ciphertext_hash)",
+        )
+        if Checker.is_u64(first[2]):
+            checker.check(first[2] == 0, f"row 17: the first chunk must be at offset 0, got {first[2]}")
+        if Checker.is_u64(first[2]) and Checker.is_bytes(first[4]):
+            accepted = first[2] + len(first[4])
+            checker.check(
+                last[2] == accepted,
+                f"row 18: offset {last[2]!r} but {accepted} byte(s) were accepted; §3.4.8 rule 2 "
+                f"requires offset == accepted",
+            )
+        checker.check(
+            first[3] == last[3],
+            f"rows 17/18: total_len disagrees ({first[3]!r} vs {last[3]!r})",
+        )
+        checker.check(first[5] is False, "row 17: last must be false")
+        checker.check(last[5] is True, "row 18: last must be true")
+        completes = False
+        ended = "an unencodable chunk"
+        if Checker.is_u64(last[2]) and Checker.is_bytes(last[4]):
+            ended = f"{last[2] + len(last[4])}"
+            completes = Checker.is_u64(last[3]) and last[2] + len(last[4]) == last[3]
+        checker.check(
+            completes,
+            f"row 18: last chunk ends at {ended} but total_len is {last[3]!r}; "
+            f"§3.4.8 rule 3 requires the last chunk to complete the declared length",
+        )
+
+    get = _row(checker, d, 19, 25, 4)
+    data = _row(checker, d, 21, 27, 5)
+    if get is not None and data is not None:
+        checker.check(
+            get[2] == data[2],
+            f"rows 19/21: CiphertextBlobData echoes offset {data[2]!r}, but the get named {get[2]!r}",
+        )
+    ack = _row(checker, d, 20, 26, 4)
+    if ack is not None and last is not None and Checker.is_u64(last[3]):
+        checker.check(
+            ack[2] == last[3],
+            f"row 20: received {ack[2]!r} should equal the completed total_len {last[3]!r}",
+        )
+    epoch_changed = _row(checker, d, 24, 9, 2)
+    if epoch_changed is not None and commit_source is not None:
+        args = epoch_changed[1]
+        want = [commit_source + 1, commit_source]
+        checker.check(
+            isinstance(args, list) and len(args) == 3 and args[0] == 2 and args[1:] == want,
+            "row 24: EpochChanged carries {expected, got} = {epoch to re-stage from, epoch submitted}; "
+            f"expected [2, {want[0]}, {want[1]}], found {args if isinstance(args, list) else args!r}",
+        )
+    out_of_order = _row(checker, d, 31, 9, 2)
+    if out_of_order is not None and last is not None and Checker.is_u64(last[2]):
+        args = out_of_order[1]
+        checker.check(
+            isinstance(args, list) and len(args) == 3 and args[0] == 9 and args[1] == last[2],
+            f"row 31: ChunkOutOfOrder should name the expected offset {last[2]!r}, got "
+            f"{args[1:] if isinstance(args, list) else args!r}",
+        )
     return checker
 
 
