@@ -206,7 +206,7 @@ A `SignedRecord::KeyLogEntry` names its `principal`. A receiver appends the entr
 ### 3.1 MLS Delivery Service Mapping
 The active Hub acts solely as an untrusted **Delivery Service (DS)** and **KeyPackage Store** for E2EE rooms:
 - Clients publish signed MLS `KeyPackage`s to their home Hub. The Hub MUST hand out each `KeyPackage` at most once, except a client-designated "last resort" `KeyPackage` (RFC 9750 §5.1). Clients SHOULD keep enough fresh ones published that the last resort is rarely used. Cross-Hub fetches for DMs: OQ-CRY-6.
-- Adding/removing a device or member submits an MLS `Commit` + `Welcome` via the Hub's single-writer sequence so all members observe a total order of epochs (eliminating Matrix-style split-brain key races).
+- Adding/removing a device or member submits an MLS `Commit` + `Welcome` via the Hub's single-writer sequence so all members observe a total order of epochs (eliminating Matrix-style split-brain key races). §3.4 pins the authenticated wire contract that carries these, its acknowledgement semantics, and the cursor rules a client must follow.
 - Application messages (`NodePayload::Encrypted`) carry MLS ciphertext; the Hub sees only `{ space_id, topic_id, epoch, ciphertext_bytes, sequence_no }`. These envelopes are stored apart from `dag_nodes` (RFC 003 §3.1), and the Hub cannot run Layer 2 operations on them (OQ-CRY-5).
 - Inside the decrypted MLS plaintext sits the full Passband DAG `Node` payload (including `parents`, `kind`, `body`, `quotes`, and attachment decryption keys), preserving full branching/carving DAG UX inside E2EE rooms!
 
@@ -251,6 +251,239 @@ SealedHistoryBundle  = [kem_output: bstr, ciphertext: bstr]
   - Large attachments MUST use a chunked streaming AEAD (for example 64 KiB segments with a per-segment counter nonce and a final-segment flag, like `age`'s STREAM construction). Clients can then decrypt and render progressively instead of buffering whole files before the tag verifies.
   - The Hub MUST NOT receive any plaintext digest of E2EE media, since that would let it confirm that a known file was shared. `blob_hash` is computed over the ciphertext. Clients SHOULD pad E2EE blobs (e.g. Padmé) to hide exact sizes.
 - Link previews in E2EE rooms MUST be fetched client-side (or via an opt-in oblivious/user-chosen proxy) — the Hub never sees plaintext URLs shared in E2EE rooms. Recipients MUST NOT fetch previews for E2EE links on their own; they render only the sender-attached `UnfurlCard` (RFC 004 §4.2), so opening a conversation never reveals a recipient's IP address to the linked site.
+
+### 3.4 Authenticated MLS Delivery Wire Contract
+
+§3.1 names the Hub as an untrusted Delivery Service and §3.1.1 pins the MLS profile, but neither says what an *authenticated client* actually sends to reach that service. Without that, the Hub's internal MLS surface (`MlsService`, `EncryptedBlobs`, `HistoryBlobs`) is a library with no interoperable caller, and no two clients can agree on what an acknowledgement means.
+
+This section is the wire contract. It is **RFC-only**: it adds no store method, no frame, and no crypto helper, and it changes no MLS behavior pinned in §3.1.1. The frames below are the shape `passband-proto` must carry and `passband-hub` must serve; each vector in §3.4.11 is a golden fixture for `REQ-WIRE-01` once the codecs exist.
+
+**Everything here is ciphertext plus routing metadata.** No frame in this section carries a body, a URL, a slug, an inner `NodeId`, a plaintext digest, a MIME type, or a thumbhash (`REQ-CRY-06`). The 32-byte fields are all opaque addresses over **ciphertext**: `package_ref` (an MLS `KeyPackageRef`), `ciphertext_hash` (BLAKE3 over whole ciphertext), and `bundle_hash` (BLAKE3 over a sealed bundle). None of them is an inner node hash, and the Hub MUST NOT resolve any of them against a DAG object.
+
+#### 3.4.1 Two different epochs, never interchangeable
+
+Two unrelated numbers are both called "epoch", and every frame below says which one it means:
+
+- **Stream epoch** (`StreamCursor.epoch`, RFC 003 §2.2): a random 64-bit id the Hub mints on a stream reset or failover. Shared with signed Spaces. It appears only in the `Hello` cursor and in `MlsSyncRequest` / `MlsSyncBatch`.
+- **Group epoch** (RFC 9420): the MLS epoch of the group, advanced by exactly one per accepted commit.
+
+A failover resets the stream epoch and leaves the group epoch untouched; a commit advances the group epoch and leaves the stream epoch untouched. A receiver that compares one against the other concludes it is permanently out of sync and never recovers.
+
+#### 3.4.2 One ciphertext sequence, two projections
+
+A Space has exactly **one** `seq` counter, and MLS commits and MLS application messages both consume it (RFC 003 §3.1 `space_events`, kinds 2 and 3). There is no second counter and no per-kind numbering. Three rules follow, and they bind clients as much as the Hub:
+
+1. **A gap in one projection is an event in the other.** A client at `seq = 40` that asks for messages and next sees `seq = 42` has not lost a message: `41` is a commit. Clients advance through the **unfiltered** sequence and apply strictly in order.
+2. **Ordering is causal.** An application message at group epoch *e* cannot be applied before the commit that produced *e*. Because both live in one sequence, in-order application is sufficient and out-of-order application is never safe.
+3. **`DELTA_WINDOW` and the frontier diff do not apply.** RFC 003 §2.3 sends a client to a frontier exchange when it is too far behind or the epoch changed. An E2EE Space has no Hub-visible DAG, so there is nothing to diff; its only recovery path is the ciphertext sequence via `MlsSyncRequest`, page by page. A Hub MUST NOT answer an E2EE cursor with `FrontierDiff`, and a client that receives one has found a Hub defect, not a resync.
+   > **Where the code stands, stated plainly.** `passband_hub::sync::plan_sync` returns `FrontierDiff` on an epoch change or an over-window gap, and `HubStore::frames_between` refuses an E2EE Space outright, so **an E2EE Space cannot delta-sync at all through the signed-Space path today**. This contract is what replaces that path. Until the frames land the limitation is real, and it is not a client bug.
+   >
+   > How to check it, so this claim does not have to be taken on trust: `frames_between` opens with `if self.space_visibility(space).await? == SpaceVisibility::E2eePrivate { return Err(StoreError::WrongVisibility) }` (`crates/passband-hub/src/store/sync.rs`); `plan_sync` has no visibility check at all, it only matches `choose_plan` (`crates/passband-hub/src/sync.rs`); and `Session::hello` maps `SyncDirective::FrontierDiff` to `(cursor, Vec::new(), true)`, i.e. no frames plus a pending frontier obligation that no frame can ever discharge for an E2EE Space (`crates/passband-hub/src/session.rs`). To replace this, an E2EE plan must not call `frames_between` and `plan` must learn the Space's visibility before it picks a branch.
+
+#### 3.4.3 Frames
+
+Every frame below is a `Frame` variant of the ordinary length-prefixed canonical-CBOR union (RFC 003 §2.2), so it inherits `MAX_FRAME_BYTES`, the compression rule, and the batch envelope unchanged. Tags 11–27 are the MLS range. Each frame is an array whose first element is its tag. `Option::None` is CBOR `null`.
+
+```text
+MlsKeyPackagePublish = [11, space_id: bstr(32), packages: [* [package: bstr, last_resort: bool]]]
+MlsKeyPackageFetch   = [12, space_id: bstr(32), target: [principal: bstr(32), device_seq: u32],
+                            limit: u32, caller_nonce: bstr(16)]
+MlsKeyPackageBatch   = [13, space_id: bstr(32), packages: [* KeyPackageEntry]]
+KeyPackageEntry      = [package_ref: bstr(32), package: bstr, last_resort: bool, expires_at_ms: i64]
+
+MlsCommitSubmit      = [14, space_id: bstr(32), source_epoch: u64, caller_nonce: bstr(16),
+                            commit: bstr, addressed: [* [principal: bstr(32), device_seq: u32]]]
+MlsMessageSubmit     = [15, space_id: bstr(32), group_epoch: u64, caller_nonce: bstr(16),
+                            ciphertext: bstr]
+MlsAck               = [16, space_id: bstr(32), caller_nonce: bstr(16), seq: u64, kind: u8,
+                            epoch: u64, deduplicated: bool, governance_head: bstr(32) / null]
+MlsWelcomeFetch      = [17, space_id: bstr(32), after_seq: u64]
+MlsWelcomeBatch      = [18, space_id: bstr(32),
+                            welcomes: [* [seq: u64, source_epoch: u64, welcome: bstr]]]
+
+MlsSyncRequest       = [19, space_id: bstr(32), stream: StreamCursor, max_events: u32]
+MlsSyncBatch         = [20, space_id: bstr(32), stream: StreamCursor, events: [* MlsEvent]]
+MlsEvent             = [0, seq: u64, source_epoch: u64, commit: bstr]           ; commit event
+                     / [1, seq: u64, group_epoch: u64, ciphertext: bstr]        ; application event
+
+MlsHistoryBundlePut  = [21, space_id: bstr(32), bundle_hash: bstr(32), len: u64, sealed: bstr]
+MlsHistoryBundleFetch= [22, space_id: bstr(32), bundle_hash: bstr(32)]
+MlsHistoryBundle     = [23, space_id: bstr(32), bundle_hash: bstr(32), sealed: bstr]
+
+CiphertextBlobPut    = [24, space_id: bstr(32), ciphertext_hash: bstr(32), offset: u64,
+                            total_len: u64, chunk: bstr, last: bool]
+CiphertextBlobGet    = [25, space_id: bstr(32), ciphertext_hash: bstr(32), offset: u64,
+                            want: u32]
+CiphertextBlobAck    = [26, space_id: bstr(32), ciphertext_hash: bstr(32), received: u64,
+                            total_len: u64 / null]
+CiphertextBlobData   = [27, space_id: bstr(32), ciphertext_hash: bstr(32), offset: u64,
+                            chunk: bstr, last: bool]
+```
+
+`MlsAck.kind` is `0 = Commit` and `1 = Message`. For a commit, `epoch` is the **source** group epoch the commit was labeled with; the destination epoch is `epoch + 1`, so one field suffices and no arithmetic can fault on the wire. For a message, `epoch` echoes the sender's `group_epoch`. `addressed` is the routing hint of §3.4.5, never an authorization claim. Every `u64`/`u32`/`i64` here is a CBOR unsigned/negative integer, shortest form.
+
+#### 3.4.4 Per-device KeyPackage consumption
+
+A KeyPackage is a one-use credential (`REQ-CRY-14`):
+
+1. **Targeted, never broadcast.** A fetch names exactly one device, `(principal, device_seq)`. A Hub MUST return only packages published by that device, and MUST NOT return one device's inventory to a caller targeting another — even under the same principal.
+2. **Consumption is per package, globally.** A package handed out once is dead. The tombstone is keyed on `package_ref`, not `(space, device)`, so a package consumed in one Space cannot be re-armed by publishing it into another. Re-fetching a consumed package MUST NOT return it.
+3. **Last resort is a fallback, not an inventory.** Only when a device holds **no** fresh, unexpired package may the Hub return its last-resort package, at most one, and that package is never consumed.
+4. **Expiry is the earlier of two clocks.** A package is unusable at `min(MLS lifetime not_after, publishing device's DeviceCert expires_at_ms)`. The Hub computes that minimum at publish time, refuses to hand out anything past it, and MUST NOT extend it because the same `package_ref` was re-published.
+5. **Enumeration is a leak.** A fetch for a device with no packages MUST be indistinguishable from a fetch for a device in a Space the caller may not read, so a caller cannot probe which devices are enrolled in an E2EE Space it does not belong to.
+6. **Hub admission is not recipient verification.** The Hub checks the package's MLS signature, suite, and leaf credential against the replayed key log on publish. The recipient MUST independently re-verify a returned package against its own key-log view at its own clock before using it in a commit (§3.1.1). A stale or forged package from a Hub must be unable to join anyone to a group.
+
+`limit` MUST be at most 32; a Hub MAY return fewer.
+
+#### 3.4.5 Welcome routing, and what it deliberately does not prove
+
+MLS produces **one** `Welcome` covering every leaf a commit added, HPKE-sealed per joiner. It cannot be split per recipient, and the Hub cannot read who it addresses — that is the point of the ciphertext-only wire format (§3.1.1). Routing therefore uses a hint the *submitter* supplies (`REQ-CRY-15`):
+
+- `MlsCommitSubmit.addressed` lists the devices the submitter believes the Welcome serves.
+- The Hub records the hints beside the commit and returns the Welcome to a device only through `MlsWelcomeFetch` naming a `(principal, device_seq)` present in a hint for that Space.
+- A joiner knows the `package_ref`s it published, and MUST verify the returned Welcome's group id and tree signatures (§3.1.1) before trusting it. Trial-opening a Welcome not addressed to it simply fails, which is the honest outcome: it learns nothing, and no one else can make it join.
+- **A hint proves nothing.** No Hub, Mirror, or client may treat an `addressed` entry as evidence of membership, invitation authority, or consent. The inviter must still be authorized somewhere, and that is the §3.1.1 "Invite authority" gap (#71). This section does not close it.
+- The Hub learns "this Space added a device", which it already largely learns by serving that device's KeyPackage. Both are **metadata**, not content, and both MUST stay out of any public firehose, Recommender ingest, or log line (`REQ-ECO-01`).
+- Hints MUST be discarded with the commit they accompany. They are not history and MUST NOT persist past it.
+- A joiner is not yet a member, so `MlsWelcomeFetch` is the one delivery read gated on **authenticated device possession** (`REQ-SYN-08`) plus a matching hint rather than on current membership. It MUST still refuse a guest session, and MUST return nothing for a Space whose visibility is not `E2eePrivate`.
+
+#### 3.4.6 Commit and application cursors, and what an ack means
+
+`REQ-CRY-16` (cursors) and `REQ-CRY-17` (acknowledgements):
+
+1. **A commit is labeled with its source epoch.** `source_epoch` is the epoch the submitter built from. The Hub MUST accept at most one commit per `(space, source_epoch)`, and stores it indexed by destination epoch `source_epoch + 1`. A commit for any other epoch is refused without changing state.
+2. **Losing the race is a typed refusal, not silence.** If another device's commit for the same source epoch was sequenced first, the Hub refuses the staged one with `Mls(EpochChanged { expected, got })`, where `expected` is the source epoch to re-stage from. The device discards its staged commit and processes the winner (§3.1.1). It MUST NOT re-send the same bytes.
+3. **Idempotency is `caller_nonce`, scoped to the submitting device.** `(space, caller_nonce)` identifies one submit. The same nonce with the same ciphertext returns the original `seq` and `deduplicated = true`, **including after the group has moved on**, so a retry across a reconnect recovers its ack instead of a spurious epoch error. The same nonce with different ciphertext is `Mls(NonceReuse { existing_seq })` and stores nothing. This is the E2EE analogue of `REQ-SYN-07`; the Hub cannot scope it by `author` because it never sees one.
+4. **An ack carries the governance head.** `MlsAck.governance_head` is the head the Hub believed current when it wrote, exactly as `AppendAck` carries it for signed nodes, so a client can refuse an ack from a deposed Hub (`REQ-SYN-09`). It is `null` before any head is recorded.
+5. **An ack means durable, nothing more.** It says the Hub committed the ciphertext at `seq`. It is not delivery, not decryption, and not evidence a peer applied it. Clients MUST NOT render "sent" as "delivered" from an ack.
+6. **Retry is deterministic.** A client that reconnects MUST resume from its `MlsSyncRequest` cursor and re-send only submits it holds no ack for. Rule 3 makes every one of those safe.
+
+#### 3.4.7 History delivery
+
+The `HistoryBundle` and its HPKE seal are pinned in §3.2.1; this pins only the transport (`REQ-CRY-19`):
+
+- `MlsHistoryBundlePut` uploads a `SealedHistoryBundle` as opaque bytes and returns its `bundle_hash`. The Hub MUST NOT decrypt it or infer the recipient, the covered range, or the node count.
+- Uploader and fetcher MUST both be authenticated devices of the Space. A guest is refused (`REQ-ECO-04`).
+- A bundle lives in its own namespace with a fixed TTL. Re-uploading the same `bundle_hash` MUST NOT extend the deadline, so no member can pin an ephemeral bundle indefinitely.
+- A bundle MUST NOT be registered as a durable attachment: no `blobs` row, no `blob_refs` row, and never served to a reader that is not a member of that Space.
+- An expired or unknown bundle MUST NOT be distinguishable from one in a Space the caller may not read.
+
+#### 3.4.8 Bounded ciphertext-only blob transfer
+
+§3.3 requires chunked AEAD and `REQ-CRY-06` forbids any plaintext digest. This makes the *transport* chunked and resumable, so a 1 Mbps client needs neither whole-file buffering nor a restart after one dropped segment (`REQ-CRY-18`):
+
+1. **The client declares the address up front.** `ciphertext_hash` is BLAKE3 over the **whole ciphertext** and `total_len` is its length; the client computes both before the first byte, because it is the one encrypting.
+2. **Chunks are monotone and gapless.** A chunk's `offset` MUST equal the number of bytes the Hub has already accepted for that `(space, ciphertext_hash)`. A skipping or overlapping offset is `Mls(ChunkOutOfOrder)`. A short read is an error, never a partial accept.
+3. **Nothing is visible until complete and verified.** A Hub MUST NOT write a `blobs` row or a `blob_refs` reference until the `last: true` chunk arrives and the running hash over the assembled ciphertext equals `ciphertext_hash`. A mismatch is `Mls(CiphertextHashMismatch { ciphertext_hash })` and the partial upload is dropped. A client-claimed hash therefore never grants one Space access to another Space's object.
+4. **Bounds belong to the operator.** `total_len` MUST be within the Hub's configured maximum and `chunk` MUST fit `MAX_FRAME_BYTES`. An oversized `total_len` is `Mls(CiphertextTooLarge { limit })`, answered from the declared length before any body is stored.
+5. **Downloads are ranged.** `CiphertextBlobGet` names `offset` and `want`; `CiphertextBlobData` echoes the offset it answers. A client resumes from `CiphertextBlobAck.received`, which is authoritative because the Hub computed it from ciphertext it holds.
+6. **No metadata, ever.** The Hub MUST NOT store or serve a `mime_type`, `thumbhash`, plaintext length, or file name for an encrypted blob; the schema already enforces the first two with a `CHECK` (RFC 003 §3.1).
+7. **Blobs are Space-scoped.** A blob is served only to a device authenticated in a Space that references it, and only in an `E2eePrivate` Space. Knowing a `ciphertext_hash` MUST NOT authorize a download.
+
+#### 3.4.9 Refusal codes
+
+The closed `RefusalCode` set (RFC 001 §3.5) has no MLS member, so today these failures surface as a Hub-internal error or, worse, as `DisconnectedRun`, which means "a carve run is disconnected" and tells a client nothing true. This contract adds one tag with a nested sub-tag, `[16, [sub, …]]`. It is additive: no existing vector changes.
+
+```text
+Mls = [0]                                          ; NotEncryptedSpace
+    / [1, detail: u8]                              ; FrameInvalid
+    / [2, expected_source: u64, got_source: u64]   ; EpochChanged
+    / [3, existing_seq: u64]                       ; NonceReuse
+    / [4, limit: u32]                              ; KeyPackageUnavailable
+    / [5]                                          ; WelcomeNotAddressed
+    / [6, ciphertext_hash: bstr(32)]               ; CiphertextHashMismatch
+    / [7, limit: u64]                              ; CiphertextTooLarge
+    / [8, bundle_hash: bstr(32)]                   ; HistoryBundleUnavailable
+    / [9, expected_offset: u64, got_offset: u64]   ; ChunkOutOfOrder
+    / [10, [principal: bstr(32), device_seq: u32]] ; DeviceNotEligible
+```
+
+`detail` in `FrameInvalid` is implementation-defined and MUST NOT be relied on by a client. `Mls(NotEncryptedSpace)` is the uniform refusal for "you cannot have this Space": it is returned for a Space that is not `E2eePrivate`, for an unknown `SpaceId`, **and** for a real `E2eePrivate` Space the caller has no role in. All three MUST produce byte-identical refusals, so the code cannot be used to enumerate Spaces or to learn whether a Space exists. Named `NotEncryptedSpace` because that is the most common cause; the indistinguishability is the load-bearing part.
+
+#### 3.4.10 The fences every one of these frames keeps
+
+`REQ-CRY-20`. No frame here is exempt from an existing rule, and none may become an unauthenticated route to a store method (the failure mode #83 exists to prevent):
+
+- **Possession (`REQ-SYN-08`):** each requires a `Hello::Authenticated` session whose possession proof verified against this connection's TLS exporter. A `DeviceCert` alone buys nothing.
+- **Visibility (`REQ-ECO-01`, `REQ-CRY-06`):** every store path checks `E2eePrivate` and refuses a signed Space.
+- **Guest refusal (`REQ-ECO-04`):** `authorize_inbound` refuses all of them to a `Guest` session.
+- **Session scope:** a device may touch only a Space it announced in its own `Hello` cursor.
+- **Active-Hub fencing (`REQ-SYN-09`):** once a deposed Hub has seen a newer governance head that does not name it, it MUST refuse MLS publish, consume, commit, message, history put, and blob put, and MUST refuse to serve them. `MlsAck.governance_head` is how the client checks the same property from its side.
+  > **Where the code stands, stated plainly.** `HubStore::publish_key_package`, `take_key_packages`, `append_mls_message`, `append_mls_commit`, and `register_encrypted_blob` all take the Space lock but never call `require_active()`, while `append_post` and the naming paths do. So a deposed Hub **can** still accept MLS writes today. That is a code gap against `REQ-SYN-09`, not a spec gap, and closing it belongs with the frames rather than in a docs-only PR.
+  >
+  > How to check it: `require_active` has exactly three call sites (`append_signed` in `crates/passband-hub/src/store/public.rs`, and two in `store/naming.rs`), and `store/private.rs` contains none. Every private *writer* in that file already opens a `write_space` transaction, which reads `governance_head` under the lock, so the fix is mechanical: call `require_active()` there and map `StoreError::Deposed` the way `append_post` already does. The two read paths (`fetch_mls_commits`, `fetch_mls_messages`) do not take `write_space` and would need their own decision. None of this is in the present PR, which changes no code.
+
+#### 3.4.11 Worked vectors
+
+Each row below was produced by an independent strict canonical-CBOR encoder, then re-decoded by a separate decoder that rejects non-shortest integers and lengths, requires exact consumption of every byte, and re-encodes to identical bytes. Fixed inputs: `space_id = 0x11 × 32`, `principal = 0x33 × 32`, `device_seq = 3`, `caller_nonce = 0x22 / 0x23 / 0x24 × 16`, `ciphertext_hash = 0xa1 × 32`, `package_ref = 0x5b × 32`, `governance_head = 0x44 × 32`.
+
+| # | Frame | Bytes | Canonical hex |
+| --- | --- | --- | --- |
+| 1 | `MlsKeyPackagePublish` | 69 | `820b82582011111111111111111111111111111111111111111111111111111111111111118182581b0a0001777777777777777777777777777777777777777777777777f4` |
+| 2 | `MlsKeyPackageFetch` | 91 | `820c8458201111111111111111111111111111111111111111111111111111111111111111825820333333333333333333333333333333333333333333333333333333333333333303085022222222222222222222222222222222` |
+| 3 | `MlsKeyPackageBatch` | 112 | `820d8258201111111111111111111111111111111111111111111111111111111111111111818458205b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b581b0a0001777777777777777777777777777777777777777777777777f41b000001a2ce8bd400` |
+| 4 | `MlsCommitSubmit` | 102 | `820e855820111111111111111111111111111111111111111111111111111111111111111107502323232323232323232323232323232344c0ffee01818282582033333333333333333333333333333333333333333333333333333333333333330343d00d01` |
+| 5 | `MlsMessageSubmit` | 60 | `820f845820111111111111111111111111111111111111111111111111111111111111111108502424242424242424242424242424242444deadbeef` |
+| 6 | `MlsAck` (message) | 93 | `821087582011111111111111111111111111111111111111111111111111111111111111115024242424242424242424242424242424182a0108f458204444444444444444444444444444444444444444444444444444444444444444` |
+| 7 | `MlsAck` (commit) | 60 | `82108758201111111111111111111111111111111111111111111111111111111111111111502323232323232323232323232323232318280008f4f6` |
+| 8 | `MlsAck` (deduplicated) | 60 | `82108758201111111111111111111111111111111111111111111111111111111111111111502323232323232323232323232323232318280008f5f6` |
+| 9 | `MlsWelcomeFetch` | 38 | `8211825820111111111111111111111111111111111111111111111111111111111111111100` |
+| 10 | `MlsWelcomeBatch` | 46 | `82128258201111111111111111111111111111111111111111111111111111111111111111818318280843d00d01` |
+| 11 | `MlsSyncRequest` | 41 | `8213835820111111111111111111111111111111111111111111111111111111111111111118281840` |
+| 12 | `MlsSyncBatch` (one commit) | 50 | `82148358201111111111111111111111111111111111111111111111111111111111111111182a81840018280844c0ffee01` |
+| 13 | `MlsSyncBatch` (commit + message) | 60 | `82148358201111111111111111111111111111111111111111111111111111111111111111182a82840018280844c0ffee018401182a0844deadbeef` |
+| 14 | `MlsHistoryBundlePut` | 76 | `821584582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10343beef01` |
+| 15 | `MlsHistoryBundleFetch` | 71 | `821682582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1` |
+| 16 | `MlsHistoryBundle` | 75 | `821783582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a143beef01` |
+| 17 | `CiphertextBlobPut` | 96 | `82181886582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1001a00040000505a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5af4` |
+| 18 | `CiphertextBlobPut` (last) | 100 | `82181886582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a000300001a00040000505a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5af5` |
+| 19 | `CiphertextBlobGet` | 82 | `82181984582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a000100001a00010000` |
+| 20 | `CiphertextBlobAck` | 78 | `82181a84582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a00010000f6` |
+| 21 | `CiphertextBlobData` | 95 | `82181b85582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a11a00010000505a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5af5` |
+| 22 | `Refusal` `Mls(NotEncryptedSpace)` | 6 | `820982108100` |
+| 23 | `Refusal` `Mls(FrameInvalid)` | 7 | `82098210820105` |
+| 24 | `Refusal` `Mls(EpochChanged)` | 8 | `820982108302080c` |
+| 25 | `Refusal` `Mls(NonceReuse)` | 8 | `8209821082031828` |
+| 26 | `Refusal` `Mls(KeyPackageUnavailable)` | 8 | `8209821082041820` |
+| 27 | `Refusal` `Mls(WelcomeNotAddressed)` | 6 | `820982108105` |
+| 28 | `Refusal` `Mls(CiphertextHashMismatch)` | 40 | `8209821082065820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1` |
+| 29 | `Refusal` `Mls(CiphertextTooLarge)` | 11 | `8209821082071a01000000` |
+| 30 | `Refusal` `Mls(HistoryBundleUnavailable)` | 40 | `8209821082085820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1` |
+| 31 | `Refusal` `Mls(ChunkOutOfOrder)` | 12 | `8209821083091a0003000000` |
+| 32 | `Refusal` `Mls(DeviceNotEligible)` | 42 | `82098210820a825820333333333333333333333333333333333333333333333333333333333333333303` |
+
+Row byte lengths are the CBOR body only. A frame on the wire is 4 bytes longer: `frame_encode` prepends the `u32` big-endian length. Row 4 decodes to `[14, [space, 7, nonce, 0xc0ffee01, [[[principal, 3], 0xd00d01]]]]`: a commit labeled source epoch 7, one addressed device, one sealed Welcome.
+
+#### 3.4.12 Sizing on a 1 Mbps link
+
+From the vectors above, with a `governance_head` present:
+
+- An accepted application message costs its submit frame (60 B) plus its ack (93 B) of framing before any ciphertext.
+- One thousand messages of 128-byte ciphertext therefore cost `1000 × (60 + 93 + 128) = 281,000 B ≈ 274 KiB`, about **2.25 s** at the 1 Mbps line rate: inside `REQ-SYN-03`'s 2.5 s with no margin, and over it under 2% loss.
+- **The acknowledgement dominates.** A client SHOULD pack many submits into one batch (the batch envelope already carries a run of frames) and a Hub SHOULD answer that batch's acks as one batch, because the per-frame cost is framing, not cryptography.
+- A commit with one Welcome is 102 B submitted and 60 B acknowledged. Commits are rare against messages, so they do not move the budget; a Welcome itself is the large item and is bounded only by `MAX_FRAME_BYTES`.
+- Chunked ciphertext blob transfer adds 96–100 B of framing per 1 MiB chunk, well under 0.01%.
+
+Reaching `REQ-SYN-03` on a lossy link with E2EE is therefore a **payload** question, not a framing one: the floor is the MLS ciphertext, and RFC 003 §6's budget note already shows a loss-based controller cannot stream 1,000 nodes inside 2.5 s whatever the framing. E2EE inherits that limit; it does not escape it.
+
+#### 3.4.13 Acceptance criteria for the later real-session implementation
+
+This section pins a contract; it ships no implementation. The work that implements it is accepted only when **all** of the following hold against a real `passband-hub` over a real transport (not a store-level test), because every one of them is a claim about the wire path rather than about a function:
+
+1. **KeyPackage one-use.** Two devices of one principal each publish N packages into one Space. Device A fetches all N and then fetches again: the second fetch returns zero, while device B's fetch still returns its own N. A last-resort package is returned only after a device's fresh stock is empty, and it is returned again on a third fetch.
+2. **Consumption does not cross Spaces.** A package consumed in Space 1 is not returned by a fetch in Space 2 for the same device, even though its `package_ref` is global.
+3. **Expiry is the earlier clock.** A package whose MLS `not_after` is later than its publishing device's `DeviceCert expires_at_ms` is refused at the earlier of the two, and re-publishing the identical package does not move that deadline.
+4. **Non-member refusal.** A device with a valid `Hello` that names an E2EE Space it has no role in receives `Mls(NotEncryptedSpace)` — the same code an unknown `SpaceId` produces — for publish, fetch, commit, message, fetch-welcome, history put, and blob put. A `Guest` session receives `PermissionDenied` for all of them (`REQ-ECO-04`).
+5. **Welcome routing.** A commit adding device D is accepted, and D fetches exactly one `Welcome`; a device not in `addressed` fetches nothing. D verifies the group id and tree signatures before joining, and a tampered Welcome fails that verification rather than joining.
+6. **Race loss is typed.** Two devices stage a commit from the same `source_epoch`; the first is sequenced, the second gets `Mls(EpochChanged { expected, got })` with `expected` equal to the source epoch, re-stages from the new epoch, and succeeds. Its first bytes are never re-sent.
+7. **Ack idempotency across an epoch advance.** A message submit is accepted, the group then advances two epochs, and the client re-sends the identical `(nonce, ciphertext)`. It receives the original `seq` with `deduplicated = true`. The same nonce with different ciphertext receives `Mls(NonceReuse { existing_seq })` and stores nothing (assert both the ack and the row count).
+8. **Ack carries the fence.** With a governance head recorded, every `MlsAck` carries it, and a client that knows a newer head not naming this Hub refuses the ack. On the Hub side, a deposed Hub refuses each of the writes in criterion 4 — this is the `require_active` gap closed, and it is acceptance-blocking rather than optional.
+9. **Single sequence.** A client that receives a commit at `seq = 41` between two messages at `seq = 40` and `42` reconstructs the same plaintext DAG and the same group epoch as a continuously connected client. A client that requests messages only and skips `41` MUST fail rather than apply `42` early.
+10. **History.** A sealed bundle uploaded by an approver is fetched by exactly the addressed joiner; a different device of the same Space gets `Mls(HistoryBundleUnavailable)`; a re-put does not extend the TTL; and no `blobs` or `blob_refs` row exists for the bundle hash.
+11. **Blob transfer.** A 3-chunk upload is interrupted after chunk 1, resumed at the offset `CiphertextBlobAck.received` reports, and completes. A chunk at a wrong offset gets `Mls(ChunkOutOfOrder)`. A corrupted final chunk gets `Mls(CiphertextHashMismatch)` and leaves no `blobs` row. A `total_len` above the Hub limit is refused before the body is read. A device authenticated in Space A cannot download a hash referenced only in Space B.
+12. **Zero plaintext, re-asserted.** After a full exchange including an attachment and a history bundle, `REQ-CRY-06`'s inspection of Postgres and the object store still finds no plaintext body, URL, slug, thumbhash, MIME type, or plaintext digest. This is the regression guard: every frame added here is a new chance to leak one.
+13. **Golden vectors.** All 32 vectors in §3.4.11 are committed as fixtures and reproduced byte-for-byte by `passband-proto` (`REQ-WIRE-01`), including the eleven `Mls` refusal vectors.
+14. **Interop, not self-agreement.** Two independent implementations — at minimum `passband-core` and one non-Rust client — complete a 10-member multi-device E2EE group exchange over the same Hub, with an addition, a removal, an epoch race, a mid-upload disconnect, and a failover during a write, and reach identical group epochs and identical plaintext DAG state.
 
 ## 4. Community Governance & Anti-Rogue-Admin Resilience
 
@@ -312,6 +545,27 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
 > r[req-cry-13]
 > - **`REQ-CRY-13` Signed record preimages:** For every record type in §2.5.2, every implementation reproduces the committed signed bytes, signature-absent preimage, derived ID or signing digest, and `ctx || d` message vectors byte for byte, and rejects every committed negative vector with a decode error.
 
+> r[req-cry-14]
+> - **`REQ-CRY-14` Per-device KeyPackage consumption:** A `MlsKeyPackageFetch` for `(principal, device_seq)` MUST return only packages that device published, MUST NOT return a package already handed out, MUST return a last-resort package only when that device has no fresh unexpired package, and MUST refuse a package past `min(MLS lifetime, DeviceCert expires_at_ms)`. A fetch for a device with no packages MUST be indistinguishable from a fetch for a Space the caller may not read.
+
+> r[req-cry-15]
+> - **`REQ-CRY-15` Welcome routing is metadata, not authority:** An `MlsWelcomeFetch` MUST return a `Welcome` only for a Space that is `E2eePrivate` and only to an authenticated device named in that commit's `addressed` hints, and MUST refuse a guest session. No implementation may treat an `addressed` entry as evidence of membership, invitation authority, or consent, and the hints MUST be discarded with the commit they accompany.
+
+> r[req-cry-16]
+> - **`REQ-CRY-16` Ciphertext sequence ordering:** A Hub MUST assign MLS commits and MLS application messages the Space's single `seq` counter, MUST accept at most one commit per `(space, source_epoch)`, and MUST refuse a commit for any other epoch without changing state. A commit and its `Welcome` MUST be sequenced atomically. An E2EE cursor MUST NEVER be answered with a frontier diff.
+
+> r[req-cry-17]
+> - **`REQ-CRY-17` MLS acknowledgement semantics:** Re-submitting `(space, caller_nonce)` with identical ciphertext MUST return the original `seq` with `deduplicated = true` even after the epoch advanced; the same nonce with different ciphertext MUST return `Mls(NonceReuse { existing_seq })` and store nothing. Every `MlsAck` MUST carry the governance head the Hub believed current when it wrote. Receiving an ack MUST NOT be treated as delivery or decryption.
+
+> r[req-cry-18]
+> - **`REQ-CRY-18` Bounded ciphertext-only blob transfer:** A chunk whose `offset` does not equal the number of bytes already accepted for that `(space, ciphertext_hash)` MUST be refused with `Mls(ChunkOutOfOrder)`. No `blobs` or `blob_refs` row may exist until the final chunk arrives and the running ciphertext hash matches `ciphertext_hash`; a mismatch MUST be refused with `Mls(CiphertextHashMismatch)` and the partial upload dropped. A declared `total_len` above the Hub's limit MUST be refused before any body is stored, and knowing a `ciphertext_hash` MUST NOT authorize a download.
+
+> r[req-cry-19]
+> - **`REQ-CRY-19` History bundle transport:** Uploading and fetching a `SealedHistoryBundle` MUST require an authenticated device of the Space and MUST refuse a guest session. Re-uploading the same `bundle_hash` MUST NOT extend its expiry. A bundle MUST NOT create a `blobs` or `blob_refs` row, and an expired or unknown bundle MUST NOT be distinguishable from one in a Space the caller may not read.
+
+> r[req-cry-20]
+> - **`REQ-CRY-20` MLS delivery keeps every fence:** Every frame in §3.4 MUST require an authenticated `Hello` whose possession proof verified against the connection's TLS exporter, MUST be refused to a `Guest` session, MUST be refused for a Space the session did not announce, MUST be refused for a Space that is not `E2eePrivate`, and MUST be refused by a Hub that has seen a governance head not naming it. No §3.4 frame may be served by exposing a store method as an unauthenticated route.
+
 ## 6. Open Questions
 
 - **OQ-CRY-1** *(Resolved → §2.1, `REQ-CRY-11`)*: `PrincipalId` derives from a signed genesis key-log entry committing to both `Ed25519` and `ML-DSA-65` root pubkeys plus a pre-rotated `next_rotation_digest`, with a minimal 3-op linear key log (`Genesis`, `DeviceCertIssue`/`DeviceCertRevoke`, `RootRotate`).
@@ -321,3 +575,6 @@ A public or hybrid **Community** is a cryptographic root (`SpaceId`), NOT a serv
 - **OQ-CRY-5 Layer 2 and metadata in E2EE spaces.** The Hub sees only `{ space_id, topic_id, epoch, ciphertext_bytes, sequence_no }`, so it cannot run `Post` admission, carving, or ownership for E2EE rooms. Yet RFC 001 and RFC 003 assume Hub-side Layer 2, and `topics.slug` would store E2EE topic names in plaintext. *Recommendation:* in E2EE spaces, `SignedNamingOp` records (RFC 001 §3.6) travel as encrypted MLS application messages, ordered by the Hub's sequence and replayed client-side through `passband_dag`. The Hub stores no slugs, origins, or leaves for these spaces. Still open: whether `topic_id` stays visible as routing metadata.
 - **OQ-CRY-6 Cross-Hub DMs.** Which Hub is Active for a DM between users with different home Hubs, how an inviter fetches the invitee's `KeyPackage`s from a foreign Hub, and how the invitee's client authenticates to that Hub.
 - **OQ-CRY-7 Withdrawing an operator attestation.** `OperatorAttestation` (§2.5.7) has no revocation record, so an operator can disown an agent only by revoking the device that signed the attestation, which also revokes everything else that device signed. *Recommendation:* add an `OperatorWithdraw { agent, withdrawn_at_ms }` record under its own context before agents ship outside trusted communities.
+- **OQ-CRY-8 Device-level routing metadata.** §3.4.5 gives the Hub, per `MlsWelcomeFetch`, the fact that a specific `(principal, device_seq)` was added to a specific E2EE Space. Serving that device's `KeyPackage` already discloses the enrollment, so this is not a new class of leak, but it is still a device-level graph the Hub could aggregate across Spaces: "who talks to whom, on which device, and when membership changed". The concrete question is whether a Hub may retain or expose it beyond the commit it arrived with. Options: (a) keep the current hint-only, discard-on-commit rule and accept aggregation over a short window; (b) publish Welcomes to a per-device mailbox keyed on an opaque token the device presented at `Hello`, so the Hub never learns the `principal` behind a fetch; (c) require the joiner to fetch by `package_ref` set instead of identity, which removes the identity from the request but not from the served package. *Recommendation:* (b), before E2EE ships to anyone outside trusted communities, because (a) is only tolerable while the Hub operator is already trusted with the Space.
+- **OQ-CRY-9 Ciphertext blob concurrency and resume lifetime.** §3.4.8 makes chunk offsets monotone within one upload but does not say how long a partial upload survives a disconnect, whether a second device of the same principal may resume it, or whether two concurrent uploads of the same `ciphertext_hash` must serialize. *Recommendation:* one partial upload per `(space, ciphertext_hash)` with a short idle TTL, resumable by any authenticated device of the same Space, and a second concurrent first-chunk answered with the current `received` offset rather than an error.
+- **OQ-CRY-10 Cross-Hub welcome and history reachability.** `MlsWelcomeFetch` and `MlsHistoryBundleFetch` assume the joiner can reach the Space's Active Hub, which is the same assumption OQ-CRY-6 leaves open for DM invites. Resolving OQ-CRY-6 decides whether these two frames need a cross-Hub variant or whether a DM always lives on the inviter's Home Hub.

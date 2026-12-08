@@ -92,7 +92,7 @@ Passband uses a clean, zero-CLA dual-boundary license strategy:
 
 ### Milestone 1 (Dogfoodable Vertical Slice)
 - Complete RFC suite (`000`–`008`) and conformance test harness (`passband-conformance`) including exhaustive DAG naming invariant sweep.
-- `passband-proto`, `passband-dag`, `passband-crypto` (identities, signatures, X-Wing OpenMLS DMs & private groups, verifiable history catch-up bundles).
+- `passband-proto`, `passband-dag`, `passband-crypto` (identities, signatures, X-Wing OpenMLS DMs & private groups, verifiable history catch-up bundles), and the authenticated MLS delivery wire contract that carries them (RFC 002 §3.4).
 - `passband-hub` backed by PostgreSQL (CNPG-ready migrations) supporting the six Layer 2 operations of RFC 001 §3.3 (`Post`, `Preview`, `Name`, `Move`, `Rename`, `Unname`), `Crystallize` nodes (a `NodeKind` authored through `Post`, not a seventh operation), Stream + Board lenses, binary QUIC/WebTransport + WS delta sync, and self-served `/source.git`.
 - `passband-core` with local SQLite + FTS5 cache, optimistic writes, UniFFI bridge, and pluggable Link Handlers (OpenGraph/oEmbed + domain extractors).
 - Protocol-native Agent Principals, layered prompts, `Proposal` frames, and a thin MCP/API bridge.

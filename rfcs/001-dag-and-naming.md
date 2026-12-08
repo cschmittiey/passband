@@ -169,7 +169,7 @@ Wire errors for actionable refusals carry stable enum codes (never parsed from p
 - `EmptyTops` *(added)*: `Preview`, `Name`, or `Move` was called with no `tops`.
 - `ClockSkew { hub_now_ms: i64 }` *(added)*: `authored_at_ms` is outside the window in §2.5.
 
-Refusals outside the naming layer are defined with their RFCs: `NonceReuse` (RFC 003 §2.3), and `PermissionDenied` plus the Proposal status codes (RFC 005 §6).
+Refusals outside the naming layer are defined with their RFCs: `NonceReuse` (RFC 003 §2.3), `Mls` and its sub-codes (RFC 002 §3.4.9), and `PermissionDenied` plus the Proposal status codes (RFC 005 §6).
 
 ### 3.6 Verifiable Layer 2 (`SignedNamingOp` Log — Resolves OQ-DAG-7)
 To ensure Mirror Hubs never have to trust an Active Hub's Layer 2 state blindly, to let E2EE clients replay topic carving locally (RFC 002 OQ-CRY-5), and to enable cryptographic post-hoc Hub resurrection from client caches (RFC 003 §1.4), every mutating Layer 2 naming operation (`CreateTopic`, `Name`, `Move`, `Rename`, `Unname`) is an **actor-signed `SignedNamingOp` record** appended to the Space's ordered event log:
