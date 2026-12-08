@@ -10,9 +10,12 @@ as the verified `SignedNamingOp` suffix" paragraph, which is exactly the sentenc
 the §5 clarification below has to amend. Landing a second rewrite of that
 paragraph in another PR would make both unreviewable, so the contract change is
 spelled out here and left for the owner to apply — or to reject — as one piece.
-(#83's other RFC 003 hunk starts at line 68 but changes `mls_key_packages` and
-`mls_messages`; the `merge_homes` row on lines 66-68 is untouched context there.
-No open PR edits RFC 001 §5.)
+This is the *only* line that forces the separation, and it is worth being exact
+about the rest: #83's other RFC 003 hunk starts at line 68 but changes
+`mls_key_packages` and `mls_messages`, so the `merge_homes` row on lines 66-68 is
+untouched context there; and #83's one RFC 001 hunk is at line 169 (§4,
+refusals), not in §5 (234-280), which is where this decision's requirement text
+would land.
 
 ---
 
