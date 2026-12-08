@@ -27,9 +27,12 @@ Checks performed on every row:
     header admits the one exemption its own bullet grants, §3.4.7 refuses only
     on facts the Hub is allowed to know and never promises a reply no frame can
     carry, §3.4.4 states the trigger for both mandatory key-package refusals,
-    and OQ-CRY-11 reads as decided rather than open. A vector set can decode
-    perfectly and still be contradicted by the sentence that tells an
-    implementer what to assert; that class of defect is checked here too.
+    OQ-CRY-11 reads as decided rather than open, `MlsWelcomeFetch.after_seq` is
+    an exclusive cursor whose empty batch is not a delivery, and acceptance
+    criteria 5 and 7 assert the cursor boundary and the full nonce key. A vector
+    set can decode perfectly and still be contradicted by the sentence that
+    tells an implementer what to assert; that class of defect is checked here
+    too.
 
 Usage: scripts/check-mls-vectors.py [path/to/002-identity-and-crypto.md]
        scripts/check-mls-vectors.py --self-test
@@ -773,6 +776,125 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
         "answer is testable",
     )
 
+    # --- round 7: the cursor boundary and the nonce key's full shape --------
+    # Round 5 asked for acceptance coverage of the idempotency key and round 7
+    # found criterion 7 byte-for-byte unchanged while the normative rule grew, so
+    # an implementation could satisfy every criterion by keying on
+    # `(space, nonce)`. Same class for `after_seq`: the frame carried a cursor the
+    # matrix never mentioned, so two hubs could differ on whether a Welcome at
+    # exactly the cursor is served, and on whether an empty batch ends the role.
+
+    checker.check(
+        "strictly greater" in welcome,
+        "§3.4.5 never says whether `after_seq` is inclusive or exclusive: it must define the "
+        "eligible set as Welcomes sequenced at a seq *strictly greater* than `after_seq`, or an "
+        "implementation that returns the Welcome at exactly the cursor contradicts one that "
+        "does not",
+    )
+    checker.check(
+        "not a delivery" in welcome,
+        "§3.4.5 must state that an empty `MlsWelcomeBatch` is not a delivery — otherwise a "
+        "cursor-filtered fetch that returns nothing retires the hint, ends `invited` and purges "
+        "the joiner's packages (§3.4.14), so a joiner loses its only Welcome by asking early",
+    )
+    checker.check(
+        "empty** `welcomes` array" in welcome or "empty** `welcomes` array" in text,
+        "§3.4.5's matrix must name what a role-holding addressee gets when every matching hint "
+        "is at or below the cursor: a well-formed `MlsWelcomeBatch` with an empty `welcomes` "
+        "array, not a refusal",
+    )
+    join_section = _section(text, "#### 3.4.14 The join path", "\n## ")
+    checker.check(
+        "non-empty `MlsWelcomeBatch`" in join_section,
+        "§3.4.14 ends the `invited` role on the first fetch \"that returns a Welcome\", which an "
+        "empty batch must not do: it must say the role ends on a **non-empty** `MlsWelcomeBatch`",
+    )
+    checker.check(
+        "`after_seq` MUST be an exclusive cursor" in text,
+        "REQ-CRY-15 must carry the `after_seq` boundary as a normative requirement, not only as "
+        "§3.4.5 prose; the cursor is on the wire",
+    )
+
+    criterion5 = criteria.get(5)
+    if criterion5 is None:
+        checker.check(False, "acceptance criterion 5: not found in §3.4.13")
+    else:
+        for present, why in (
+            (
+                "after_seq" in criterion5 and "S - 1" in criterion5,
+                "criterion 5 tests no nonzero cursor, so the `after_seq` boundary is unasserted: "
+                "it must fetch at `after_seq = S` (empty batch, nothing ends) and then at "
+                "`after_seq = S - 1` (the Welcome, hint retired, role ended) for a Welcome at "
+                "`seq = S`",
+            ),
+            (
+                "empty" in criterion5,
+                "criterion 5 must assert that the fetch at the cursor returns an empty "
+                "`welcomes` array rather than the Welcome, and that it ends nothing",
+            ),
+            (
+                "is not a delivery" in criterion5,
+                "criterion 5 must say plainly that an empty batch is not a delivery, so an "
+                "implementer does not retire the hint or end the role on it",
+            ),
+        ):
+            checker.check(present, why)
+
+    criterion7 = criteria.get(7)
+    if criterion7 is None:
+        checker.check(False, "acceptance criterion 7: not found in §3.4.13")
+    else:
+        for present, why in (
+            (
+                "same* principal" in criterion7 or "same principal" in criterion7,
+                "criterion 7 must assert that two authenticated devices may reuse one nonce "
+                "independently (§3.4.6 rule 3); without it a hub keyed on `(space, nonce)` "
+                "passes every criterion and refuses a legitimate second device's submit as "
+                "`NonceReuse`",
+            ),
+            (
+                "kind" in criterion7 and "namespace" in criterion7,
+                "criterion 7 must assert that the commit and message nonce namespaces are "
+                "independent, so a hub whose key omits `kind` fails rather than silently "
+                "shadowing one submit with the other",
+            ),
+            (
+                "deduplicated = true" in criterion7 and "epoch advanced" in criterion7,
+                "criterion 7 must assert that an identical commit retry deduplicates even after "
+                "the epoch advanced, which is what makes §3.4.6's dedup-before-epoch-check "
+                "ordering testable",
+            ),
+            (
+                "NonceReuse" in criterion7 and "`welcome`" in criterion7,
+                "criterion 7 must assert that the same commit key with a changed `welcome` or "
+                "`addressed` set is `Mls(NonceReuse { existing_seq })` and stores nothing, or a "
+                "changed Welcome can be silently dropped",
+            ),
+        ):
+            checker.check(present, why)
+    checker.check(
+        "precedes the epoch check" in ack,
+        "§3.4.6 rule 3 must state that the deduplication lookup runs before rule 1's "
+        "source-epoch check: otherwise a retry of a commit that already landed is refused as "
+        "stale, and rule 6's \"re-send only submits it holds no ack for\" cannot be implemented",
+    )
+    req16 = re.search(r"\*\*`REQ-CRY-16`[^\n]*", text)
+    rule1 = re.search(r"(?m)^1\. \*\*A commit is labeled[^\n]*", text)
+    for found, why in (
+        (
+            req16 is not None and "equal retry" in req16.group(0),
+            "REQ-CRY-16 still says an off-epoch commit is refused, without the equal-retry "
+            "carve-out REQ-CRY-17 needs: a normative requirement that refuses what another "
+            "normative requirement promises to re-acknowledge is unsatisfiable",
+        ),
+        (
+            rule1 is not None and "equal retry" in rule1.group(0),
+            "§3.4.6 rule 1 states the off-epoch refusal without the equal-retry exception of "
+            "rule 3, so the two rules read as contradictory",
+        ),
+    ):
+        checker.check(found, why)
+
     return checker
 
 
@@ -841,6 +963,13 @@ SELF_TEST_CASES = (
     "an `invited` role that never ends (round-6 F1)",
     "a hinted Welcome served to a caller with no role (round-6 F1/F2)",
     "OQ-CRY-12 still asking the decided join-path question (round-6 F1)",
+    "an inclusive `after_seq` boundary (round-7 defect 2)",
+    "an empty Welcome batch treated as a delivery (round-7 defect 2)",
+    "a criterion 5 that never asserts an empty-batch result (round-7 defect 2)",
+    "a criterion 5 with no nonzero cursor (round-7 defect 2)",
+    "a criterion 7 that never asserts the device in the key (round-7 defect 1)",
+    "a dedup lookup after the epoch check (round-7 defect 1)",
+    "a normative refusal that re-refuses a duplicate (round-7 defect 1)",
 )
 
 
@@ -1013,6 +1142,74 @@ def _self_test(path: Path) -> int:
             "it changes the publish frame and vector row 1.",
             "- **OQ-CRY-12 The pre-membership join path.** Owner decision required before any "
             "implementation of criterion 5 can be written.",
+        ),
+        # --- round 7: the cursor boundary and the nonce key's full shape ------
+        "an inclusive `after_seq` boundary (round-7 defect 2)": text.replace(
+            "The **eligible** subset is those candidates whose Welcome was sequenced at a `seq` "
+            "**strictly greater** than `after_seq`",
+            "The **eligible** subset is those candidates whose Welcome was sequenced at a `seq` "
+            "greater than or equal to `after_seq`",
+        ),
+        "an empty Welcome batch treated as a delivery (round-7 defect 2)": text.replace(
+            "  - **Only a non-empty batch is a delivery.** A `MlsWelcomeBatch` whose `welcomes` "
+            "array is non-empty retires exactly the hints it returned and, for an `invited` "
+            "device, ends the role and purges that device's unconsumed packages in `S` "
+            "(§3.4.14). An **empty** `MlsWelcomeBatch` is not a delivery and changes nothing: no "
+            "hint is retired, no role ends, no package is purged. This is what makes a "
+            "cursor-filtered call safe to repeat, and it is what criterion 5 asserts.",
+            "  - **Every `MlsWelcomeBatch` is a delivery.** A batch retires exactly the hints it "
+            "matched, whatever its `welcomes` array contains.",
+        ).replace(
+            "The role ends at the earlier of two events: the first `MlsWelcomeFetch` that "
+            "**returns that device a non-empty `MlsWelcomeBatch`** for `S` — the same delivery "
+            "that retires the hint (§3.4.5, `REQ-CRY-15`) — or the expiry of the invite that "
+            "granted it. A call that answers `MlsWelcomeBatch` with an **empty** `welcomes` "
+            "array is not a delivery (§3.4.5), so a joiner whose only Welcome sits at or below "
+            "its cursor keeps `invited` and keeps its packages until it fetches above the cursor "
+            "or the invite expires.",
+            "The role ends at the earlier of two events: the first `MlsWelcomeFetch` for `S`, or "
+            "the expiry of the invite that granted it.",
+        ),
+        "a criterion 5 that never asserts an empty-batch result (round-7 defect 2)": text.replace(
+            "returns `MlsWelcomeBatch` with an **empty** `welcomes` array, leaves the hint "
+            "un-retired, keeps D2 `invited` and keeps its unconsumed packages fetchable by a "
+            "member — an empty batch is not a delivery (§3.4.5);",
+            "returns `MlsWelcomeBatch`, leaves the hint un-retired and keeps D2 `invited`;",
+        ),
+        "a criterion 5 with no nonzero cursor (round-7 defect 2)": text.replace(
+            "D2's next fetch at `after_seq = S - 1` returns the Welcome",
+            "D2's next fetch returns the Welcome",
+        ),
+        "a criterion 7 that never asserts the device in the key (round-7 defect 1)": text.replace(
+            "   - **Two authenticated devices may reuse one nonce.** Devices A and B of the *same* "
+            "principal both submit, each with `caller_nonce = N` and identical semantic fields. "
+            "Both are accepted and receive **different** `seq`s, each with `deduplicated = "
+            "false`: the key includes the authenticated `(principal, device_seq)` from `Hello`, "
+            "so B's submit is a distinct submit and must never be deduplicated against A's or "
+            "refused as `NonceReuse`. Then have B re-send its identical submit and assert it "
+            "returns B's own `seq`, not A's.",
+            "   - **Nonces are unique per Space.** A second submit with an already-used nonce is "
+            "deduplicated or refused.",
+        ),
+        "a dedup lookup after the epoch check (round-7 defect 1)": text.replace(
+            "   **The deduplication lookup precedes the epoch check of rule 1.** A retry equal to "
+            "a commit already sequenced at `seq` returns that `seq` with `deduplicated = true`, "
+            "and is **not** refused with `Mls(EpochChanged)` even though its `source_epoch` is no "
+            "longer the Space's current group epoch.",
+            "   **The epoch check precedes the deduplication lookup.** A retry of a commit whose "
+            "`source_epoch` is no longer current is refused with `Mls(EpochChanged)`.",
+        ),
+        "a normative refusal that re-refuses a duplicate (round-7 defect 1)": text.replace(
+            " — except that a submit which `REQ-CRY-17`'s idempotency lookup recognises as an "
+            "equal retry of a commit already sequenced for that device and nonce is "
+            "re-acknowledged with its original `seq` rather than refused.",
+            ".",
+        ).replace(
+            " The one exception is not a second commit: rule 3's idempotency lookup runs first, "
+            "so an **equal retry** of a commit this device already sequenced is answered with "
+            "that commit's original `seq` and `deduplicated = true` instead of being refused, "
+            "even though its `source_epoch` is now stale.",
+            "",
         ),
     }
 
