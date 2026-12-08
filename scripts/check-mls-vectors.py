@@ -20,7 +20,13 @@ Checks performed on every row:
   * the cross-field rules hold: no gap in the sync batch (§3.4.2 rule 1),
     a commit ack carries the source epoch (§3.4.6), a commit that addresses
     devices carries a Welcome and vice versa (§3.4.6 rule 7), chunk offsets are
-    monotone and the last chunk completes `total_len` (§3.4.8 rules 2 and 3).
+    monotone and the last chunk completes `total_len` (§3.4.8 rules 2 and 3);
+  * the normative prose agrees with the vectors and with itself: acceptance
+    criterion 6's `expected` is the source epoch plus one, §3.4.10's header
+    admits the one exemption its own bullet grants, and §3.4.7 refuses only on
+    facts the Hub is allowed to know. A vector set can decode perfectly and
+    still be contradicted by the sentence that tells an implementer what to
+    assert; that class of defect is checked here too.
 
 Usage: scripts/check-mls-vectors.py [path/to/002-identity-and-crypto.md]
        scripts/check-mls-vectors.py --self-test
@@ -373,6 +379,108 @@ class Checker:
             )
 
 
+def _criteria(text: str) -> dict[int, str]:
+    """The numbered acceptance criteria of §3.4.13, by number."""
+    section = text.split("#### 3.4.13 Acceptance criteria for the later real-session implementation", 1)
+    if len(section) != 2:
+        return {}
+    body = section[1].split("\n## ", 1)[0]
+    marks = list(re.finditer(r"(?m)^(\d+)\. \*\*", body))
+    out: dict[int, str] = {}
+    for i, mark in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        out[int(mark.group(1))] = body[mark.start() : end]
+    return out
+
+
+def _section(text: str, start: str, end: str) -> str:
+    try:
+        return text.split(start, 1)[1].split(end, 1)[0]
+    except IndexError:
+        return ""
+
+
+def _prose_contract(checker: Checker, text: str) -> Checker:
+    """Rules that tie §3.4's normative prose to the vectors and to itself.
+
+    A decode check cannot see a contradiction between two sentences, and three
+    review rounds each found one: an acceptance criterion that kept an old
+    epoch rule after the normative rule *and* the golden vector had been
+    corrected, a section header that denied an exemption its own bullet grants,
+    and a refusal that presupposed a fact the same section forbids the Hub to
+    learn. Each is cheap to state, so each is stated here — the point is that
+    the next contributor who reverts one gets a `FAIL` naming the section
+    instead of a reviewer noticing it again.
+    """
+    criteria = _criteria(text)
+
+    criterion6 = criteria.get(6)
+    if criterion6 is None:
+        checker.check(False, "acceptance criterion 6: not found in §3.4.13")
+    else:
+        checker.check(
+            "plus one" in criterion6,
+            "acceptance criterion 6 must state that `expected` is the source epoch plus one — "
+            "the epoch to re-stage from (§3.4.6 rule 2, golden row 24 [2, 8, 7]). Naming the "
+            "source epoch itself contradicts both the rule and the vector",
+        )
+        # The exact regression: a bare equality claim on `expected`, which is what
+        # round 1 corrected in rule 2 and round 3 found still sitting here.
+        tail = criterion6.split("equal to the source epoch", 1)
+        bare = len(tail) == 2 and "plus one" not in tail[1][:40]
+        checker.check(
+            not bare,
+            "acceptance criterion 6 says `expected` is \"equal to the source epoch\" without "
+            "\"plus one\"; §3.4.6 rule 2 and golden row 24 both put expected at got + 1",
+        )
+        checker.check(
+            "`got`" in criterion6,
+            "acceptance criterion 6 must name `got` as the source epoch that was refused, "
+            "not only `expected` (§3.4.6 rule 2)",
+        )
+
+    header = re.search(r"`REQ-CRY-20`\. No frame here is exempt[^\n]*", text)
+    if header is None:
+        checker.check(False, "§3.4.10: the REQ-CRY-20 opening sentence was not found")
+    else:
+        checker.check(
+            "except" in header.group(0),
+            "§3.4.10's opening sentence denies any exemption, but bullet 4 of that subsection "
+            "and REQ-CRY-20 both name `MlsWelcomeFetch` as exactly one (§3.4.5): it must say "
+            "\"except as a bullet below states\"",
+        )
+
+    history = _section(text, "#### 3.4.7 History delivery", "#### 3.4.8")
+    checker.check(
+        bool(history),
+        "§3.4.7 History delivery: section not found",
+    )
+    checker.check(
+        "already-consumed" not in history,
+        "§3.4.7 refuses an `already-consumed` bundle, but nothing in §3.4 consumes one and the "
+        "recipient is inside the seal, so a per-recipient single-use rule is not expressible "
+        "at the Hub (OQ-CRY-11)",
+    )
+    checker.check(
+        "HPKE open" in history,
+        "§3.4.7 forbids the Hub to infer the recipient, so it must name the enforceable "
+        "observable — the non-addressee fails at the HPKE open — rather than a Hub-side refusal "
+        "on a fact the Hub cannot see",
+    )
+
+    criterion10 = criteria.get(10)
+    if criterion10 is None:
+        checker.check(False, "acceptance criterion 10: not found in §3.4.13")
+    else:
+        checker.check(
+            "HPKE open" in criterion10,
+            "acceptance criterion 10 must bind recipient refusal to the seal (the HPKE open), "
+            "not to a Hub that §3.4.7 forbids from knowing the recipient",
+        )
+
+    return checker
+
+
 def run(text: str) -> tuple[int, list[str], dict[int, tuple[str, int, str]]]:
     """Check the vector table in `text`. Returns (exit, failures, rows)."""
     rows = load_rows_from(text)
@@ -409,6 +517,7 @@ def run(text: str) -> tuple[int, list[str], dict[int, tuple[str, int, str]]]:
             decoded[number] = value
 
     checker = _cross_field(checker, decoded)
+    checker = _prose_contract(checker, text)
     return (1 if checker.failures else 0), checker.failures, rows
 
 
@@ -420,6 +529,9 @@ SELF_TEST_CASES = (
     "a commit ack carrying the destination epoch (round-1 defect 5)",
     "a Welcome that disagrees with addressed (round-1 defect 6)",
     "the acceptance criterion's tag range",
+    "a criterion 6 that names the source epoch as `expected` (round-3 defect 1)",
+    "a §3.4.10 header denying the exemption (round-3 defect 2)",
+    "a §3.4.7 refusal the Hub cannot enforce (round-3 defect 3)",
 )
 
 
@@ -476,6 +588,23 @@ def _self_test(path: Path) -> int:
         # `welcome: null` while `addressed` still names a device: §3.4.6 rule 7
         "a Welcome that disagrees with addressed (round-1 defect 6)": replace_row(
             4, [14, [*payload_of(4)[:4], None, payload_of(4)[5]]]
+        ),
+        # --- round 3: prose that contradicts the vectors or itself -----------
+        "a criterion 6 that names the source epoch as `expected` (round-3 defect 1)": text.replace(
+            "with `expected` equal to the source epoch **plus one** — the epoch to re-stage "
+            "from (§3.4.6 rule 2) — and `got` equal to the source epoch it submitted,",
+            "with `expected` equal to the source epoch,",
+        ),
+        "a §3.4.10 header denying the exemption (round-3 defect 2)": text.replace(
+            "No frame here is exempt from an existing rule **except as a bullet below states**,",
+            "No frame here is exempt from an existing rule,",
+        ),
+        "a §3.4.7 refusal the Hub cannot enforce (round-3 defect 3)": text.replace(
+            "An unknown, expired, or otherwise unavailable bundle",
+            "An unknown, expired, already-consumed, or otherwise unavailable bundle",
+        ).replace(
+            "The observable is that the non-addressee's HPKE open fails.",
+            "The observable is that the non-addressee is refused.",
         ),
     }
 

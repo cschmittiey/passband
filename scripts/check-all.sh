@@ -28,9 +28,11 @@ cargo fmt --all -- --check
 # RFC 002 §3.4.11's worked vectors are the only evidence §3.4's frame grammar
 # offers, so a vector that disagrees with the grammar is a spec defect, not a
 # typo. This decodes every row with an independent strict canonical-CBOR
-# decoder and checks it against the declared shape and the section's
-# cross-field rules. Pure stdlib, no build required.
-step "RFC 002 §3.4.11 vectors match the §3.4.3 grammar"
+# decoder, checks it against the declared shape and the section's cross-field
+# rules, and checks that the normative prose (acceptance criterion 6, §3.4.10's
+# exemption header, §3.4.7's refusal shape) still agrees with them. Pure
+# stdlib, no build required.
+step "RFC 002 §3.4.11 vectors and prose match the §3.4.3 grammar"
 python3 "$ROOT/scripts/check-mls-vectors.py"
 
 # The check above is only useful if a defect comes out as a named rule rather
