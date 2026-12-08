@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
 # Sabotage runs for the #92 core surface. Each mutation removes one guard and
 # must make the named test FAIL. A "MISSED" line means the test does not bite.
+#
+# Usage: scripts/sabotage-92-core.sh   (from anywhere; it cds to the repo root)
 set -uo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 # Snapshot the tree instead of `git checkout`: the point of the sweep is to
 # mutate *uncommitted* work too, and `git checkout` would silently throw it away.
