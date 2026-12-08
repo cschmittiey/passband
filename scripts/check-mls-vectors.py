@@ -444,6 +444,13 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
             "acceptance criterion 6 must name `got` as the source epoch that was refused, "
             "not only `expected` (§3.4.6 rule 2)",
         )
+        # Round 5: the multi-epoch-stale case, where expected != got + 1.
+        checker.check(
+            "two epochs back" in criterion6 or "multi-epoch" in criterion6,
+            "acceptance criterion 6 only asserts the adjacent race; §3.4.6 rule 2 defines "
+            "`expected` as the Space's current group epoch, so a submit several epochs stale "
+            "must be asserted too or an implementation can satisfy the letter with got + 1",
+        )
 
     header = re.search(r"`REQ-CRY-20`\. No frame here is exempt[^\n]*", text)
     if header is None:
@@ -577,6 +584,148 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
                 f"encodes it has an acceptance test rather than only a rule",
             )
 
+    # --- round 5: the join path, the refusal matrix, hint lifetime, and the
+    # idempotency key -------------------------------------------------------
+    welcome = _section(text, "#### 3.4.5 Welcome routing", "#### 3.4.6")
+    checker.check(bool(welcome), "§3.4.5 Welcome routing: section not found")
+
+    # F3: hint retention must be bounded and must not be tied to the commit.
+    checker.check(
+        "discarded with the commit" not in text and "MUST NOT persist past it" not in text,
+        "§3.4.5/REQ-CRY-15 still tie a Welcome hint's lifetime to the commit (\"discarded with "
+        "the commit\", \"MUST NOT persist past it\"), but commits stay replayable, so that "
+        "defines no delivery window at all — it must be first successful fetch or the TTL",
+    )
+    checker.check(
+        "Welcome TTL" in welcome,
+        "§3.4.5 must pin a concrete Welcome-hint lifetime (first successful fetch, or the "
+        "Welcome TTL — the same operator interval as history bundles), not leave it undefined",
+    )
+    checker.check(
+        "first `MlsWelcomeFetch`" in welcome or "first successful fetch" in welcome,
+        "§3.4.5 must end the hint's life on the addressed device's first successful fetch, "
+        "otherwise a joiner re-fetches a Welcome it already joined with and the Hub keeps the "
+        "per-device graph OQ-CRY-8 asks about for the whole TTL",
+    )
+
+    # F2: one outcome matrix, and no existence oracle for a hint-less non-member.
+    for phrase, why in (
+        (
+            "Mls(WelcomeNotAddressed)",
+            "§3.4.5/§3.4.13 no longer say what a hint-less *member* gets",
+        ),
+        (
+            "the caller has no role",
+            "§3.4.5 must distinguish a hint-less member (WelcomeNotAddressed) from a hint-less "
+            "no-role caller (the uniform NotEncryptedSpace), or a non-member can use "
+            "`MlsWelcomeFetch` to test whether a Space exists",
+        ),
+    ):
+        checker.check(
+            phrase in welcome,
+            f"§3.4.5's refusal matrix: {why}",
+        )
+
+    criterion4 = criteria.get(4)
+    if criterion4 is None:
+        checker.check(False, "acceptance criterion 4: not found in §3.4.13")
+    else:
+        checker.check(
+            "hint names the caller's own device" in criterion4,
+            "acceptance criterion 4 still refuses every no-role `MlsWelcomeFetch`, including "
+            "the hinted joiner, whom criterion 5 requires to succeed; it must carve the "
+            "hinted case out explicitly",
+        )
+        checker.check(
+            "§3.4.14" in criterion4 or "3.4.14" in criterion4,
+            "acceptance criterion 4 refuses `MlsKeyPackagePublish` to a device with no role "
+            "while a joiner must publish before the Add; the unresolved join path must be "
+            "pointed at (§3.4.14) rather than silently contradicting criterion 5",
+        )
+
+    # F1: the gap has to be written down somewhere, not left as a hole.
+    checker.check(
+        "#### 3.4.14" in text,
+        "§3.4 has no subsection recording that a no-role joiner cannot publish the KeyPackages "
+        "an `Add` requires; F1 is a real hole in the join path and must be stated, even when "
+        "the shape chosen is an owner decision",
+    )
+    join = _section(text, "#### 3.4.14", "\n## ")
+    checker.check(
+        "OQ-CRY-12" in join or "Owner decision" in join,
+        "§3.4.14 must record the join path as an open owner decision (OQ-CRY-12), not present "
+        "one shape as though it had been chosen",
+    )
+
+    # F5: idempotency key and per-kind equality.
+    ack = _section(text, "#### 3.4.6 Commit and application cursors", "#### 3.4.7")
+    checker.check(
+        "(space, caller_nonce)" not in text,
+        "§3.4.6/REQ-CRY-17 still key idempotency on `(space, caller_nonce)`, which omits the "
+        "authenticated device: RFC 003 scopes it by `(space_id, submitter_device, "
+        "envelope_nonce)`, and device B reusing device A's nonce must be a distinct submit",
+    )
+    checker.check(
+        "device_seq" in ack and "caller_nonce" in ack,
+        "§3.4.6 rule 3 must key idempotency on the authenticated `(principal, device_seq)` plus "
+        "the caller nonce",
+    )
+    checker.check(
+        "kind" in ack,
+        "§3.4.6 rule 3 must say whether `kind` separates the commit and message nonce "
+        "namespaces; leaving it unstated lets a commit silently shadow a message",
+    )
+    checker.check(
+        "`welcome` and `addressed`" in ack or "source_epoch`, `commit`, `welcome`" in ack,
+        "§3.4.6 rule 3 must define request equality per kind: a commit's fields are "
+        "`source_epoch`, `commit`, `welcome` and `addressed`, so \"same ciphertext\" is not an "
+        "equality test for it and a changed Welcome would be silently dropped",
+    )
+    req17 = re.search(r"\*\*`REQ-CRY-17`[^\n]*", text)
+    if req17 is None:
+        checker.check(False, "REQ-CRY-17: not found in §5")
+    else:
+        checker.check(
+            "device_seq" in req17.group(0) and "kind" in req17.group(0),
+            "REQ-CRY-17 still keys idempotency without the authenticated device and the submit "
+            "kind, so the normative requirement contradicts §3.4.6 rule 3",
+        )
+
+    # F7: "no reply" contradicts the refusals the same section requires.
+    for banned, why in (
+        (
+            "the Hub sends no reply",
+            "§3.4.7 says the Hub sends no reply to a history put, but the same bullets require "
+            "`Mls(CiphertextHashMismatch)`, `Mls(NotEncryptedSpace)`, `PermissionDenied` and a "
+            "deposed-Hub refusal; it must say no *success acknowledgement*",
+        ),
+        (
+            "no frame answers it",
+            "acceptance criterion 10 says no frame answers a history put, which is false for a "
+            "failed put; it must say no *success* acknowledgement and name the refusal",
+        ),
+    ):
+        checker.check(banned not in text, why)
+    checker.check(
+        "no success acknowledgement" in text,
+        "§3.4.7 and criterion 10 must say a history put has no *success* acknowledgement, with "
+        "a failed put answered by the applicable `Refusal`",
+    )
+
+    # F6: the enumeration comparison must be device-to-device, not device-to-Space.
+    checker.check(
+        "indistinguishable from a fetch for a device in a Space the caller may not read" not in text,
+        "§3.4.4 rule 5/REQ-CRY-14 compare an empty inventory to a Space the caller may not "
+        "read, but those answers are deliberately different (an empty batch vs "
+        "`Mls(NotEncryptedSpace)`); the property is device-to-device indistinguishability",
+    )
+    checker.check(
+        "unknown `device_seq`" in keypackages or "never published" in keypackages,
+        "§3.4.4 rule 5 must name the cases that share one empty batch — exhausted stock, "
+        "unknown `device_seq`, and a device that never published here — so the empty-batch "
+        "answer is testable",
+    )
+
     return checker
 
 
@@ -635,6 +784,11 @@ SELF_TEST_CASES = (
     "a history put promising a reply (round-4 defect 2)",
     "a bundle hash bound to nothing (round-4 defect 3)",
     "a mandatory refusal with no trigger (round-4 defect 4)",
+    "a hint lifetime tied to the commit (round-5 defect 3)",
+    "a hint-less non-member answered like a member (round-5 defect 2)",
+    "idempotency keyed without the device (round-5 defect 5)",
+    "a history put with no reply at all (round-5 defect 7)",
+    "an enumeration claim comparing a device to a Space (round-5 defect 6)",
 )
 
 
@@ -694,9 +848,9 @@ def _self_test(path: Path) -> int:
         ),
         # --- round 3: prose that contradicts the vectors or itself -----------
         "a criterion 6 that names the source epoch as `expected` (round-3 defect 1)": text.replace(
-            "with `expected` equal to the source epoch **plus one** — the epoch to re-stage "
-            "from (§3.4.6 rule 2) — and `got` equal to the source epoch it submitted,",
-            "with `expected` equal to the source epoch,",
+            "`expected` is the Space's current group epoch — in this single-race case the "
+            "source epoch plus one — and `got` is the source epoch it submitted",
+            "`expected` is equal to the source epoch and `got` is the source epoch it submitted",
         ),
         "a §3.4.10 header denying the exemption (round-3 defect 2)": text.replace(
             "No frame here is exempt from an existing rule **except as a bullet below states**,",
@@ -715,8 +869,8 @@ def _self_test(path: Path) -> int:
             "- **OQ-CRY-11 Hub-enforced history-bundle recipient binding.**",
         ),
         "a history put promising a reply (round-4 defect 2)": text.replace(
-            "uploads a `SealedHistoryBundle` as opaque bytes and is **fire-and-forget**",
-            "uploads a `SealedHistoryBundle` as opaque bytes and returns its `bundle_hash`",
+            "**fire-and-forget in the success case**: the Hub sends **no success acknowledgement**",
+            "**fire-and-forget**: the Hub sends no reply",
         ),
         "a bundle hash bound to nothing (round-4 defect 3)": text.replace(
             "the Hub MUST check `bundle_hash == BLAKE3(sealed)` before it stores a bundle",
@@ -729,6 +883,43 @@ def _self_test(path: Path) -> int:
         ).replace(
             "**The publish-side refusal is `Mls(DeviceNotEligible { principal, device_seq })`**",
             "The publish-side refusal is implementation-defined",
+        ),
+        # --- round 5: the join path, the matrix, hint life, idempotency ------
+        "a hint lifetime tied to the commit (round-5 defect 3)": text.replace(
+            "**A hint has a bounded lifetime, and it is not the commit's.**",
+            "Hints MUST be discarded with the commit they accompany. They are not history and "
+            "MUST NOT persist past it.",
+        ).replace(
+            "the Welcome TTL — the same operator-configured interval the Hub already applies to "
+            "history bundles (`HistoryBlobs`'s `ttl_secs`), so one operator setting bounds both "
+            "ephemeral namespaces",
+            "the commit's replay window",
+        ),
+        "a hint-less non-member answered like a member (round-5 defect 2)": text.replace(
+            "  - **No hint names the session's own device, and the caller has a role in the Space** "
+            "→ `Mls(WelcomeNotAddressed)`.",
+            "  - **No hint names the session's own device** → `Mls(WelcomeNotAddressed)` whatever "
+            "the caller's role.",
+        ).replace(
+            "  - **No hint names the session's own device, and the caller has no role** → the "
+            "uniform `Mls(NotEncryptedSpace)` of §3.4.9,",
+            "  A non-member is refused with the uniform `Mls(NotEncryptedSpace)` of §3.4.9,",
+        ),
+        "idempotency keyed without the device (round-5 defect 5)": text.replace(
+            "The key is **`(space, principal, device_seq, kind, caller_nonce)`**",
+            "The key is **`(space, caller_nonce)`**",
+        ),
+        "a history put with no reply at all (round-5 defect 7)": text.replace(
+            "**fire-and-forget in the success case**: the Hub sends **no success acknowledgement**",
+            "**fire-and-forget**: the Hub sends no reply",
+        ),
+        "an enumeration claim comparing a device to a Space (round-5 defect 6)": text.replace(
+            "A fetch for a device whose fresh stock is exhausted, a fetch for a `device_seq` that "
+            "is unknown to this Space, and a fetch for a `(principal, device_seq)` that never "
+            "published here MUST all return the same well-formed `MlsKeyPackageBatch`",
+            "A fetch for a device with no packages MUST be indistinguishable from a fetch for a "
+            "device in a Space the caller may not read, and returns the same well-formed "
+            "`MlsKeyPackageBatch`",
         ),
     }
 
