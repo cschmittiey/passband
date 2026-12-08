@@ -530,24 +530,26 @@ final class UnreadTests: XCTestCase {
         model.deck.query = "car"
         XCTAssertEqual(model.deckItems.count, 1)
         let carve = try XCTUnwrap(model.deckItems.first)
-        XCTAssertFalse(carve.isAvailable, "a carve still cannot run in this build")
-        XCTAssertEqual(carve.detail, DeckVerb.carve.missing)
-        XCTAssertFalse(
-            carve.detail.contains("M1-13c"),
-            "the selection surface exists now (M1-13c); the remaining gap is this app's wiring"
-        )
-        XCTAssertTrue(
-            carve.detail.contains("CreateTopic"),
-            "the reason names the call the follow-up has to use"
-        )
-        XCTAssertFalse(
-            carve.detail.contains("the FFI has no CreateTopic"),
-            "core exposes CreateTopic now; the app must not claim otherwise"
-        )
+        XCTAssertTrue(carve.isAvailable, "the carve flow is wired, so the verb runs")
+        XCTAssertEqual(carve.detail, DeckVerb.carve.summary, "an available verb says what it does")
+        XCTAssertNil(DeckVerb.carve.missing)
+
+        // Choosing it opens the Structure pane in selection mode, where Preview and
+        // Approve actually live — the deck never commits anything itself.
+        XCTAssertTrue(model.runHighlightedDeckItem())
+        XCTAssertFalse(model.deckPresented)
+        XCTAssertTrue(model.inspectorPresented)
+        XCTAssertEqual(model.inspectorMode, .structure)
+        XCTAssertTrue(model.selectionMode)
+        XCTAssertEqual(model.carveFlow.verb, .name)
 
         // An unavailable verb runs nothing and leaves the deck open.
+        model.openDeck()
+        model.deck.query = "crys"
+        XCTAssertEqual(model.deckItems.count, 1)
         XCTAssertFalse(model.runHighlightedDeckItem())
         XCTAssertTrue(model.deckPresented)
+        model.closeDeck()
 
         model.deck.query = "des"
         XCTAssertEqual(model.deckItems.first?.title, "design-review")
@@ -588,35 +590,33 @@ final class UnreadTests: XCTestCase {
             DeckVerb.allCases.map(\.rawValue), ["carve", "move", "crystallize", "propose"],
             "the deck's verb set is the one ui-direction §2 fixes"
         )
-        // Core has preview_carve, the naming ops (#97) and now `CreateTopic` /
-        // `carve_closure` / `node_homes`, so carve/move must stop blaming core:
-        // the remaining gap is this app not having wired the flow. The reason
-        // still names the call, because that is what tells a reader what the
-        // follow-up has to use.
+        // Core has preview_carve, the naming ops (#97), `CreateTopic` /
+        // `carve_closure` / `node_homes` (#108), and the Structure inspector runs
+        // the carve flow — so carve and move are offered with no excuse at all.
+        // Anything still listed has to name a gap that really exists.
         for verb in [DeckVerb.carve, .move] {
-            let reason = try! XCTUnwrap(verb.missing)
-            XCTAssertFalse(reason.contains("#92"), "\(verb.rawValue) no longer waits on core's kinds")
-            XCTAssertFalse(
-                reason.contains("M1-13c"),
-                "\(verb.rawValue) is M1-13c's own work; it must not blame itself"
+            XCTAssertNil(
+                verb.missing,
+                "\(verb.rawValue) runs in the Structure inspector; a reason here would be a lie"
             )
-            XCTAssertTrue(
-                reason.contains("CreateTopic"),
-                "\(verb.rawValue) names the call the follow-up has to use"
-            )
-            XCTAssertFalse(
-                reason.contains("the FFI has no CreateTopic")
-                    || reason.contains("core cannot open"),
-                "\(verb.rawValue) must not claim core is missing the call it now has"
-            )
-            XCTAssertTrue(
-                reason.contains("this build") || reason.contains("this app"),
-                "\(verb.rawValue) names the app as the system that lacks the wiring"
-            )
+            XCTAssertTrue(verb.isAvailable)
         }
         for verb in [DeckVerb.crystallize, .propose] {
             let reason = try! XCTUnwrap(verb.missing)
-            XCTAssertTrue(reason.contains("#92"), "\(verb.rawValue) names the core gap it waits on")
+            // ui-review-checklist rule 6: the deck is a person's launcher, so its
+            // copy says what happened and what to do, not which crate or issue owns
+            // the gap. Those live in `apps/macos/README.md`'s table. A grep here is
+            // the mechanical half of the rule the checklist says could be linted.
+            for leak in ["#", "passband-core", "FFI", "M1-", "RFC ", "enqueue"] {
+                XCTAssertFalse(
+                    reason.contains(leak),
+                    "\(verb.rawValue)'s reason leaks “\(leak)” into a person's surface: \(reason)"
+                )
+            }
+            XCTAssertTrue(
+                reason.contains("not built yet"),
+                "\(verb.rawValue) must say plainly that it does nothing yet, not imply a core gap"
+            )
         }
         for verb in DeckVerb.allCases {
             XCTAssertEqual(verb.isAvailable, verb.missing == nil, "\(verb.rawValue)")

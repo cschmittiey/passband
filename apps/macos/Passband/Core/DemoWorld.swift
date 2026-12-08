@@ -39,6 +39,8 @@ struct DemoWorld {
         /// Indexes of earlier lines this one replies to; `nil` continues
         /// the room's stream from its newest line (RFC 001 §2.5).
         let parents: [Int]?
+        /// Whether this line is the root that opens the room's topic.
+        var opensTopic: Bool { parents == nil }
     }
 
     private static let script: [Line] = [
@@ -66,9 +68,13 @@ struct DemoWorld {
 
     /// Writes the opening conversation into a fresh database at `url`.
     ///
-    /// Each line is queued by its author's own core handle and flushed
-    /// through `hub` before the next, so the hub always knows the one id it
-    /// should acknowledge.
+    /// Each line is queued by its author's own core handle and flushed through
+    /// `hub` before the next, so the hub always knows the one id it should
+    /// acknowledge. The first line in a room opens that room's topic: it is posted
+    /// with a `NewTopic` target *and* the signed `CreateTopic` op is applied for the
+    /// same id, exactly as the app does for a real first message (RFC 001 §2.4,
+    /// §3.6 — a post's request field is not itself a naming op, and Layer 2 comes
+    /// from replayed ops alone).
     func seed(databaseURL url: URL, hub: DemoHub) async throws {
         let roomsByName = Dictionary(uniqueKeysWithValues: rooms.map { ($0.name, $0) })
         var clients: [String: CoreClient] = [:]
@@ -83,15 +89,32 @@ struct DemoWorld {
         }
         var ids: [Data] = []
         var tips: [String: Data] = [:]
+        var topicByRoom: [String: Data] = [:]
         for line in Self.script {
             guard let room = roomsByName[line.room], let client = clients[line.who] else {
                 throw FfiError.InvalidInput(message: "demo script names an unknown room or person")
             }
             let parents = line.parents.map { $0.map { ids[$0] } } ?? tips[line.room].map { [$0] } ?? []
-            let entry = try await client.enqueueText(space: room.id, parents: parents, body: line.text)
+            let opening = topicByRoom[line.room] == nil
+            let topic = opening ? TopicID.make() : topicByRoom[line.room]!
+            let target: FfiPostTarget = opening
+                ? .newTopic(topic: topic, slug: room.name)
+                : .topic(topic: topic)
+            let entry = try await client.enqueueText(
+                space: room.id, parents: parents, body: line.text, targetTopic: target
+            )
             ids.append(entry.nodeId)
             tips[line.room] = entry.nodeId
             _ = try await client.flush(via: hub, spaces: [room.id])
+            if opening {
+                topicByRoom[line.room] = topic
+                let applied = try await client.applyNamingOp(
+                    space: room.id, op: .createTopic(topic: topic, root: entry.nodeId, slug: room.name)
+                )
+                if case let .refused(refusal) = applied {
+                    throw FfiError.Core(message: "demo topic refused: \(refusal)")
+                }
+            }
         }
     }
 }

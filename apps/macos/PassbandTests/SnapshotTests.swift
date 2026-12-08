@@ -212,42 +212,72 @@ final class SnapshotTests: XCTestCase {
         quoting.inspectorPresented = true
         try render(quoting, named: "10-structure-quote-and-reply", into: dir)
 
+        // Selection mode with core's closure resolved: the row that was clicked and
+        // every in-topic descendant it takes, plus the Preview the gate requires.
         let selecting = try await seededModel()
         selecting.toggleSelectionMode()
         _ = await selecting.select(selecting.rows[1])
+        selecting.carveFlow.slug = "tangent"
+        _ = await selecting.previewCarve()
         selecting.inspectorMode = .structure
         selecting.inspectorPresented = true
-        try render(selecting, named: "11-selection-mode-and-carve-gap", into: dir)
+        try render(selecting, named: "11-selection-mode-and-preview", into: dir)
 
-        // A refused row's reason, inline. The demo hub accepts everything, so a
-        // real refused row cannot occur here; the note is a pure view, rendered
-        // against one synthetic row rather than faking a hub refusal.
+        // A committed carve, with its departure stub and Undo in the stream.
+        let carved = try await seededModel()
+        carved.toggleSelectionMode()
+        _ = await carved.select(carved.rows[1])
+        carved.carveFlow.slug = "tangent"
+        _ = await carved.previewCarve()
+        _ = await carved.apply(.name, slug: "tangent")
+        carved.inspectorMode = .structure
+        carved.inspectorPresented = true
+        try render(carved, named: "12-departure-stub-and-undo", into: dir)
+
+        // Leaving selection mode: the two verbs that act on a whole topic are
+        // always present, so they are shown where the pane puts them rather than
+        // hidden behind a mode nobody is in.
+        let renaming = try await seededModel()
+        renaming.carveFlow.verb = .rename
+        renaming.carveFlow.topic = renaming.topicsByRoom[renaming.selectedRoomID ?? Data()]?.first?.topicId
+        renaming.inspectorMode = .structure
+        renaming.inspectorPresented = true
+        try render(renaming, named: "13-rename-and-dissolve", into: dir)
+
+        // The typed refusals ui-direction §3.5 names by hand, each with the one
+        // click that resolves it. Drawn with the same tokens and the same shape
+        // `InlineRefusal` uses, at a size that fits them all, because no single
+        // run can produce five refusals at once.
         try renderView(
-            RefusalNoteSnapshot(), named: "12-refusal-inline",
-            size: NSSize(width: 520, height: 420), into: dir
+            RefusalNoteSnapshot(), named: "14-refusals-inline",
+            size: NSSize(width: 560, height: 620), into: dir
         )
     }
 }
 
-/// Refusals as a person reads them: the short chip, the sentence, and the
-/// recovery, for the three codes ui-direction §3.5 names by hand.
+/// Refusals as a person reads them: the short chip, the sentence, and the one
+/// click that resolves it — for every code ui-direction §3.5 names by hand.
 private struct RefusalNoteSnapshot: View {
     private let cases: [(RefusalExplanation, String)] = [
         (
             FfiRefusal.strandedReply(
                 topic: Data(repeating: 0x31, count: 16), node: Data(repeating: 0x32, count: 32)
             ).explanation,
-            "Stranded reply · the offending node is named"
+            "Stranded reply · Include it adds the offending node"
         ),
         (
             FfiRefusal.wholeTopic(topic: Data(repeating: 0x31, count: 16)).explanation,
-            "Whole topic · Rename instead"
+            "Whole topic · Rename topic instead"
         ),
         (
             FfiRefusal.duplicateSlug(slug: "general").explanation,
             "Duplicate slug · caught while typing"
         ),
-        (FfiRefusal.disconnectedRun.explanation, "Disconnected run · explained"),
+        (
+            FfiRefusal.topLevelTopic(topic: Data(repeating: 0x31, count: 16)).explanation,
+            "Top-level topic · cannot be dissolved"
+        ),
+        (FfiRefusal.disconnectedRun.explanation, "Disconnected run · explained, no fake fix"),
     ]
 
     var body: some View {
@@ -279,7 +309,11 @@ private struct RefusalNoteSnapshot: View {
             }
         }
         .padding(Theme.Spacing.lg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // A fixed size, not `.infinity`: an `NSHostingView` with no proposed
+        // height resolves `maxHeight: .infinity` to its intrinsic content size,
+        // which made this render 1120×14212 with the whole sheet repeated at the
+        // bottom. A card set is a fixed-size picture, so it says so.
+        .frame(width: 560, height: 620, alignment: .topLeading)
         .background(Roles.canvas)
     }
 }

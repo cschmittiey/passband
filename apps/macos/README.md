@@ -67,20 +67,45 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 - **Structure inspector (M1-13c).** The pane shows the reply's parents, the
   partial quote being composed with its exact UTF-8 byte span, and what the
   selected message answers (a merge says so, and a parent this device does not
-  hold is named as missing rather than faked). Selection mode `S` records the
-  rows a carve would start from; **committing a carve waits on core** (see the
-  table below), and the pane says which call it needs instead of offering a
-  button that does nothing.
-- **Preview before Approve, as a rule of the model.** `CarveFlow` binds a
-  `Plan` to the selection and slug it was computed for, so `canCommitCarve` is
-  false before a Preview, after a refusal, and whenever either input changes —
-  a view cannot offer a commit the model would refuse. This is the part of the
-  carve flow that does not need core, and it is tested.
-- **Refusals inline, never a toast.** `FfiStatus::Refused` carries core's decoded
-  `FfiRefusal`, and `RefusalExplanation` turns every one of the sixteen codes
-  into a sentence, a short chip label and — where the app can really do it — the
-  one-click recovery ui-direction §3.5 names (`StrandedReply` → "Include it",
-  `WholeTopic` → "Rename topic instead", `DuplicateSlug` → a slug fix).
+  hold is named as missing rather than faked).
+- **Selection mode `S`, resolved by core.** A click selects the row *and every
+  in-topic descendant*, because the run comes from
+  `passband_core.carve_closure` — the same containment + descendant-closure walk
+  `Preview` and `Name` run, minus the two refusals that only concern committing
+  (`WholeTopic`, `ParentlessRoot`). `⇧`-click selects a range as tips; every row
+  the solver includes is outlined, and the one that was clicked stays marked as
+  the top. System events select like any other row. The app never walks the
+  graph itself (`AGENTS.md` rule 2), and `nodeHomes` — the one ownership
+  resolver's answer — labels each row with the topic that owns it.
+- **`New topic` / `Move` / `Rename` / `Dissolve`, all four wired.** A room's
+  first message posts a `NewTopic` root and applies the signed `CreateTopic` op
+  for the same id (RFC 001 §2.4, §3.6), so a store really has topics. `Name`
+  mints its UUIDv7 topic id on this device; `Move` picks an existing topic;
+  `Rename` rewrites the slug; `Dissolve` fans a carved topic's runs back to where
+  they came from. `carve` and `move` in the Command Deck open this pane rather
+  than pretending to act.
+- **Preview before Approve, as a rule of the model.** `CarveFlow` binds a plan to
+  the selection, slug, destination *and* verb it was computed for, so
+  `canCommitCarve` is false before a Preview, after a refusal, and whenever any
+  input changes — a view cannot offer a commit the model would refuse. A
+  whole-topic run is refused for `Name` (RFC 001 §3.3 offers `Rename` instead)
+  but permitted for `Move`. `Rename` needs no Preview because it structurally
+  cannot alter a topic's extent; `Dissolve` previews from `nodeHomes`, since
+  `preview_carve` answers about a carve and not about a dissolve.
+- **Departure stubs and Undo.** Every commit leaves a stub in the stream — `N
+  messages moved to #slug · Show here · Undo` — whose count and destinations are
+  **measured** by comparing core's partition before and after, never repeated from
+  the preview. Undo applies the real inverse op: `Name` → `Unname`, `Move` → a
+  `Move` back (RFC 001 §3.3 keeps the pair lossless), `Rename` → `Rename` back. A
+  `Dissolve` says out loud that it has no inverse, because its runs went to
+  different topics and rebuilding it would make a different topic.
+- **Refusals inline, never a toast, with a recovery that works.** `FfiStatus::Refused`
+  carries core's decoded `FfiRefusal`, and `RefusalExplanation` turns every one of
+  the sixteen codes into a sentence, a short chip label and — where the app can
+  really do it — the one-click recovery ui-direction §3.5 names. `StrandedReply`'s
+  "Include it" adds the stranded reply to the selection and re-solves, so the flow
+  continues where it was; `WholeTopic` / `TopLevelTopic` switch the pane to
+  `Rename`; `DuplicateSlug` is caught while the field is still being typed.
 - **Partial-text quotes.** Select text in a row, then **Quote in reply**; the
   span travels as UTF-8 **bytes** (RFC 001 §2.2), so an emoji or an accent keeps
   its exact length. Quoting a message also answers it, because a span with no
@@ -90,17 +115,18 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   mentions, per-room override, read position).
 - **`⌘K` Command Deck.** A room navigator plus the typed verbs `carve`,
   `move`, `crystallize`, `propose`, the same vocabulary `passband-mcp` gives an
-  agent (RFC 005 §5). A verb the app cannot finish yet is listed with the
-  reason — and the reason names the system that actually lacks the piece, so
-  `carve`/`move` point at this app's missing Preview surface (M1-13c) while
-  `crystallize`/`propose` point at core (#92). An unavailable verb does nothing
-  when chosen; no fake action.
+  agent (RFC 005 §5). `carve`/`move` open the Structure pane, where the flow
+  actually runs. `crystallize`/`propose` are listed with a plain reason and do
+  nothing when chosen; that reason is written for the person pressing ⌘K, and
+  the system that owns the gap is named in the table below (ui-review-checklist
+  rule 6). No fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
-  `s` toggles carve selection mode (`r` extends the selection while it is on),
-  `q` quotes the selected row, `⌥↑`/`⌥↓` cycle rooms, `⌘K` opens the Command
-  Deck, `⌥⌘I` toggles the inspector, `Esc` pops the innermost layer (deck,
-  reply, inspector, then selection). `⇧Return` adds a newline at the end of the
-  draft, not at the caret, for now.
+  `s` toggles carve selection mode (`r` adds the selected row to the selection
+  while it is on), `q` quotes the selected row, `⌥↑`/`⌥↓` cycle rooms, `⌘K`
+  opens the Command Deck, `⌥⌘I` toggles the inspector, `Esc` pops the innermost
+  layer (deck, reply, inspector, then selection). `⇧Return` adds a newline at
+  the end of the draft, not at the caret, for now. In the stream, a click
+  selects a row's run in selection mode and `⇧`-click selects a range.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
 
@@ -127,7 +153,7 @@ acknowledges it.
 
 The read cursor and the display policy live in `read-state.json` beside
 `core.sqlite` in the data directory, not in `passband-core`: the FFI has no
-read cursor yet (#92), and ui-direction §3.6 allows an app-side file for M1
+read cursor yet, and ui-direction §3.6 allows an app-side file for M1
 until the Saved Vault cursors ship in M2. The file is written
 atomically, and a missing, corrupt or unknown entry degrades to the defaults
 (Counts, no override) rather than throwing the state away. A fresh install
@@ -140,22 +166,21 @@ for the visit only, so nothing is badged for a room you are looking at.
 
 | Feature | Waits on |
 | --- | --- |
-| Committing a carve (`Name`/`Move`), and its departure stubs + Undo | `passband-core` exposing `CreateTopic` on the FFI. A client derives Layer 2 only from replayed naming ops, so a fresh store has **no topics at all** and `preview_carve` answers `UnknownNode` for every selection. The surface itself (selection mode `S`, Preview→Approve gate, live slug check) is in this build. Tracked as a core follow-up card. |
-| In-topic descendant closure for a selection | a containment-only closure call on the FFI. `preview_carve` post-processes with `WholeTopic`/`ParentlessRoot`, so it refuses where a selection needs a node set; walking parents in Swift would duplicate the solver `AGENTS.md` §2 forbids. |
-| A per-row home topic ("which topic is this in") | the same core card (node→topic homes over the FFI). The app will not derive the partition itself. |
+| A carve's signed op reaching the Hub | the Hub has no live naming-op admission yet (#78). `apply_naming_op` is a local apply, so a commit is this device's derived partition until the signed op syncs; the pane does not claim otherwise. |
 | Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
-| E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces; MLS is not on the FFI (#92, M1-13e) |
+| E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces and MLS is not on the FFI yet (#92 item 11, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
-| Rhythm sparkline | `TopicRhythm` (RFC 001 §4.1) is not on the FFI (#92 item 12); `passband-dag::rhythm` already computes it, and the app will not compute liveness from timestamps |
+| Rhythm sparkline | the numbers are on the FFI now (`topic_rhythm`, #113); the sparkline that draws them is M1-13b's remaining half, and the app will not compute liveness from timestamps |
 | Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
 | DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
-| Running `crystallize` / `propose` from the deck | core cannot enqueue a Crystallize node or a Proposal over the FFI yet (#92) |
+| Running `crystallize` / `propose` from the deck | this app has no proposal or crystallization surface yet (M1-13d); core can enqueue neither a Crystallize node nor a Proposal over the FFI (#92) |
 | `move` and `crystallize` as MCP tools | RFC 005 §5's tool list has `preview_carve` and `submit_proposal` but neither of these; the deck keeps ui-direction §2's names |
 | Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
-The rows that name `#92` are core-side gaps, collected there rather than patched
-from the app. The rest are this app's own remaining work, listed with the build
-that does them so nothing here reads as a core limitation it no longer has.
+The rows that name `#92` are the core-side gaps that issue tracked; it is closed
+for everything the app needs except E2EE/MLS (item 11), and the rest of that
+list is this app's own remaining work, listed with the build that does it so
+nothing here reads as a core limitation it no longer has.
 
 ## Design tokens
 
@@ -204,8 +229,14 @@ the four unread modes, plus the mentions number, are also rendered on their own
 would come out black.
 
 Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
-shell, and `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
-inspector and the Command Deck.
+shell, `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
+inspector and the Command Deck, and `m1-13c/` is the Structure pane: selection
+resolved by core, Preview, the departure stub with its Undo, Rename/Dissolve,
+and the typed refusals inline.
+
+The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
+window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed
+size, because no single run can produce them at once.
 
 A frame is evidence for the commit it was rendered at and nothing later. These
 are pictures, not assertions: nothing fails when a later commit changes a string
@@ -219,8 +250,9 @@ see `../../docs/ui-review-checklist.md` rule 13.
 
 - **Stream, Board, and DAG rail.** Linear chat, asymmetric board feed, and the
   `mux`-style graph rail that makes after-the-fact carving legible.
-- **Carving.** `Name`, `Move`, `Rename`, and `Unname` against the local DAG,
-  with `Preview` running the same refusals the Hub would return (RFC 001 §3.3).
+- **Carving over a real connection.** The four verbs and their Preview run
+  against this device's DAG today; what is missing is the signed naming op
+  reaching a Hub, which needs live naming-op admission (#78).
 - **Saved Vault and DMs.** OpenMLS X-Wing groups hosted locally, keys in the
   Secure Enclave / Keychain rather than in app storage.
 - **Lens and handler host.** Renders `passband_sdk_lens` `LensNode` trees with

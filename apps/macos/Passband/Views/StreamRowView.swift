@@ -14,11 +14,21 @@ struct StreamRowView: View {
 
     /// The row's tint: a selection mark wins over the reply tint, so the two
     /// states cannot be confused while both are on.
+    ///
+    /// In dark appearance `Roles.accentSoft` resolves to the card colour, so this
+    /// fill carries no state there — the left edge bar and the VoiceOver
+    /// `isSelected` trait are what survive. That is #93/#123's token gap, not a
+    /// choice made here; the bar exists so the state is never colour-only.
     private var tint: Color {
-        if model.selectionMode, model.selection.contains(row.id) {
+        if isInSelection {
             return Roles.accentSoft
         }
         return isReplyTarget ? Roles.accentSoft : Color.clear
+    }
+
+    /// Whether this row is inside the carve run being built.
+    private var isInSelection: Bool {
+        model.selectionMode && model.selection.contains(row.id)
     }
 
     var body: some View {
@@ -39,8 +49,9 @@ struct StreamRowView: View {
         .overlay(alignment: .leading) {
             // Selection mode's mark, on the edge, so a selected row is readable
             // as selected without repainting the body (which would collide with
-            // the reply tint).
-            if model.selectionMode, model.selection.contains(row.id) {
+            // the reply tint) — and so the state survives dark appearance, where
+            // the fill and the card are the same token (#93).
+            if isInSelection {
                 RoundedRectangle(cornerRadius: Theme.Radius.xs)
                     .fill(Roles.accent)
                     .frame(width: Theme.Spacing.xs / 2)
@@ -60,13 +71,15 @@ struct StreamRowView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             // In selection mode a click selects instead of opening the
-            // inspector, and Shift-click extends (ui-direction §4). The closure
-            // still comes from core; this only records which rows were named.
+            // inspector: plain selects this row, Shift-click extends the range from
+            // the last row touched (ui-direction §4). The closure is core's; this
+            // only names which rows the person meant.
             guard model.selectionMode else { return }
-            let extending = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            let extending = flags.contains(.shift)
             Task {
                 if extending {
-                    await model.extendSelection(to: row)
+                    await model.extendSelectionRange(to: row)
                 } else {
                     await model.select(row)
                 }
@@ -74,6 +87,11 @@ struct StreamRowView: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityText)
+        // The run's members are announced as selected, because the tint alone is
+        // not a cue a screen reader can read — and in dark appearance the tint is
+        // the card colour until #93 exports dark accents. The left edge bar is the
+        // cue that survives both appearances (ui-review-checklist rule 10).
+        .accessibilityAddTraits(isInSelection ? .isSelected : [])
         .accessibilityActions {
             Button("Reply") { model.reply(to: row, adding: false) }
             Button("Add to reply") { model.reply(to: row, adding: true) }
@@ -93,6 +111,9 @@ struct StreamRowView: View {
         }
         if isReplyTarget {
             parts.append("in your reply")
+        }
+        if isInSelection {
+            parts.append("selected to carve")
         }
         return parts.joined(separator: ", ")
     }

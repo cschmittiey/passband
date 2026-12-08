@@ -53,8 +53,8 @@ private struct NotYetView: View {
     private var explanation: String {
         switch room.section {
         case .direct, .personal:
-            "End-to-end encrypted rooms open in a later build. They need the MLS path in passband-core, "
-                + "which the app cannot reach yet; nothing here is sent or stored in the clear meanwhile."
+            "End-to-end encrypted rooms open in a later build. The encryption the app needs is not "
+                + "built yet; nothing here is sent or stored in the clear meanwhile."
         case .discover:
             "Reader and Discover arrive with the Board lens and guest mode."
         case .pinned:
@@ -159,11 +159,87 @@ struct StreamView: View {
         case let .newDivider(count, boundaryLost):
             NewDivider(count: count, boundaryLost: boundaryLost)
                 .id(item.id)
+        case let .departure(stub):
+            DepartureNote(stub: stub, model: model) { target in
+                proxy.scrollTo(target, anchor: .center)
+            }
+            .id(item.id)
         case let .row(row):
             StreamRowView(row: row, model: model)
                 .tag(Optional(row.id))
                 .id(row.id)
         }
+    }
+}
+
+/// `N messages moved to #tangent · Show here · Undo` (ui-direction §4).
+///
+/// A departure is drawn where the change happened, in the stream, rather than as a
+/// toast: it stays readable after the fact and carries its own inverse. What it says
+/// is measured from core's partition before and after the commit (see
+/// `AppModel.recordDeparture`), never repeated from the preview.
+struct DepartureNote: View {
+    let stub: DepartureStub
+    let model: AppModel
+    let show: (Data) -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.sm) {
+            Image(systemName: "arrow.turn.down.right")
+                .foregroundStyle(Roles.inkTertiary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+                Text(stub.summary)
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.ink)
+                if let note = stub.undoNote {
+                    Text(note)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                // A refused Undo says so here, on the stub that offered it — the
+                // page-wide error strip belongs to failed reads, not to this
+                // (ui-direction §3.5).
+                if let refusal = model.undoRefusal(for: stub) {
+                    Text(refusal.summary)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.warning)
+                    Text(refusal.detail)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            if let target = model.showTarget(for: stub) {
+                Button("Show here") { show(target) }
+            }
+            if stub.undo != nil {
+                Button("Undo") {
+                    Task { await model.undo(stub) }
+                }
+            }
+            Button {
+                model.dismissDeparture(stub)
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .help("Dismiss. The change it describes is already applied.")
+        }
+        .buttonStyle(.link)
+        .themeFont(Theme.TypeScale.bodySm)
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, Theme.Spacing.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Roles.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.Radius.md)
+                .strokeBorder(Roles.hairline, lineWidth: 0.5)
+        )
+        .padding(.vertical, Theme.Spacing.xs)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(stub.summary)
     }
 }
 
