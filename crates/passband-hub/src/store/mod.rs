@@ -18,12 +18,15 @@
 //! Integration tests use `DATABASE_URL` with an isolated development role
 //! allowed to create test databases (the Compose role works).
 
+mod authority_load;
+mod decision;
 mod governance;
 mod keylog;
 mod modlog;
 mod naming;
 mod private;
 mod public;
+mod records;
 mod sync;
 
 use chrono::{DateTime, Utc};
@@ -36,6 +39,10 @@ use thiserror::Error;
 
 use crate::StreamCursor;
 
+pub use authority_load::{
+    LoadedAuthority, LoadedDecision, StoredProposal, naming_capability, naming_scope,
+};
+pub use decision::{DecisionAck, DecisionCommit, DecisionEffect, opened_topics, plan_execution};
 pub use keylog::KeyLogDevices;
 pub use naming::{
     Layer2Allowance, NamingPlan, PostPlan, RefChanges, SeededNaming, VerifiedNamingOp,
@@ -195,7 +202,7 @@ impl HubStore {
         cursor_from_row(epoch, seq)
     }
 
-    async fn write_space(&self, id: SpaceId) -> Result<SpaceWrite, StoreError> {
+    pub(super) async fn write_space(&self, id: SpaceId) -> Result<SpaceWrite, StoreError> {
         let mut tx = lock_space(&self.pool, id).await?;
         let (kind, epoch, seq, governance_head): (i16, i64, i64, Option<Vec<u8>>) = sqlx::query_as(
             "SELECT kind, current_epoch, current_seq, governance_head FROM spaces WHERE space_id = $1",
@@ -231,7 +238,7 @@ async fn lock_space(
     Ok(tx)
 }
 
-struct SpaceWrite {
+pub(super) struct SpaceWrite {
     tx: Transaction<'static, Postgres>,
     id: SpaceId,
     kind: i16,
@@ -244,11 +251,14 @@ struct SpaceWrite {
 }
 
 #[repr(i16)]
-enum EventKind {
+pub(super) enum EventKind {
     Node = 0,
     Naming = 1,
     MlsMessage = 2,
     MlsCommit = 3,
+    /// A signed authority record — a `CapabilityGrant`, `DelegationCert` or
+    /// `DelegationRevoke` — carrying no Layer 1 node (RFC 002 §2.5.4, §2.5.8).
+    Record = 4,
 }
 
 impl SpaceWrite {
@@ -290,7 +300,7 @@ impl SpaceWrite {
     }
 }
 
-fn id_from_row(bytes: Vec<u8>) -> Result<NodeId, StoreError> {
+pub(super) fn id_from_row(bytes: Vec<u8>) -> Result<NodeId, StoreError> {
     Ok(NodeId(
         bytes
             .try_into()
@@ -298,7 +308,7 @@ fn id_from_row(bytes: Vec<u8>) -> Result<NodeId, StoreError> {
     ))
 }
 
-fn read_seq(value: i64) -> Result<u64, StoreError> {
+pub(super) fn read_seq(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::InvalidRow("stream seq"))
 }
 

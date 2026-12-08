@@ -1313,8 +1313,10 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     let first = installed_migrations(&pool).await;
     // 0001 hub schema, 0002 append-only modlog (M1-09), 0003 MLS delivery,
     // 0004 principal key log (RFC 002 §2.5.3, needed so a seeded Hub can
-    // resolve author devices).
-    assert_eq!(first.len(), 4);
+    // resolve author devices), 0005 signed records in the Space stream
+    // (RFC 002 §2.5.4, §2.5.8 — the row a grant or delegation lives in, which
+    // is what makes authority reconstructible from the log).
+    assert_eq!(first.len(), 5);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 

@@ -141,7 +141,7 @@ const SELECT_ROW_BY_DECISION: &str =
         proposal_id, signer_id, approver_id, decision, decision_note, plan_digest
    FROM modlog WHERE space_id = $1 AND decision_node = $2";
 
-fn decision_columns(decision: &Decision) -> (i16, Option<&str>) {
+pub(super) fn decision_columns(decision: &Decision) -> (i16, Option<&str>) {
     match decision {
         Decision::Approve => (0, None),
         Decision::Dismiss => (1, None),

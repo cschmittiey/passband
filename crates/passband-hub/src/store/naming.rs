@@ -113,6 +113,10 @@ pub struct Layer2Allowance {
     created: BTreeMap<TopicId, (String, LensKind, Option<NodeId>)>,
     /// Slug each `Rename` asked for.
     rename_slugs: BTreeMap<TopicId, String>,
+    /// Topics a `Move` may have consumed. Filled by [`Self::consume`] from the
+    /// pre-move graph, because "the move emptied this topic" is a graph fact the
+    /// diff cannot state.
+    consuming: BTreeSet<TopicId>,
 }
 
 impl Layer2Allowance {
@@ -162,6 +166,12 @@ impl Layer2Allowance {
                     allowance.removed.insert(*topic_id);
                     allowance.structural = true;
                 },
+                // A `Move` that takes the last run out of a *carved* source topic
+                // consumes that topic (RFC 001 §3.3). The move is therefore what
+                // justifies deleting it — otherwise `Unname` would be the only op
+                // that could, and a legal consuming `Move` would be refused on the
+                // live path by a rule about signed justification, not about the
+                // partition.
                 NamingOpKind::Move { .. } => allowance.structural = true,
             }
         }
@@ -207,11 +217,9 @@ impl Layer2Allowance {
     ) -> Result<(), StoreError> {
         for (id, topic) in &refs.topics {
             let Some(topic) = topic else {
-                if !self.removed.contains(id) {
-                    return Err(StoreError::InvalidPlan(
-                        "no signed Unname justifies removing this topic",
-                    ));
-                }
+                // A removal is justified by an `Unname`, or (checked at the end of
+                // this function) by a `Move` that consumed the topic. Skipped here
+                // rather than accepted, because only the graph can tell which.
                 continue;
             };
             if existing.contains(id) {
@@ -249,6 +257,16 @@ impl Layer2Allowance {
                 "no carve or Post justifies split-parent or move-ledger changes",
             ));
         }
+        // A removal is justified by an `Unname` or by a `Move` that consumed the
+        // topic; the latter needs the graph and the op, so it is checked by the
+        // writer with [`assert_removals_consumed`].
+        for (id, topic) in &refs.topics {
+            if topic.is_none() && !self.removed.contains(id) && !self.consuming.contains(id) {
+                return Err(StoreError::InvalidPlan(
+                    "no signed Unname justifies removing this topic",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -257,6 +275,47 @@ impl Layer2Allowance {
     /// a change it may make or a value it must match.
     fn slug_may_change(&self, id: &TopicId, slug: &str) -> bool {
         self.rename_slugs.get(id).is_some_and(|want| want == slug)
+    }
+
+    /// Records that `move_op` consumed the topics it emptied in `before`.
+    ///
+    /// RFC 001 §3.3: relocating a *carved* topic's last run deletes that topic, while
+    /// an emptied *top-level* topic always survives. So a deletion a `Move` makes is
+    /// legal exactly when the topic is the run's source home, is not top-level, and
+    /// every node it owned is part of the run that just left.
+    pub fn consume(&mut self, move_op: &SignedNamingOp, before: &SpaceState) {
+        let NamingOpKind::Move { tops, dest_topic } = &move_op.op else {
+            return;
+        };
+        let Ok(plan) = passband_dag::solve(before, tops) else {
+            return;
+        };
+        if plan.home == *dest_topic || passband_dag::ownership::is_top_level(before, plan.home) {
+            return;
+        }
+        let owned = passband_dag::ownership::resolve(before).members(plan.home);
+        if owned.is_empty() || !owned.iter().all(|node| plan.nodes.contains(node)) {
+            return;
+        }
+        self.consuming.insert(plan.home);
+    }
+
+    /// Refuses a removal that neither an `Unname` nor a consuming `Move` accounts
+    /// for. Called by the writer after [`Self::consume`], so a plan cannot delete a
+    /// topic on the strength of a `Move` that did not empty it.
+    pub fn assert_removals_consumed(&self, refs: &RefChanges) -> Result<(), StoreError> {
+        for removed in refs
+            .topics
+            .iter()
+            .filter_map(|(id, t)| t.is_none().then_some(id))
+        {
+            if !self.removed.contains(removed) && !self.consuming.contains(removed) {
+                return Err(StoreError::InvalidPlan(
+                    "no signed Unname justifies removing this topic",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Topics these ops may insert.
@@ -382,8 +441,23 @@ impl HubStore {
         write.require_cursor(plan.base)?;
         // Everything below is a check or a write justified by `signed`, so the
         // allowance is built from it alone.
-        let allowance = Layer2Allowance::from_op(&signed.op);
-        if matches!(signed.op.op, NamingOpKind::Rename { .. }) && !plan.refs.is_empty() {
+        let mut allowance = Layer2Allowance::from_op(&signed.op);
+        // A `Move` that takes a carved topic's last run deletes that topic, which
+        // only the pre-move graph can prove (RFC 001 §3.3). Read lazily: `Name`,
+        // `Rename` and `Unname` never remove a topic they were not told to, and a
+        // whole-graph read on every naming write would be a cost paid for one op.
+        if matches!(signed.op.op, NamingOpKind::Move { .. }) {
+            let before = load_state(&mut write.tx, space).await?;
+            allowance.consume(&signed.op, &before);
+        }
+        let existing = write.topic_ids().await?;
+        // A `Rename` carries no extent change, but its pure-engine diff does
+        // report the topic row (`passband_dag::rename` sets the slug on it). So
+        // the rule cannot be "empty diff": it is that every row a `Rename` carries
+        // is exactly the signed slug, which is what `assert_justified` decides.
+        if matches!(signed.op.op, NamingOpKind::Rename { .. })
+            && allowance.assert_justified(&plan.refs, &existing).is_err()
+        {
             return Err(StoreError::InvalidPlan("Rename changes only the slug"));
         }
         if let NamingOpKind::Unname { topic_id } = &signed.op.op
@@ -391,8 +465,8 @@ impl HubStore {
         {
             return Err(StoreError::InvalidPlan("Unname must remove its subject"));
         }
-        let existing = write.topic_ids().await?;
         allowance.assert_justified(&plan.refs, &existing)?;
+        allowance.assert_removals_consumed(&plan.refs)?;
         let seq = write.next_seq().await?;
         write.apply_refs(&plan.refs, &allowance).await?;
         if let NamingOpKind::Rename { topic_id, slug } = &signed.op.op
@@ -474,7 +548,7 @@ impl HubStore {
         let mut log = stored;
         log.extend(fresh.iter().map(|op| op.op.clone()));
         let mut after = before.clone();
-        passband_dag::replay(&mut after, &log)
+        let applied = passband_dag::replay(&mut after, &log)
             .map_err(|_| StoreError::InvalidPlan("naming log cannot be ordered"))?;
         // Replaying an already-applied log is a no-op, which is what makes a
         // re-upload idempotent — but a healed node set arrives with no naming op
@@ -489,9 +563,24 @@ impl HubStore {
         // absent from the diff, and the allowance check below refuses anything a
         // signed op does not justify.
         let refs = RefChanges::diff(&before, &after);
-        let allowance = Layer2Allowance::from_ops(fresh.iter().map(|op| &op.op));
+        let mut allowance = Layer2Allowance::from_ops(fresh.iter().map(|op| &op.op));
+        // A seeded log can contain a `Move` that consumed a carved topic, so the
+        // same graph proof the live writer uses has to run here — otherwise the
+        // removal is a row the replay produced and the allowance refuses. The
+        // prefix is rebuilt by applying exactly the ops `replay` applied, in the
+        // order it applied them, so each `Move` is judged against the state it
+        // actually saw rather than a second guess at the ordering rule.
+        let mut replayed = before.clone();
+        for op_id in &applied.applied {
+            let Some(op) = log.iter().find(|op| op.op_id.as_slice() == op_id) else {
+                continue;
+            };
+            allowance.consume(op, &replayed);
+            let _ = passband_dag::replay(&mut replayed, std::slice::from_ref(op));
+        }
         let existing: BTreeSet<TopicId> = before.topics.keys().copied().collect();
         allowance.assert_justified(&refs, &existing)?;
+        allowance.assert_removals_consumed(&refs)?;
         let mut seeded = SeededNaming::default();
         if !refs.is_empty() {
             write.apply_refs(&refs, &allowance).await?;
@@ -551,7 +640,7 @@ impl RefChanges {
 impl SpaceWrite {
     /// The topics this Space already has, so a write set can be checked for
     /// "is this row new" without re-reading the whole state.
-    async fn topic_ids(&mut self) -> Result<BTreeSet<TopicId>, StoreError> {
+    pub(super) async fn topic_ids(&mut self) -> Result<BTreeSet<TopicId>, StoreError> {
         let rows: Vec<sqlx::types::Uuid> =
             sqlx::query_scalar("SELECT topic_id FROM topics WHERE space_id = $1")
                 .bind(self.id.0.as_slice())
@@ -644,7 +733,7 @@ impl SpaceWrite {
         Ok(())
     }
 
-    async fn apply_refs(
+    pub(super) async fn apply_refs(
         &mut self,
         refs: &RefChanges,
         allowance: &Layer2Allowance,

@@ -666,6 +666,91 @@ async fn heal_push_applies_layer_2_and_a_forged_op_cannot_change_the_partition(p
 
 // r[verify req-syn-10]
 #[sqlx::test(migrations = false)]
+async fn seed_naming_accepts_a_move_that_consumes_its_carved_source(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    // `general` holds `a <- b <- c`.
+    let root = message(SPACE, 0, vec![], "root");
+    let create = post_root(&store, SPACE, &root, topic(1), "general").await;
+    let a = node_id(&root.envelope);
+    let b = message(SPACE, 1, vec![a], "b");
+    submit_post(&store, SPACE, &b).await.unwrap();
+    let b_id = node_id(&b.envelope);
+    let c = message(SPACE, 2, vec![b_id], "c");
+    submit_post(&store, SPACE, &c).await.unwrap();
+    let c_id = node_id(&c.envelope);
+
+    // A second top-level topic for the run to move into, so the carve's source
+    // topic is consumed rather than restored: carve-then-move-back is lossless and
+    // would leave an empty diff, which proves nothing about a deletion.
+    let other_root = message(SPACE, 10, vec![], "other root");
+    post_root(&store, SPACE, &other_root, topic(3), "elsewhere").await;
+
+    // Carve `b <- c` into its own topic, then move the whole run into `elsewhere`.
+    // The move takes the carved topic's last run, so it consumes that topic; a
+    // seeded log has to accept the deletion for the same reason a live write does,
+    // or a Hub resurrected from a client cache would refuse its own history.
+    let carve = sign_op_after(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(2),
+            tops: vec![b_id],
+            slug: "tangent".into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+        &key(),
+        Some(*create.op_id),
+    );
+    let move_away = sign_op_after(
+        SPACE,
+        NamingOpKind::Move {
+            tops: vec![b_id],
+            dest_topic: topic(3),
+        },
+        &key(),
+        Some(*carve.op_id),
+    );
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[
+                VerifiedNamingOp::verified(&carve, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&move_away, &FixtureVerifier).unwrap(),
+            ],
+        )
+        .await
+        .expect("a consuming Move is part of a seedable log");
+    assert_eq!(seeded.appended.len(), 2);
+    assert!(
+        seeded.refs_written,
+        "the move consumed a topic and extended another, so Layer 2 changed"
+    );
+
+    let state = store.space_state(SPACE).await.unwrap();
+    assert!(
+        !state.topics.contains_key(&topic(2)),
+        "the carved source was consumed by the move and stays consumed after seeding"
+    );
+    let ownership = passband_dag::ownership::resolve(&state);
+    assert_eq!(
+        ownership.home_of(&b_id),
+        Some(topic(3)),
+        "the run landed in the destination topic"
+    );
+    assert_eq!(ownership.home_of(&c_id), Some(topic(3)));
+    assert_eq!(
+        state.topics.keys().copied().collect::<Vec<_>>(),
+        vec![topic(1), topic(3)],
+        "only the two top-level topics remain"
+    );
+}
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
 async fn three_partial_client_caches_reconstruct_the_original_hub(pool: PgPool) {
     let store = store(&pool).await;
     store

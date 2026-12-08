@@ -249,6 +249,31 @@ impl ProposalEngine {
         self.proposals.get(id)
     }
 
+    /// Restores one proposal's status from durable evidence.
+    ///
+    /// The Hub writes a modlog row in the same transaction as every decision
+    /// node (`REQ-AGT-04`), so on a restart the log — not this engine — is the
+    /// authority on what has already been decided. Seeding the status from it
+    /// keeps `AlreadyApproved` / `AlreadyDismissed` honest without a second copy
+    /// of the transition rule, and without replaying `decide`, which would need
+    /// the approver's exact naming op and the Layer 2 state at that instant.
+    ///
+    /// A no-op for an unknown proposal: a decision whose proposal this engine
+    /// never admitted cannot be invented by its status.
+    pub fn set_status(&mut self, proposal: ProposalId, status: ProposalStatus) {
+        if let Some(record) = self.proposals.get_mut(&proposal) {
+            record.status = status;
+        }
+    }
+
+    /// The status of every proposal this engine holds, for a caller that wants to
+    /// report or diff it.
+    pub fn statuses(&self) -> impl Iterator<Item = (ProposalId, ProposalStatus)> + '_ {
+        self.proposals
+            .iter()
+            .map(|(id, record)| (*id, record.status))
+    }
+
     /// Admits a signed Proposal node.
     ///
     /// Order: payload binding, the author's signature, space, action shape,
@@ -522,6 +547,27 @@ impl ProposalEngine {
         })
     }
 
+    /// Checks the paired approval authority for `approver` against `record`
+    /// (`REQ-AGT-08`), without deciding anything.
+    ///
+    /// [`Self::decide`] runs exactly this before it touches any state, so a
+    /// caller that has to rule on an approver *before* the decision arrives — the
+    /// Hub holding the approver's execution op, say — cannot drift from what the
+    /// decision will later enforce. One definition, two call sites.
+    ///
+    /// # Errors
+    /// `PermissionDenied { capability }` naming what the approver lacks.
+    pub fn check_approval_authority(
+        &self,
+        record: &ProposalRecord,
+        approver: PrincipalId,
+        now_ms: i64,
+        grants: &GrantBook,
+        graph: &SpaceState,
+    ) -> Result<(), ProposalError> {
+        self.require_authority(record, approver, now_ms, grants, graph)
+    }
+
     // r[impl req-agt-08]
     fn require_authority(
         &self,
@@ -557,6 +603,29 @@ impl ProposalEngine {
             }
         }
         Ok(())
+    }
+
+    /// Checks the approver's `SignedNamingOp` against the action it executes
+    /// (`REQ-AGT-02`), without deciding anything.
+    ///
+    /// Exposed for the same reason as [`Self::check_approval_authority`]: the Hub
+    /// holds an execution op before the decision arrives, and a hold it can prove
+    /// the decision will reject must be refused at the frame, not promised. One
+    /// definition, two call sites.
+    ///
+    /// # Errors
+    /// [`ProposalError::ExecutionMismatch`] when the op is not the action, not
+    /// signed by `approver`, or does not name `proposal`; [`ProposalError::Forged`]
+    /// for a signature that does not verify.
+    pub fn check_execution_record(
+        &self,
+        op: &SignedNamingOp,
+        proposal: ProposalId,
+        approver: PrincipalId,
+        action: &ProposedAction,
+        evidence: &Evidence<'_>,
+    ) -> Result<(), ProposalError> {
+        self.check_execution(op, proposal, approver, action, evidence)
     }
 
     fn check_execution(

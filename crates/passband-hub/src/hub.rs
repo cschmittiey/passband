@@ -148,16 +148,23 @@ impl DeviceResolver for StaticDevices {
 /// A live Hub: the store, the fan-out, and one ordered reader per Space.
 #[derive(Clone)]
 pub struct LiveHub {
-    store: HubStore,
+    pub(crate) store: HubStore,
     fanout: Fanout,
     config: LiveConfig,
     limits: AttemptLimiter,
     gate: GuestGate,
     nonces: NonceStore,
     writers: Arc<Mutex<BTreeMap<SpaceId, Arc<SpaceWriter>>>>,
-    devices: Arc<dyn DeviceResolver>,
+    pub(crate) devices: Arc<dyn DeviceResolver>,
     seeds: Arc<dyn SeedSource>,
     mode: HubMode,
+    /// Execution ops waiting for the decision that names them, keyed by
+    /// `(Space, proposal)` (see [`crate::live_governance`]).
+    ///
+    /// Memory-only on purpose: a restart loses a held op, so after one a decision
+    /// that needs its execution is refused rather than committed without it.
+    pub(crate) pending_naming:
+        Arc<Mutex<BTreeMap<(SpaceId, passband_proto::NodeId), passband_proto::SignedNamingOp>>>,
 }
 
 impl LiveHub {
@@ -182,6 +189,7 @@ impl LiveHub {
             devices,
             seeds: Arc::new(NoAdmissions),
             mode: HubMode::Live,
+            pending_naming: Arc::default(),
         }
     }
 
@@ -262,6 +270,14 @@ impl LiveHub {
                 ))
             })
             .clone()
+    }
+
+    /// Wakes the Space's reader after a governance write committed.
+    ///
+    /// Async only because the governance path is: `notify_reader` is not, and this
+    /// wrapper keeps the call sites in `live_governance` reading the same.
+    pub(crate) async fn announce(&self, space: SpaceId) {
+        self.notify_reader(space);
     }
 
     /// Wakes the Space's reader, if one exists.
@@ -349,7 +365,7 @@ impl LiveHub {
                 capability: passband_proto::Capability::Post,
             });
         };
-        let admission = GrantAdmission::new(grants, authors, now_ms());
+        let admission = GrantAdmission::new(grants, authors, clock_ms());
         let ack = match accept_heal_push(
             &self.store,
             space,
@@ -489,7 +505,7 @@ impl FrameService for LiveHub {
         hello: &Hello,
         exporter: Option<&[u8]>,
     ) -> Result<(Session, Reaction), Reaction> {
-        Session::hello(self, peer, hello, exporter, now_ms()).await
+        Session::hello(self, peer, hello, exporter, clock_ms()).await
     }
 
     async fn dispatch(&self, session: &mut Session, frame: Frame) -> Reaction {
@@ -522,6 +538,19 @@ impl FrameService for LiveHub {
                         },
                         Err(error) => return refusal(error),
                     };
+                // A `Proposal`, a `Vote` and a `ProposalDecision` are Layer 1 nodes
+                // whose admission is the governance engine's, not a Post's placement
+                // (RFC 005 §4). They are dispatched before the Post path because a
+                // decision's execution commits several objects in one transaction,
+                // which `append_post` cannot express.
+                if matches!(
+                    verified.wire().envelope.kind,
+                    passband_proto::NodeKind::Proposal
+                        | passband_proto::NodeKind::Vote
+                        | passband_proto::NodeKind::ProposalDecision
+                ) {
+                    return self.dispatch_governance(space, &verified).await;
+                }
                 // Layer 2 admission. A live Post seats its node in a topic, and
                 // that placement is derived by the pure engine, not carried on
                 // the wire — so the node has to travel with the ref changes
@@ -569,17 +598,37 @@ impl FrameService for LiveHub {
                 frames: Vec::new(),
                 close: Some(crate::session::CloseReason::ProtocolViolation),
             },
-            // A live write needs a plan from the pure engine's replay and an
-            // admission the Hub does not have yet (#78). Refusing is honest;
-            // accepting and then dropping would not be. In seed mode even a
-            // future implementation must refuse: history is uploaded, not
-            // authored.
+            // In seed mode a naming op is history being uploaded, not authored, so
+            // it stays refused here: `ImportSeed`/`HealPush` carry those.
             Frame::NamingOp(_) if !self.mode.accepts_writes() => {
                 Reaction::refuse(RefusalCode::PermissionDenied {
                     capability: passband_proto::Capability::NameTopic,
                 })
             },
-            Frame::NamingOp(_) => Reaction::refuse(RefusalCode::DisconnectedRun),
+            // A live naming op is a real write now: its capability is checked against
+            // the Space's grants, and an op naming a proposal is held for the decision
+            // that executes it (RFC 005 §2.1, `REQ-AGT-01`).
+            Frame::NamingOp(op) => {
+                let space = op.space_id;
+                if !session.reads(space) {
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::NameTopic,
+                    });
+                }
+                self.dispatch_naming(space, &op).await
+            },
+            // A `SignedRecord` is authority arriving on the stream (RFC 002 §2.5.4,
+            // §2.5.8). The frame carries no `space_id`, so it is admitted into a Space
+            // this session already subscribes to — a record is verified against the
+            // Space it joins, never against one it names.
+            Frame::Record(record) => {
+                let Some(space) = session.spaces().next() else {
+                    return Reaction::refuse(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::ManageCapabilities,
+                    });
+                };
+                self.dispatch_record(space, &record).await
+            },
             Frame::HealPush(push) => self.heal(session, &push).await,
             Frame::ImportSeed(seed) => {
                 if !self.mode.accepts_import() {
@@ -611,7 +660,7 @@ impl FrameService for LiveHub {
                         capability: passband_proto::Capability::Post,
                     });
                 };
-                let admission = GrantAdmission::new(grants, authors, now_ms());
+                let admission = GrantAdmission::new(grants, authors, clock_ms());
                 match accept_import(
                     &self.store,
                     space,
@@ -707,11 +756,15 @@ impl SignatureVerifier for DeviceSignatures {
     }
 }
 
-/// Wall-clock milliseconds for `HelloAck::server_time_ms`.
+/// Wall-clock milliseconds for `HelloAck::server_time_ms` and for every
+/// authority decision the Hub makes.
 ///
-/// The only clock read in a wire field, and it is a hint: a client uses it to
-/// show skew, not to order anything, so a wrong local clock cannot reorder.
-fn now_ms() -> i64 {
+/// One clock for the whole Hub, read through this function, so "the Hub's
+/// admission clock" has exactly one definition (RFC 005 §4: authority, expiry and
+/// revocation are judged at admission time, never at a signer-chosen timestamp).
+/// It is a hint in `HelloAck` — a client uses it to show skew, not to order
+/// anything — but it is authoritative everywhere a grant or a decision is judged.
+pub fn clock_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
