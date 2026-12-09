@@ -592,6 +592,44 @@ impl World {
     }
 }
 
+/// The crypto device table for a set of fixture principals.
+///
+/// [`HubStore::load_authority`] takes a `passband_crypto::DeviceResolver` rather than
+/// the Hub's `Hello`-projected table, because authority replay resolves the *device
+/// rules* (expiry and revocation marks) and not just the keys. A test that rebuilds a
+/// Space's authority outside a live session needs one of these.
+pub struct FixtureDevices(Vec<Who>);
+
+impl FixtureDevices {
+    #[must_use]
+    pub fn new(who: impl IntoIterator<Item = Who>) -> Self {
+        Self(who.into_iter().collect())
+    }
+}
+
+impl passband_crypto::DeviceResolver for FixtureDevices {
+    fn device(
+        &self,
+        principal: &PrincipalId,
+        device_seq: u32,
+    ) -> Option<passband_crypto::DeviceRecord> {
+        if device_seq != DEVICE_SEQ {
+            return None;
+        }
+        let who = self.0.iter().find(|who| who.id == *principal)?;
+        Some(passband_crypto::DeviceRecord {
+            principal: who.id,
+            device_seq: DEVICE_SEQ,
+            signer: passband_crypto::Signer {
+                ed25519: who.verify_key(),
+                ml_dsa_65: None,
+            },
+            expires_at_ms: i64::MAX,
+            revoked_at_ms: None,
+        })
+    }
+}
+
 /// A `ClaimedDevice` for `who`, for a Hub's static device table.
 pub fn claimed(who: &Who) -> ClaimedDevice {
     ClaimedDevice {

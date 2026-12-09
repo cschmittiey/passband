@@ -6,6 +6,7 @@ use passband_proto::{
     canonical_cbor, canonical_decode, decode_node, decode_wire_node, node_id_from_signed_bytes,
 };
 
+use crate::StreamCursor;
 use crate::modlog::ModlogDraft;
 
 use super::modlog::decision_columns;
@@ -130,7 +131,27 @@ impl HubStore {
         space: SpaceId,
         verified: &VerifiedNode<'_>,
     ) -> Result<AppendAck, StoreError> {
-        self.append_signed(space, verified, None).await
+        self.append_signed(space, verified, None, None).await
+    }
+
+    /// Appends a verified Layer 1 node that must commit against `base`.
+    ///
+    /// The governance paths use this: a `Proposal` or a `Vote` is admitted against
+    /// the authority of one stream prefix, and appending it after a concurrent
+    /// writer moved the cursor would commit it against another. The check is
+    /// unconditional here — unlike [`Self::append_post`], where the cursor rides on
+    /// the `PostPlan` — because a governance node carries no plan to hang it on.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base` was read, plus
+    /// every error [`Self::append_node`] returns.
+    pub async fn append_node_at(
+        &self,
+        space: SpaceId,
+        verified: &VerifiedNode<'_>,
+        base: StreamCursor,
+    ) -> Result<AppendAck, StoreError> {
+        self.append_signed(space, verified, None, Some(base)).await
     }
 
     /// Persists a live Post and the caller's admitted Layer 2 changes under
@@ -142,7 +163,7 @@ impl HubStore {
         verified: &VerifiedNode<'_>,
         plan: PostPlan<'_>,
     ) -> Result<AppendAck, StoreError> {
-        self.append_signed(space, verified, Some(plan)).await
+        self.append_signed(space, verified, Some(plan), None).await
     }
 
     async fn append_signed(
@@ -150,6 +171,7 @@ impl HubStore {
         space: SpaceId,
         verified: &VerifiedNode<'_>,
         plan: Option<PostPlan<'_>>,
+        base: Option<StreamCursor>,
     ) -> Result<AppendAck, StoreError> {
         let node = &verified.wire.envelope;
         if node.space_id != space {
@@ -212,6 +234,13 @@ impl HubStore {
 
         if let Some(plan) = plan {
             write.require_cursor(plan.base)?;
+        }
+        // A governance append names the prefix it was admitted against directly.
+        // `plan` and `base` are mutually exclusive by construction (a Post carries
+        // its base inside the plan; a governance node has no plan), and this check
+        // is what makes the two arrive at the same guarantee.
+        if let Some(base) = base {
+            write.require_cursor(base)?;
         }
         let seq = write.insert_node(verified).await?;
         if let Some(plan) = plan {

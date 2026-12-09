@@ -139,6 +139,13 @@ impl LiveHub {
     /// changes Layer 2: a ballot is an annotation, and a proposal is a node that
     /// only its decision acts on. So one function covers both, and the engine's own
     /// admission is what makes either authoritative.
+    ///
+    /// The engine runs on the authority rebuilt **under the Space write lock**, and
+    /// the append re-checks that same cursor inside the same transaction
+    /// ([`crate::store::LockedSpace::append_node`]). Checking outside the lock would
+    /// let a grant that removes `Propose` commit between the admission and the
+    /// append, so a proposal the Space would refuse landed anyway — the same defect
+    /// as the record path, one level down.
     async fn record_annotation(&self, space: SpaceId, verified: &VerifiedNode<'_>) -> Reaction {
         let Some(bytes) = verified.wire().payload.as_deref() else {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
@@ -147,10 +154,17 @@ impl LiveHub {
             Ok(payload) => payload,
             Err(_) => return Reaction::refuse(RefusalCode::DisconnectedRun),
         };
+        if !matches!(payload, NodePayload::Proposal(_) | NodePayload::Vote(_)) {
+            return Reaction::refuse(RefusalCode::DisconnectedRun);
+        }
         let devices = Verified::new(self.devices.clone());
         let now_ms = clock_ms();
-        let loaded = match self.store.load_authority(space, &devices).await {
-            Ok(loaded) => loaded,
+        let mut locked = match self.store.lock_one(space).await {
+            Ok(locked) => locked,
+            Err(error) => return refusal(error),
+        };
+        let authority = match locked.authority(&self.store, &devices).await {
+            Ok(authority) => authority,
             Err(error) => return refusal(error),
         };
         // Scoped so the borrow-checker-visible lifetime of the evidence ends before the
@@ -158,23 +172,19 @@ impl LiveHub {
         // value held across an `await` would make this future non-`Send` and the
         // listener could not spawn it.
         let admitted = {
-            let verifier = NodeVerifier::with_admission(&devices, loaded.authority.evidence());
-            let evidence = loaded.authority.evidence_for(
-                &devices,
-                &verifier,
-                loaded.authority.evidence(),
-                now_ms,
-            );
+            let verifier = NodeVerifier::with_admission(&devices, authority.evidence());
+            let evidence =
+                authority.evidence_for(&devices, &verifier, authority.evidence(), now_ms);
             // The engine is mutated on a clone: its admission is the authority check,
             // and the durable effect is the node itself. Rebuilding the engine from the
             // stream is what makes the clone as good as the original.
-            let mut engine = loaded.authority.engine().clone();
+            let mut engine = authority.engine().clone();
             match payload {
                 NodePayload::Proposal(payload) => engine
                     .submit(
                         &verified.wire().envelope,
                         &payload,
-                        loaded.authority.grants(),
+                        authority.grants(),
                         &evidence,
                     )
                     .map(|_| ()),
@@ -187,7 +197,17 @@ impl LiveHub {
         if let Err(error) = admitted {
             return proposal_refusal(error);
         }
-        self.append_and_announce(space, verified).await
+        // The append re-checks the cursor the verdict was taken at, inside the same
+        // transaction and under the same lock, so a grant that would refuse this node
+        // cannot commit between the two.
+        if let Err(error) = locked.append_node(verified).await {
+            return refusal(error);
+        }
+        if let Err(error) = locked.commit().await {
+            return refusal(error);
+        }
+        self.announce(space).await;
+        Reaction::default()
     }
 
     /// Admits a `ProposalDecision` and commits its execution atomically
@@ -409,29 +429,28 @@ impl LiveHub {
     /// verified against the Space it joins. So the landing places are derived from
     /// the record itself and from what the session reads
     /// ([`Self::record_targets`]): a grant or certificate that names a Space is
-    /// addressed to that Space alone, and a revocation — which names no Space —
-    /// is addressed to every Space this session reads, which is the only membership
+    /// addressed to that Space alone, and a revocation — which names no Space — is
+    /// addressed to every Space this session reads, which is the only membership
     /// view this Hub has.
     ///
-    /// # All or nothing
+    /// # All or nothing, under one lock set
     ///
     /// The frame is **one** write from the client's point of view, so it is one
-    /// write here too: every target Space renders its verdict first
-    /// ([`Self::admit_record_in_space`] admits into memory and writes nothing), and
-    /// only when all of them admit is the record appended to any of them. One
-    /// refusal refuses the frame and stores nothing.
+    /// write here too. Every target Space is locked first, in ascending `SpaceId`
+    /// order ([`crate::store::HubStore::lock_spaces`]); then each renders its verdict
+    /// against the authority it holds **under that lock**
+    /// ([`Self::admit_record_in_space`] admits into memory and writes nothing); and
+    /// only when all of them admit is the record appended to every one — still under
+    /// the same locks, so nothing can be revoked between the last verdict and the
+    /// first append. One refusal refuses the frame and stores nothing anywhere.
     ///
     /// That is the rule RFC 002 §2.5.4 actually needs. A revocation that lands in
     /// one Space and not another is the asymmetric state the section exists to
-    /// prevent, and an earlier form of this function produced it while answering
+    /// prevent; an earlier form of this function produced it while answering
     /// `Reaction::default()`, so the client could not even learn the record was
-    /// missing. Partial success is not success.
-    ///
-    /// The remaining risk is a *store* failure part-way through the appends, which
-    /// no in-memory verdict can rule out. That is not silent: the frame is refused
-    /// with the store's error, and `append_record` is idempotent on the record's
-    /// digest, so a client that re-sends the same record completes it — the Spaces
-    /// that already hold it gain nothing, and the missing one gains the row.
+    /// missing, and a later one still allowed a concurrent grant to be revoked
+    /// between the verdict and the append. Partial success is not success, and a
+    /// verdict that is not bound to the state it writes to is not a verdict.
     ///
     /// # Who
     ///
@@ -462,25 +481,47 @@ impl LiveHub {
         }
         let devices = Verified::new(self.devices.clone());
         let now_ms = clock_ms();
-        // Phase one: every Space renders its verdict against the state it holds, and
-        // writes nothing (`verdict_in_space` stops before the append).
-        for space in &targets {
+        // Every target Space's lock, held for the whole verdict-then-append pass.
+        let mut locked = match self.store.lock_spaces(&targets).await {
+            Ok(locked) => locked,
+            Err(error) => return refusal(error),
+        };
+        // Phase one: every Space renders its verdict against the state it holds under
+        // its lock, and writes nothing (`admit_record_in_space` stops before the
+        // append). The cursor each verdict was taken at is the one the append below
+        // re-checks, so a writer that slipped in could not have — these locks are
+        // held.
+        let mut bases = Vec::with_capacity(locked.len());
+        for space in &mut locked {
+            bases.push(space.base());
             if let Err(reaction) = self
-                .verdict_in_space(*space, record, submitter, &devices, now_ms)
+                .admit_record_in_space(space, record, submitter, &devices, now_ms)
                 .await
             {
                 return reaction;
             }
         }
         // Phase two: every Space admitted it, so append to each. Nothing here can
-        // refuse on authority — that was decided above — so the only failure left is
-        // the store's, and `append_record` is idempotent on the record's digest: a
-        // client that re-sends the same record completes the Spaces that missed the
-        // row instead of duplicating it in the ones that kept it.
-        for space in targets {
-            if let Err(error) = self.store.append_record(space, record).await {
+        // refuse on authority — that was decided above, under these locks — so the
+        // only failure left is the store's, and `record_event` is idempotent on the
+        // record's digest. Dropping the locks instead of committing rolls back
+        // whatever had already been appended, so even that failure leaves no partial
+        // frame behind.
+        for (space, base) in locked.iter_mut().zip(bases) {
+            if let Err(error) = space.append_record(record, base).await {
                 return refusal(error);
             }
+        }
+        let written: Vec<SpaceId> = locked
+            .iter()
+            .map(crate::store::LockedSpace::space)
+            .collect();
+        for space in locked {
+            if let Err(error) = space.commit().await {
+                return refusal(error);
+            }
+        }
+        for space in written {
             self.announce(space).await;
         }
         Reaction::default()
@@ -521,22 +562,24 @@ impl LiveHub {
         }
     }
 
-    /// Renders one record's verdict for one Space, writing nothing.
+    /// Renders one record's verdict for one Space, under that Space's lock, writing
+    /// nothing.
     ///
-    /// Deliberately split from the append: a caller asks every target Space in turn
-    /// and only writes once all of them have admitted (see
-    /// [`Self::dispatch_record`]), so one refusal leaves no partial record behind.
-    async fn verdict_in_space(
+    /// Deliberately split from the append: a caller locks every target Space, asks
+    /// each in turn, and only refuses or appends once all of them have answered (see
+    /// [`Self::dispatch_record`]), so one refusal leaves no partial record behind and
+    /// no concurrent writer can slip between a verdict and its append.
+    async fn admit_record_in_space(
         &self,
-        space: SpaceId,
+        space: &mut crate::store::LockedSpace,
         record: &SignedRecord,
         submitter: passband_proto::PrincipalId,
         devices: &Verified,
         now_ms: i64,
     ) -> Result<(), Reaction> {
-        let mut loaded = self
-            .store
-            .load_authority(space, devices)
+        let space_id = space.space();
+        let mut authority = space
+            .authority(&self.store, devices)
             .await
             .map_err(refusal)?;
         // Who may hand this record to this Hub. Two answers, and only two: the
@@ -548,24 +591,22 @@ impl LiveHub {
         // append records naming any principal at all — the shape the review reproduced
         // with an unsigned revoke naming the steward.
         if record.signer() != submitter {
-            loaded
-                .authority
+            authority
                 .require(
                     submitter,
-                    &CapabilityScope::Space { id: space },
+                    &CapabilityScope::Space { id: space_id },
                     Capability::ManageCapabilities,
                     now_ms,
                 )
                 .map_err(Reaction::refuse)?;
         }
-        let evidence = loaded.authority.evidence().clone();
+        let evidence = authority.evidence().clone();
         // The seq this record is about to occupy, so its own position is part of the
         // evidence a later record is judged against. Admission already rejects a
         // duplicate record, so a re-sent frame is a verdict here and a no-op append
         // there — it cannot occupy a second position.
-        let seq = loaded.cursor.seq + 1;
-        loaded
-            .authority
+        let seq = space.base().seq + 1;
+        authority
             .admit_record(record, seq, devices, &evidence, now_ms)
             .map_err(admission_refusal)?;
         Ok(())
@@ -601,8 +642,17 @@ impl LiveHub {
             return self.hold_execution(space, &verified, proposal).await;
         }
         let now_ms = clock_ms();
-        let loaded = match self.store.load_authority(space, &devices).await {
-            Ok(loaded) => loaded,
+        // A direct naming op is a write, so its capability check and the plan it
+        // justifies have to run under the Space lock: a grant that removes the
+        // capability could otherwise commit between the check and `apply_naming`, and
+        // the op would land on a prefix that refuses it. `apply_naming` re-checks the
+        // same cursor inside this transaction.
+        let mut locked = match self.store.lock_one(space).await {
+            Ok(locked) => locked,
+            Err(error) => return refusal(error),
+        };
+        let authority = match locked.authority(&self.store, &devices).await {
+            Ok(authority) => authority,
             Err(error) => return refusal(error),
         };
         // A `CreateTopic` is a Post's companion (RFC 001 §3.3): it is admitted with
@@ -616,13 +666,10 @@ impl LiveHub {
         // r[impl req-agt-01]
         let scope = naming_scope(space, &op.op);
         let capability = naming_capability(&op.op);
-        if let Err(code) = loaded
-            .authority
-            .require(op.actor, &scope, capability, now_ms)
-        {
+        if let Err(code) = authority.require(op.actor, &scope, capability, now_ms) {
             return Reaction::refuse(code);
         }
-        let graph = match self.store.space_state(space).await {
+        let graph = match locked.state().await {
             Ok(graph) => graph,
             Err(error) => return refusal(error),
         };
@@ -636,7 +683,7 @@ impl LiveHub {
                 Ok(plan) => plan,
                 Err(code) => return Reaction::refuse(code),
             };
-            if let Err(code) = loaded.authority.require(
+            if let Err(code) = authority.require(
                 op.actor,
                 &passband_proto::CapabilityScope::Topic {
                     space_id: space,
@@ -653,11 +700,18 @@ impl LiveHub {
             Err(code) => return Reaction::refuse(code),
         };
         let plan = NamingPlan {
-            base: loaded.cursor,
+            base: locked.base(),
             op_id: *op.op_id,
             refs,
         };
-        match self.store.apply_naming(space, &plan, &verified).await {
+        // `apply_naming_in` runs the same checks and the same writes on this very
+        // write, so its cursor check is the one the capability check above was taken
+        // at — nothing can be revoked between them.
+        match self
+            .store
+            .apply_naming_in(space, &plan, &verified, Some(locked))
+            .await
+        {
             Ok(_) => {
                 self.announce(space).await;
                 Reaction::default()
@@ -667,6 +721,7 @@ impl LiveHub {
     }
 
     /// Appends a verified node and wakes the Space's ordered reader.
+    #[expect(dead_code, reason = "kept for a caller that has no cursor to bind to")]
     async fn append_and_announce(&self, space: SpaceId, verified: &VerifiedNode<'_>) -> Reaction {
         match self.store.append_node(space, verified).await {
             Ok(_) => {

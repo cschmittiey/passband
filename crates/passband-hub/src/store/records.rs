@@ -35,7 +35,7 @@ impl HubStore {
     ///
     /// The caller owns verification. On the live path the check is
     /// [`crate::authority::SpaceAuthority::admit_record`], reached through
-    /// `LiveHub::verdict_in_space` before this is called: it verifies the record's
+    /// `LiveHub::admit_record_in_space` before this is called: it verifies the record's
     /// shape, the signing device, the signature and the issuer's authority. Until
     /// #78's review, a `DelegationRevoke` for a certificate the Hub did not hold
     /// reached this function with **no** signature check at all, because the
@@ -64,10 +64,120 @@ impl HubStore {
         read_seq(seq)
     }
 
+    /// Appends one verified authority record that must commit against `base`.
+    ///
+    /// The governance paths use this: a record is admitted against the authority of
+    /// one stream prefix, and appending it after a concurrent writer moved the cursor
+    /// would land it on history that refuses it. `append_record` is the unbound form
+    /// for a caller that has nothing to bind to.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base` was read, plus
+    /// every error [`Self::append_record`] returns.
+    pub async fn append_record_at(
+        &self,
+        space: SpaceId,
+        record: &SignedRecord,
+        base: crate::StreamCursor,
+    ) -> Result<u64, StoreError> {
+        let mut write = self.write_space(space).await?;
+        write.require_visibility(false)?;
+        write.require_active().await?;
+        let seq = Self::commit_record(&mut write, record, base).await?;
+        write.tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// Opens one Space's write lock into a [`crate::store::LockedSpace`].
+    ///
+    /// The single-Space governance paths use this so their verdict and their append
+    /// happen under one lock. See [`crate::store::LockedSpace`].
+    ///
+    /// # Errors
+    /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure.
+    pub async fn lock_one(&self, space: SpaceId) -> Result<crate::store::LockedSpace, StoreError> {
+        let spaces = [space];
+        let mut locked = self.lock_spaces(&spaces).await?;
+        locked
+            .pop()
+            .ok_or(StoreError::InvalidRow("a lock set with no Space"))
+    }
+
+    /// Commits one authority record inside an already-locked write, if `base` is
+    /// still the Space cursor.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base` was read, or a
+    /// database failure.
+    pub(crate) async fn commit_record(
+        write: &mut SpaceWrite,
+        record: &SignedRecord,
+        base: crate::StreamCursor,
+    ) -> Result<u64, StoreError> {
+        write.require_cursor(base)?;
+        let seq = write.record_event(record).await?;
+        read_seq(seq)
+    }
+
+    /// Commits one verified Layer 1 node inside an already-locked write, if `base`
+    /// is still the Space cursor.
+    ///
+    /// A governance node append is not a Post: it carries no Layer 2 refs and no
+    /// `CreateTopic`, so the plan-cursor check [`HubStore::append_post`] does inside
+    /// `if let Some(plan)` has no plan to hang on. Doing the check unconditionally
+    /// here is what makes the same guarantee apply to the governance path.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base` was read,
+    /// [`StoreError::NonceReuse`] for a reused `(author, client_nonce)` with
+    /// different bytes, or a database failure.
+    pub(crate) async fn commit_node(
+        write: &mut SpaceWrite,
+        verified: &super::VerifiedNode<'_>,
+        base: crate::StreamCursor,
+    ) -> Result<super::AppendAck, StoreError> {
+        let node = &verified.wire().envelope;
+        if node.space_id != write.id {
+            return Err(StoreError::WrongSpace);
+        }
+        write.require_cursor(base)?;
+        let head = write.head();
+        let existing: Option<(Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT node_id, seq FROM dag_nodes
+             WHERE space_id = $1 AND author_id = $2 AND client_nonce = $3",
+        )
+        .bind(write.id.0.as_slice())
+        .bind(node.author.0.as_slice())
+        .bind(node.client_nonce.as_slice())
+        .fetch_optional(&mut *write.tx)
+        .await?;
+        if let Some((id, seq)) = existing {
+            let existing = super::id_from_row(id)?;
+            if existing != verified.node_id() {
+                return Err(StoreError::NonceReuse { existing });
+            }
+            return Ok(super::AppendAck {
+                node_id: existing,
+                seq: read_seq(seq)?,
+                deduplicated: true,
+                governance_head: head,
+            });
+        }
+        let seq = write.insert_node(verified).await?;
+        Ok(super::AppendAck {
+            node_id: verified.node_id(),
+            seq: read_seq(seq)?,
+            deduplicated: false,
+            governance_head: head,
+        })
+    }
+
     /// Every authority record of the Space, oldest first.
     ///
     /// This is the log a Hub replays to rebuild grants, delegations and their
-    /// revocations after a restart ([`crate::authority::SpaceAuthority`]).
+    /// revocations after a restart ([`crate::authority::SpaceAuthority`]). It is a
+    /// record-only view for tooling and tests; the rebuild itself walks the
+    /// interleaved stream (see [`super::authority_load`]).
     pub async fn records(&self, space: SpaceId) -> Result<Vec<(u64, SignedRecord)>, StoreError> {
         let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT seq, payload_cbor FROM space_events

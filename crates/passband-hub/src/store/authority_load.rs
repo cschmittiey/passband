@@ -12,11 +12,26 @@
 //!
 //! # Ordering and time
 //!
-//! Records are applied in `seq` order, and each one is judged at the Hub's clock as
-//! read once for the whole rebuild. Reading the clock per record would let two rows
-//! of one log be judged against different "now"s, and grant expiry *is* judged at
-//! now. The returned [`StreamCursor`] is where the read stopped, so a write that
-//! used it commits against the same state ([`crate::store::DecisionCommit::base`]).
+//! The rebuild walks the Space's **one** ordered stream — authority records,
+//! proposals and ballots together — in `seq` order ([`STREAM_SQL`]). Splitting it
+//! into "all records, then all proposals" would put a proposal after a grant that
+//! arrived later, which is not the log the Hub committed.
+//!
+//! Each event is judged at **its own recorded admission time**, the
+//! `space_events.created_at` the Hub wrote when it took the row, not at the clock
+//! of the rebuild. History was admitted against the authority in force *then*: a
+//! grant that has since been revoked or has since expired was live when the
+//! proposal it authorized arrived, and judging it at now would turn a legal log
+//! into `InvalidRow` and poison every later governance write that has to rebuild.
+//! That is the difference between replaying a log and re-deciding it.
+//!
+//! The returned [`StreamCursor`] is where the read stopped, so a write that used it
+//! commits against the same state ([`crate::store::DecisionCommit::base`]).
+//!
+//! The one input still read at now is the quorate governance head
+//! ([`HubStore::quorum`]): a Space's stewards are whoever its newest head names,
+//! not a historical set. That is unchanged by this rebuild and is the same
+//! assumption the live path makes.
 
 use passband_crypto::{DeviceResolver, RuleOneOnly};
 
@@ -29,11 +44,11 @@ use passband_crypto::{DeviceResolver, RuleOneOnly};
 type Devices<'a> = &'a (dyn DeviceResolver + Sync);
 use passband_dag::SpaceState;
 use passband_proto::{
-    Capability, CapabilityScope, NamingOpKind, NodeId, NodeKind, NodePayload, SpaceId,
-    canonical_decode,
+    Capability, CapabilityScope, NamingOpKind, NodeId, NodeKind, NodePayload, SignedRecord,
+    SpaceId, canonical_decode,
 };
 
-use super::{HubStore, StoreError};
+use super::{EventKind, HubStore, StoreError, id_from_row, read_seq};
 use crate::StreamCursor;
 use crate::authority::{Quorum, SpaceAuthority, status_from_modlog};
 
@@ -92,67 +107,113 @@ impl HubStore {
         devices: Devices<'_>,
     ) -> Result<LoadedAuthority, StoreError> {
         let cursor = self.space_cursor(space).await?;
-        // One clock read for the whole rebuild: see the module docs.
-        let now_ms = crate::hub::clock_ms();
-        let quorum = self.quorum(space).await?;
+        let mut conn = self.pool.acquire().await?;
+        let authority = self.rebuild_authority(&mut conn, space, devices).await?;
+        Ok(LoadedAuthority { authority, cursor })
+    }
+
+    /// [`Self::load_authority`]'s rebuild half, reading through the caller's
+    /// connection and returning no cursor.
+    ///
+    /// The write paths that must bind a verdict to the state they commit against
+    /// call this **under the Space lock**, on the connection that holds it, and pair
+    /// it with the cursor they read in that same transaction
+    /// ([`crate::store::LockedSpace::base`]). A rebuild taken outside the lock can
+    /// describe a prefix a concurrent writer has already extended, and then the
+    /// append it justified lands against different history.
+    pub(super) async fn rebuild_authority(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        space: SpaceId,
+        devices: Devices<'_>,
+    ) -> Result<SpaceAuthority, StoreError> {
+        // Every read below goes through `conn`: while a Space lock is held, taking a
+        // second pooled connection would put the rebuild on a connection the lock does
+        // not protect, and `READ COMMITTED` would then be free to see a different set
+        // of rows from the appends that follow.
+        let quorum = self.quorum_in(&mut *conn, space).await?;
         let mut authority = SpaceAuthority::new(space, quorum);
 
-        // 1. Authority records, in stream order. `RuleOneOnly` is the honest view:
-        //    these positions are being re-derived, so treating them as evidence for
-        //    themselves would be circular (see `crate::authority`'s module docs).
-        for (seq, record) in self.records(space).await? {
-            authority
-                .admit_record(&record, seq, devices, &RuleOneOnly, now_ms)
-                .map_err(|error| StoreError::InvalidRow(describe(&error)))?;
-        }
+        // One ordered read of the Space's own stream: authority records, proposals
+        // and ballots interleaved by `seq`, each with the admission time the Hub
+        // stamped on it. Two partitions would not be the log.
+        let rows: Vec<StreamRow> = sqlx::query_as(STREAM_SQL)
+            .bind(space.0.as_slice())
+            .bind(EventKind::Record as i16)
+            .bind(EventKind::Node as i16)
+            .bind(NodeKind::Proposal as i16)
+            .bind(NodeKind::Vote as i16)
+            .fetch_all(&mut *conn)
+            .await?;
 
-        // 2. Proposals and ballots, in stream order, so a ballot always finds the
-        //    proposal it targets. Each is judged against the evidence built so far,
-        //    which is exactly the prefix that precedes it.
-        for stored in self.proposal_nodes(space).await? {
-            let Some(bytes) = stored.payload.as_deref() else {
-                // A purged payload leaves only the envelope, which no engine can
-                // re-admit. That is a legal state (RFC 001 §2.2) and not a defect, so
-                // the proposal simply is not in the engine; its status still is, from
-                // the modlog below.
-                continue;
-            };
-            let admission = authority.evidence().clone();
-            match stored.envelope.kind {
-                NodeKind::Proposal => {
-                    if let Some(payload) = crate::authority::proposal_payload(bytes) {
-                        authority
-                            .admit_proposal(&stored.envelope, &payload, devices, &admission, now_ms)
-                            .map_err(|_| {
-                                StoreError::InvalidRow("a stored proposal no longer admits")
-                            })?;
-                    }
-                },
-                NodeKind::Vote => {
-                    if let Ok(NodePayload::Vote(vote)) = canonical_decode::<NodePayload>(bytes) {
-                        // A ballot for a proposal this Hub does not hold (its payload
-                        // was purged, or it predates this Hub's history) is not a
-                        // defect: the engine reports it as `UnknownNode` and the tally
-                        // simply does not include it.
-                        let _ = authority.admit_vote(
-                            &stored.envelope,
-                            &vote,
-                            devices,
-                            &admission,
-                            now_ms,
-                        );
-                    }
-                },
-                _ => {},
+        for row in rows {
+            let seq = read_seq(row.seq)?;
+            // The Hub's own admission time for this row, in ms. Judging every event
+            // at one current clock would re-decide history under rules that were not
+            // in force when it arrived: a grant revoked or expired *later* is still a
+            // grant that authorized the proposal it preceded.
+            let admitted_at_ms = row.admitted_at_ms;
+            if row.is_record() {
+                // `RuleOneOnly` is the honest view: these positions are being
+                // re-derived, so treating them as evidence for themselves would be
+                // circular (see `crate::authority`'s module docs).
+                authority
+                    .admit_record(&row.record()?, seq, devices, &RuleOneOnly, admitted_at_ms)
+                    .map_err(|error| StoreError::InvalidRow(describe(&error)))?;
+            } else {
+                let Some(bytes) = row.payload.as_deref() else {
+                    // A purged payload leaves only the envelope, which no engine can
+                    // re-admit. That is a legal state (RFC 001 §2.2) and not a defect,
+                    // so the proposal simply is not in the engine; its status still
+                    // is, from the modlog below.
+                    continue;
+                };
+                let admission = authority.evidence().clone();
+                match row.kind {
+                    Some(kind) if kind == NodeKind::Proposal as i16 => {
+                        if let Some(payload) = crate::authority::proposal_payload(bytes) {
+                            let node = row.envelope()?;
+                            authority
+                                .admit_proposal(
+                                    &node,
+                                    &payload,
+                                    devices,
+                                    &admission,
+                                    admitted_at_ms,
+                                )
+                                .map_err(|_| {
+                                    StoreError::InvalidRow("a stored proposal no longer admits")
+                                })?;
+                        }
+                    },
+                    Some(kind) if kind == NodeKind::Vote as i16 => {
+                        if let Ok(NodePayload::Vote(vote)) = canonical_decode::<NodePayload>(bytes)
+                        {
+                            let node = row.envelope()?;
+                            // A ballot for a proposal this Hub does not hold (its
+                            // payload was purged, or it predates this Hub's history)
+                            // is not a defect: the engine reports it as
+                            // `UnknownNode` and the tally simply does not include it.
+                            let _ = authority.admit_vote(
+                                &node,
+                                &vote,
+                                devices,
+                                &admission,
+                                admitted_at_ms,
+                            );
+                        }
+                    },
+                    _ => {},
+                }
             }
         }
 
-        // 3. Statuses from the modlog, written in the same transaction as the
-        //    decision node. This is what makes `AlreadyApproved` survive a restart.
-        for entry in self.modlog(space).await? {
+        // Statuses from the modlog, written in the same transaction as the decision
+        // node. This is what makes `AlreadyApproved` survive a restart.
+        for entry in self.modlog_in(&mut *conn, space).await? {
             authority.restore_status(entry.proposal, status_from_modlog(&entry));
         }
-        Ok(LoadedAuthority { authority, cursor })
+        Ok(authority)
     }
 
     /// The quorum a Space's governance head names.
@@ -171,17 +232,50 @@ impl HubStore {
     ///
     /// # Errors
     /// Unknown Space, or a stored head whose payload will not decode.
+    ///
+    /// The next function is [`Self::proposal_nodes`], a separate read.
     pub async fn quorum(&self, space: SpaceId) -> Result<Quorum, StoreError> {
-        let Some(head) = self.governance_head(space).await? else {
+        let mut conn = self.pool.acquire().await?;
+        self.quorum_in(&mut conn, space).await
+    }
+
+    /// [`Self::quorum`] through the caller's transaction.
+    ///
+    /// The in-lock authority rebuild uses this so the head it roots a `GrantBook` in
+    /// is read on the connection that holds the Space lock.
+    ///
+    /// # Errors
+    /// As [`Self::quorum`].
+    pub(super) async fn quorum_in(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        space: SpaceId,
+    ) -> Result<Quorum, StoreError> {
+        // Two nested `Option`s on purpose: `fetch_optional` is "no such Space" and the
+        // inner one is "a Space with no head yet".
+        let head = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT governance_head FROM spaces WHERE space_id = $1",
+        )
+        .bind(space.0.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::UnknownSpace(space))?;
+        let Some(head) = head else {
             return Ok(Quorum::default());
         };
-        // The head's payload is the signed `GovernancePayload`; reading it through
-        // `wire_node` means a purged head yields an empty quorum rather than a
-        // decode error, which is the fail-closed direction.
-        let Some((_, wire)) = self.wire_node(head.node_id).await? else {
-            return Ok(Quorum::default());
-        };
-        let Some(bytes) = wire.payload.as_deref() else {
+        let head = id_from_row(head)?;
+        // The head's payload is the signed `GovernancePayload`; reading it from the
+        // row means a purged head yields an empty quorum rather than a decode error,
+        // which is the fail-closed direction.
+        let payload: Option<Vec<u8>> = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT payload_cbor FROM dag_nodes WHERE node_id = $1 AND space_id = $2",
+        )
+        .bind(head.0.as_slice())
+        .bind(space.0.as_slice())
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+        let Some(bytes) = payload.as_deref() else {
             return Ok(Quorum::default());
         };
         match canonical_decode::<NodePayload>(bytes) {
@@ -192,22 +286,23 @@ impl HubStore {
                     Ok(quorum)
                 } else {
                     // Fail closed: a head that cannot be met governs nothing, so it
-                    // roots nobody. Not an error — the row is stored and readable;
-                    // it simply has no authority to hand out.
+                    // roots nobody. Not an error — the row is stored and readable; it
+                    // simply has no authority to hand out.
                     Ok(Quorum::default())
                 }
             },
-            // A head that is not a governance payload cannot name a quorum. Reported
-            // as an empty one rather than an error, for the same reason.
+            // A head that is not a governance payload cannot name a quorum. Reported as
+            // an empty one rather than an error, for the same reason.
             _ => Ok(Quorum::default()),
         }
     }
 
     /// Every stored `Proposal`/`Vote` node of a Space, in stream order.
     ///
-    /// Read as a page large enough for a Space's whole proposal history, because the
-    /// engine needs them in order and a second query would rather duplicate the
-    /// ordering rule than the row.
+    /// A test- and tooling-facing view of the same rows [`Self::rebuild_authority`]
+    /// walks. It is deliberately **not** what the rebuild uses: the rebuild needs the
+    /// interleaved stream, and taking a separate partition of it would put a proposal
+    /// after a grant that arrived later.
     ///
     /// # Errors
     /// A database failure, or a row whose envelope will not decode.
@@ -240,6 +335,87 @@ impl HubStore {
                 },
             )
             .collect()
+    }
+}
+
+/// The Space's authority-bearing stream, in one ordered read: `space_events` rows
+/// of kind `$2` (a `SignedRecord`) and kind `$3` (a node) whose `dag_nodes.kind`
+/// is `$4` (`Proposal`) or `$5` (`Vote`), each joined to the node row that holds
+/// its envelope and payload.
+///
+/// `LEFT JOIN` rather than `JOIN` because a record row has no `dag_nodes` entry:
+/// its signed bytes *are* the `space_events` payload. For a node row the payload
+/// comes from `dag_nodes`, which is also where a purge clears it — the join
+/// preserves the row with `payload_cbor` NULL, which is the legal purged state.
+///
+/// `created_at` is the Hub-admission time the append stamped, converted to the ms
+/// the engines judge at. Every column here is read, so a row either replays as
+/// itself or fails loudly.
+const STREAM_SQL: &str = "SELECT e.seq,
+        -- The admission time as the engines' millisecond clock. `EXTRACT` on a
+        -- TIMESTAMPTZ yields seconds since the epoch in UTC, which is what the
+        -- stored `now()` meant.
+        (EXTRACT(EPOCH FROM e.created_at) * 1000)::bigint AS admitted_at_ms,
+        e.payload_cbor AS record_cbor,
+        n.kind,
+        n.envelope_cbor,
+        n.payload_cbor AS payload
+   FROM space_events e
+   LEFT JOIN dag_nodes n
+     ON n.space_id = e.space_id AND n.seq = e.seq
+  WHERE e.space_id = $1
+    AND (e.event_kind = $2
+         OR (e.event_kind = $3 AND n.kind IN ($4, $5)))
+  ORDER BY e.seq";
+
+/// One row of [`STREAM_SQL`].
+///
+/// Two shapes in one tuple: a `SignedRecord` (its own `space_events` payload) and a
+/// `Proposal`/`Vote` node (its `dag_nodes` envelope plus payload). Nothing is
+/// decoded here, so a malformed row surfaces as the engine's refusal rather than as
+/// a second decode path.
+#[derive(sqlx::FromRow)]
+struct StreamRow {
+    /// The stream position the event holds.
+    seq: i64,
+    /// The Hub-admission time, in ms.
+    admitted_at_ms: i64,
+    /// The `space_events` payload bytes: a CBOR `SignedRecord` for an authority row.
+    record_cbor: Option<Vec<u8>>,
+    /// `dag_nodes.kind` for a node row; `NULL` where the space_events row is not a
+    /// node (an authority record).
+    kind: Option<i16>,
+    /// `dag_nodes.envelope_cbor` — forward or verify these bytes, do not re-encode.
+    envelope_cbor: Option<Vec<u8>>,
+    /// `dag_nodes.payload_cbor`; `NULL` is the legal purged state.
+    payload: Option<Vec<u8>>,
+}
+
+impl StreamRow {
+    /// Whether this row is an authority record rather than a node.
+    const fn is_record(&self) -> bool {
+        self.envelope_cbor.is_none() && self.record_cbor.is_some()
+    }
+
+    /// Decodes the `SignedRecord` an authority row carries.
+    ///
+    /// A `space_events` row of kind 4 always holds one; decoding here rather than in
+    /// SQL keeps a malformed row a typed `StoreError` instead of a driver surprise.
+    fn record(&self) -> Result<SignedRecord, StoreError> {
+        let bytes = self
+            .record_cbor
+            .as_deref()
+            .ok_or(StoreError::InvalidRow("an authority record with no bytes"))?;
+        Ok(canonical_decode::<SignedRecord>(bytes)?)
+    }
+
+    /// Decodes the node envelope of a node row.
+    fn envelope(&self) -> Result<passband_proto::Node, StoreError> {
+        let bytes = self
+            .envelope_cbor
+            .as_deref()
+            .ok_or(StoreError::InvalidRow("a node event with no envelope"))?;
+        Ok(passband_proto::decode_node(bytes)?)
     }
 }
 

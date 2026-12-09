@@ -424,18 +424,55 @@ impl HubStore {
         plan: &NamingPlan,
         signed: &VerifiedNamingOp,
     ) -> Result<u64, StoreError> {
+        self.apply_naming_in(space, plan, signed, None).await
+    }
+
+    /// [`Self::apply_naming`], optionally on a write the caller already locked.
+    ///
+    /// The live naming path passes its own [`crate::store::LockedSpace`] in: the
+    /// capability check that authorized the op and the plan it justifies were taken
+    /// under that lock, so the append has to happen under the same one. Opening a
+    /// second write here would re-acquire the advisory lock on a different
+    /// connection after the first was released, which is the window this closes.
+    ///
+    /// # Errors
+    /// As [`Self::apply_naming`].
+    pub(crate) async fn apply_naming_in(
+        &self,
+        space: SpaceId,
+        plan: &NamingPlan,
+        signed: &VerifiedNamingOp,
+        locked: Option<crate::store::LockedSpace>,
+    ) -> Result<u64, StoreError> {
         if space != signed.op.space_id {
             return Err(StoreError::WrongSpace);
         }
         if plan.op_id.as_slice() != signed.op.op_id.as_slice() {
             return Err(StoreError::InvalidPlan("operation ID mismatch"));
         }
-        let mut write = self.write_space(space).await?;
-        write.require_visibility(false)?;
-        // r[impl req-syn-09]
-        write.require_active().await?;
+        let mut write = match locked {
+            Some(locked) => locked.into_write(),
+            None => {
+                let mut write = self.write_space(space).await?;
+                write.require_visibility(false)?;
+                // r[impl req-syn-09]
+                write.require_active().await?;
+                write
+            },
+        };
+        let seq = Self::naming_body(&mut write, space, plan, signed).await?;
+        write.tx.commit().await?;
+        Ok(seq)
+    }
+
+    /// The checks and writes of one naming op, inside the caller's locked write.
+    async fn naming_body(
+        write: &mut SpaceWrite,
+        space: SpaceId,
+        plan: &NamingPlan,
+        signed: &VerifiedNamingOp,
+    ) -> Result<u64, StoreError> {
         if let Some(seq) = write.naming_seq(&plan.op_id).await? {
-            write.tx.commit().await?;
             return read_seq(seq);
         }
         write.require_cursor(plan.base)?;
@@ -486,7 +523,6 @@ impl HubStore {
             }
         }
         write.naming_event(seq, signed).await?;
-        write.tx.commit().await?;
         read_seq(seq)
     }
 

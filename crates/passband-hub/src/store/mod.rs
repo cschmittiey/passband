@@ -31,13 +31,14 @@ mod sync;
 
 use chrono::{DateTime, Utc};
 use passband_proto::{
-    DecodeError, NodeId, PrincipalId, Signature, SpaceId, SpaceVisibility, TopicId,
+    DecodeError, NodeId, PrincipalId, Signature, SignedRecord, SpaceId, SpaceVisibility, TopicId,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use thiserror::Error;
 
 use crate::StreamCursor;
+use crate::store::sync::load_state;
 
 pub use authority_load::{
     LoadedAuthority, LoadedDecision, StoredProposal, naming_capability, naming_scope,
@@ -250,6 +251,135 @@ pub(super) struct SpaceWrite {
     self_url: Option<Arc<str>>,
 }
 
+/// One Space's write lock, held open while a caller decides and appends.
+///
+/// A governance frame that has to *verify* something and then *write* it must do
+/// both under one lock, or a concurrent writer can commit between the verdict and
+/// the append and the write lands against a prefix that refuses it. [`HubStore`]
+/// opens these, the caller computes verdicts and appends, and [`Self::commit`]
+/// releases the lock. Nothing written survives a refusal: every append happens
+/// inside this transaction, so dropping it rolls the Space back.
+pub struct LockedSpace {
+    write: SpaceWrite,
+    /// The cursor read under the lock, at the moment the lock was taken.
+    base: StreamCursor,
+}
+
+impl LockedSpace {
+    /// The Space this lock covers.
+    pub(crate) const fn space(&self) -> SpaceId {
+        self.write.id
+    }
+
+    /// The cursor this Space stood at when the lock was taken.
+    ///
+    /// A verdict computed from [`Self::authority`] describes exactly this prefix,
+    /// which is why the appends below can check it against the state they write.
+    pub(crate) const fn base(&self) -> StreamCursor {
+        self.base
+    }
+
+    /// Rebuilds this Space's authority inside the lock.
+    ///
+    /// The rebuild is the state the lock protects, so a verdict taken from it and
+    /// the append that follows describe one stream position — there is no window
+    /// for a grant to be revoked between the two.
+    ///
+    /// # Errors
+    /// As [`HubStore::load_authority`].
+    pub(crate) async fn authority(
+        &mut self,
+        store: &HubStore,
+        devices: &(dyn passband_crypto::DeviceResolver + Sync),
+    ) -> Result<crate::authority::SpaceAuthority, StoreError> {
+        store
+            .rebuild_authority(&mut self.write.tx, self.write.id, devices)
+            .await
+    }
+
+    /// The Layer 2 graph this Space stood at when the lock was taken.
+    ///
+    /// Read through the locked transaction, so the graph a plan is derived from is
+    /// the same instant as the authority that authorizes it.
+    ///
+    /// # Errors
+    /// A database failure or an unrepresentable stored row.
+    pub(crate) async fn state(&mut self) -> Result<passband_dag::SpaceState, StoreError> {
+        load_state(&mut self.write.tx, self.write.id).await
+    }
+
+    /// Appends one verified authority record, if `base` is still the cursor.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base`, or a database
+    /// failure.
+    pub(crate) async fn append_record(
+        &mut self,
+        record: &SignedRecord,
+        base: StreamCursor,
+    ) -> Result<u64, StoreError> {
+        HubStore::commit_record(&mut self.write, record, base).await
+    }
+
+    /// Appends one verified Layer 1 node, if `base` is still the cursor.
+    ///
+    /// # Errors
+    /// As [`Self::append_record`], plus the node's own duplicate/nonce rules.
+    pub(crate) async fn append_node(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<AppendAck, StoreError> {
+        let base = self.base;
+        HubStore::commit_node(&mut self.write, verified, base).await
+    }
+
+    /// Commits this Space's transaction, releasing the lock.
+    ///
+    /// # Errors
+    /// A database failure. The rows written under this lock are lost.
+    pub(crate) async fn commit(self) -> Result<(), StoreError> {
+        self.write.tx.commit().await?;
+        Ok(())
+    }
+
+    /// Unwraps the locked write, so a store writer that owns its own commit can run
+    /// inside this lock instead of opening a second one.
+    pub(crate) fn into_write(self) -> SpaceWrite {
+        self.write
+    }
+}
+
+impl HubStore {
+    /// Takes the write locks of `spaces`, in ascending `SpaceId` order.
+    ///
+    /// Ascending order is the deadlock rule: two sessions that lock the same pair
+    /// always take them in the same sequence, so neither can wait on the other's
+    /// half-held set. Every lock is held until the caller commits, which is what
+    /// makes a multi-Space frame's all-or-nothing rule hold against concurrency and
+    /// not merely against the sequential cases a test can script.
+    ///
+    /// # Errors
+    /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure. No lock
+    /// is left held on error: the already-opened transactions are dropped.
+    pub(crate) async fn lock_spaces(
+        &self,
+        spaces: &[SpaceId],
+    ) -> Result<Vec<LockedSpace>, StoreError> {
+        let mut ordered = spaces.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        let mut locked = Vec::with_capacity(ordered.len());
+        for space in ordered {
+            let mut write = self.write_space(space).await?;
+            write.require_visibility(false)?;
+            write.require_active().await?;
+            let base = write.cursor();
+            locked.push(LockedSpace { write, base });
+        }
+        Ok(locked)
+    }
+}
+
 #[repr(i16)]
 pub(super) enum EventKind {
     Node = 0,
@@ -262,6 +392,15 @@ pub(super) enum EventKind {
 }
 
 impl SpaceWrite {
+    /// The cursor this write was opened at, read under the Space lock.
+    ///
+    /// The governance paths rebuild authority under the lock and then check the
+    /// cursor they rebuilt at against this — the two must be one state, or the write
+    /// lands against a prefix it did not verify.
+    pub(super) const fn cursor(&self) -> StreamCursor {
+        self.cursor
+    }
+
     fn require_visibility(&self, encrypted: bool) -> Result<(), StoreError> {
         if (self.kind == SpaceVisibility::E2eePrivate as i16) != encrypted {
             return Err(StoreError::WrongVisibility);
