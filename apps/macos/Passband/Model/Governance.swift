@@ -671,15 +671,28 @@ enum ApprovalBlock: Equatable {
     /// The sentence under it, for the decision it blocks.
     ///
     /// A dismissal's panel must not restate the approval's paragraph: it is a
-    /// different decision behind the same wall, so it gets its own sentence.
-    func detail(for decision: ProposalReview.Decision) -> String {
+    /// different decision behind the same wall, so it gets its own sentence. When
+    /// one panel covers *both* decisions (`decision == nil`), the sentence must
+    /// not name either — a shared heading over "so marking it enacted could not be
+    /// recorded" claims to explain a Dismiss it never mentions.
+    func detail(for decision: ProposalReview.Decision?) -> String {
         switch self {
         case let .noEndpoint(reason):
+            guard let decision else {
+                return "There is no Hub connection yet, so a decision could not be recorded where "
+                    + "it counts. Nothing recorded here would change anything, and it would look "
+                    + "like it had."
+            }
             guard decision != .approve else { return reason }
             return "There is no Hub connection yet, so \(decision.gerund) could not be recorded "
                 + "where it counts. Nothing recorded here would change anything, and it would "
                 + "look like it had."
         case let .missingActionCapability(capability):
+            guard let decision else {
+                return "Recording a decision here is checked against the same two rights as an "
+                    + "approval — the right to decide proposals, and the right to “"
+                    + "\(capability.title)” — and this device has not been granted the second."
+            }
             guard decision != .approve else {
                 return "Approving carries the change out, so it needs the right to " +
                     "“\(capability.title)” as well as the right to decide proposals — and this " +
@@ -840,7 +853,12 @@ struct OfferedDecision: Equatable {
 /// because two identical paragraphs imply two different problems.
 struct ReasonPanel: Equatable {
     let heading: String
-    let decision: ProposalReview.Decision
+    /// The decision this panel explains, or `nil` when it speaks for both.
+    ///
+    /// `nil` is not "unknown": a shared panel covers every offered decision, so
+    /// its sentences must name none of them. A string comparison on the heading
+    /// would be a second way to decide the same thing.
+    let decision: ProposalReview.Decision?
     let gate: ApprovalGate
 }
 
@@ -883,7 +901,10 @@ extension ProposalGate {
                     heading: offered.count > 1
                         ? "Neither decision is available"
                         : "\(first.decision.title) is not available",
-                    decision: first.decision, gate: first.gate
+                    // Two controls behind one heading: the sentence may name a
+                    // decision only when exactly one is being explained.
+                    decision: offered.count > 1 ? nil : first.decision,
+                    gate: first.gate
                 ),
             ]
         }

@@ -640,11 +640,13 @@ struct InspectorRowDivider: View {
 /// so the panel reads as a list of causes rather than a paragraph.
 private struct ReasonLine: View {
     let block: ApprovalBlock
-    let decision: ProposalReview.Decision
+    /// The decision this line explains, or `nil` when the panel speaks for both —
+    /// its heading then covers both controls, so the sentence must name neither.
+    let decision: ProposalReview.Decision?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
-            Text(block.summary(for: decision))
+            Text(decision.map { block.summary(for: $0) } ?? block.summary)
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkOnWarning)
             Text(block.detail(for: decision))

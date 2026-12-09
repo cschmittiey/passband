@@ -521,16 +521,28 @@ final class GovernanceTests: XCTestCase {
         let panel = try? XCTUnwrap(panels.first)
         guard let panel else { return XCTFail("expected a panel") }
         XCTAssertEqual(panel.heading, "Neither decision is available")
+        // A panel that covers both controls may name neither of them.
+        XCTAssertNil(panel.decision, "the panel speaks for both decisions")
         for block in panel.gate.blocks {
             XCTAssertNotEqual(
-                block.summary(for: panel.decision), "Nothing to approve",
+                block.summary, "Nothing to approve",
                 "an advisory's panel must not explain an approval"
             )
             XCTAssertNotEqual(
-                block.summary(for: panel.decision), "Approvals can't be checked yet",
+                block.summary, "Approvals can't be checked yet",
                 "and it must not quote the approval-only digest wall"
             )
         }
+        // And its sentence is about "a decision", not one of the two.
+        let endpoint = ApprovalBlock.noEndpoint(reason: GovernanceAvailability.endpointReason)
+        XCTAssertFalse(
+            endpoint.detail(for: ProposalReview.Decision?.none).contains("marking it enacted"),
+            "a shared panel must not name one decision: \(endpoint.detail(for: ProposalReview.Decision?.none))"
+        )
+        XCTAssertTrue(
+            endpoint.detail(for: ProposalReview.Decision?.none).contains("a decision could not be recorded"),
+            endpoint.detail(for: ProposalReview.Decision?.none)
+        )
         XCTAssertEqual(
             panel.gate.primary, .advisoryNeedsStewardOrAssignee(assignees: ["Ada"]),
             "it names the role rule that actually closes these controls"
@@ -561,7 +573,10 @@ final class GovernanceTests: XCTestCase {
             trust: GovernanceAvailability.digestTrust, endpoint: live
         )
         let panels = ProposalGate.reasonPanels(mixed)
-        XCTAssertEqual(panels.map(\.decision), [.approve], "only Approve is closed")
+        XCTAssertEqual(
+            panels.map(\.decision), [.approve],
+            "only Approve is closed, and a single closed decision is named"
+        )
         XCTAssertEqual(panels.first?.heading, "Approve is not available")
     }
 

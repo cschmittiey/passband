@@ -168,10 +168,7 @@ cat > "$work/7.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""        if let expires = card.expiresAt, now >= expires {
-            blocks.append(.notOpen(.expired))
-            return ApprovalGate(blocks: blocks)
-        }""", """        if card.phase == .expired { blocks.append(.notOpen(.expired)) }""")
+s = s.replace("""        if let expires = card.expiresAt, now >= expires, decision != .dismiss {""", """        if false, let expires = card.expiresAt, now >= expires, decision != .dismiss {""")
 p.write_text(s)
 PYEOF
 run 7 "an expired proposal is closed by the clock" "$GOV"
@@ -181,7 +178,7 @@ cat > "$work/8.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""            if poll.allowChangeUntilClose, newer {""", """            if false, newer {""")
+s = s.replace("""                if poll.allowChangeUntilClose { kept[ballot.principal] = ballot }""", """                if false { kept[ballot.principal] = ballot }""")
 p.write_text(s)
 PYEOF
 run 8 "a later ballot replaces the earlier one when the poll allows" "$GOV"
@@ -191,7 +188,7 @@ cat > "$work/9.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""            if ballot.authored > poll.closesAt {""", """            if false, ballot.authored > poll.closesAt {""")
+s = s.replace("""            guard ballot.authored <= poll.closesAt else {""", """            guard true else {""")
 p.write_text(s)
 PYEOF
 run 9 "a ballot cast after close does not count" "$GOV"
@@ -297,13 +294,13 @@ cat > "$work/18.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = """        if case .noEndpoint = self, decision != .approve {
-            return "There is no Hub connection yet, so dismissing could not be recorded where it "
-                + "counts. A dismissal here would change nothing and look like it had."
-        }
-        return detail"""
-assert old in s
-s = s.replace(old, "        return detail")
+# Index slicing: the Swift sentence contains quotes and an interpolation, which
+# is exactly what broke a mutation through a heredoc on 13c.
+start = s.index("            guard decision != .approve else { return reason }")
+end = s.index("        case let .missingActionCapability", start)
+# The defect: the dismissal branch falls through to the approval's words, so a
+# disabled Dismiss explains a decision the person was not making.
+s = s[:start] + "            return reason\n" + s[end:]
 p.write_text(s)
 PYEOF
 run 18 "the dismissal explanation is about dismissing" "$GOV"
