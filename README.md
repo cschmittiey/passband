@@ -142,7 +142,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-core` | **Skeleton** (`#10` open) | Offline optimistic outbox (`PendingWrite`) exists; SQLite + FTS5 cache, delta sync engine, media pipeline, and UniFFI bindings arrive with `#10`. |
 | `crates/passband-sdk-handler` | **Skeleton** (`#11` open) | Least-authority `CapabilitySet` and SSRF guard exist; OpenGraph/oEmbed extractors and registry arrive with `#11`. |
 | `crates/passband-sdk-lens` | **Skeleton** (M2 runtime) | Declarative `LensNode` and `LensAction` schema types exist; `wasm32-wasip2` runtime and `SignedLabel` wire objects come later. |
-| `passband-mcp` & `passband-agent-bridge` | **Planned** (`#12` open) | Thin MCP adapter and quick-prompt agent sidecar (not yet in workspace). |
+| `crates/passband-mcp` (+ `agent-bridge` binary) | **Library landed** (`#12`) | MCP stdio server with the seven RFC 005 §5 tools over `passband-core`, structured untrusted context records (`REQ-AGT-03`), and the quick-prompt bridge (mention / thread-settle triggers, operator-supplied responder command, no provider SDK). Reaching a real Hub (the `agent-bridge run` path, and a future MCP binary) needs a Rust network `HubTransport`, which does not exist yet (`#137`). |
 | `apps/macos` & `apps/web` | **Planned** (`#13`, `#14` open) | Directories currently hold specification READMEs only; native macOS SwiftUI/AppKit shell and thin WASM public reader arrive after `passband-core`. |
 | `apps/ios`, `apps/android`, LiveKit VC, Mirror failover, Discovery Recommenders, Push Relay | **Planned** (Milestone 2) | Specified in RFCs 003, 004, 006, and 008; native Linux and Windows desktop shells are explicitly deferred until post-M2. |
 
@@ -161,6 +161,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-conformance/` | Exhaustive DAG naming invariant sweep, wire compatibility vectors, 1 Mbps link-budget checks. | `Apache-2.0 OR MIT` |
 | `crates/passband-sdk-lens/` | Sandboxed WASM Lens & Labeler SDK and declarative native UI schema. | `Apache-2.0 OR MIT` |
 | `crates/passband-sdk-handler/` | Pluggable Link Handler / unfurler SDK with capability declarations and SSRF guard. | `Apache-2.0 OR MIT` |
+| `crates/passband-mcp/` | MCP server adapter and the `agent-bridge` quick-prompt sidecar; unprivileged clients of the Hub protocol. | `Apache-2.0 OR MIT` |
 | `crates/passband-hub/` | Authoritative Rust Hub server, PostgreSQL migrations/store, sync, and Mirror replication. | `AGPL-3.0-only` |
 | `apps/` | Native client shells (`macos/`, `ios/`, `android/`) and thin WASM viewer (`web/`). | `AGPL-3.0-only` |
 | `scripts/` | Portable Bash verification and tooling scripts (`check-all.sh`, `check-licenses.sh`, `install-tracey.sh`). | — |
@@ -222,7 +223,7 @@ Passband is structured so both humans and coding agents can pick up well-scoped 
 
 ## Licensing and inspirations
 
-- **Protocol RFCs, SDKs, `passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*` (and future `passband-mcp`, `passband-agent-bridge`):** Dual-licensed under `Apache-2.0 OR MIT` (`LICENSE-APACHE`, `LICENSE-MIT`).
+- **Protocol RFCs, SDKs, `passband-proto`, `passband-dag`, `passband-crypto`, `passband-core`, `passband-conformance`, `passband-sdk-*`, `passband-mcp` (including its `agent-bridge` binary):** Dual-licensed under `Apache-2.0 OR MIT` (`LICENSE-APACHE`, `LICENSE-MIT`).
 - **Official Hub server (`crates/passband-hub`) and Official Client Apps (`apps/*`):** Licensed under `AGPL-3.0-only` (`LICENSE-AGPL-3.0`).
 
 Passband's three-layer conversation DAG, reversible naming operations, rhythm-based liveness, and self-served `/source.git` pattern are directly inspired by [`mux`](https://git.devhack.net/mux/server). Its cryptography, voice/video, and denoising architecture build on open standards and projects including OpenMLS (X-Wing), LiveKit, DeepFilterNet3, and RNNoise.
