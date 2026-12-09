@@ -144,21 +144,12 @@ struct ProposalCardView: View {
 
     @ViewBuilder
     private var expiryLine: some View {
-        if let expires = card.expiresAt {
-            let expired = expires <= Date()
-            Text(
-                expired
-                    ? "Expired \(expires.formatted(date: .abbreviated, time: .shortened))"
-                    : "Closes \(expires.formatted(date: .abbreviated, time: .shortened))"
-            )
-            .themeFont(Theme.TypeScale.caption)
-            .foregroundStyle(expired ? Roles.warning : Roles.inkTertiary)
-        } else {
-            // Not "never expires": the expiry is payload data this build cannot
-            // read, and the two are different promises.
-            Text("Expiry not readable on this device")
+        // The card decides (see `ProposalCard.closingLine`), so a poll can never
+        // say its closing time is unreadable while `PollPanel` prints it.
+        if let line = card.closingLine {
+            Text(line.text)
                 .themeFont(Theme.TypeScale.caption)
-                .foregroundStyle(Roles.inkTertiary)
+                .foregroundStyle(line.isWarning ? Roles.warning : Roles.inkTertiary)
         }
     }
 
@@ -317,10 +308,9 @@ struct ProposalCardView: View {
             // own closing time ends it. Offering a decision pair here would be two
             // controls that could never mean anything, and `PollPanel` already
             // says how the count is going and why a ballot cannot be cast yet.
-            Text(
-                "This closes on its own at \(pollClosesLine). The result is whatever the "
-                    + "ballots say then."
-            )
+            // The closing time itself is in `PollPanel`, a few lines up: repeating
+            // the date here made the card print it twice.
+            Text("A poll closes on its own; the result is whatever the ballots say then.")
             .themeFont(Theme.TypeScale.caption)
             .foregroundStyle(Roles.inkTertiary)
             .fixedSize(horizontal: false, vertical: true)
@@ -328,11 +318,6 @@ struct ProposalCardView: View {
             decisionButtons
             approvalReasons
         }
-    }
-
-    private var pollClosesLine: String {
-        guard case let .poll(poll) = card.content else { return "its closing time" }
-        return poll.closesAt.formatted(date: .abbreviated, time: .shortened)
     }
 
     private var decisionButtons: some View {

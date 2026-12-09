@@ -187,6 +187,27 @@ extension ProposalCard {
         }
     }
 
+    /// What the provenance block says about when this closes, or `nil` when it
+    /// says nothing because another part of the card already does.
+    ///
+    /// A proposal's expiry is payload data this build cannot read, and "not
+    /// readable" is the honest thing to say about it. A poll's closing time is
+    /// not payload trivia — it *is* the poll — and `PollPanel` prints it, so the
+    /// card used to print "Expiry not readable on this device" directly above a
+    /// concrete closing date. One place decides, so the two cannot contradict.
+    var closingLine: (text: String, isWarning: Bool)? {
+        if let expiresAt {
+            let expired = expiresAt <= Date()
+            let stamp = expiresAt.formatted(date: .abbreviated, time: .shortened)
+            return (expired ? "Expired \(stamp)" : "Closes \(stamp)", expired)
+        }
+        // A poll is closed by its own clock, which `PollPanel` shows.
+        if isPoll { return nil }
+        // Not "never expires": a proposal's expiry is payload data this build
+        // cannot read, and the two are different promises.
+        return ("Expiry not readable on this device", false)
+    }
+
     /// Why this card has no Preview section at all, or `nil` when it has one.
     ///
     /// A Preview describes a *plan*: the rows an approval would move. An advisory
@@ -225,10 +246,11 @@ extension ProposalCard {
     /// A poll has no plan either: it counts ballots.
     ///
     /// It must not promise results "once you have voted": this build cannot cast
-    /// a ballot, so that reveal would never come.
+    /// a ballot, so that reveal would never come. Nor may it restate the closing
+    /// time — `PollPanel` prints that a few lines below, and "Closes …" twice reads
+    /// as a rendering bug rather than emphasis.
     static let pollNoPlanReason =
-        "A poll counts ballots; nothing would be applied, so there is no plan to preview. Its "
-        + "closing time is what ends it."
+        "A poll counts ballots and applies nothing, so there is no plan to preview."
 
     /// Why a Preview cannot run for this card's *action*, or `nil` when the
     /// action is one this build previews at all. Whether its rows are held here

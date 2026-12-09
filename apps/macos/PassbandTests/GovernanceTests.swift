@@ -850,6 +850,32 @@ final class GovernanceTests: XCTestCase {
         XCTAssertFalse(note.contains("secret ballot,"), "it must not say ballots are secret")
     }
 
+    /// **A poll does not contradict its own closing time.** The card printed
+    /// "Expiry not readable on this device" directly above "Closes Jan 15, 2027",
+    /// which is the kind of thing only a person reading the frame catches: a
+    /// proposal's expiry is payload data this build cannot read, but a poll's
+    /// closing time *is* the poll, and `PollPanel` prints it.
+    func testAPollDoesNotClaimItsClosingTimeIsUnreadable() {
+        let closes = Date(timeIntervalSince1970: 1_800_000_000)
+        let poll = self.card(authority: .none, content: .poll(poll(allowChange: true, closesAt: closes)))
+        XCTAssertNil(poll.expiresAt, "a poll's expiry is not a proposal expiry")
+        XCTAssertTrue(poll.isPoll)
+        // The visible consequence: the card has no closing line of its own, so
+        // the only closing time on screen is the one `PollPanel` prints.
+        XCTAssertNil(
+            poll.closingLine,
+            "a poll must not print 'expiry not readable' beside a printed close time"
+        )
+        // A proposal with an unreadable expiry still says so, which is the other
+        // half of the same rule.
+        let proposal = self.card()
+        XCTAssertEqual(proposal.closingLine?.text, "Expiry not readable on this device")
+        XCTAssertEqual(proposal.closingLine?.isWarning, false)
+        // And a known expiry is printed once, as a clock fact.
+        let dated = self.card(expiresAt: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertTrue(dated.closingLine?.text.hasPrefix("Closes ") ?? false)
+    }
+
     /// A poll has no decision pair at all: ballots and its own clock decide it.
     /// Before this, a poll card offered Approve/Dismiss and led with "Preview
     /// first" — advice about a plan a poll cannot have.
