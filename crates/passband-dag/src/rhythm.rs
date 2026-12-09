@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use passband_proto::{NodeId, TopicId, TopicRhythm, log_gap_bucket};
+use passband_proto::{NodeId, RhythmBasis, RhythmWindow, TopicId, TopicRhythm, log_gap_bucket};
 
 use crate::ownership;
 use crate::state::SpaceState;
@@ -57,6 +57,8 @@ pub fn rhythm(space: &SpaceState, topic: TopicId, _now_ms: i64) -> TopicRhythm {
             median_gap_ms: 0,
             gap_count: 0,
             log_gap_histogram: None,
+            window: RhythmWindow::AllGaps,
+            basis: RhythmBasis::AuthorClamped,
         };
     };
 
@@ -88,5 +90,7 @@ pub fn rhythm(space: &SpaceState, topic: TopicId, _now_ms: i64) -> TopicRhythm {
         median_gap_ms,
         gap_count,
         log_gap_histogram: Some(histogram.into_iter().collect()),
+        window: RhythmWindow::AllGaps,
+        basis: RhythmBasis::AuthorClamped,
     }
 }

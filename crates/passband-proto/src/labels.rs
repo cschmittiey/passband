@@ -12,9 +12,7 @@
 use minicbor::{Decode, Decoder, Encode, Encoder};
 
 use crate::wire_macros::{cbor_array, expect_array};
-use crate::{
-    LabelSeverity, LabelTarget, PrincipalId, Signature, SignatureContext, SignedObject,
-};
+use crate::{LabelSeverity, LabelTarget, PrincipalId, Signature, SignatureContext, SignedObject};
 
 /// Upper bound on `confidence_bp` (basis points, RFC 004 §3.3).
 pub const MAX_CONFIDENCE_BP: u16 = 10_000;
@@ -120,26 +118,26 @@ impl<C> Encode<C> for SignedLabel {
         match self.confidence_bp {
             Some(bp) => {
                 e.u16(bp)?;
-            }
+            },
             None => {
                 e.null()?;
-            }
+            },
         }
         match &self.reason {
             Some(reason) => {
                 e.str(reason)?;
-            }
+            },
             None => {
                 e.null()?;
-            }
+            },
         }
         match self.expires_at_ms {
             Some(ms) => {
                 e.i64(ms)?;
-            }
+            },
             None => {
                 e.null()?;
-            }
+            },
         }
         e.i64(self.issued_at_ms)?;
         e.bool(self.neg)?;

@@ -4,7 +4,9 @@ mod codec;
 mod frames;
 mod identity;
 mod ids;
+mod labels;
 mod node;
+mod reader;
 mod types;
 mod wire_macros;
 
@@ -27,10 +29,16 @@ pub use ids::{
     DelegationId, GrantId, IdParseError, NodeId, PrincipalId, SpaceId, TopicId, decode_hex_into,
     encode_hex,
 };
+pub use labels::{MAX_CONFIDENCE_BP, SignedLabel, unsigned_element_count};
 pub use node::{
     MAX_FRAME_BYTES, MAX_FUTURE_SKEW_MS, MAX_NODE_BYTES, MAX_PARENTS, ML_DSA_65_SIGNATURE_LEN,
     Node, NodeKind, PAYLOAD_DOMAIN, PROTOCOL_VERSION, Signature, SignatureError, SignatureScheme,
     WireNode, debug_node, node_id, payload_digest,
+};
+pub use reader::{
+    AuthorEvidence, BoardEntry, BoardPage, BoardPolicy, DEFAULT_PAGE_POSTS, EvidenceRef, LabelFeed,
+    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, PayloadState, PolicyAuthority, ReaderCursor, SequencedLabel,
+    ThreadView, TopicIndex,
 };
 pub use types::*;
 

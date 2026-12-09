@@ -355,11 +355,101 @@ tagged_enum!(Decision {
 });
 array_struct!(ProposalDecision { proposal: NodeId, decision: Decision, plan_digest: ByteArray<32> });
 array_struct!(CrystallizePayload { source_nodes: Vec<NodeId>, post: NodeId });
+/// Which gaps a [`TopicRhythm`] block measures (RFC 001 §4.1).
+///
+/// `[0]` is every gap the topic has; `[1, n]` is the last `n` gaps. On the wire so
+/// a reader can interpret the numbers instead of guessing. A wrong arity or an
+/// unknown tag is a decode error, never a silent default (`REQ-RDR-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RhythmWindow {
+    /// Every gap the topic has.
+    AllGaps,
+    /// The last `n` gaps.
+    LastN(u32),
+}
+
+impl<C> Encode<C> for RhythmWindow {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Self::AllGaps => {
+                e.array(1)?;
+                e.u8(0)?;
+            },
+            Self::LastN(n) => {
+                e.array(2)?;
+                e.u8(1)?;
+                e.u32(*n)?;
+            },
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for RhythmWindow {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let p = d.position();
+        let len = d.array()?;
+        match (len, d.u8()?) {
+            (Some(1), 0) => Ok(Self::AllGaps),
+            (Some(2), 1) => Ok(Self::LastN(d.u32()?)),
+            _ => type_error("invalid RhythmWindow shape", d).map_err(|e| e.at(p)),
+        }
+    }
+}
+
+/// What clock a [`TopicRhythm`] block was measured on (RFC 001 §4.1).
+///
+/// `[0]` is hub-sequenced receipt time; `[1]` is `min(authored_at_ms, receipt)`.
+/// Hubs SHOULD prefer `[1]`, because `authored_at_ms` is client-asserted and a
+/// skewed or malicious clock could otherwise keep a topic looking alive. A
+/// verifier that cannot see receipt times — a Tier 1 reader — cannot recompute the
+/// block and MUST treat it as advisory (`REQ-RDR-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RhythmBasis {
+    /// Hub-sequenced receipt time.
+    HubReceipt,
+    /// `min(authored_at_ms, receipt)`.
+    AuthorClamped,
+}
+
+impl<C> Encode<C> for RhythmBasis {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(1)?;
+        e.u8(match self {
+            Self::HubReceipt => 0,
+            Self::AuthorClamped => 1,
+        })?;
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for RhythmBasis {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let p = d.position();
+        expect_array(d, 1)?;
+        match d.u8()? {
+            0 => Ok(Self::HubReceipt),
+            1 => Ok(Self::AuthorClamped),
+            _ => type_error("unknown RhythmBasis tag", d).map_err(|e| e.at(p)),
+        }
+    }
+}
+
 array_struct!(TopicRhythm {
     last_authored_ms: i64,
     median_gap_ms: i64,
     gap_count: u32,
-    log_gap_histogram: Option<Vec<(u8, u32)>>
+    log_gap_histogram: Option<Vec<(u8, u32)>>,
+    window: RhythmWindow,
+    basis: RhythmBasis
 });
 
 pub const MIN_EVIDENCE_GAPS: u32 = 5;
