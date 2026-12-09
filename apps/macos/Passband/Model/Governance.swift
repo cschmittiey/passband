@@ -299,6 +299,12 @@ struct ProposalCard: Identifiable, Equatable {
         /// Core holds the node and its payload, but this build cannot decode a
         /// proposal's contents. Never rendered as an empty proposal.
         case unreadable
+        /// Core holds the envelope but no payload: it was purged, or sent
+        /// header-only (`REQ-DAG-12`). A legal takedown is not a compatibility
+        /// gap, so the card must not say its details "do not reach this device
+        /// yet" — a person reading that would go looking for a missing feature
+        /// instead of seeing that the content is gone by design.
+        case purged
     }
 
     enum Phase: Equatable {
@@ -334,7 +340,7 @@ struct ProposalCard: Identifiable, Equatable {
         case let .action(action): action.kindLabel
         case let .advisory(advisory): advisory.title
         case let .poll(poll): poll.question
-        case .unreadable: "Proposal"
+        case .unreadable, .purged: "Proposal"
         }
     }
 
@@ -459,6 +465,12 @@ enum PlanCurrency: Equatable {
 struct ProposalReview: Equatable {
     /// The proposal this review is about. A review cannot outlive that.
     let proposal: Data
+    /// The room the preview was run in. A plan describes a run *in one room*, so
+    /// re-checking it anywhere else asks a different question: the same node ids
+    /// resolved in another room come back as unknown nodes, which would report a
+    /// valid plan as stale for a reason that never happened. Stored, not inferred
+    /// from whatever room happens to be on screen when a reload lands.
+    private(set) var room: Data?
     /// The plan that rendered, or `nil` before one has.
     private(set) var plan: ReviewedPlan?
     /// The rows the plan was asked about — the proposal's own `tops`, which is
@@ -489,6 +501,17 @@ struct ProposalReview: Equatable {
             case .enacted: "Mark enacted"
             }
         }
+
+        /// The decision as a verb phrase, for a sentence that has to say what
+        /// could not be recorded. "approving" / "dismissing" / "marking it
+        /// enacted" — a wall is explained for the decision a person is making.
+        var gerund: String {
+            switch self {
+            case .approve: "approving"
+            case .dismiss: "dismissing"
+            case .enacted: "marking it enacted"
+            }
+        }
     }
 
     init(proposal: Data) {
@@ -496,12 +519,14 @@ struct ProposalReview: Equatable {
     }
 
     mutating func record(
-        _ plan: ReviewedPlan, tops: [Data]? = nil, verb: NamingVerb? = nil, slug: String? = nil
+        _ plan: ReviewedPlan, tops: [Data]? = nil, verb: NamingVerb? = nil, slug: String? = nil,
+        room: Data? = nil
     ) {
         self.plan = plan
         self.previewedTops = tops
         self.previewedVerb = verb
         self.previewedSlug = slug
+        self.room = room
         current = .solved(plan.basis)
     }
 
@@ -512,6 +537,7 @@ struct ProposalReview: Equatable {
         previewedTops = nil
         previewedVerb = nil
         previewedSlug = nil
+        room = nil
         current = nil
     }
 
@@ -563,6 +589,8 @@ struct ProposalReview: Equatable {
 enum ApprovalBlock: Equatable {
     /// This build cannot read the proposal's contents at all.
     case contentsUnavailable
+    /// Core holds the envelope but no payload: purged, or sent header-only.
+    case contentsPurged
     /// The proposal is already closed, or was closed by the clock.
     case notOpen(ProposalCard.Phase)
     /// No preview has rendered for this proposal.
@@ -584,6 +612,16 @@ enum ApprovalBlock: Equatable {
     case advisoryHasNothingToApprove
     /// A poll has nothing to approve either: ballots and the clock decide it.
     case pollHasNothingToApprove
+    /// An advisory is closed by a steward or an assignee — and by nobody else.
+    /// `DecideProposals` is a different grant and does not stand in for either
+    /// (`RFC 005 §4.3`; the Hub's `require_authority` returns before it looks at
+    /// grants at all). The assignee names are carried so the sentence can say who
+    /// can close it.
+    case advisoryNeedsStewardOrAssignee(assignees: [String])
+    /// Only an advisory can be marked enacted: an ordinary action is approved
+    /// (and carried out) or dismissed. This is the Hub's `DecisionNotApplicable`,
+    /// said on the control instead of left for a press to fail.
+    case enactmentNeedsAnAdvisory
     /// The digest an approval would carry cannot be checked elsewhere.
     case digestUnpinned(reason: String)
     /// There is nowhere to record a decision.
@@ -591,10 +629,15 @@ enum ApprovalBlock: Equatable {
     /// A poll's ballot permission is not fixed by the protocol.
     case ballotPermissionUnpinned(reason: String)
 
-    /// One short line for the card's disabled state.
-    var summary: String {
+    /// One short line for the card's disabled state, for the decision in hand.
+    ///
+    /// Decision-aware because the same missing grant is not the same fact for
+    /// every decision: a dismissal is not an approval, so "Approving needs …"
+    /// beside a disabled Dismiss explains the wrong control.
+    func summary(for decision: ProposalReview.Decision) -> String {
         switch self {
         case .contentsUnavailable: "Can't be reviewed here"
+        case .contentsPurged: "Its content was purged"
         case let .notOpen(phase):
             switch phase {
             case .proposed: "Open"  // unreachable: `.proposed` is open
@@ -610,25 +653,50 @@ enum ApprovalBlock: Equatable {
         case .selfApproval: "You can't approve your own proposal"
         case .missingDecideProposals: "You can't decide proposals here"
         case let .missingActionCapability(capability):
-            "Approving needs “\(capability.title)” too"
+            "\(decision.gerund.capitalized) needs “\(capability.title)” too"
         case .advisoryHasNothingToApprove: "Nothing to approve"
         case .pollHasNothingToApprove: "Nothing to approve"
+        case .advisoryNeedsStewardOrAssignee:
+            "Only a steward or an assignee can close this"
+        case .enactmentNeedsAnAdvisory: "Only an advisory can be marked enacted"
         case .digestUnpinned: "Approvals can't be checked yet"
         case .noEndpoint: "Decisions can't be recorded yet"
         case .ballotPermissionUnpinned: "Voting rules aren't settled"
         }
     }
 
+    /// The short line for an approval, which is the card's leading decision.
+    var summary: String { summary(for: .approve) }
+
     /// The sentence under it, for the decision it blocks.
     ///
     /// A dismissal's panel must not restate the approval's paragraph: it is a
     /// different decision behind the same wall, so it gets its own sentence.
     func detail(for decision: ProposalReview.Decision) -> String {
-        if case .noEndpoint = self, decision != .approve {
-            return "There is no Hub connection yet, so dismissing could not be recorded where it "
-                + "counts. A dismissal here would change nothing and look like it had."
+        switch self {
+        case let .noEndpoint(reason):
+            guard decision != .approve else { return reason }
+            return "There is no Hub connection yet, so \(decision.gerund) could not be recorded "
+                + "where it counts. Nothing recorded here would change anything, and it would "
+                + "look like it had."
+        case let .missingActionCapability(capability):
+            guard decision != .approve else {
+                return "Approving carries the change out, so it needs the right to " +
+                    "“\(capability.title)” as well as the right to decide proposals — and this " +
+                    "device has not been granted the first."
+            }
+            return "Recording this is checked against the same two rights as an approval — the "
+                + "right to decide proposals, and the right to “\(capability.title)” — and this "
+                + "device has not been granted the second."
+        case let .advisoryNeedsStewardOrAssignee(assignees):
+            let who = assignees.isEmpty
+                ? "Nobody is assigned to it, so only a steward can close it."
+                : "It is assigned to \(assignees.joined(separator: ", "))."
+            return who + " Being able to decide other proposals does not stand in for either: an "
+                + "advisory carries no change to approve."
+        default:
+            return detail
         }
-        return detail
     }
 
     /// The sentence under it: what stands in the way, and what would clear it.
@@ -637,6 +705,10 @@ enum ApprovalBlock: Equatable {
         case .contentsUnavailable:
             "This build can read the proposal's node, signer and time, but not what it asks for. "
                 + "The full card appears when proposal contents can be read on this device."
+        case .contentsPurged:
+            "Its content was removed from the Hub, and the envelope that remains is what keeps the "
+                + "record honest: the signer, the time and the signatures are intact. There is "
+                + "nothing left here to preview or to approve."
         case let .notOpen(phase):
             switch phase {
             case .proposed: ""
@@ -646,7 +718,8 @@ enum ApprovalBlock: Equatable {
             case .dismissed: "It was dismissed, and a dismissal is final for this proposal."
             case .enacted: "It was recorded as enacted, which closed it."
             case .expired:
-                "Its expiry passed, so it can no longer be decided. The author can propose it again."
+                "Its expiry passed, so it can no longer be approved or marked enacted. It can "
+                    + "still be dismissed, which changes nothing on the Hub either way."
             }
         case .previewRequired:
             "Preview shows exactly what approving would change, and an approval refers to the "
@@ -678,6 +751,13 @@ enum ApprovalBlock: Equatable {
         case .pollHasNothingToApprove:
             "A poll changes nothing on the hub: it counts ballots, and when its closing time "
                 + "passes the result stands. There is nothing for an approval to carry out."
+        case .advisoryNeedsStewardOrAssignee:
+            "An advisory is closed by a steward or by someone it is assigned to. Being able to "
+                + "decide other proposals is a different right and does not stand in for either."
+        case .enactmentNeedsAnAdvisory:
+            "An advisory is the one kind of proposal that is marked enacted, because nothing "
+                + "happens when it closes. This one would carry out a change, so it is approved or "
+                + "dismissed instead."
         case let .digestUnpinned(reason): reason
         case let .noEndpoint(reason): reason
         case let .ballotPermissionUnpinned(reason): reason
@@ -753,6 +833,13 @@ enum ProposalGate {
         return advisory.assignees.contains { $0.principal == viewer }
     }
 
+    /// The names of an advisory's assignees, for the sentence that says who can
+    /// close it. Read from the card for the same reason: the payload's own list.
+    static func assigneeNames(of card: ProposalCard) -> [String] {
+        guard case let .advisory(advisory) = card.content else { return [] }
+        return advisory.assignees.map(\.name)
+    }
+
     /// `viewer` is the principal reading the card; a self-approval is decided
     /// against the *author and delegator*, never against a name.
     static func gate(
@@ -768,21 +855,37 @@ enum ProposalGate {
         var blocks: [ApprovalBlock] = []
 
         // 1. A proposal this build cannot read has no gate at all.
-        if case .unreadable = card.content {
+        switch card.content {
+        case .unreadable:
             return ApprovalGate(blocks: [.contentsUnavailable])
+        case .purged:
+            return ApprovalGate(blocks: [.contentsPurged])
+        case .action, .advisory, .poll:
+            break
         }
         // 2. Closed proposals stay closed: already decided, or the clock ran out.
         if !card.isOpen {
             blocks.append(.notOpen(card.phase))
             return ApprovalGate(blocks: blocks)
         }
-        if let expires = card.expiresAt, now >= expires {
+        if let expires = card.expiresAt, now >= expires, decision != .dismiss {
+            // The Hub's expiry check is `closes`, which a dismissal is not
+            // (`proposals/mod.rs:427-435`): dismissing something whose clock ran
+            // out is legal and changes nothing, so it is the one decision still
+            // open here.
             blocks.append(.notOpen(.expired))
             return ApprovalGate(blocks: blocks)
         }
         // 3. An advisory has no action to approve; only enactment or dismissal.
         if card.isAdvisory, decision == .approve {
             blocks.append(.advisoryHasNothingToApprove)
+        }
+        // 3a. And only an advisory may be marked enacted. The Hub refuses
+        //     `Decision::Enacted` on anything else (`DecisionNotApplicable`,
+        //     `proposals/mod.rs:404-410`), so the control says so here rather
+        //     than failing on a press.
+        if !card.isAdvisory, decision != .approve, case .enacted = decision {
+            blocks.append(.enactmentNeedsAnAdvisory)
         }
         // 3b. A poll has no decision at all: ballots and its closing time decide
         //     it, so all three of Approve, Dismiss and Mark enacted are refused —
@@ -824,16 +927,26 @@ enum ProposalGate {
                 )
             )
         }
-        // 6. Paired authority (`REQ-AGT-08`), or the advisory's steward path.
-        //    RFC 005 §4.3: an advisory is closed by "a steward or an assignee",
-        //    and the card itself carries its assignees — so the rule is read
-        //    here rather than trusted from a caller that could claim either.
+        // 6. Authority, read the way the Hub reads it (`require_authority`,
+        //    `proposals/mod.rs:526-558`).
+        //
+        //    - An advisory: a steward or an assignee, and nothing else. The Hub
+        //      returns there *before* looking at grants, so `DecideProposals`
+        //      cannot substitute for either role. The card carries its
+        //      assignees, so that half is read here rather than trusted from a
+        //      caller; the steward half is facts this build has no source for.
+        //    - Everything else, for **every** decision, not only an approval: the
+        //      Hub calls `require_authority` before it looks at the decision, so
+        //      a dismissal needs the same paired authority an approval does.
+        //      Dismiss is the narrower ask in exactly one respect — it applies
+        //      nothing, so it carries no plan digest and no preview.
         if card.isAdvisory {
-            let assignee = isAssignee(of: card, viewer: viewer)
-            if !isStewardOrAssignee && !assignee && !card.authority.canDecide {
-                blocks.append(.missingDecideProposals)
+            let assignees = Self.assigneeNames(of: card)
+            let assignee = Self.isAssignee(of: card, viewer: viewer)
+            if !isStewardOrAssignee && !assignee {
+                blocks.append(.advisoryNeedsStewardOrAssignee(assignees: assignees))
             }
-        } else if decision == .approve {
+        } else {
             if !card.authority.canDecide {
                 blocks.append(.missingDecideProposals)
             } else if !card.authority.holdsAction, let capability = card.actionCapability {
@@ -873,6 +986,19 @@ struct PollBallot: Equatable {
     let abstain: Bool
     /// The ballot's own `authored_at_ms`, which is what "before close" means.
     let authored: Date
+    /// The ballot's `NodeId`. It is the tie-break the Hub sorts by
+    /// (`Ballot.node`), and the reason this value carries it: when a poll forbids
+    /// changes the *first* ballot stands, and "first" is `(authored_at_ms,
+    /// NodeId)` — not wherever the caller happened to put it in an array.
+    let node: Data
+
+    init(principal: Data, choices: [UInt16], abstain: Bool, authored: Date, node: Data = Data()) {
+        self.principal = principal
+        self.choices = choices
+        self.abstain = abstain
+        self.authored = authored
+        self.node = node
+    }
 }
 
 /// A poll's tally, counted the one way RFC 005 §4.3 allows.
@@ -882,6 +1008,13 @@ struct PollBallot: Equatable {
 /// allows changes; ballots cast after close are ignored. The counts below are
 /// derived from those rules and nothing else, so a mask, a card and a test all
 /// agree on what a poll currently says.
+///
+/// Every rule here is checked against the Hub's `tally_votes`
+/// (`proposals/mod.rs:685-767`), including the ones that are easy to get subtly
+/// wrong: ordering by `(authored_at_ms, NodeId)` rather than array position,
+/// counting a malformed ballot as *invalid* rather than partly, and the close
+/// boundary itself (`now_ms > closes_at_ms`, so a ballot authored exactly at
+/// close still counts).
 struct PollTally: Equatable {
     /// One count per option.
     let counts: [Int]
@@ -894,52 +1027,84 @@ struct PollTally: Equatable {
     let ballotsAfterClose: Int
     /// Ballots dropped because a later one from the same principal replaced them.
     let ballotsSuperseded: Int
+    /// Ballots that were malformed and counted for nothing: an empty ballot, an
+    /// abstention with choices, a repeated choice, an option out of range, or
+    /// several choices on a single-select poll. The Hub counts these as
+    /// `invalidated` and never partly (`well_formed`, `proposals/mod.rs:920`).
+    let ballotsMalformed: Int
     /// Whether the poll is closed, from the clock alone.
     let closed: Bool
 
     static func tally(_ poll: PollContent, ballots: [PollBallot], now: Date) -> PollTally {
-        let closed = now >= poll.closesAt
-        var inTime: [(index: Int, ballot: PollBallot)] = []
+        // The Hub's `closed` is `now_ms > closes_at_ms`: a ballot authored
+        // exactly at close is in time, so the display cannot flip one
+        // millisecond early.
+        let closed = now > poll.closesAt
+        // `(authored_at_ms, NodeId)` — the order the Hub sorts by before it walks
+        // the ballots, and what makes "the first ballot" a fact rather than an
+        // artifact of the caller's array.
+        let ordered = ballots.sorted(by: Self.precedes)
         var afterClose = 0
-        for (index, ballot) in ballots.enumerated() {
-            if ballot.authored > poll.closesAt {
-                afterClose += 1
-            } else {
-                inTime.append((index, ballot))
-            }
-        }
-        // One ballot per principal. With changes allowed the latest in-time
-        // ballot wins; otherwise the first one cast stands, and the rest are
-        // reported as superseded rather than silently averaged.
-        var kept: [Data: (index: Int, ballot: PollBallot)] = [:]
+        var malformed = 0
+        var kept: [Data: PollBallot] = [:]
         var superseded = 0
-        for entry in inTime {
-            let principal = entry.ballot.principal
-            guard let existing = kept[principal] else {
-                kept[principal] = entry
+        for ballot in ordered {
+            guard ballot.authored <= poll.closesAt else {
+                afterClose += 1
                 continue
             }
-            superseded += 1
-            let newer = (entry.ballot.authored, entry.index) > (existing.ballot.authored, existing.index)
-            if poll.allowChangeUntilClose, newer {
-                kept[principal] = entry
+            guard Self.wellFormed(ballot, poll: poll) else {
+                malformed += 1
+                continue
+            }
+            if kept[ballot.principal] != nil {
+                superseded += 1
+                // Changes allowed: the latest valid ballot wins. Not allowed: the
+                // first stands, and since the walk is in time order that is
+                // already what `kept` holds.
+                if poll.allowChangeUntilClose { kept[ballot.principal] = ballot }
+            } else {
+                kept[ballot.principal] = ballot
             }
         }
         var counts = [Int](repeating: 0, count: poll.options.count)
         var abstained = 0
-        for entry in kept.values {
-            if entry.ballot.abstain {
+        for ballot in kept.values {
+            if ballot.abstain {
                 abstained += 1
                 continue
             }
-            for choice in Set(entry.ballot.choices) where Int(choice) < counts.count {
+            for choice in ballot.choices {
                 counts[Int(choice)] += 1
             }
         }
         return PollTally(
             counts: counts, abstained: abstained, ballotsCounted: kept.count,
-            ballotsAfterClose: afterClose, ballotsSuperseded: superseded, closed: closed
+            ballotsAfterClose: afterClose, ballotsSuperseded: superseded,
+            ballotsMalformed: malformed, closed: closed
         )
+    }
+
+    /// `(authored_at_ms, NodeId)` ascending — the Hub's `sort_by_key` for
+    /// ballots, arm for arm. Written out because Swift's tuple `<` does not exist
+    /// for three heterogeneous elements.
+    private static func precedes(_ lhs: PollBallot, _ rhs: PollBallot) -> Bool {
+        if lhs.authored != rhs.authored { return lhs.authored < rhs.authored }
+        return lhs.node.lexicographicallyPrecedes(rhs.node)
+    }
+
+    /// The Hub's `well_formed` rule, arm for arm: an abstention chooses nothing,
+    /// a ballot on a poll chooses 1...options distinct in-range indices, and a
+    /// single-select poll accepts exactly one. A temperature check (no options)
+    /// accepts only an abstention — this app never draws one, but the rule is
+    /// here so the two implementations cannot drift.
+    private static func wellFormed(_ ballot: PollBallot, poll: PollContent) -> Bool {
+        if ballot.abstain { return ballot.choices.isEmpty }
+        guard !ballot.choices.isEmpty else { return false }
+        let distinct = Set(ballot.choices)
+        guard distinct.count == ballot.choices.count else { return false }
+        guard poll.multiSelect || ballot.choices.count == 1 else { return false }
+        return ballot.choices.allSatisfy { Int($0) < poll.options.count }
     }
 
     /// The leading option, or `nil` on a tie or an empty poll — a poll is not an
@@ -976,9 +1141,21 @@ enum TallyReveal: Equatable {
 }
 
 /// What a poll card draws for its results.
+///
+/// Three states, not two, because "no ballot reaches this device" and "nobody
+/// has voted" are different facts and only one of them is something the app
+/// knows. Handing `TallyDisplay.display` an empty array and letting it say
+/// "0 people have voted" would be inventing a tally out of a read the app could
+/// not do — the acceptance rule is to render unavailable governance data
+/// honestly, not to substitute zero.
 enum TallyDisplay: Equatable {
-    /// Feeding the numbers would spoil a poll you have not answered yet.
+    /// Feeding the numbers would spoil a poll you have not answered yet. The
+    /// count is of ballots this device can see, which is not a claim about how
+    /// many were cast.
     case masked(count: Int)
+    /// This device cannot associate ballots with the proposal at all, so there
+    /// is no count to mask or to show.
+    case unavailable(reason: String)
     case shown(PollTally)
 
     /// `voted` is whether this principal already cast a counting ballot.
@@ -1003,9 +1180,15 @@ enum TallyDisplay: Equatable {
     /// the tallies would never appear and the mask would be a promise the app
     /// cannot keep.
     func maskLine(canVote: Bool = true) -> String? {
-        guard case let .masked(count) = self else { return nil }
-        let who = count == 1 ? "1 person has voted" : "\(count) people have voted"
-        return canVote ? "\(who). Results appear after you vote." : "\(who)."
+        switch self {
+        case let .masked(count):
+            let who = count == 1 ? "1 person has voted" : "\(count) people have voted"
+            return canVote ? "\(who). Results appear after you vote." : "\(who)."
+        case let .unavailable(reason):
+            return reason
+        case .shown:
+            return nil
+        }
     }
 }
 
@@ -1245,7 +1428,8 @@ struct DuplexSession: Equatable {
 
     static let honesty =
         "The messages on the left are immutable. The post on the right is a draft that cites them; "
-        + "it does not change when they do, and editing it is a new revision rather than a rewrite."
+        + "it does not change when they do. Editing it replaces the unsaved draft in this pane — "
+        + "nothing older is kept, so copy it out if you want to keep a version."
 }
 
 // MARK: - What this build can honestly offer
@@ -1299,6 +1483,13 @@ enum GovernanceAvailability {
         reason: "Who may vote in a poll is not settled in the protocol yet, so this build does not "
             + "guess at it."
     )
+
+    /// Why a poll card cannot show a count at all. Distinct from "nobody has
+    /// voted": an empty list is not evidence of an empty poll.
+    static let tallyReason =
+        "This device cannot yet tell which ballots answer this poll — a ballot's target is part "
+        + "of its payload, which does not reach a shell — so there is no count to show. The card "
+        + "does not show zero, because zero would be a claim about votes it cannot see."
 
     /// Whether a ballot can be cast at all. A ballot is a `Vote` naming its
     /// proposal, and this build cannot express one, so a poll must not say

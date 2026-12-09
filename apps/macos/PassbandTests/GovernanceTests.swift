@@ -389,7 +389,9 @@ final class GovernanceTests: XCTestCase {
     }
 
     /// A steward or assignee may close an advisory even without `DecideProposals`,
-    /// which is exactly what RFC 005 §4.3 says; anyone else may not.
+    /// which is exactly what RFC 005 §4.3 says; anyone else may not — and
+    /// `DecideProposals` is **not** a substitute for either role, which is the
+    /// rule the Hub applies before it looks at grants at all.
     func testOnlyAStewardOrAssigneeClosesAnAdvisory() {
         let advisory = AdvisoryContent(
             title: "Schedule an event", details: "",
@@ -397,11 +399,100 @@ final class GovernanceTests: XCTestCase {
         )
         let card = self.card(authority: .none, content: .advisory(advisory))
         XCTAssertTrue(gate(card, decision: .dismiss, steward: false).isOpen, "an assignee closes it")
-        // Not an assignee and no decide right: closed to them.
+        XCTAssertTrue(
+            gate(card, decision: .enacted(note: ""), steward: false).isOpen,
+            "and marks it enacted"
+        )
+        // Not an assignee and no steward: closed to them, and the sentence names
+        // what can close it rather than complaining about a grant.
         let stranger = self.card(authority: .none, content: .advisory(advisory))
+        let refusal = gate(stranger, viewer: Data.demoID("person:Someone"), decision: .dismiss)
         XCTAssertEqual(
-            gate(stranger, viewer: Data.demoID("person:Someone"), decision: .dismiss, steward: false).primary,
-            .missingDecideProposals
+            refusal.primary, .advisoryNeedsStewardOrAssignee(assignees: ["You"])
+        )
+        XCTAssertTrue(refusal.primary?.detail(for: .dismiss).contains("assigned to You") ?? false)
+    }
+
+    /// **The fail-open the round-3 review caught.** A person with `DecideProposals`
+    /// who is neither steward nor assignee cannot close an advisory: the Hub
+    /// returns from `require_authority` before grants are consulted
+    /// (`proposals/mod.rs:535-540`), so a generic decide right is not a role.
+    func testDecideProposalsDoesNotCloseAnAdvisory() {
+        let advisory = AdvisoryContent(
+            title: "Second mirror", details: "",
+            assignees: [.init(principal: Data.demoID("person:Ada"), name: "Ada")]
+        )
+        let withDecide = self.card(authority: .deciding(true), content: .advisory(advisory))
+        for decision in [ProposalReview.Decision.dismiss, .enacted(note: "")] {
+            let result = gate(withDecide, viewer: me, decision: decision)
+            XCTAssertFalse(
+                result.isOpen,
+                "\(decision.title) must not be open for a non-assignee with DecideProposals"
+            )
+            XCTAssertEqual(
+                result.primary, .advisoryNeedsStewardOrAssignee(assignees: ["Ada"]),
+                "\(decision.title) is refused by the role rule, not by a grant"
+            )
+        }
+        // A steward closes it, which is the other half of the same rule.
+        XCTAssertTrue(gate(withDecide, decision: .dismiss, steward: true).isOpen)
+    }
+
+    /// Dismissing an ordinary action needs the same paired authority an approval
+    /// does — the Hub calls `require_authority` for *every* decision. The
+    /// no-endpoint wall used to hide this: with a live endpoint the card offered
+    /// a Dismiss it could not carry.
+    func testDismissNeedsTheSamePairedAuthorityAsAnApproval() {
+        let noDecide = self.card(authority: .none)
+        let result = gate(noDecide, decision: .dismiss)
+        XCTAssertFalse(result.isOpen, "a live endpoint does not make Dismiss free")
+        XCTAssertEqual(result.primary, .missingDecideProposals)
+
+        // Half the pairing is still a refusal, and the sentence is about the
+        // action's own capability rather than about deciding.
+        let halfCapability = self.card(
+            authority: ProposalAuthority(canDecide: true, holdsAction: false)
+        )
+        let dismissed = gate(halfCapability, decision: .dismiss)
+        XCTAssertEqual(dismissed.primary, .missingActionCapability(.nameTopic))
+        XCTAssertTrue(
+            dismissed.primary?.detail(for: .dismiss).contains("Recording this") ?? false,
+            "the dismissal panel explains the dismissal: \(dismissed.primary?.detail(for: .dismiss) ?? "")"
+        )
+
+        // With both halves it opens, which is what proves the refusal above was
+        // about authority and not about the preview.
+        let both = self.card(authority: ProposalAuthority(canDecide: true, holdsAction: true))
+        XCTAssertTrue(gate(both, decision: .dismiss).isOpen)
+    }
+
+    /// Only an advisory can be marked enacted. The Hub refuses the decision on
+    /// anything else (`DecisionNotApplicable`), so the control says so instead of
+    /// failing on a press.
+    func testOnlyAnAdvisoryCanBeMarkedEnacted() {
+        let action = self.card(authority: ProposalAuthority(canDecide: true, holdsAction: true))
+        let result = gate(action, decision: .enacted(note: ""))
+        XCTAssertFalse(result.isOpen)
+        XCTAssertTrue(result.blocks.contains(.enactmentNeedsAnAdvisory), "\(result.blocks)")
+    }
+
+    /// An expired proposal can no longer be approved or enacted — but it can
+    /// still be dismissed, because the Hub's expiry check is `closes`, and a
+    /// dismissal closes nothing.
+    func testAnExpiredProposalCanStillBeDismissed() {
+        let expiry = Date(timeIntervalSince1970: 1_700_000_500)
+        let card = self.card(
+            expiresAt: expiry, authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let after = expiry.addingTimeInterval(1)
+        XCTAssertEqual(
+            gate(card, review: reviewed(card, nodes: [Data(repeating: 1, count: 32)]), now: after)
+                .primary,
+            .notOpen(.expired)
+        )
+        XCTAssertTrue(
+            gate(card, now: after, decision: .dismiss).isOpen,
+            "a dismissal applies nothing, so the clock does not close it"
         )
     }
 
@@ -521,9 +612,121 @@ final class GovernanceTests: XCTestCase {
             return XCTFail("voting reveals the tallies to you")
         }
         // A closed poll shows them to everyone.
-        guard case .shown = TallyDisplay.display(content, ballots: ballots, viewer: me, policy: .afterYouVote, now: closes) else {
+        guard case .shown = TallyDisplay.display(content, ballots: ballots, viewer: me, policy: .afterYouVote, now: closes.addingTimeInterval(1)) else {
             return XCTFail("closing reveals the tallies")
         }
+    }
+
+    /// The close boundary is the Hub's: `now_ms > closes_at_ms`. A poll whose
+    /// closing time *is* now is still open, and a ballot authored exactly at close
+    /// still counts — the display must not flip a millisecond early.
+    func testTheCloseBoundaryMatchesTheHub() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let content = poll(allowChange: true, closesAt: closes)
+        let ballot = PollBallot(
+            principal: Data.demoID("a"), choices: [0], abstain: false, authored: closes
+        )
+        // Exactly at close: still open, and the ballot counts.
+        let atClose = PollTally.tally(content, ballots: [ballot], now: closes)
+        XCTAssertFalse(atClose.closed, "the Hub closes on `now > closes_at`, not `>=`")
+        XCTAssertEqual(atClose.counts, [1, 0])
+        XCTAssertEqual(atClose.ballotsAfterClose, 0)
+        // One millisecond later the poll is closed — but a ballot *authored* at
+        // close was in time and still counts, because the Hub judges each ballot
+        // by its own `at_ms` against `closes_at`.
+        let after = PollTally.tally(content, ballots: [ballot], now: closes.addingTimeInterval(0.001))
+        XCTAssertTrue(after.closed)
+        XCTAssertEqual(after.counts, [1, 0], "a ballot at close is in time even once the poll closes")
+        XCTAssertEqual(after.ballotsAfterClose, 0)
+        // A ballot authored a moment after close is the one that does not count.
+        let late = PollBallot(
+            principal: Data.demoID("b"), choices: [0], abstain: false,
+            authored: closes.addingTimeInterval(0.002)
+        )
+        let closed = PollTally.tally(
+            content, ballots: [ballot, late], now: closes.addingTimeInterval(1)
+        )
+        XCTAssertEqual(closed.counts, [1, 0])
+        XCTAssertEqual(closed.ballotsAfterClose, 1)
+    }
+
+    /// The first ballot stands when changes are forbidden, and "first" is
+    /// `(authored_at_ms, NodeId)` — not the caller's array order. Reversing the
+    /// input must not change the answer.
+    func testTheFirstBallotIsOrderedNotPositional() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let alice = Data.demoID("person:alice")
+        let early = PollBallot(
+            principal: alice, choices: [0], abstain: false,
+            authored: closes.addingTimeInterval(-300), node: Data(repeating: 0x01, count: 32)
+        )
+        let late = PollBallot(
+            principal: alice, choices: [1], abstain: false,
+            authored: closes.addingTimeInterval(-200), node: Data(repeating: 0x02, count: 32)
+        )
+        let content = poll(allowChange: false, closesAt: closes)
+        let now = closes.addingTimeInterval(-100)
+        let forwards = PollTally.tally(content, ballots: [early, late], now: now)
+        let backwards = PollTally.tally(content, ballots: [late, early], now: now)
+        XCTAssertEqual(forwards, backwards, "the tally is a function of the ballots, not their order")
+        XCTAssertEqual(forwards.counts, [1, 0], "the earlier ballot is the one that stands")
+        XCTAssertEqual(forwards.ballotsSuperseded, 1)
+    }
+
+    /// A malformed ballot counts for nothing at all — the Hub's `well_formed`, not
+    /// a partial count. Two choices on a single-select poll used to increment both
+    /// options.
+    func testMalformedBallotsCountForNothing() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let now = closes.addingTimeInterval(-100)
+        let single = poll(allowChange: true, closesAt: closes, options: ["A", "B"])
+        let malformed: [(String, PollBallot)] = [
+            ("two choices on a single-select poll", PollBallot(principal: Data.demoID("a"), choices: [0, 1], abstain: false, authored: now)),
+            ("a repeated choice", PollBallot(principal: Data.demoID("b"), choices: [0, 0], abstain: false, authored: now)),
+            ("an out-of-range option", PollBallot(principal: Data.demoID("c"), choices: [7], abstain: false, authored: now)),
+            ("an empty ballot", PollBallot(principal: Data.demoID("d"), choices: [], abstain: false, authored: now)),
+            ("an abstention that also chose", PollBallot(principal: Data.demoID("e"), choices: [0], abstain: true, authored: now)),
+        ]
+        for (name, ballot) in malformed {
+            let tally = PollTally.tally(single, ballots: [ballot], now: now)
+            XCTAssertEqual(tally.counts, [0, 0], "\(name) must count for nothing")
+            XCTAssertEqual(tally.ballotsCounted, 0, "\(name)")
+            XCTAssertEqual(tally.ballotsMalformed, 1, "\(name) is reported, not swallowed")
+        }
+        // And a multi-select poll accepts two distinct choices, which is what
+        // proves the rule is `multiSelect` and not "one choice ever".
+        let multi = PollContent(
+            question: "Which?", options: ["A", "B", "C"], multiSelect: true,
+            allowChangeUntilClose: false, closesAt: closes, ballotPermission: .pinned(.react)
+        )
+        let tally = PollTally.tally(
+            multi,
+            ballots: [PollBallot(principal: Data.demoID("f"), choices: [0, 2], abstain: false, authored: now)],
+            now: now
+        )
+        XCTAssertEqual(tally.counts, [1, 0, 1])
+        XCTAssertEqual(tally.ballotsMalformed, 0)
+    }
+
+    /// **The acceptance rule, on the UI path.** No ballot reaches this device, so
+    /// the card must say the count is unavailable rather than draw "0 people have
+    /// voted" from an empty list. Empty input is not evidence.
+    func testAPollWithNoReadableBallotsShowsNoCountRatherThanZero() {
+        let display = TallyDisplay.unavailable(reason: GovernanceAvailability.tallyReason)
+        let line = try? XCTUnwrap(display.maskLine(canVote: false))
+        let text = line ?? ""
+        XCTAssertTrue(text.contains("cannot yet tell which ballots"), text)
+        XCTAssertFalse(text.contains("0 people"), "an unavailable tally must never read as zero")
+        XCTAssertFalse(text.contains("nobody"), text)
+        XCTAssertNil(TallyDisplay.shown(PollTally.tally(
+            PollContent(
+                question: "Q", options: ["A"], multiSelect: false, allowChangeUntilClose: false,
+                closesAt: Date(timeIntervalSince1970: 1), ballotPermission: .pinned(.post)
+            ),
+            ballots: [], now: Date(timeIntervalSince1970: 2)
+        )).maskLine(), "a shown tally has no mask line")
+        // And the reason itself never claims a count of zero.
+        XCTAssertFalse(GovernanceAvailability.tallyReason.contains("0 "))
     }
 
     /// The privacy note must never claim a secret ballot (RFC 005 §4.3).
@@ -704,8 +907,61 @@ final class GovernanceTests: XCTestCase {
         }
     }
 
-    /// A proposal row projects into a card with the signer and time core
-    /// really gave, and its contents are honestly unreadable.
+    /// **A purged governance row is not a compatibility gap.** Core separates the
+    /// two with `payload_present` (`REQ-DAG-12`), and the copy-selection boundary
+    /// used to ignore it whenever the row was governance: a proposal whose payload
+    /// was taken down said "its details do not reach this device yet", which sends
+    /// a person looking for a missing feature instead of showing them that the
+    /// content is gone on purpose.
+    func testAPurgedGovernanceRowSaysPurgedAndKeepsItsKind() throws {
+        let directory = try people()
+        func row(payloadPresent: Bool) -> StreamRow {
+            StreamRow(
+                entry: FfiEntry(
+                    nodeId: Data(repeating: 0x60, count: 32), author: Data.demoID("person:Ada"),
+                    authoredAtMs: 1_700_000_000_000, kind: GovernanceNodeKind.proposal.rawValue,
+                    parents: [], text: nil, payloadPresent: payloadPresent, quotes: [],
+                    status: .confirmed
+                ),
+                people: directory, sending: false
+            )
+        }
+
+        // Purged: the takedown is the fact, and the kind survives it.
+        let purged = row(payloadPresent: false)
+        guard case .bodyUnavailable(.purged) = purged.presentation else {
+            return XCTFail("core said the payload is gone, so the row must say purged")
+        }
+        let purgedLine = try XCTUnwrap(purged.governanceLine(for: .purged))
+        XCTAssertTrue(purgedLine.contains("proposal"), purgedLine)
+        XCTAssertTrue(purgedLine.lowercased().contains("purged"), purgedLine)
+        XCTAssertFalse(
+            purgedLine.contains("do not reach this device"),
+            "a takedown is not a decoder gap: \(purgedLine)"
+        )
+        // The card agrees, and its gate says so rather than "can't be reviewed".
+        let card = try XCTUnwrap(ProposalProjection.card(row: purged, people: directory, now: Date()))
+        XCTAssertEqual(card.content, .purged)
+        XCTAssertEqual(card.cardTitle, "A proposal whose content was purged")
+        XCTAssertEqual(
+            card.defaultGate(viewer: me, now: Date(), decision: .approve).primary,
+            .contentsPurged
+        )
+        XCTAssertEqual(card.previewOmittedReason, ProposalCard.purgedNoPlanReason)
+
+        // Unreadable: the compatibility gap, said as one — and it is a different
+        // sentence from the purged one.
+        let unreadable = row(payloadPresent: true)
+        let unreadableLine = try XCTUnwrap(unreadable.governanceLine(for: .unreadable))
+        XCTAssertTrue(unreadableLine.contains("do not reach this device"), unreadableLine)
+        XCTAssertFalse(unreadableLine.lowercased().contains("purged"), unreadableLine)
+        let unreadableCard = try XCTUnwrap(
+            ProposalProjection.card(row: unreadable, people: directory, now: Date())
+        )
+        XCTAssertEqual(unreadableCard.content, .unreadable)
+        XCTAssertNotEqual(purgedLine, unreadableLine)
+    }
+
     func testAProposalRowProjectsItsEnvelopeAndAdmitsUnreadableContents() throws {
         let ada = try DemoSigner(name: "Ada")
         let directory = try people()
@@ -1013,6 +1269,72 @@ final class GovernanceTests: XCTestCase {
         let other = try XCTUnwrap(model.rooms.first { $0.id != model.selectedRoomID && $0.hasStream })
         model.selectRoom(other.id)
         XCTAssertEqual(model.duplex, .closed)
+    }
+
+    /// **A plan belongs to the room it was previewed in.** A reload of room B used
+    /// to re-ask room A's question against B's graph, which answers with unknown
+    /// nodes: A's card then showed a refusal for something that never happened,
+    /// and stayed wrong because switching rooms does not reload.
+    func testAReloadInAnotherRoomDoesNotInvalidateAPlanInTheFirst() async throws {
+        let (model, world) = try await seededModel()
+        let roomA = try XCTUnwrap(model.selectedRoomID)
+        let roomB = try XCTUnwrap(
+            world.rooms.first { $0.id != roomA && $0.hasStream }?.id
+        )
+
+        // Preview in A.
+        let rowsA = model.rows
+        let card = self.card(
+            action: .nameTopic(slug: "tangent", tops: [rowsA[1].id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let previewed = await model.previewProposal(card)
+        XCTAssertTrue(previewed, "core can plan this run in A")
+        XCTAssertNil(model.gate(for: card, now: Date()).blocks.first(where: \.isStaleness))
+        XCTAssertEqual(model.proposalReviews[card.id]?.room, roomA, "the plan remembers its room")
+
+        // Reload in B — a room whose graph does not hold A's nodes at all.
+        model.selectRoom(roomB)
+        await model.reloadAll()
+        // A's plan is untouched: B's reload never asked A's question.
+        let inB = model.proposalReviews[card.id]
+        XCTAssertNotNil(inB?.plan, "a reload in another room must not drop A's plan")
+        XCTAssertEqual(inB?.current, .solved(try XCTUnwrap(inB?.plan?.basis)), "and must not rewrite its currency")
+
+        // Back in A: the card still reads as current, not as a refusal inherited
+        // from B. Switching rooms does not reload, which is exactly why the scope
+        // has to be stored rather than read from the room on screen.
+        model.selectRoom(roomA)
+        let gate = model.gate(for: card, now: Date())
+        XCTAssertEqual(gate.blocks.first(where: \.isStaleness), nil, "\(gate.blocks)")
+        XCTAssertEqual(
+            gate.primary, .digestUnpinned(reason: GovernanceAvailability.digestReason),
+            "the only thing standing in the way is this build's own wall"
+        )
+    }
+
+    /// A review is bound to the room it was computed in, so a re-check in another
+    /// room is a no-op rather than a fabricated refusal.
+    func testAReviewIsBoundToItsRoom() async throws {
+        let (model, world) = try await seededModel()
+        let roomA = try XCTUnwrap(model.selectedRoomID)
+        let roomB = try XCTUnwrap(world.rooms.first { $0.id != roomA && $0.hasStream }?.id)
+        let card = self.card(
+            action: .nameTopic(slug: "tangent", tops: [model.rows[1].id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let previewed = await model.previewProposal(card)
+        XCTAssertTrue(previewed)
+        let plan = try XCTUnwrap(model.proposalReviews[card.id]?.plan)
+        XCTAssertEqual(model.proposalReviews[card.id]?.room, roomA)
+
+        // Even with B on screen, an explicit re-check asks A's question in A.
+        model.selectRoom(roomB)
+        await model.refreshProposalBasis(card)
+        XCTAssertEqual(
+            model.proposalReviews[card.id]?.current, .solved(plan.basis),
+            "the plan re-solved against its own room, not against B"
+        )
     }
 
     // MARK: - Preview binds a plan (the acceptance item, against a real store)

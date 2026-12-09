@@ -164,8 +164,11 @@ private struct MessageBody: View {
                 case let .bodyUnavailable(reason):
                     // A governance node is not a broken message: it has a
                     // payload this build cannot decode, and saying which kind it
-                    // is matters more than calling it unavailable.
-                    if let line = row.governanceLine {
+                    // is matters more than calling it unavailable. The *reason*
+                    // still decides the sentence — a purged proposal is not a
+                    // compatibility gap — so a governance row says it in its own
+                    // words rather than borrowing the generic line.
+                    if let line = row.governanceLine(for: reason) {
                         Text(line)
                             .themeFont(Theme.TypeScale.bodySm)
                             .foregroundStyle(Roles.inkSecondary)

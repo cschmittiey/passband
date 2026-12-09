@@ -15,6 +15,18 @@ enum GovernanceNodeKind: UInt16, CaseIterable {
     case vote = 9
 
     init?(rowKind: UInt16) { self.init(rawValue: rowKind) }
+
+    /// The kind as a noun a person reads ("a proposal", "a ballot"). Kept here so
+    /// a purged row and an unreadable one name the same thing.
+    var noun: String {
+        switch self {
+        case .proposal: "proposal"
+        case .governance: "room settings change"
+        case .crystallize: "board post link"
+        case .proposalDecision: "proposal decision"
+        case .vote: "ballot"
+        }
+    }
 }
 
 // MARK: - Governance rows in the stream
@@ -36,20 +48,47 @@ extension StreamRow {
     /// else arrives with `text == nil` *and* `payloadPresent == true`, which the
     /// generic row renders as "Body unavailable on this device" — true, but
     /// useless. A governance row is not a broken message, so it says what it is.
-    var governanceLine: String? {
+    ///
+    /// `payloadPresent` still decides *which* sentence, though, and that is the
+    /// point of taking the reason: a proposal whose payload was purged
+    /// (`REQ-DAG-12`, a legal takedown with the envelope intact) is not a
+    /// compatibility gap, and saying "does not reach this device yet" would
+    /// conflate the two — the same distinction `StreamRow.BodyLoss` exists for.
+    /// The kind is kept either way: a person still needs to know a purged node was
+    /// a proposal rather than a message.
+    func governanceLine(for loss: BodyLoss) -> String? {
         guard let kind = governanceKind else { return nil }
-        switch kind {
-        case .proposal:
-            return "A proposal. Its details do not reach this device yet, so the card shows the "
-                + "signer, the time and whether you could decide it."
-        case .proposalDecision:
-            return "A decision on a proposal."
-        case .vote:
-            return "A ballot."
-        case .crystallize:
-            return "A link from a board post to the messages it was written from."
-        case .governance:
-            return "A change to this room's settings."
+        let what = kind.noun
+        switch loss {
+        case .purged:
+            return "A \(what) whose content was purged. Its envelope, signer and time are "
+                + "intact, which is all a takedown removes."
+        case .unreadable:
+            switch kind {
+            case .proposal:
+                return "A proposal. Its details do not reach this device yet, so the card shows "
+                    + "the signer, the time and whether you could decide it."
+            case .proposalDecision:
+                return "A decision on a proposal."
+            case .vote:
+                return "A ballot."
+            case .crystallize:
+                return "A link from a board post to the messages it was written from."
+            case .governance:
+                return "A change to this room's settings."
+            }
+        }
+    }
+
+    /// The row's own governance line, when it is one and the reason is known.
+    ///
+    /// Kept as a property so callers that only have the row can still ask; the
+    /// view passes `presentation`'s reason in, because that is where core's
+    /// `payloadPresent` was read.
+    var governanceLine: String? {
+        switch presentation {
+        case let .bodyUnavailable(reason): governanceLine(for: reason)
+        case .message, .systemEvent: nil
         }
     }
 }
@@ -89,13 +128,23 @@ enum ProposalProjection {
         now: Date
     ) -> ProposalCard? {
         guard row.isProposal else { return nil }
+        // Payload presence is the one thing this build can tell apart, and it is
+        // not a detail: a purged proposal was taken down on purpose, while a
+        // proposal this build cannot decode is waiting on a decoder. Both render
+        // no contents, and each says which it is.
+        let content: ProposalCard.Content = {
+            if case let .bodyUnavailable(reason) = row.presentation, reason == .purged {
+                return .purged
+            }
+            return .unreadable
+        }()
         // The authority this device can honestly claim for the reader: no grant
         // has reached it (`PeopleDirectory` knows of none), so nothing is held.
         return ProposalCard(
             id: row.id,
             author: authorship(signer: row.author, people: people),
             authored: row.authoredAt,
-            content: .unreadable,
+            content: content,
             // A proposal's expiry is part of its payload (RFC 005 §4), which is
             // not readable here. `nil` means "not known", never "never expires".
             expiresAt: nil,
@@ -131,8 +180,11 @@ extension ProposalCard {
     /// What the card leads with when it has contents to describe, else what this
     /// build can say about a proposal it cannot read.
     var cardTitle: String {
-        if case .unreadable = content { return "A proposal this build cannot read" }
-        return title
+        switch content {
+        case .unreadable: return "A proposal this build cannot read"
+        case .purged: return "A proposal whose content was purged"
+        case .action, .advisory, .poll: return title
+        }
     }
 
     /// Why this card has no Preview section at all, or `nil` when it has one.
@@ -153,8 +205,16 @@ extension ProposalCard {
             return Self.pollNoPlanReason
         case .unreadable:
             return GovernanceAvailability.contentsReason
+        case .purged:
+            return Self.purgedNoPlanReason
         }
     }
+
+    /// A purged proposal has nothing left to preview, and the reason is a
+    /// takedown rather than a decoder this build lacks.
+    static let purgedNoPlanReason =
+        "Its content was removed from the Hub, so there is no plan left to preview. The signer, "
+        + "the time and the signatures are still here, which is what a takedown leaves behind."
 
     /// An advisory has no plan to preview: it changes nothing. Said once, so the
     /// card, the test and the README cannot disagree.
@@ -163,9 +223,12 @@ extension ProposalCard {
         + "assignee closes it by marking it enacted or dismissed."
 
     /// A poll has no plan either: it counts ballots.
+    ///
+    /// It must not promise results "once you have voted": this build cannot cast
+    /// a ballot, so that reveal would never come.
     static let pollNoPlanReason =
-        "A poll counts ballots; nothing would be applied, so there is no plan to preview. "
-        + "Results appear after it closes, or once you have voted."
+        "A poll counts ballots; nothing would be applied, so there is no plan to preview. Its "
+        + "closing time is what ends it."
 
     /// Why a Preview cannot run for this card's *action*, or `nil` when the
     /// action is one this build previews at all. Whether its rows are held here

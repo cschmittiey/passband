@@ -186,6 +186,11 @@ struct ProposalCardView: View {
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+        case .purged:
+            Text(ProposalCard.purgedNoPlanReason)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -315,7 +320,6 @@ struct ProposalCardView: View {
         } else {
             decisionButtons
             approvalReasons
-            dismissReasons
         }
     }
 
@@ -355,46 +359,66 @@ struct ProposalCardView: View {
         .themeFont(Theme.TypeScale.bodySm)
     }
 
+    /// The decisions this card actually offers, each with its own gate.
+    ///
+    /// One list, because the reasons panel has to explain *these* controls. An
+    /// advisory offers Mark enacted and Dismiss; an action offers Approve and
+    /// Dismiss. Reading the approval gate beside an advisory's buttons — "Nothing
+    /// to approve", plus the approval's digest wall — explained controls that are
+    /// not on screen and hid the ones that are.
+    private var offeredDecisions: [(ProposalReview.Decision, ApprovalGate)] {
+        if card.isAdvisory {
+            return [(.enacted(note: ""), enactGate), (.dismiss, dismissGate)]
+        }
+        return [(.approve, gate), (.dismiss, dismissGate)]
+    }
+
     /// A disabled control always explains itself, and each cause gets its own
     /// line: three reasons run together read as one confusing sentence rather than
     /// as three things to clear.
+    ///
+    /// When every offered decision is closed for *the same* reasons, they share one
+    /// panel — "Neither decision is available" — because saying the same paragraph
+    /// twice implies two different problems. When they differ, each decision keeps
+    /// its own panel and its own sentence.
     @ViewBuilder
     private var approvalReasons: some View {
-        if let primary = gate.primary {
-            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                Text(card.isAdvisory ? "Neither decision is available" : "Approve is not available")
-                    .themeFont(Theme.TypeScale.bodySm)
-                    .foregroundStyle(Roles.warning)
-                ReasonLine(block: primary)
-                ForEach(Array(gate.blocks.dropFirst().enumerated()), id: \.offset) { _, block in
-                    ReasonLine(block: block)
+        let closed = offeredDecisions.filter { !$0.1.isOpen }
+        if let first = closed.first {
+            let shared = closed.count == offeredDecisions.count
+                && closed.allSatisfy { $0.1.blocks == first.1.blocks }
+            if shared {
+                reasonsPanel(
+                    heading: offeredDecisions.count == 2
+                        ? "Neither decision is available"
+                        : "\(first.0.title) is not available",
+                    gate: first.1, decision: first.0
+                )
+            } else {
+                ForEach(Array(closed.enumerated()), id: \.offset) { _, entry in
+                    reasonsPanel(
+                        heading: "\(entry.0.title) is not available",
+                        gate: entry.1, decision: entry.0
+                    )
                 }
             }
-            .padding(Theme.Spacing.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
         }
     }
 
-    /// Dismiss can be closed for a reason Approve's list does not carry (no decide
-    /// right, nowhere to record), and saying so is required: otherwise an
-    /// enabled-looking Dismiss silently does nothing.
-    @ViewBuilder
-    private var dismissReasons: some View {
-        if !card.isAdvisory, !dismissGate.isOpen, let dismissPrimary = dismissGate.primary {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
-                Text("Dismissing is not available either")
-                    .themeFont(Theme.TypeScale.bodySm)
-                    .foregroundStyle(Roles.warning)
-                Text(dismissPrimary.detail(for: .dismiss))
-                    .themeFont(Theme.TypeScale.caption)
-                    .foregroundStyle(Roles.inkOnWarning)
-                    .fixedSize(horizontal: false, vertical: true)
+    private func reasonsPanel(
+        heading: String, gate: ApprovalGate, decision: ProposalReview.Decision
+    ) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(heading)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.warning)
+            ForEach(Array(gate.blocks.enumerated()), id: \.offset) { _, block in
+                ReasonLine(block: block, decision: decision)
             }
-            .padding(Theme.Spacing.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
         }
+        .padding(Theme.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
     }
 
     private var accessibilityLabel: String {
@@ -466,8 +490,6 @@ private struct PollPanel: View {
     let model: AppModel
     let card: ProposalCard
 
-    private var now: Date { Date() }
-
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             ForEach(Array(poll.options.enumerated()), id: \.offset) { index, option in
@@ -476,6 +498,10 @@ private struct PollPanel: View {
                         .themeFont(Theme.TypeScale.bodySm)
                         .foregroundStyle(Roles.ink)
                     Spacer(minLength: 0)
+                    // Only a tally this device can stand behind draws a number.
+                    // A blank count is not "zero": the sentence under the options
+                    // says the count is unavailable, so a missing number cannot
+                    // be read as nobody voting.
                     if case let .shown(tally) = display, tally.counts.indices.contains(index) {
                         Text("\(tally.counts[index])")
                             .themeFont(Theme.TypeScale.bodySm)
@@ -488,6 +514,7 @@ private struct PollPanel: View {
                 Text(line)
                     .themeFont(Theme.TypeScale.caption)
                     .foregroundStyle(Roles.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if case let .shown(tally) = display {
                 Text(tallySummary(tally))
@@ -511,18 +538,20 @@ private struct PollPanel: View {
         }
     }
 
-    /// No ballot reaches this device yet, so the tally is built from none — and
-    /// the mask still says how many people voted (nobody), which is true rather
-    /// than empty.
     /// Whether a ballot can be cast here at all. False means the mask must not
     /// promise a reveal.
     private var canVote: Bool { GovernanceAvailability.ballotEndpoint.isLive }
 
+    /// What can honestly be drawn of this poll's results.
+    ///
+    /// No ballot reaches this device (`GovernanceAvailability.tallyReason`): a
+    /// vote's target is payload data, so nothing here can say which ballots answer
+    /// this proposal. Feeding `TallyDisplay.display` an empty array would make it
+    /// report "0 people have voted", which is a claim about an election this
+    /// device cannot see. So the tally is `unavailable` — a state with words —
+    /// and the option rows draw no numbers at all.
     private var display: TallyDisplay {
-        TallyDisplay.display(
-            poll, ballots: [], viewer: model.people.me,
-            policy: GovernanceAvailability.tallyReveal, now: now
-        )
+        .unavailable(reason: GovernanceAvailability.tallyReason)
     }
 
     private func tallySummary(_ tally: PollTally) -> String {
@@ -536,6 +565,9 @@ private struct PollPanel: View {
         }
         if tally.ballotsAfterClose > 0 {
             parts.append("\(tally.ballotsAfterClose) arrived after close and did not count")
+        }
+        if tally.ballotsMalformed > 0 {
+            parts.append("\(tally.ballotsMalformed) could not be counted")
         }
         if tally.isTie {
             parts.append("tied")
@@ -639,13 +671,14 @@ struct InspectorRowDivider: View {
 /// so the panel reads as a list of causes rather than a paragraph.
 private struct ReasonLine: View {
     let block: ApprovalBlock
+    let decision: ProposalReview.Decision
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
-            Text(block.summary)
+            Text(block.summary(for: decision))
                 .themeFont(Theme.TypeScale.bodySm)
                 .foregroundStyle(Roles.inkOnWarning)
-            Text(block.detail)
+            Text(block.detail(for: decision))
                 .themeFont(Theme.TypeScale.caption)
                 // On the warning panel the fill is the same cream in both
                 // appearances, so the ink must be too (HardeningTests pins it).

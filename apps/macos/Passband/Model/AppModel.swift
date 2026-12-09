@@ -170,11 +170,11 @@ final class AppModel {
             rebuildRows(space)
             // A preview describes a run; if the room has moved since, the card
             // must say so rather than keep drawing a plan that no longer applies
-            // (ui-direction §3, plan_digest staleness). Only the room on screen
-            // has cards, so only it is re-solved.
-            if space == selectedRoomID {
-                await refreshProposalBases()
-            }
+            // (ui-direction §3, plan_digest staleness). A plan belongs to the room
+            // it was previewed in, so a reload of room B never re-asks room A's
+            // question — that would answer with unknown nodes and shut a card in a
+            // room nobody touched.
+            await refreshProposalBases(in: space)
         } catch {
             if isLoading { loadFailures += 1 }
             report(error)
@@ -701,8 +701,8 @@ final class AppModel {
     /// Those two arrive later, from `previewCarve`, bound to the preview — which is
     /// why the outline can exist while the commit is still refused.
     @discardableResult
-    private func resolveSelection() async -> Bool {
-        guard let room = selectedRoomID else { return false }
+    private func resolveSelection(space: Data? = nil) async -> Bool {
+        guard let room = space ?? selectedRoomID else { return false }
         guard !selection.isEmpty else {
             selection.clear()
             carveFlow.invalidate()
@@ -1236,12 +1236,12 @@ final class AppModel {
     func recordProposalPreview(
         _ card: ProposalCard, basis: PlanBasis, summary: String,
         tops: [Data]? = nil, verb: NamingVerb? = nil, slug: String? = nil,
-        at now: Date = Date()
+        room: Data? = nil, at now: Date = Date()
     ) {
         var review = proposalReviews[card.id] ?? ProposalReview(proposal: card.id)
         review.record(
             ReviewedPlan(basis: basis, summary: summary, computedAt: now),
-            tops: tops, verb: verb, slug: slug
+            tops: tops, verb: verb, slug: slug, room: room
         )
         proposalReviews[card.id] = review
         proposalRefusal = nil
@@ -1275,14 +1275,14 @@ final class AppModel {
         guard case let .action(action) = card.content,
               let tops = action.previewableTops, !tops.isEmpty,
               let verb = action.carveVerb,
-              selectedRoomID != nil
+              let room = selectedRoomID
         else { return false }
         let held = Set(rows.map(\.id))
         guard tops.allSatisfy(held.contains) else { return false }
 
         // The pane's own selection and flow belong to the person using it, so a
-        // preview run from a card borrows them and puts them back. Nothing of the
-        // preview lives there: the plan is recorded on the card's review.
+        // preview run from a card borrows them and puts them back. Nothing of
+        // the preview lives there: the plan is recorded on the card's review.
         let savedSelection = selection
         let savedFlow = carveFlow
         defer {
@@ -1295,7 +1295,7 @@ final class AppModel {
         carveFlow.destination = nil
         if case let .nameTopic(slug, _) = action { carveFlow.slug = slug }
 
-        guard await resolveSelection() else {
+        guard await resolveSelection(space: room) else {
             // Core refused the run itself (`StrandedReply`, `TopsSpanTopics`).
             // That is a preview that answered, so the card says why and keeps no
             // plan it can no longer stand behind.
@@ -1303,13 +1303,13 @@ final class AppModel {
             if let refusal = selection.refusal { noteProposalRefusal(refusal, on: card) }
             return false
         }
-        await previewCarve()
+        await previewCarve(space: room)
         switch carveFlow.answer {
         case let .plan(plan):
             let basis = PlanBasis(nodes: plan.nodes)
             recordProposalPreview(
                 card, basis: basis, summary: basis.summary, tops: tops,
-                verb: verb, slug: carveFlow.slug
+                verb: verb, slug: carveFlow.slug, room: room
             )
             return true
         case let .refused(refusal):
@@ -1338,23 +1338,31 @@ final class AppModel {
         return review
     }
 
-    /// Re-checks every open preview against the room as it is now.
+    /// Re-checks the open previews that belong to `room`.
     ///
     /// Staleness has to be observed, not assumed: the model cannot tell from
     /// rows whether a new message joined the run a preview described (that walk
     /// is core's, `AGENTS.md` rule 2). So the same *question* the preview asked
-    /// is asked again — the same rows, the same verb, the same slug — through
-    /// `previewCarve`, which is the solver call a commit would make. Comparing
-    /// only the closure's members would miss the case that matters most: a `Name`
-    /// previewed over a run that later became its whole carved topic keeps every
-    /// member the same while ceasing to be previewable at all (`WholeTopic`).
+    /// is asked again — the same rows, the same verb, the same slug, in the same
+    /// room — through `previewCarve`, which is the solver call a commit would
+    /// make. Comparing only the closure's members would miss the case that
+    /// matters most: a `Name` previewed over a run that later became its whole
+    /// carved topic keeps every member the same while ceasing to be previewable
+    /// at all (`WholeTopic`).
+    ///
+    /// Scoped by room on purpose. A plan describes a run in *one* room, and
+    /// asking that question in another room answers with unknown nodes — a
+    /// refusal that never happened, drawn on a card in a room nobody reloaded.
     ///
     /// It walks the *reviews*, not the projected cards: a review is the state a
     /// preview created, and the projection is only what this device can read
     /// today. Walking the cards would leave every plan unrefreshed the moment a
     /// proposal's payload stopped being decodable.
-    func refreshProposalBases() async {
-        for id in proposalReviews.keys {
+    func refreshProposalBases(in room: Data) async {
+        let ids = proposalReviews
+            .filter { $0.value.room == room }
+            .map(\.key)
+        for id in ids {
             await refreshProposalBasis(forProposal: id)
         }
     }
@@ -1369,7 +1377,7 @@ final class AppModel {
         guard let review = proposalReviews[id], review.plan != nil,
               let tops = review.previewedTops, !tops.isEmpty,
               let verb = review.previewedVerb,
-              let room = selectedRoomID
+              let room = review.room
         else { return }
 
         // The pane's selection and flow are the person's, so the re-check borrows
@@ -1387,7 +1395,7 @@ final class AppModel {
         carveFlow = CarveFlow()
         carveFlow.verb = verb
         carveFlow.slug = review.previewedSlug ?? ""
-        guard await resolveSelection() else {
+        guard await resolveSelection(space: room) else {
             // Core refused the run itself, so no plan refers to it any more. If it
             // refused by failing rather than answering, nothing vouches for the
             // plan either — both close the card, with different words.
