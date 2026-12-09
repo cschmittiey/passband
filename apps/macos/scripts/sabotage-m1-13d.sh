@@ -188,7 +188,12 @@ cat > "$work/9.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""            guard ballot.authored <= poll.closesAt else {""", """            guard true else {""")
+# `guard true else` does not compile (the body must not fall through), so the
+# mutation moves the bound instead: no ballot is ever judged after close.
+s = s.replace(
+    """            guard ballot.authored <= poll.closesAt else {""",
+    """            guard ballot.authored <= Date.distantFuture else {""",
+)
 p.write_text(s)
 PYEOF
 run 9 "a ballot cast after close does not count" "$GOV"
