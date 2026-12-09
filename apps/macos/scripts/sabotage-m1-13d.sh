@@ -547,6 +547,21 @@ p.write_text(s)
 PYEOF
 run 35 "UI copy never cites an RFC" "$GOV"
 
+# 36. the line beside Preview says why the plan stopped counting
+cat > "$work/36.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+# Index slicing, so no Swift quoting has to survive a heredoc (the 13c lesson).
+start = s.index("        for block in blocks {", s.index("var previewStateLine"))
+end = s.index("\n    }\n}", start)
+# The bug: the line beside Preview only knew the count comparison, so a refused
+# or unchecked re-check left the control silent while Approve was shut.
+s = s[:start] + "        _ = blocks\n        return nil" + s[end:]
+p.write_text(s)
+PYEOF
+run 36 "the line beside Preview says why the plan stopped counting" "$GOV"
+
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"
 if [ "$broken" -ne 0 ] || [ "$missed" -ne 0 ] || [ "$notapplied" -ne 0 ]; then
