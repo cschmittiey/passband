@@ -719,7 +719,7 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
         .iter()
         .find(|author| author.revoked.is_some())
         .expect("one principal has a revoked device");
-    let revoked_seq = revoked_author.revoked.expect("some device").clone();
+    let revoked_seq = revoked_author.revoked.expect("some device");
     let record = passband_crypto::DeviceResolver::device(
         &revoked_author.state,
         &revoked_author.id,
