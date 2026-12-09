@@ -515,13 +515,40 @@ pub fn sign_op_as_after(
     signer: &SigningKey,
     prev: Option<[u8; 32]>,
 ) -> SignedNamingOp {
+    sign_op_full(space, op, actor, signer, prev, T0)
+}
+
+/// A naming op with an explicit client clock.
+///
+/// RFC 001 §2.5 accepts an old `authored_at_ms` and two actors' clocks need not
+/// agree, so the timestamp is the one part of a naming op that can contradict the
+/// order the Hub sequenced it in. Tests that exercise the space `seq` order
+/// (RFC 001 §3.6) need that disagreement on purpose.
+pub fn sign_op_at(
+    space: SpaceId,
+    op: NamingOpKind,
+    authored_at_ms: i64,
+    signer: &SigningKey,
+) -> SignedNamingOp {
+    sign_op_full(space, op, AUTHOR, signer, None, authored_at_ms)
+}
+
+/// The one constructor every fixture naming op goes through.
+pub fn sign_op_full(
+    space: SpaceId,
+    op: NamingOpKind,
+    actor: PrincipalId,
+    signer: &SigningKey,
+    prev: Option<[u8; 32]>,
+    authored_at_ms: i64,
+) -> SignedNamingOp {
     let mut record = SignedNamingOp {
         op_id: [0; 32].into(),
         space_id: space,
         actor,
         device_seq: DEVICE_SEQ,
         prev_op_id: prev.map(Into::into),
-        authored_at_ms: T0,
+        authored_at_ms,
         op,
         proposal_ref: None,
         signature: Signature::Ed25519([0; 64]),

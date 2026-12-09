@@ -329,6 +329,15 @@ impl Layer2Allowance {
 pub struct SeededNaming {
     /// Op ids newly appended to the Space stream, in append order.
     pub appended: Vec<[u8; 32]>,
+    /// Op ids the replay of the **stored** stream could not apply, in the order it
+    /// met them.
+    ///
+    /// A stored stream is seq-ordered and every op in it was admitted by this Hub
+    /// in that order, so replaying it in the same order re-admits all of them. A
+    /// skip is therefore a real signal — a stored log that no longer replays in
+    /// its own order. Skips from the uploaded suffix are ordinary (a cache can
+    /// hold an op whose node never reached it) and are not reported here.
+    pub skipped: Vec<[u8; 32]>,
     /// Whether the Layer 2 rows changed.
     pub refs_written: bool,
     /// The Space cursor after the write.
@@ -536,20 +545,29 @@ impl HubStore {
     ///    produced,
     /// 2. drops ops whose `op_id` is already in the stream (so uploading the same
     ///    cache twice appends nothing and writes nothing),
-    /// 3. replays the complete log — stored prefix plus the new suffix — through
-    ///    [`passband_dag::replay`], which is order-independent by construction,
+    /// 3. replays the **stored** prefix in space `seq` order
+    ///    ([`passband_dag::replay_seq`]), then the uploaded suffix in the
+    ///    deterministic recovery order ([`passband_dag::replay`]),
     /// 4. diffs the result against the stored rows and writes only the
     ///    difference,
     /// 5. appends each newly accepted op as its own `space_events` row with its
     ///    original signed bytes.
     ///
-    /// Replaying the **whole** log rather than just the new ops is deliberate:
-    /// `replay` orders by `prev_op_id` and timestamp across the log, so an op
-    /// that causally precedes an already-stored one would apply in the wrong
-    /// place if it were folded in alone. Replaying everything makes the stored
-    /// Layer 2 a function of the stored log, which is exactly what a Mirror is
-    /// told to do (RFC 003 §1.2) and what makes a resurrection comparable to the
-    /// Hub that died.
+    /// Replaying the **whole** stored prefix rather than just the new ops is
+    /// deliberate: an op that causally precedes an already-stored one would apply
+    /// in the wrong place if it were folded in alone. Replaying everything makes
+    /// the stored Layer 2 a function of the stored log, which is exactly what a
+    /// Mirror is told to do (RFC 003 §1.2) and what makes a resurrection
+    /// comparable to the Hub that died.
+    ///
+    /// **The two halves have different orders, and conflating them is #131.**
+    /// The stored prefix is this Hub's own stream: real `seq`s, so RFC 001 §3.6's
+    /// total order applies and it must not be re-sorted. The uploaded suffix has
+    /// no `seq` at all — a `HealPush` cannot reuse a deposed Hub's numbers
+    /// (RFC 003 §1.3) — so the deterministic
+    /// `(prev_op_id, authored_at_ms, op_id)` order is the only one its signatures
+    /// support, and that pass runs over the state the seq prefix produced. Nothing
+    /// the suffix does can move a stored op.
     ///
     /// # Errors
     /// Unknown Space, an op for another Space, an unrepresentable row, or a diff
@@ -581,11 +599,12 @@ impl HubStore {
             }
             fresh.push(op);
         }
-        let mut log = stored;
-        log.extend(fresh.iter().map(|op| op.op.clone()));
         let mut after = before.clone();
-        let applied = passband_dag::replay(&mut after, &log)
-            .map_err(|_| StoreError::InvalidPlan("naming log cannot be ordered"))?;
+        let stored_applied = passband_dag::replay_seq(&mut after, &stored)
+            .map_err(|_| StoreError::InvalidPlan("stored naming log cannot be applied"))?;
+        let fresh_ops: Vec<SignedNamingOp> = fresh.iter().map(|op| op.op.clone()).collect();
+        let fresh_applied = passband_dag::replay(&mut after, &fresh_ops)
+            .map_err(|_| StoreError::InvalidPlan("seeded naming ops cannot be applied"))?;
         // Replaying an already-applied log is a no-op, which is what makes a
         // re-upload idempotent — but a healed node set arrives with no naming op
         // of its own, so the frontier would never learn about it. Recomputing the
@@ -599,16 +618,46 @@ impl HubStore {
         // absent from the diff, and the allowance check below refuses anything a
         // signed op does not justify.
         let refs = RefChanges::diff(&before, &after);
-        let mut allowance = Layer2Allowance::from_ops(fresh.iter().map(|op| &op.op));
+
+        // The right to write these rows comes from *every* op the write commits
+        // with, not only the uploaded suffix: a Hub restarting with no upload still
+        // has to re-derive the topics its own stored `CreateTopic` and `Name`
+        // records opened. What the allowance then refuses is exactly a row no
+        // signed op in the stream justifies.
+        //
+        // A `CreateTopic`/`Name` for a topic that already exists must NOT be in
+        // the allowance: `apply_refs` classifies "this op may insert this row"
+        // from it, and inserting a row that is already there would collide. The
+        // allowance therefore carries the whole log's ops *minus* the ones whose
+        // topic is already stored.
+        let mut allowance =
+            Layer2Allowance::from_ops(stored.iter().chain(fresh_ops.iter()).filter(
+                |op| match &op.op {
+                    // Only these two populate the allowance's `new_topics` set, so
+                    // only these can misclassify a stored row as new.
+                    NamingOpKind::CreateTopic { topic_id, .. }
+                    | NamingOpKind::Name { topic_id, .. } => !before.topics.contains_key(topic_id),
+                    NamingOpKind::Rename { .. }
+                    | NamingOpKind::Unname { .. }
+                    | NamingOpKind::Move { .. } => true,
+                },
+            ));
         // A seeded log can contain a `Move` that consumed a carved topic, so the
         // same graph proof the live writer uses has to run here — otherwise the
-        // removal is a row the replay produced and the allowance refuses. The
-        // prefix is rebuilt by applying exactly the ops `replay` applied, in the
-        // order it applied them, so each `Move` is judged against the state it
+        // removal is a row the replay produced and the allowance refuses. Each
+        // pass is rebuilt by applying exactly the ops the replays applied, in the
+        // order they applied them, so each `Move` is judged against the state it
         // actually saw rather than a second guess at the ordering rule.
         let mut replayed = before.clone();
-        for op_id in &applied.applied {
-            let Some(op) = log.iter().find(|op| op.op_id.as_slice() == op_id) else {
+        for op_id in &stored_applied.applied {
+            let Some(op) = stored.iter().find(|op| op.op_id.as_slice() == op_id) else {
+                continue;
+            };
+            allowance.consume(op, &replayed);
+            let _ = passband_dag::replay_seq(&mut replayed, std::slice::from_ref(op));
+        }
+        for op_id in &fresh_applied.applied {
+            let Some(op) = fresh_ops.iter().find(|op| op.op_id.as_slice() == op_id) else {
                 continue;
             };
             allowance.consume(op, &replayed);
@@ -617,7 +666,10 @@ impl HubStore {
         let existing: BTreeSet<TopicId> = before.topics.keys().copied().collect();
         allowance.assert_justified(&refs, &existing)?;
         allowance.assert_removals_consumed(&refs)?;
-        let mut seeded = SeededNaming::default();
+        let mut seeded = SeededNaming {
+            skipped: stored_applied.skipped.clone(),
+            ..SeededNaming::default()
+        };
         if !refs.is_empty() {
             write.apply_refs(&refs, &allowance).await?;
             seeded.refs_written = true;
