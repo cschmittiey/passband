@@ -30,12 +30,19 @@ pub type StoredWire = (SpaceId, Vec<u8>, Option<Vec<u8>>);
 pub type KeyLogHeads = BTreeMap<PrincipalId, u64>;
 
 impl HubStore {
-    /// One page of post entries, ordered by `(seq, node)` strictly ascending.
+    /// One page of post entries, ordered by `(seq, node)` **strictly descending**
+    /// (RFC 008 §4.1.1 `Cursor`).
+    ///
+    /// Descending is the contract, not a preference: the RFC pins the cursor as
+    /// "opaque resume point, strictly descending", and `passband_proto::ReaderCursor`
+    /// says the same. A reader pages *back* from the newest entry, so the first
+    /// page is the live head of the board and `after` means "older than this".
     ///
     /// `candidates` is the node set the page may draw from — the topic's
-    /// ownership members, or `None` for the whole Space. Passing it explicitly is
-    /// what keeps the served set equal to `passband_dag::ownership::resolve`'s
-    /// partition instead of a second SQL rule (AGENTS.md rule 2, `REQ-RDR-04`).
+    /// ownership members, a node's descendants, or `None` for the whole Space.
+    /// Passing it explicitly is what keeps the served set equal to
+    /// `passband_dag::ownership::resolve`'s partition instead of a second SQL rule
+    /// (AGENTS.md rule 2, `REQ-RDR-04`).
     ///
     /// Every entry's `wire_node` is built from the **stored** `envelope_cbor` and
     /// `payload_cbor`, so the bytes a reader verifies are the bytes that were
@@ -70,9 +77,9 @@ impl HubStore {
                AND n.target_id IS NULL
                AND ($2::bytea[] IS NULL OR n.node_id = ANY($2::bytea[]))
                AND ($3::bigint IS NULL
-                    OR n.seq > $3
-                    OR (n.seq = $3 AND n.node_id > $4))
-             ORDER BY n.seq, n.node_id
+                    OR n.seq < $3
+                    OR (n.seq = $3 AND n.node_id < $4))
+             ORDER BY n.seq DESC, n.node_id DESC
              LIMIT $5",
         )
         .bind(space.0.as_slice())
@@ -94,20 +101,46 @@ impl HubStore {
         space: SpaceId,
         node: NodeId,
     ) -> Result<Option<EntryBytes>, StoreError> {
-        let row: Option<Row> = sqlx::query_as(
+        let rows = self.entries_by_ids(space, &[node]).await?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// The requested entries, in **one** statement.
+    ///
+    /// A thread's ancestor chain is up to `MAX_THREAD_DEPTH` nodes; asking for
+    /// them one at a time is exactly the per-edge fan-out `REQ-RDR-01` forbids, so
+    /// the whole chain is one `= ANY(...)` read and the caller restores order.
+    ///
+    /// A missing id is simply absent from the result — a parent the Space no
+    /// longer holds must not remove the child that named it.
+    ///
+    /// # Errors
+    /// A row that will not decode, or a database failure.
+    pub async fn entries_by_ids(
+        &self,
+        space: SpaceId,
+        nodes: &[NodeId],
+    ) -> Result<Vec<EntryBytes>, StoreError> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Vec<u8>> = nodes.iter().map(|id| id.0.to_vec()).collect();
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT n.node_id, n.envelope_cbor, n.payload_cbor, n.payload_purged, n.author_id,
                     n.device_seq, n.seq,
                     (SELECT count(*) FROM dag_edges e
                        JOIN dag_nodes c ON c.node_id = e.child_id AND c.space_id = n.space_id
                       WHERE e.parent_id = n.node_id AND c.target_id IS NULL) AS replies
              FROM dag_nodes n
-             WHERE n.space_id = $1 AND n.node_id = $2",
+             WHERE n.space_id = $1 AND n.node_id = ANY($2::bytea[])",
         )
         .bind(space.0.as_slice())
-        .bind(node.0.as_slice())
-        .fetch_optional(self.pool())
+        .bind(&ids)
+        .fetch_all(self.pool())
         .await?;
-        row.map(Row::into_entry).transpose()
+        rows.into_iter()
+            .map(Row::into_entry)
+            .collect::<Result<Vec<_>, _>>()
     }
 
     /// One node's **stored** envelope bytes and payload, plus its Space.

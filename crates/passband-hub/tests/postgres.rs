@@ -1320,8 +1320,11 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     // same millisecond the live verdict did, not at PostgreSQL's later
     // transaction-start `created_at`), and 0007 signed labels in the Space stream
     // (RFC 004 §3.3, RFC 008 §4.1.1 — a label is never a DAG node, so it needs its
-    // own Space `seq`, which is what `/labels?after=` filters on).
-    assert_eq!(first.len(), 7);
+    // own Space `seq`, which is what `/labels?after=` filters on), and 0008 the
+    // Hub's own receipt instant per node (RFC 001 §4.1 — every rhythm value is
+    // `min(authored_at_ms, receipt)`, so the clamp needs a receipt the Hub recorded
+    // rather than a client assertion it believed).
+    assert_eq!(first.len(), 8);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 

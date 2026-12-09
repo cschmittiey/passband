@@ -27,6 +27,7 @@ pub mod labels;
 pub mod layer2;
 mod live_governance;
 pub mod mls;
+pub mod moderation;
 pub mod modlog;
 pub mod prompts;
 pub mod proposals;

@@ -130,14 +130,19 @@ async fn get_board_snapshot(
     headers: HeaderMap,
 ) -> Response {
     let Ok(space) = SpaceId::from_hex(&space) else {
-        return not_found();
+        return not_found(&headers);
     };
-    let Ok(query) = PageQuery::parse(query.as_deref()) else {
-        return reader_error(ReaderError::BadRequest);
+    // The parse error is propagated rather than flattened to `BadRequest`: an
+    // unparsable `topic` is absence (`ReaderError::NotFound`), and a decode
+    // failure must be byte-identical to a missing topic — otherwise `?topic=bad`
+    // tells a guest something `?topic=<absent>` does not (`REQ-RDR-07`).
+    let query = match PageQuery::parse(query.as_deref()) {
+        Ok(query) => query,
+        Err(error) => return reader_error(&headers, error),
     };
     match state.reader().board_page(space, &query).await {
         Ok(page) => cacheable(&headers, canonical_cbor(&page), BOARD_CACHE_CONTROL),
-        Err(error) => reader_error(error),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -153,14 +158,15 @@ async fn get_thread(
     headers: HeaderMap,
 ) -> Response {
     let (Ok(space), Ok(node)) = (SpaceId::from_hex(&space), NodeId::from_hex(&node)) else {
-        return not_found();
+        return not_found(&headers);
     };
-    let Ok(query) = PageQuery::parse(query.as_deref()) else {
-        return reader_error(ReaderError::BadRequest);
+    let query = match PageQuery::parse(query.as_deref()) {
+        Ok(query) => query,
+        Err(error) => return reader_error(&headers, error),
     };
     match state.reader().thread(space, node, &query).await {
         Ok(thread) => cacheable(&headers, canonical_cbor(&thread), BOARD_CACHE_CONTROL),
-        Err(error) => reader_error(error),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -179,15 +185,15 @@ async fn get_labels(
     headers: HeaderMap,
 ) -> Response {
     let Ok(space) = SpaceId::from_hex(&space) else {
-        return not_found();
+        return not_found(&headers);
     };
     let after = match after_param(query.as_deref()) {
         Ok(after) => after,
-        Err(error) => return reader_error(error),
+        Err(error) => return reader_error(&headers, error),
     };
     match state.reader().labels(space, after).await {
         Ok(feed) => cacheable(&headers, canonical_cbor(&feed), LABEL_CACHE_CONTROL),
-        Err(error) => reader_error(error),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -201,11 +207,11 @@ async fn get_policy(
     headers: HeaderMap,
 ) -> Response {
     let Ok(space) = SpaceId::from_hex(&space) else {
-        return not_found();
+        return not_found(&headers);
     };
     match state.reader().policy(space).await {
         Ok(policy) => cacheable(&headers, canonical_cbor(&policy), LABEL_CACHE_CONTROL),
-        Err(error) => reader_error(error),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -222,12 +228,12 @@ async fn get_node_by_hash(
     headers: HeaderMap,
 ) -> Response {
     let Ok(node) = NodeId::from_hex(&node) else {
-        return not_found();
+        return not_found(&headers);
     };
     match state.reader().node_bytes(node).await {
         Ok(Some(served)) => node_response(&headers, served),
-        Ok(None) => not_found(),
-        Err(error) => reader_error(error),
+        Ok(None) => not_found(&headers),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -240,12 +246,12 @@ async fn get_envelope(
     headers: HeaderMap,
 ) -> Response {
     let Ok(node) = NodeId::from_hex(&node) else {
-        return not_found();
+        return not_found(&headers);
     };
     match state.reader().envelope_bytes(node).await {
         Ok(Some(served)) => cacheable(&headers, served.wire_node, IMMUTABLE_CACHE_CONTROL),
-        Ok(None) => not_found(),
-        Err(error) => reader_error(error),
+        Ok(None) => not_found(&headers),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -262,11 +268,11 @@ async fn get_key_log(
     headers: HeaderMap,
 ) -> Response {
     let (Ok(principal), Ok(head)) = (PrincipalId::from_hex(&principal), head.parse::<u64>()) else {
-        return not_found();
+        return not_found(&headers);
     };
     match state.reader().evidence(principal, head).await {
         Ok(evidence) => cacheable(&headers, canonical_cbor(&evidence), IMMUTABLE_CACHE_CONTROL),
-        Err(error) => reader_error(error),
+        Err(error) => reader_error(&headers, error),
     }
 }
 
@@ -300,16 +306,50 @@ fn node_response(headers: &HeaderMap, served: ServedNode) -> Response {
 /// Identical status, body and headers for every case, with no `Vary`/`Allow`/
 /// `WWW-Authenticate` hint, and cacheable briefly so a CDN edge can answer the
 /// probe rather than the Hub (`REQ-RDR-07`).
-fn not_found() -> Response {
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
+///
+/// `If-None-Match` is honoured here too. `REQ-RDR-09` requires `304` on
+/// **every** Tier 1 path, and a refusal is one of them: a client that already saw
+/// this `404` must be able to revalidate it for free, or a CDN edge pays for the
+/// same empty body forever. The `304` carries exactly the headers the `404`
+/// would, so a refusal stays indistinguishable from a refusal
+/// (`REQ-RDR-07`).
+fn not_found(headers: &HeaderMap) -> Response {
+    // The hash of the empty body. Constant, because the body is always empty:
+    // that is what makes the refusal byte-identical for every cause.
+    let etag = "\"6b48e1cf53c4b7d2\"";
+    let status = if matches_etag(headers, etag) {
+        StatusCode::NOT_MODIFIED
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let mut response = Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, "application/cbor")
         .header(header::CACHE_CONTROL, BOARD_CACHE_CONTROL)
-        // A body-less `404` still carries a strong ETag, so the `304` rule holds
-        // on this path too; it is the hash of the empty body, hence constant.
-        .header(header::ETAG, "\"6b48e1cf53c4b7d2\"")
+        .header(header::ETAG, etag)
         .body(Body::empty())
-        .expect("static response")
+        .expect("static response");
+    // `304` must not carry a body or a content type (RFC 9110 §15.4.5), and
+    // dropping the type is what keeps the two responses' header *sets* equal.
+    if status == StatusCode::NOT_MODIFIED {
+        response.headers_mut().remove(header::CONTENT_TYPE);
+    }
+    response
+}
+
+/// Whether an `If-None-Match` value list covers `etag`.
+///
+/// `*` matches anything, a weak validator (`W/"…"`) matches the strong one for
+/// this purpose, and several tags may arrive comma-separated or in repeated
+/// headers.
+fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag))
 }
 
 /// Maps a reader failure to a response.
@@ -319,9 +359,9 @@ fn not_found() -> Response {
 /// a caller error the RFC says to refuse, not a hiding decision, so it carries no
 /// existence information. `Unavailable` is a `503` so an outage is never cached as
 /// a `404`.
-fn reader_error(error: ReaderError) -> Response {
+fn reader_error(headers: &HeaderMap, error: ReaderError) -> Response {
     match error {
-        ReaderError::NotFound => not_found(),
+        ReaderError::NotFound => not_found(headers),
         ReaderError::BadRequest => (
             StatusCode::BAD_REQUEST,
             [(header::CACHE_CONTROL, "no-store")],
@@ -342,14 +382,7 @@ fn cacheable(headers: &HeaderMap, body: Vec<u8>, cache_control: &'static str) ->
     let hash = blake3::hash(&body);
     let etag = format!("\"{}\"", &hash.to_hex()[..32]);
     let etag_value = HeaderValue::from_str(&etag).expect("hex is a valid header");
-    let matches = headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag.as_str()));
-    let mut response = if matches {
+    let mut response = if matches_etag(headers, &etag) {
         Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .body(Body::empty())

@@ -20,10 +20,14 @@
 //!
 //! # Verification boundary
 //!
-//! [`HubStore::append_label`] is storage plus the Space fence; it does not verify
-//! the label's signature. That is [`crate::labels::admit_label`]'s job, on the
-//! live path, and it is the caller's responsibility everywhere else — the same
-//! split every other `append_*` here makes.
+//! [`HubStore::append_label`] verifies the label before it stores it: a served
+//! label is a record a reader checks against the labeler's key log, so storing an
+//! unverifiable one would put a record in the feed that no reader could accept
+//! (`REQ-RDR-06`). It reads the device table and runs
+//! [`crate::labels::admit_label`], so the Hub's own admission rule and the reader's
+//! verification rule are the same function. [`crate::labels::admit_label`] stays
+//! public because a seed import and a reader each need to call it on records they
+//! already hold.
 
 use std::collections::BTreeMap;
 
@@ -112,22 +116,47 @@ pub async fn labels_for(
 }
 
 impl HubStore {
-    /// Appends one label, idempotently.
+    /// Appends one label, **after verifying it**, idempotently.
     ///
     /// Idempotency is on the label's own signing digest, so re-uploading the
     /// same label appends nothing — the same rule naming ops follow for `op_id`
     /// and authority records for `record_digest`.
     ///
-    /// The caller owns verification ([`crate::labels::admit_label`] on the live
-    /// path).
+    /// Verification is not the caller's option here. `REQ-RDR-06` makes a served
+    /// label a thing a reader checks against the labeler's key log, so a Hub that
+    /// stored an unverifiable one would be serving a record no reader could
+    /// accept — and a `Hide` a guest discarded would look like moderation that
+    /// silently did nothing. The device table is read once for the whole call and
+    /// the record is admitted by the same
+    /// [`crate::labels::admit_label`] the live path uses, so there is one rule
+    /// and no test-only shortcut.
     ///
     /// # Errors
-    /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure.
+    /// [`StoreError::LabelRejected`] when the label does not verify, unknown
+    /// Space, an E2EE Space, a deposed Hub, or a database failure.
     pub async fn append_label(
         &self,
         space: SpaceId,
         label: &SignedLabel,
     ) -> Result<u64, StoreError> {
+        self.append_verified_label(space, label).await
+    }
+
+    /// The verified form of [`Self::append_label`].
+    ///
+    /// Named separately so a caller that already built a device table (a seed
+    /// import, a batch) can reuse it; both entry points run the same admission.
+    ///
+    /// # Errors
+    /// As [`Self::append_label`].
+    pub async fn append_verified_label(
+        &self,
+        space: SpaceId,
+        label: &SignedLabel,
+    ) -> Result<u64, StoreError> {
+        let devices = self.device_table().await?;
+        crate::labels::admit_label(label, &devices, &passband_crypto::NoAdmissionEvidence)
+            .map_err(StoreError::LabelRejected)?;
         let mut write = self.write_space(space).await?;
         // r[impl req-cry-06]
         write.require_visibility(false)?;
@@ -142,6 +171,7 @@ impl HubStore {
     /// Space cursor.
     ///
     /// # Errors
+    /// [`StoreError::LabelRejected`] when the label does not verify,
     /// [`StoreError::StalePlan`] when the Space moved since `base` was read, plus
     /// every error [`Self::append_label`] returns.
     pub async fn append_label_at(
@@ -150,6 +180,9 @@ impl HubStore {
         label: &SignedLabel,
         base: crate::StreamCursor,
     ) -> Result<u64, StoreError> {
+        let devices = self.device_table().await?;
+        crate::labels::admit_label(label, &devices, &passband_crypto::NoAdmissionEvidence)
+            .map_err(StoreError::LabelRejected)?;
         let mut write = self.write_space(space).await?;
         write.require_visibility(false)?;
         write.require_active().await?;

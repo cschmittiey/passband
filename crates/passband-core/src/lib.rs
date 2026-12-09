@@ -861,6 +861,11 @@ impl SpaceCache {
                 kind: node.kind,
                 target: target.as_deref().map(id_of).transpose()?,
                 authored_at_ms,
+                // A client cache records no receipt instant of its own: it either
+                // observed the node as a live frame or synced it later, and it does
+                // not store which. `rhythm` then clamps against the caller's
+                // observation instant, which is still a true upper bound.
+                received_at_ms: None,
             });
         }
         Ok(out)

@@ -195,8 +195,17 @@ impl Reader {
         self.page(space, query).await
     }
 
-    /// A permalink: the causal chain plus a bounded first page of replies
-    /// (`REQ-RDR-05`).
+    /// A permalink: the causal chain plus a bounded page of the node's own
+    /// replies (`REQ-RDR-05`).
+    ///
+    /// `replies` is scoped to the requested node's **descendants**, not to the
+    /// topic that happens to contain it. A whole-topic page would serve the root's
+    /// ancestors, the root itself, and unrelated posts from the same topic as if
+    /// they were replies, which is not what the thread shape says (RFC 008 §4.1.1,
+    /// the `[root, ancestors, replies]` triple). The descendant set is intersected
+    /// with the ownership partition, so a node that `resolve` did not place is
+    /// still not served and no second ownership rule appears here
+    /// (`REQ-RDR-04`).
     ///
     /// # Errors
     /// As [`Self::board_page`].
@@ -235,27 +244,39 @@ impl Reader {
             .into_iter()
             .take(MAX_THREAD_DEPTH)
             .collect();
+        // One statement for the whole chain, never one per ancestor
+        // (REQ-RDR-01).
         let entries = self.by_ids(space, &ordered).await?;
-        // A thread's reply page is scoped to the root's own home, which is the
-        // placement the Hub claims and the reader can check (REQ-RDR-04).
         let ownership = passband_dag::ownership::resolve(&state);
+        // A reply is a node whose ancestor chain contains this one, so the set is
+        // `descendants(node) - {node}`, already bounded by the Space.
+        let descendants: Vec<NodeId> = descendants_of(&state, node)
+            .into_iter()
+            .filter(|candidate| ownership.home_of(candidate).is_some())
+            .collect();
         let replies = self
-            .page_in(space, &state, ownership.home_of(&node), query)
+            .store
+            .page_rows(
+                space,
+                Some(&descendants),
+                query.after,
+                query.limit.saturating_add(1),
+            )
             .await?;
         // The ancestors are not a page, so their own authors need evidence too.
         let mut authorship = self.authorship(&entries).await?;
-        for evidence in replies.evidence {
+        for evidence in self.authorship(&replies).await? {
             if !authorship.contains(&evidence) {
                 authorship.push(evidence);
             }
         }
+        let reply_page = self
+            .build_page(space, &state, query, replies, authorship)
+            .await?;
         Ok(ThreadView {
             root: node,
             ancestors: self.decorate(space, entries, &state).await?,
-            replies: BoardPage {
-                evidence: authorship,
-                ..replies
-            },
+            replies: reply_page,
         })
     }
 
@@ -409,10 +430,9 @@ impl Reader {
             Some(topic) => ownership.members(topic).into_iter().collect(),
             None => ownership.home.keys().copied().collect(),
         };
-        let cursor = self.store.space_cursor(space).await?;
         // One extra row answers "is there another page" without a second query
         // shape, so `next` is exact rather than a guess (REQ-RDR-01).
-        let mut rows = self
+        let rows = self
             .store
             .page_rows(
                 space,
@@ -421,19 +441,40 @@ impl Reader {
                 query.limit.saturating_add(1),
             )
             .await?;
+        let evidence = self.authorship(&rows).await?;
+        self.build_page(space, state, query, rows, evidence).await
+    }
+
+    /// Truncates an over-fetched row set into a page and decorates it.
+    ///
+    /// Split out because a thread's reply page is drawn from a descendant set
+    /// rather than a topic's members but is otherwise an ordinary page: same
+    /// cursor exactness, same evidence, same decoration (`REQ-RDR-01`).
+    async fn build_page(
+        &self,
+        space: SpaceId,
+        state: &SpaceState,
+        query: &PageQuery,
+        mut rows: Vec<EntryBytes>,
+        evidence: Vec<EvidenceRef>,
+    ) -> Result<BoardPage, ReaderError> {
         let more = rows.len() > query.limit as usize;
         rows.truncate(query.limit as usize);
+        // Descending order means the resume point is the *oldest* entry served.
         let next = if more {
             rows.last().map(|row| ReaderCursor::new(row.seq, row.node))
         } else {
             None
         };
-        let evidence = self.authorship(&rows).await?;
+        let cursor = self.store.space_cursor(space).await?;
         Ok(BoardPage {
             space,
             epoch: cursor.epoch,
             seq: cursor.seq,
-            topic: scope,
+            // A thread's reply page is not scoped to a topic, and the RFC's
+            // `topic` field is the filter the caller asked for; a descendant page
+            // is neither, so it says so rather than naming the root's home.
+            topic: query.topic,
             next,
             topics: Vec::new(),
             entries: self.decorate(space, rows, state).await?,
@@ -472,16 +513,21 @@ impl Reader {
     }
 
     /// Reads specific nodes in the given order, for a thread's ancestors.
+    ///
+    /// One statement for the whole chain: the ancestor walk is up to
+    /// `MAX_THREAD_DEPTH` nodes, and a query per ancestor is the per-edge fan-out
+    /// `REQ-RDR-01` forbids. The store returns rows in its own order, so they are
+    /// re-keyed onto the caller's causal order here.
     async fn by_ids(&self, space: SpaceId, ids: &[NodeId]) -> Result<Vec<EntryBytes>, ReaderError> {
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            // A parent the Space no longer holds cannot be rendered, but its
-            // absence must not remove the child that named it.
-            if let Some(row) = self.store.entry_row(space, *id).await? {
-                out.push(row);
-            }
-        }
-        Ok(out)
+        let rows = self.store.entries_by_ids(space, ids).await?;
+        let mut by_id: BTreeMap<NodeId, EntryBytes> =
+            rows.into_iter().map(|row| (row.node, row)).collect();
+        // A parent the Space no longer holds cannot be rendered, but its absence
+        // must not remove the child that named it.
+        Ok(ids
+            .iter()
+            .filter_map(|id| by_id.remove(id))
+            .collect::<Vec<_>>())
     }
 
     /// One `(principal, head_log_seq)` per distinct author among `entries`: the
@@ -552,6 +598,38 @@ impl Reader {
         }
         Ok(out)
     }
+}
+
+/// Every topology node whose ancestor chain contains `root`, excluding `root`
+/// itself.
+///
+/// A thread's replies are exactly this set: a node is a reply if some parent
+/// chain reaches `root`. Annotations are skipped for the same reason they are
+/// skipped on a page — an `Edit` or a `Reaction` is not a post — and a node that
+/// names `root` only through a dangling parent is not a reply, because the
+/// parent edge has to be the stored graph's, not a claim.
+///
+/// The walk is bounded by the Space's node count: each node is visited once, so a
+/// dense 500-post board costs one pass rather than a query per node.
+fn descendants_of(state: &SpaceState, root: NodeId) -> Vec<NodeId> {
+    // Children index, built from the stored graph rather than a second query.
+    let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (id, header) in state.topology_nodes() {
+        for parent in &header.parents {
+            children.entry(*parent).or_default().push(*id);
+        }
+    }
+    let mut found: BTreeSet<NodeId> = BTreeSet::new();
+    let mut pending: VecDeque<NodeId> = children.get(&root).cloned().unwrap_or_default().into();
+    while let Some(node) = pending.pop_front() {
+        if node == root || !found.insert(node) {
+            continue;
+        }
+        if let Some(next) = children.get(&node) {
+            pending.extend(next.iter().copied());
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Orders a set of ancestor ids so parents precede children, ties by id.

@@ -139,6 +139,10 @@ pub enum StoreError {
         principal: PrincipalId,
         log_seq: u64,
     },
+    /// A label does not verify against the labeler's key log, so storing it would
+    /// serve a record no reader could accept (`REQ-RDR-06`).
+    #[error("label rejected: {0:?}")]
+    LabelRejected(crate::labels::LabelDenial),
 }
 
 impl HubStore {

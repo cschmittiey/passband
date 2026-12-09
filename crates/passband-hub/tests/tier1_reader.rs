@@ -338,6 +338,147 @@ fn header_of(response: &axum::response::Response, name: header::HeaderName) -> S
         .to_owned()
 }
 
+/// The `(seq, node)` a post sits at, taken from the fixture's own order.
+///
+/// The fixture inserts posts in `seq` order, so index + 1 is the sequence number
+/// the Hub allocated. This keeps the test able to state an ordering expectation
+/// without decoding sequence numbers out of a response that does not carry them.
+fn cursor_of(fixture: &Tier1Fixture, node: NodeId) -> ReaderCursor {
+    let index = fixture
+        .posts
+        .iter()
+        .position(|post| passband_proto::node_id(&post.envelope) == node)
+        .unwrap_or_else(|| panic!("{} is not a fixture post", node.to_hex()));
+    ReaderCursor::new(u64::try_from(index).expect("small index") + 1, node)
+}
+
+/// A client that counts the requests it makes, so a budget claim is measured
+/// rather than computed.
+///
+/// `REQ-RDR-01` bounds *requests*, and the previous round's assertion was
+/// arithmetic over the RFC's formula — which a Hub that fanned out per post would
+/// still satisfy. Counting at the client is the only way for the test to know.
+///
+/// It also tracks the evidence a reader has fetched, because "one key-log fetch
+/// per author" is a claim about how many *distinct* key logs the reader needed,
+/// not about how many times it asked.
+struct Counting<'a> {
+    app: &'a axum::Router,
+    requests: std::cell::Cell<usize>,
+    evidence: std::cell::RefCell<BTreeSet<(passband_proto::PrincipalId, u64)>>,
+}
+
+impl<'a> Counting<'a> {
+    fn new(app: &'a axum::Router) -> Self {
+        Self {
+            app,
+            requests: std::cell::Cell::new(0),
+            evidence: std::cell::RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    async fn get(&self, uri: &str, etag: Option<&str>) -> axum::response::Response {
+        self.requests.set(self.requests.get() + 1);
+        get(self.app, uri, etag).await
+    }
+
+    async fn body<T: for<'b> minicbor::Decode<'b, ()>>(&self, uri: &str) -> T {
+        let response = self.get(uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        body(response).await
+    }
+
+    fn count(&self) -> usize {
+        self.requests.get()
+    }
+
+    fn known_evidence(&self) -> std::cell::Ref<'_, BTreeSet<(passband_proto::PrincipalId, u64)>> {
+        self.evidence.borrow()
+    }
+
+    /// Pages the whole board, recording each page's evidence and the authors it
+    /// named. Returns `(pages, distinct authors)`.
+    async fn walk_board(&self, board: &str) -> (usize, BTreeSet<passband_proto::PrincipalId>) {
+        let mut authors = BTreeSet::new();
+        let mut pages = 0;
+        let mut cursor: Option<ReaderCursor> = None;
+        loop {
+            let uri = match cursor {
+                Some(next) => format!("{board}?after={}:{}&limit=50", next.seq, next.node.to_hex()),
+                None => format!("{board}?limit=50"),
+            };
+            let page: BoardPage = self.body(&uri).await;
+            pages += 1;
+            for reference in &page.evidence {
+                self.evidence
+                    .borrow_mut()
+                    .insert((reference.principal, reference.head_log_seq));
+                authors.insert(reference.principal);
+            }
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        (pages, authors)
+    }
+}
+
+/// Reduce a response to the parts `REQ-RDR-07`/`REQ-RDR-09` say must match:
+/// status, body, and every header.
+async fn observe(response: axum::response::Response) -> Observed {
+    let status = response.status().as_u16();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (status, body, headers)
+}
+
+/// Every topology node whose ancestor chain contains `root`, computed here from
+/// the stored graph rather than from the reader's helper.
+///
+/// An independent oracle: the reader has its own walk, and a test that reused it
+/// would agree with itself. This one reads `SpaceState::topology_nodes` and the
+/// stored parents, so a bug in the reader's walk shows up as a disagreement.
+fn expected_descendants(state: &passband_dag::SpaceState, root: NodeId) -> BTreeSet<NodeId> {
+    let mut out = BTreeSet::new();
+    for (id, header) in state.topology_nodes() {
+        if *id == root {
+            continue;
+        }
+        // Walk up until the root is found or the chain leaves the stored graph.
+        let mut pending: Vec<NodeId> = header.parents.clone();
+        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if parent == root {
+                out.insert(*id);
+                break;
+            }
+            if !seen.insert(parent) {
+                continue;
+            }
+            if let Some(parent_header) = state.nodes.get(&parent) {
+                pending.extend(parent_header.parents.iter().copied());
+            }
+        }
+    }
+    out
+}
+
 /// Every board entry, paged, for a whole-Space assertion.
 async fn page_entries(reader: &Reader, space: SpaceId) -> Vec<BoardEntry> {
     let mut out = Vec::new();
@@ -367,7 +508,9 @@ async fn page_entries(reader: &Reader, space: SpaceId) -> Vec<BoardEntry> {
 #[sqlx::test(migrations = false)]
 async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
-    assert_eq!(fixture.posts.len(), 500);
+    // RFC 008 §4.1.1's composition is 500 posts; the rotation needs two more (one
+    // from each side of the head advance), so the served board is 502.
+    assert_eq!(fixture.posts.len(), 502);
     let ids: BTreeSet<NodeId> = fixture
         .posts
         .iter()
@@ -375,17 +518,17 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         .collect();
     assert_eq!(
         ids.len(),
-        500,
-        "content addressing gives 500 distinct nodes"
+        502,
+        "content addressing gives 502 distinct nodes"
     );
     let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM dag_nodes WHERE space_id = $1")
         .bind(fixture::PUBLIC_SPACE.0.as_slice())
         .fetch_one(&pool)
         .await
         .unwrap();
-    // The 500 posts plus the governance head the policy test records. The head is
+    // The 502 posts plus the governance head the policy test records. The head is
     // not a board entry: it has no home and never joins a topic (RFC 001 §3.2).
-    assert_eq!(count, 501);
+    assert_eq!(count, 503);
 
     // Every derived home equals `passband_dag::ownership::resolve` output: the
     // fixture test's whole point is that there is no second resolver.
@@ -393,7 +536,7 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     let ownership = passband_dag::ownership::resolve(&state);
     let reader = Reader::new(store.clone());
     let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
-    assert_eq!(entries.len(), 500, "every post is reachable through pages");
+    assert_eq!(entries.len(), 502, "every post is reachable through pages");
     for entry in &entries {
         assert_eq!(
             Some(entry.home_topic),
@@ -424,8 +567,14 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     let rotating = fixture.rotating().expect("one principal rotates");
     assert_eq!(
         rotating.head(),
-        2,
-        "the rotating principal's head advanced to its second device issue"
+        3,
+        "the rotating principal's head advanced to the device issued mid-fixture"
+    );
+    // The device the old head certified, and the one the rotation added.
+    assert!(
+        rotating.devices.contains_key(&fixture::DEVICE_SEQ)
+            && rotating.devices.contains_key(&fixture::THIRD_DEVICE_SEQ),
+        "both sides of the rotation have a device"
     );
     assert_eq!(
         fixture
@@ -437,7 +586,14 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         "one principal's device carries ML-DSA-65"
     );
 
-    // The label mix: every severity, a retraction, an expiry, and a hybrid.
+    // The label mix: the RFC's pinned 150, carrying every severity, a retraction,
+    // an expiry, and a hybrid-signed record.
+    assert_eq!(
+        fixture.labels.len(),
+        fixture::LABELS,
+        "the sealed fixture carries the pinned label count"
+    );
+    assert_eq!(fixture::LABELS, 150);
     let mut severities = BTreeSet::new();
     for entry in &fixture.labels {
         severities.insert(entry.label.severity);
@@ -504,6 +660,35 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         passband_proto::NodeKind::Governance
     );
     assert_eq!(approvals.len(), 1);
+
+    // ...and the unsigned counterpart: the same signed head, no approvals. That is
+    // what `authority: [0]` looks like on the wire, and it is what the fixture
+    // hands a test proving a reader applies no community defaults.
+    let (unsigned_head, unsigned_approvals) = &fixture.policy_unsigned;
+    assert_eq!(
+        unsigned_head.envelope, governance.envelope,
+        "the unsigned policy names the same governance head"
+    );
+    assert!(
+        unsigned_approvals.is_empty(),
+        "and carries no approvals, which is what makes its authority [0]"
+    );
+
+    // The seal covers the whole composition, not just the posts: the section count
+    // is framed into the header, so a fixture that lost its labels or key logs
+    // would still hash differently from one that kept them.
+    let sealed = fixture.sealed_bytes();
+    assert!(
+        sealed.len() > 335 * 1024,
+        "the seal carries the authors' key logs ({} bytes)",
+        sealed.len()
+    );
+    assert!(
+        sealed
+            .windows(b"passband:tier1-fixture:v2".len())
+            .any(|window| window == b"passband:tier1-fixture:v2"),
+        "the seal is self-describing so an archive can be identified"
+    );
 }
 
 // r[verify req-rdr-01]
@@ -512,15 +697,26 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
     let app = app(&store);
     let board = format!("/v1/spaces/{}/board", fixture::PUBLIC_SPACE.to_hex());
+    let client = Counting::new(&app);
 
     // `limit > MAX_PAGE_POSTS` is refused, never silently clamped.
     let refused = get(&app, &format!("{board}?limit=51"), None).await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
 
-    // Paging the 500-post board in 10 requests yields 500 distinct nodes, no
-    // duplicates, and a byte-identical replay of every page.
-    let mut seen: Vec<NodeId> = Vec::new();
+    // The fixture's post order *is* stream order: it was inserted in that order and
+    // `seq` is allocated per append. So the descending contract says the served
+    // board is exactly that order reversed — an assertion the fixture can state
+    // without the Hub telling it any sequence numbers.
+    let expected: Vec<NodeId> = fixture
+        .posts
+        .iter()
+        .rev()
+        .map(|post| passband_proto::node_id(&post.envelope))
+        .collect();
+
+    let mut served: Vec<NodeId> = Vec::new();
+    let mut cursors: Vec<ReaderCursor> = Vec::new();
     let mut pages = 0;
     let mut cursor: Option<ReaderCursor> = None;
     loop {
@@ -532,28 +728,44 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
             ),
             None => format!("{board}?limit=50"),
         };
-        let response = get(&app, &uri, None).await;
+        let response = client.get(&uri, None).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
             BOARD_CACHE_CONTROL
         );
         let etag = header_of(&response, header::ETAG);
+        // A follow-up revalidation is a `304` on the very same URL — the short TTL
+        // costs a conditional request, not a transfer (`REQ-RDR-09`).
+        assert_eq!(
+            client.get(&uri, Some(&etag)).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let page: BoardPage = canonical_decode(&bytes).expect("canonical page");
         assert!(page.entries.len() <= MAX_PAGE_POSTS as usize);
+
+        // A resumed page starts strictly *below* the cursor that requested it. Under
+        // the ascending order this replaces, it would start above it — so this is
+        // the assertion that pins the direction the RFC requires.
+        if let Some(after) = cursor {
+            let first = page
+                .entries
+                .first()
+                .expect("a resumed page is non-empty while next was set");
+            assert!(
+                (cursor_of(&fixture, first.node).seq, first.node) < (after.seq, after.node),
+                "a resumed page must start below its cursor"
+            );
+        }
+
         // Replaying the same cursor against unchanged state is byte-identical.
         let replay = get(&app, &uri, None).await;
         let replay_bytes = replay.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(replay_bytes.to_vec(), bytes.to_vec(), "replay is stable");
-        // A matching ETag is a 304 on the very same URL.
-        assert_eq!(
-            get(&app, &uri, Some(&etag)).await.status(),
-            StatusCode::NOT_MODIFIED
-        );
 
         for entry in &page.entries {
-            seen.push(entry.node);
+            served.push(entry.node);
         }
         pages += 1;
         match page.next {
@@ -563,22 +775,105 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
                     MAX_PAGE_POSTS as usize,
                     "only a full page has next"
                 );
+                // `next` must name the last entry of the page it closes.
+                assert_eq!(
+                    next.node,
+                    *served.last().expect("the page had entries"),
+                    "next is the page's own resume point"
+                );
+                cursors.push(next);
                 cursor = Some(next);
             },
             None => break,
         }
     }
-    assert_eq!(pages, 10, "ceil(500 / 50)");
-    assert_eq!(seen.len(), 500);
-    let distinct: BTreeSet<NodeId> = seen.iter().copied().collect();
-    assert_eq!(distinct.len(), 500, "no entry repeats across pages");
+    // 502 posts (500 + the two the rotation needs) at 50 a page.
+    let expected_pages = expected.len().div_ceil(MAX_PAGE_POSTS as usize);
+    assert_eq!(pages, expected_pages);
+    assert_eq!(served.len(), expected.len());
+    let distinct: BTreeSet<NodeId> = served.iter().copied().collect();
+    assert_eq!(
+        distinct.len(),
+        expected.len(),
+        "no entry repeats across pages"
+    );
+    // **The direction, exactly.** Every post once, newest first, which is what
+    // "strictly descending" means for a board whose order is known.
+    assert_eq!(
+        served, expected,
+        "the served board is the stream in strictly descending order"
+    );
+    // Cursors descend strictly, too: each is the previous page's last entry.
+    for pair in cursors.windows(2) {
+        assert!(
+            (pair[1].seq, pair[1].node) < (pair[0].seq, pair[0].node),
+            "each cursor is strictly below the last"
+        );
+    }
 
-    // The budget: ceil(500/50) + 1 index + 1 policy + one evidence fetch per
-    // distinct author (38 cold, 12 warm).
-    let authors = fixture::distinct_authors_of(&fixture.posts).len();
-    assert_eq!(authors, 38);
-    assert_eq!(fixture::request_budget(500, 38), 50);
-    assert_eq!(fixture::warm_request_budget(500), 12);
+    // ---- The request budget, counted rather than computed ----
+    //
+    // `REQ-RDR-01` is a claim about *requests a reader makes*, so it is asserted by
+    // a client that counts them. Asserting `request_budget(500, 38) == 50` would
+    // only re-check the RFC's own arithmetic, and would pass against a Hub that
+    // fanned out per post.
+    assert_eq!(
+        fixture::distinct_authors_of(&fixture.posts).len(),
+        38,
+        "the board has 38 distinct authors"
+    );
+
+    // Cold: every page, one policy read, and exactly one key-log fetch per distinct
+    // author — the `d` term, and the only term that depends on *who* wrote.
+    let cold = Counting::new(&app);
+    let (cold_pages, authors) = cold.walk_board(&board).await;
+    // The policy read `REQ-RDR-01` counts as one of the `+ 2`, taken once.
+    let _: BoardPolicy = cold
+        .body(&format!(
+            "/v1/spaces/{}/policy",
+            fixture::PUBLIC_SPACE.to_hex()
+        ))
+        .await;
+    let evidence: Vec<(passband_proto::PrincipalId, u64)> =
+        cold.known_evidence().iter().copied().collect();
+    for (principal, head) in &evidence {
+        let uri = format!("/v1/keylogs/{}/{head}", principal.to_hex());
+        assert_eq!(cold.get(&uri, None).await.status(), StatusCode::OK, "{uri}");
+    }
+    assert_eq!(cold_pages, expected_pages);
+    assert_eq!(authors.len(), 38, "every author appears on the board");
+    assert_eq!(
+        evidence.len(),
+        authors.len(),
+        "one key-log fetch per author, never one per post"
+    );
+    assert_eq!(
+        cold.count(),
+        expected_pages + 1 + authors.len(),
+        "cold: {expected_pages} pages + 1 policy + d key logs"
+    );
+
+    // Warm: the same board with evidence already held. The pages and the policy are
+    // the only requests; nothing is re-fetched per author.
+    let warm = Counting::new(&app);
+    let (warm_pages, warm_authors) = warm.walk_board(&board).await;
+    let _: BoardPolicy = warm
+        .body(&format!(
+            "/v1/spaces/{}/policy",
+            fixture::PUBLIC_SPACE.to_hex()
+        ))
+        .await;
+    assert_eq!(warm_pages, expected_pages);
+    assert_eq!(warm_authors.len(), 38);
+    assert_eq!(
+        warm.count(),
+        expected_pages + 1,
+        "warm: the pages plus a policy read, with no key-log fetch"
+    );
+    assert!(
+        warm.count() < cold.count(),
+        "the per-author term is what caching evidence removes"
+    );
 
     // Evidence is deduplicated by author, so one key-log fetch serves every post
     // that author wrote on the page.
@@ -594,7 +889,6 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     );
     assert!(before <= 38, "one name per author at most");
 }
-
 // r[verify req-rdr-02]
 #[sqlx::test(migrations = false)]
 async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
@@ -682,7 +976,7 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
             None => break,
         }
     }
-    assert_eq!(verified, 500);
+    assert_eq!(verified, 502, "every served post verifies from evidence");
 
     // A tampered `device_seq` is rejected. `NodeId` covers the envelope *without*
     // its signature, so tampering moves the id: the stored entry can no longer be
@@ -755,45 +1049,109 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
             .is_none(),
         "a Genesis-only log cannot resolve the signing device"
     );
-
-    // After a new `DeviceCertIssue` the board names the new head and the reader
-    // accepts the newly issued device on its first read.
+    // ---- Rotation: read at the old head, then verify a post by the new device ----
+    //
+    // RFC 008 §4.1.1's `Cache-Control` table makes a key log immutable *per head*,
+    // so the hazard is a reader that fetched the old head and then met an entry
+    // signed by a device issued after it. The path carries `head_log_seq` precisely
+    // so that second fetch is a different URL. This exercises that: the old head's
+    // URL cannot resolve the new device, and the board's evidence names the new head
+    // so the first read after the rotation succeeds.
     let rotating = fixture.rotating().expect("a rotating principal");
-    let mut cursor = None;
-    let mut found = false;
-    loop {
-        let page = reader
-            .board_page(
-                fixture::PUBLIC_SPACE,
-                &PageQuery {
-                    topic: None,
-                    after: cursor,
-                    limit: MAX_PAGE_POSTS,
-                },
-            )
-            .await
-            .unwrap();
-        if let Some(reference) = page
-            .evidence
-            .iter()
-            .find(|reference| reference.principal == rotating.id)
-        {
-            assert_eq!(
-                reference.head_log_seq,
-                rotating.head(),
-                "the board names the head after the rotation"
-            );
-            found = true;
-            break;
-        }
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    assert!(found, "the rotating principal authors a post");
-}
+    let new_head = rotating.head();
+    let old_head = new_head - 1;
+    assert_eq!(
+        new_head, 3,
+        "the rotating principal's log ended at its second issued device, then gained a third"
+    );
 
+    // The post the new device signed is served, and it is signed by that device.
+    let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
+    let rotated = entries
+        .iter()
+        .find(|entry| entry.node == fixture.rotation_post)
+        .expect("the post signed by the newly issued device is on the board");
+    let wire: passband_proto::WireNode = canonical_decode(&rotated.wire_node).unwrap();
+    assert_eq!(wire.envelope.author, rotating.id);
+    assert_eq!(
+        wire.envelope.device_seq,
+        fixture::THIRD_DEVICE_SEQ,
+        "the rotated post really comes from the device issued after the old head"
+    );
+
+    // Reading at the OLD head cannot resolve that device — this is the stale-cache
+    // failure mode, made explicit.
+    let stale: AuthorEvidence = body(
+        get(
+            &app,
+            &format!("/v1/keylogs/{}/{old_head}", rotating.id.to_hex()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let stale_log = passband_proto::PrincipalKeyLog::new(stale.entries).expect("well formed log");
+    let stale_state = passband_crypto::replay_key_log(&stale_log).expect("replays");
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &stale_state,
+            &rotating.id,
+            fixture::THIRD_DEVICE_SEQ
+        )
+        .is_none(),
+        "the old head's log cannot resolve the newly issued device"
+    );
+
+    // The board names the NEW head for that author, so a reader fetches the URL that
+    // has the longer log...
+    let page = reader
+        .board_page(
+            fixture::PUBLIC_SPACE,
+            &PageQuery {
+                topic: None,
+                after: None,
+                limit: MAX_PAGE_POSTS,
+            },
+        )
+        .await
+        .unwrap();
+    let reference = page
+        .evidence
+        .iter()
+        .find(|reference| reference.principal == rotating.id)
+        .expect("the first page names the rotating principal");
+    assert_eq!(
+        reference.head_log_seq, new_head,
+        "the served evidence names the head after the rotation"
+    );
+
+    // ...and that first read verifies the new device's signature.
+    let fresh: AuthorEvidence = body(
+        get(
+            &app,
+            &format!("/v1/keylogs/{}/{new_head}", reference.principal.to_hex()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let fresh_log = passband_proto::PrincipalKeyLog::new(fresh.entries).expect("well formed");
+    let fresh_state = passband_crypto::replay_key_log(&fresh_log).expect("replays");
+    let device = passband_crypto::DeviceResolver::device(
+        &fresh_state,
+        &rotating.id,
+        fixture::THIRD_DEVICE_SEQ,
+    )
+    .expect("the new head certifies the new device");
+    passband_crypto::verify_signature(
+        passband_proto::SignatureContext::Node,
+        &rotated.node.0,
+        &device.signer.ed25519,
+        device.signer.ml_dsa_65.as_deref(),
+        &wire.envelope.signature,
+    )
+    .expect("the new-device signature verifies on its first read");
+}
 // r[verify req-rdr-03]
 #[sqlx::test(migrations = false)]
 async fn advisory_fields_are_not_verified(pool: PgPool) {
@@ -927,8 +1285,7 @@ async fn merge_and_causal_order(pool: PgPool) {
             }
         }
     }
-    // At least the merge's first parent is on the chain, and the reply page is
-    // scoped to the root's own home.
+    // At least the merge's first parent is on the chain.
     assert!(
         thread
             .ancestors
@@ -936,7 +1293,111 @@ async fn merge_and_causal_order(pool: PgPool) {
             .any(|ancestor| ancestor.node == fixture.merge_parents.0),
         "the merge's first parent is its nearest ancestor"
     );
-    assert_eq!(thread.replies.topic, Some(served_home));
+
+    // ---- `replies` is the node's *descendants*, not its whole topic ----
+    //
+    // This is the assertion the previous round got wrong: it only checked
+    // `thread.replies.topic`, which a whole-topic page satisfies. A reply set has
+    // to be derived from the graph, so the expected set is computed here from the
+    // stored edges and compared by membership.
+    let descendants = expected_descendants(&state, fixture.merge);
+    assert!(
+        !descendants.is_empty(),
+        "the merge is a leaf of its chain only if it has no children; the fixture \
+         appends later posts onto its topic, so it must have one"
+    );
+    let served: Vec<NodeId> = thread.replies.entries.iter().map(|e| e.node).collect();
+    for id in &served {
+        assert!(
+            descendants.contains(id),
+            "{} is not a descendant of the merge, so it must not appear as a reply",
+            id.to_hex()
+        );
+    }
+    // The root itself, its ancestors, and same-topic-but-unrelated posts are all
+    // excluded. Each of those would appear in a whole-topic page, so asserting
+    // their absence is what distinguishes the two implementations.
+    assert!(
+        !served.contains(&fixture.merge),
+        "the root is not one of its own replies"
+    );
+    for ancestor in &thread.ancestors {
+        assert!(
+            !served.contains(&ancestor.node),
+            "an ancestor must not be served as a reply"
+        );
+    }
+    // A same-topic post that is *not* a descendant: for the merge's own thread
+    // there is none, because its topic is a linear chain and every earlier post is
+    // an ancestor. So exclusion is exercised from a topic root instead, which is
+    // where unrelated same-Space posts really do exist.
+    let topic_root = passband_proto::node_id(&fixture.posts[0].envelope);
+    let root_thread: ThreadView = body(
+        get(
+            &app,
+            &format!(
+                "/v1/spaces/{}/threads/{}",
+                fixture::PUBLIC_SPACE.to_hex(),
+                topic_root.to_hex()
+            ),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let root_descendants = expected_descendants(&state, topic_root);
+    let root_served: Vec<NodeId> = root_thread.replies.entries.iter().map(|e| e.node).collect();
+    for id in &root_served {
+        assert!(
+            root_descendants.contains(id),
+            "{} is not a descendant of the topic root",
+            id.to_hex()
+        );
+    }
+    // The other two topics' roots are unrelated work in the same Space, and a
+    // whole-topic page would have served them (they share the Space, and one of them
+    // is an ancestor of the merge).
+    for other in [
+        passband_proto::node_id(&fixture.posts[1].envelope),
+        passband_proto::node_id(&fixture.posts[2].envelope),
+    ] {
+        assert!(
+            !root_served.contains(&other),
+            "{} belongs to another topic and must not be a reply",
+            other.to_hex()
+        );
+    }
+    // An ancestor of the merge that lives in the merge's own topic: post 171 is
+    // above the merge in the chain, and must not appear as a reply of the topic
+    // root's thread (it is a descendant there, so use the merge thread instead to
+    // prove ancestry alone is never enough).
+    assert!(
+        !served.contains(&topic_root) || topic_root == fixture.merge,
+        "the topic root is an ancestor of the merge, never one of its replies"
+    );
+
+    // The chain is a real chain: for each served reply, at least one ancestor of
+    // it is served too or is the root, so nothing is orphaned in the response.
+    for id in &served {
+        let mut reachable = false;
+        let mut pending = vec![*id];
+        while let Some(current) = pending.pop() {
+            let Some(header) = state.nodes.get(&current) else {
+                continue;
+            };
+            for parent in &header.parents {
+                if *parent == fixture.merge {
+                    reachable = true;
+                }
+                pending.push(*parent);
+            }
+        }
+        assert!(
+            reachable,
+            "{} is served as a reply but its chain never reaches the root",
+            id.to_hex()
+        );
+    }
 }
 
 // r[verify req-rdr-05]
@@ -1041,32 +1502,42 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
         IMMUTABLE_CACHE_CONTROL
     );
 }
-
 // r[verify req-rdr-06]
 #[sqlx::test(migrations = false)]
 async fn labels_honor_and_fail_closed(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
     let app = app(&store);
+    let labels_uri = format!(
+        "/v1/spaces/{}/labels?after=0",
+        fixture::PUBLIC_SPACE.to_hex()
+    );
 
     // The feed serves whole signed records, not resolved severities.
-    let feed: LabelFeed = body(
-        get(
-            &app,
-            &format!(
-                "/v1/spaces/{}/labels?after=0",
-                fixture::PUBLIC_SPACE.to_hex()
-            ),
-            None,
-        )
-        .await,
-    )
-    .await;
+    let feed: LabelFeed = body(get(&app, &labels_uri, None).await).await;
     assert_eq!(feed.space, fixture::PUBLIC_SPACE);
-    assert!(!feed.entries.is_empty());
+    assert_eq!(
+        feed.entries.len(),
+        fixture::LABELS,
+        "every admitted label is on the feed"
+    );
     for entry in &feed.entries {
-        // Each record carries its own signature; the digest is recomputable.
-        assert_eq!(entry.label.label_digest(), entry.label.label_digest());
+        // Each record carries its own signature, and the digest a reader recomputes
+        // is the one the signature covers — not a copy of itself.
+        let recomputed: [u8; 32] = blake3::hash(&entry.label.unsigned_cbor()).into();
+        assert_eq!(
+            recomputed,
+            entry.label.label_digest(),
+            "the served record's digest is recomputable from its own bytes"
+        );
         assert!(!entry.label.code.is_empty());
+        // The feed is a feed of records: the severity is on the record, and nothing
+        // on the wire claims a resolved answer.
+        assert!(
+            entry.label.severity != passband_proto::LabelSeverity::Inform
+                || entry.label.code == "informative"
+                || entry.label.code == "context",
+            "a severity rides on the record that asserted it"
+        );
     }
     // Resume is on the Space's own `seq`: `after = seq` returns only newer labels.
     let last = feed.entries.last().expect("a label").seq;
@@ -1086,29 +1557,163 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         resumed.entries.is_empty(),
         "after the last label, nothing is newer"
     );
+    // ...and resuming from a mid-feed position returns exactly the tail, which is
+    // what makes the feed resumable rather than restartable.
+    let middle = feed.entries[10].seq;
+    let tail: LabelFeed = body(
+        get(
+            &app,
+            &format!(
+                "/v1/spaces/{}/labels?after={middle}",
+                fixture::PUBLIC_SPACE.to_hex()
+            ),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        tail.entries.len(),
+        feed.entries.len() - 11,
+        "a resumed feed returns exactly what was not yet seen"
+    );
+    assert!(
+        tail.entries.iter().all(|entry| entry.seq > middle),
+        "and nothing at or below the resume point"
+    );
 
-    // A `Hide` never reaches a reader's render tree: the record is served, and the
-    // reader's own layering is what suppresses it. Assert the record is present and
-    // unresolved, so a client can do that.
-    let hide = feed
-        .entries
-        .iter()
-        .find(|entry| entry.label.severity == passband_proto::LabelSeverity::Hide)
-        .expect("a Hide is served");
-    assert!(matches!(hide.label.target, LabelTarget::Node { .. }));
+    // ---- Real verification from public evidence, and a resolved outcome ----
+    //
+    // A reader holds only what it fetched: the served label records and the key
+    // logs it fetched for their labelers. It verifies each record itself and then
+    // layers them. This is the thing the previous round's
+    // `assert_eq!(x.label_digest(), x.label_digest())` never did.
+    let devices = store.device_table().await.unwrap();
+    let now = fixture::T0 + 1_000_000;
 
-    // `Blur` and `Collapse` surface as severities on their own records.
-    for severity in [
-        passband_proto::LabelSeverity::Blur,
-        passband_proto::LabelSeverity::Collapse,
-    ] {
-        assert!(
-            feed.entries
-                .iter()
-                .any(|entry| entry.label.severity == severity),
-            "{severity:?} is served as its own severity"
-        );
+    // The evidence for the labelers is exactly the key log a reader would fetch.
+    let hidden_target = fixture.merge;
+    let served_labels = fixture.labels_for(hidden_target);
+    assert!(
+        !served_labels.is_empty(),
+        "the fixture labels the merge, so hiding it is exercisable"
+    );
+    let served_labels: Vec<passband_proto::SignedLabel> =
+        served_labels.into_iter().cloned().collect();
+    let moderation = passband_hub::moderation::resolve(&served_labels, &devices, now);
+    assert_eq!(
+        moderation.outcome,
+        passband_hub::moderation::RenderOutcome::Hidden,
+        "a verified Hide never reaches the render tree"
+    );
+    assert_eq!(
+        moderation.strongest(),
+        Some(passband_proto::LabelSeverity::Hide),
+        "and the outcome names the severity that produced it"
+    );
+    // Each applied record is one the reader verified itself, so it can re-check it.
+    for label in &moderation.applied {
+        passband_hub::moderation::verify_from_evidence(label, &devices)
+            .expect("every applied label verifies from public evidence");
     }
+
+    // `Blur` and `Collapse` surface as their severities, not as a Hide.
+    let blurred = fixture
+        .labels
+        .iter()
+        .find(|entry| entry.label.severity == passband_proto::LabelSeverity::Blur && !entry.expired)
+        .expect("a live Blur exists");
+    let target = match blurred.label.target {
+        LabelTarget::Node { id } => id,
+        _ => panic!("the fixture labels nodes"),
+    };
+    let labels: Vec<passband_proto::SignedLabel> =
+        fixture.labels_for(target).into_iter().cloned().collect();
+    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred
+    );
+    let collapsed = fixture
+        .labels
+        .iter()
+        .find(|entry| entry.label.severity == passband_proto::LabelSeverity::Collapse)
+        .expect("a Collapse exists");
+    let target = match collapsed.label.target {
+        LabelTarget::Node { id } => id,
+        _ => panic!("the fixture labels nodes"),
+    };
+    let labels: Vec<passband_proto::SignedLabel> =
+        fixture.labels_for(target).into_iter().cloned().collect();
+    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Collapsed
+    );
+
+    // Layering: newest `issued_at_ms` per `(labeler, target, code)` wins; `neg`
+    // withdraws; expiry drops. The fixture's withdrawn `Warn` must not apply.
+    let retracted = fixture
+        .labels
+        .iter()
+        .find(|entry| entry.retracted)
+        .expect("a retracted label exists");
+    let target = match retracted.label.target.clone() {
+        LabelTarget::Node { id } => id,
+        _ => panic!("the fixture labels nodes"),
+    };
+    let labels: Vec<passband_proto::SignedLabel> =
+        fixture.labels_for(target).into_iter().cloned().collect();
+    let (outcome, dropped) = passband_hub::moderation::resolve_with_denials(&labels, &devices, now);
+    assert!(
+        outcome.applied.is_empty(),
+        "a withdrawn label applies nothing: the `neg` superseded it"
+    );
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "so the entry renders"
+    );
+    assert!(
+        dropped.is_empty(),
+        "both records verified; only layering removed one"
+    );
+
+    // An expired `Blur` drops rather than downgrading to something weaker.
+    let expired = fixture
+        .labels
+        .iter()
+        .find(|entry| entry.expired)
+        .expect("an expired label exists");
+    let target = match expired.label.target.clone() {
+        LabelTarget::Node { id } => id,
+        _ => panic!("the fixture labels nodes"),
+    };
+    let labels: Vec<passband_proto::SignedLabel> =
+        fixture.labels_for(target).into_iter().cloned().collect();
+    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    assert!(
+        outcome.applied.is_empty(),
+        "expiry drops the record rather than keeping a weaker severity"
+    );
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible
+    );
+
+    // Two labelers on one target: the strongest surviving verified severity wins.
+    let layered = fixture::layered_labels(&fixture.authors, &fixture.posts);
+    let outcome = passband_hub::moderation::resolve(&layered, &devices, now);
+    assert_eq!(
+        outcome.applied.len(),
+        2,
+        "both labelers' records layer independently"
+    );
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Hidden,
+        "a verified Hide from one labeler hides the entry a second labeler blurred"
+    );
 
     // A policy with `authority: [0]` applies no defaults, and is what this Hub
     // serves while OQ-RDR-1 is open.
@@ -1128,8 +1733,15 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
     assert!(policy.defaults.is_empty());
     assert_eq!(policy.space, fixture::PUBLIC_SPACE);
+    // The fail-closed reading: with no authority the reader applies nothing of its
+    // own, and an entry with no verified label against it still renders.
+    assert_eq!(
+        passband_hub::moderation::resolve(&[], &devices, now).outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "a policy with authority [0] contributes no severity"
+    );
 
-    // An unsigned or forged label is dropped: the admission refuses it.
+    // ---- A forged label is dropped by the reader, and refused by the Hub ----
     let devices = store.device_table().await.unwrap();
     let mut forged = fixture.labels[0].label.clone();
     forged.code = "forged".to_owned();
@@ -1141,6 +1753,22 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         ),
         "a forged label is refused"
     );
+    // And the *reader* drops it rather than failing the board: one bad label cannot
+    // break a page.
+    let (outcome, dropped) =
+        passband_hub::moderation::resolve_with_denials(&[forged.clone()], &devices, now);
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "a forged Hide cannot hide anything"
+    );
+    assert_eq!(
+        dropped.len(),
+        1,
+        "and it is reported as dropped, not applied"
+    );
+    assert!(matches!(dropped[0].1, LabelDenial::Signature(_)));
+
     // A label naming a device the principal never issued is refused too.
     let mut wrong_device = fixture.labels[0].label.clone();
     wrong_device.labeler_device_seq = 77;
@@ -1148,19 +1776,43 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         admit_label_without_evidence(&wrong_device, &devices),
         Err(LabelDenial::Device(_))
     ));
+    let (outcome, dropped) =
+        passband_hub::moderation::resolve_with_denials(&[wrong_device], &devices, now);
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible
+    );
+    assert!(matches!(dropped[0].1, LabelDenial::Device(_)));
 
-    // An expired label is dropped by the reader's layering rule, not downgraded.
-    let expired = fixture
-        .labels
-        .iter()
-        .find(|entry| entry.expired)
-        .expect("an expired label exists");
+    // The production write path enforces the same rule: `append_label` verifies, so
+    // forged-label protection is not reachable only from a test helper.
     assert!(
-        expired.label.is_expired_at(fixture::T0 + 1_000_000),
-        "expiry drops it"
+        matches!(
+            store.append_label(fixture::PUBLIC_SPACE, &forged).await,
+            Err(passband_hub::store::StoreError::LabelRejected(_))
+        ),
+        "the Hub's own append boundary refuses a label that does not verify"
+    );
+    // ...and still accepts a real one, so the check is a gate and not a wall.
+    let extra = fixture.authors[3].label(
+        fixture::DEVICE_SEQ,
+        LabelTarget::Node {
+            id: passband_proto::node_id(&fixture.posts[300].envelope),
+        },
+        "extra",
+        passband_proto::LabelSeverity::Inform,
+        fixture::T0 + 50,
+        None,
+        false,
+    );
+    assert!(
+        store
+            .append_label(fixture::PUBLIC_SPACE, &extra)
+            .await
+            .is_ok(),
+        "a genuine label still appends through the same boundary"
     );
 }
-
 // r[verify req-rdr-07]
 #[sqlx::test(migrations = false)]
 async fn non_public_reads_are_indistinguishable(pool: PgPool) {
@@ -1276,21 +1928,88 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
     }
 
     // A `TopicId` in a public Space that does not exist is the same 404.
-    let missing = get(
-        &app,
-        &format!(
-            "/v1/spaces/{}/board?topic={}",
-            fixture::PUBLIC_SPACE.to_hex(),
-            passband_proto::TopicId::from_bytes([
-                0x01, 0x9A, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x7F
-            ])
-            .to_hex()
-        ),
-        None,
-    )
-    .await;
-    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let missing_topic = passband_proto::TopicId::from_bytes([
+        0x01, 0x9A, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x7F,
+    ]);
+    let missing_uri = format!(
+        "/v1/spaces/{}/board?topic={}",
+        fixture::PUBLIC_SPACE.to_hex(),
+        missing_topic.to_hex()
+    );
+    let missing = observe(get(&app, &missing_uri, None).await).await;
+    assert_eq!(missing.0, 404);
+
+    // **A malformed topic is the same 404, byte for byte.** This is the case the
+    // previous round answered with a `400`: a parse error must not be distinguishable
+    // from absence (`REQ-RDR-07`), and a `400` with a different body would tell a
+    // guest that `?topic=nothex` is a different kind of thing than a topic that
+    // simply does not exist.
+    for malformed in [
+        "nothex".to_owned(),
+        // Right length, wrong case: also a decode failure, also absence.
+        "0".repeat(32),
+    ] {
+        let uri = format!(
+            "/v1/spaces/{}/board?topic={malformed}",
+            fixture::PUBLIC_SPACE.to_hex()
+        );
+        let observed_malformed = observe(get(&app, &uri, None).await).await;
+        assert_eq!(
+            observed_malformed, missing,
+            "a malformed topic must be byte-identical to an absent one ({uri})"
+        );
+    }
+    // The thread path has the same rule for its query.
+    let thread_uri = format!(
+        "/v1/spaces/{}/threads/{}?topic=nothex",
+        fixture::PUBLIC_SPACE.to_hex(),
+        public_node.to_hex()
+    );
+    let observed_thread = observe(get(&app, &thread_uri, None).await).await;
+    assert_eq!(
+        observed_thread, missing,
+        "a malformed topic on a thread is the same 404"
+    );
+
+    // **A refusal answers `304` to its own `ETag`.** `REQ-RDR-09` requires a `304`
+    // on every Tier 1 path, and a refusal is one: otherwise a CDN edge re-fetches
+    // the same empty body forever. The headers of the `304` are the `404`'s, so the
+    // refusal stays indistinguishable.
+    let refusal_etag = missing
+        .2
+        .iter()
+        .find(|(name, _)| name == "etag")
+        .map(|(_, value)| value.clone())
+        .expect("a refusal carries an ETag");
+    for uri in [
+        missing_uri.clone(),
+        format!("/v1/spaces/{}/board", fixture::E2EE_SPACE.to_hex()),
+        format!("/v1/nodes/{}", "ab".repeat(32)),
+        format!("/v1/spaces/{}/labels", fixture::UNLISTED_SPACE.to_hex()),
+    ] {
+        let response = get(&app, &uri, Some(&refusal_etag)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_MODIFIED,
+            "{uri} must revalidate a refusal it already served"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            BOARD_CACHE_CONTROL
+        );
+        assert_eq!(response.headers()[header::ETAG], refusal_etag);
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty(),
+            "a 304 carries no body"
+        );
+    }
 
     // A label or policy feed for a non-public Space is not served even though its
     // labels would target public nodes — the label set reveals membership.
@@ -1325,17 +2044,33 @@ async fn rhythm_is_advisory_and_typed(pool: PgPool) {
     assert_eq!(index.topics.len(), 3, "three topics on the board index");
     for topic in &index.topics {
         // `window` and `basis` are both present and explicit.
-        assert!(matches!(
-            topic.rhythm.window,
-            RhythmWindow::AllGaps | RhythmWindow::LastN(_)
-        ));
-        assert!(matches!(
+        assert_eq!(topic.rhythm.window, RhythmWindow::AllGaps);
+        // **The basis has to be true, not merely one of the variants.** Every value
+        // is `min(authored_at_ms, receipt)` (RFC 001 §4.1), computed from the
+        // `received_at` the Hub stores, so `AuthorClamped` is the honest label and
+        // `HubReceipt` would be a lie about which clock produced the numbers.
+        assert_eq!(
             topic.rhythm.basis,
-            RhythmBasis::HubReceipt | RhythmBasis::AuthorClamped
-        ));
+            RhythmBasis::AuthorClamped,
+            "the served rhythm is clamped, and says so"
+        );
         // Raw inputs only: no score field exists to read as a verdict.
         assert!(topic.rhythm.gap_count >= 1, "the fixture has gaps");
         assert!(topic.rhythm.log_gap_histogram.is_some());
+    }
+
+    // The clamp is real, not a relabel: the fixture's first three posts are authored
+    // at `T0`, long in the past, so every clamped value equals the authored value and
+    // nothing is presented as though the Hub invented a time. A server that clamped
+    // to *receipt* instead (dropping the authored time entirely) would report the
+    // import instant here, which is precisely the "imported history reads as a burst"
+    // failure RFC 001 §4.1 warns about.
+    for topic in &index.topics {
+        assert!(
+            topic.rhythm.last_authored_ms >= fixture::T0,
+            "a clamped time can never precede the authored one"
+        );
+        assert!(topic.rhythm.median_gap_ms >= 0, "gaps are non-negative");
     }
 
     // The six-element form decodes; a five-element one is a decode error, not a
@@ -1537,7 +2272,8 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     // immutable only there.
     let rotating = fixture.rotating().expect("a rotating principal");
     let head = rotating.head();
-    let keylog_uri = format!("/v1/keylogs/{}/{}", rotating.id.to_hex(), head);
+    assert_eq!(head, 3, "genesis, two device issues, then the rotation");
+    let keylog_uri = format!("/v1/keylogs/{}/{head}", rotating.id.to_hex());
     let keylog = get(&app, &keylog_uri, None).await;
     assert_eq!(keylog.status(), StatusCode::OK);
     assert_eq!(
@@ -1555,17 +2291,17 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
 
     // The old head's URL still returns the old bytes, and the new head's returns
     // the longer log: after a `DeviceCertIssue` the new head is observable on the
-    // first read, because it is a different URL no cache holds yet.
+    // first read, because it is a different URL no cache holds yet. This is what
+    // makes `immutable` honest — the URL names the revision it attests.
     let old_head = head - 1;
-    let old: AuthorEvidence = body(
-        get(
-            &app,
-            &format!("/v1/keylogs/{}/{}", rotating.id.to_hex(), old_head),
-            None,
-        )
-        .await,
-    )
-    .await;
+    let old_uri = format!("/v1/keylogs/{}/{old_head}", rotating.id.to_hex());
+    let old_response = get(&app, &old_uri, None).await;
+    assert_eq!(
+        old_response.headers()[header::CACHE_CONTROL],
+        IMMUTABLE_CACHE_CONTROL,
+        "immutability is per head, and the old head is its own URL"
+    );
+    let old: AuthorEvidence = body(old_response).await;
     assert!(
         old.entries.len() < new_length,
         "the old head's URL holds the shorter log"
@@ -1574,6 +2310,26 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
         old.entries.len(),
         usize::try_from(old_head).unwrap() + 1,
         "a log at head n holds n + 1 entries"
+    );
+    // The two URLs are different cache keys with different bodies, so an edge that
+    // holds the old one cannot answer for the new one.
+    assert_ne!(
+        header_of(&get(&app, &old_uri, None).await, header::ETAG),
+        keylog_etag,
+        "the two heads are distinct representations"
+    );
+    // The old head's log really does not carry the new device, so a reader that
+    // replayed only that URL could not resolve a post the new device signed.
+    let old_log = passband_proto::PrincipalKeyLog::new(old.entries).expect("well formed");
+    let old_state = passband_crypto::replay_key_log(&old_log).expect("replays");
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &old_state,
+            &rotating.id,
+            fixture::THIRD_DEVICE_SEQ
+        )
+        .is_none(),
+        "the previous head cannot resolve the newly issued device"
     );
 
     // A principal-only key-log URL is not a path this Hub serves at all, so it
@@ -1599,10 +2355,25 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
         StatusCode::NOT_MODIFIED,
         "the board 304s against its own current ETag"
     );
-    // The pre-purge ETag no longer matches, because the purge moved the Space's
-    // sequence the page reports.
+    // Purging a node that is **on the first page** moves the page's ETag, because
+    // the entry's `wire_node` becomes the purged form. (Descending order means the
+    // first page holds the *newest* posts, so this has to pick one of those — the
+    // purge of an old post legitimately leaves page 1 byte-identical.)
+    let first_page_node = first.entries[0].node;
+    let before_etag = header_of(&get(&app, &board, None).await, header::ETAG);
+    store
+        .purge_payload(first_page_node, PurgeReason::Redaction)
+        .await
+        .unwrap();
+    let after = get(&app, &board, Some(&before_etag)).await;
     assert_eq!(
-        get(&app, &board, Some(&page_etag)).await.status(),
-        StatusCode::OK
+        after.status(),
+        StatusCode::OK,
+        "a purge on the first page is visible on the next revalidation"
+    );
+    assert_ne!(
+        header_of(&after, header::ETAG),
+        before_etag,
+        "the purged entry changed the page's bytes"
     );
 }

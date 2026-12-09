@@ -76,6 +76,9 @@ pub fn header(wire: &WireNode) -> NodeHeader {
         kind: wire.envelope.kind,
         target: wire.envelope.target,
         authored_at_ms: wire.envelope.authored_at_ms,
+        // A test header declares no receipt: `rhythm` clamps against the caller's
+        // `now_ms` instead, which is still an upper bound on arrival.
+        received_at_ms: None,
     }
 }
 

@@ -19,7 +19,7 @@ type EventRow = (i64, i16, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 /// `(space_id, envelope, payload)`.
 type NodeWithSpace = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 /// `(node_id, kind, target_id, authored_at_ms)` from `dag_nodes`.
-type HeaderRow = (Vec<u8>, i16, Option<Vec<u8>>, i64);
+type HeaderRow = (Vec<u8>, i16, Option<Vec<u8>>, i64, i64);
 /// `(topic_id, slug, default_lens, original_origin)` from `topics`.
 type TopicRow = (sqlx::types::Uuid, String, String, Vec<u8>);
 /// `(topic_id, node_id)` from `topic_origins` / `topic_leaves`.
@@ -412,9 +412,14 @@ pub(crate) async fn load_state(
     let _ = cursor_from_row(epoch, seq)?;
 
     // Headers in stream order; `dag_edges` is the authority for parents.
+    //
+    // `received_at` rides along because RFC 001 §4.1 clamps every rhythm value to
+    // `min(authored_at_ms, receipt)`: the client-asserted time alone would let a
+    // skewed clock keep a topic looking alive forever.
     let headers: Vec<HeaderRow> = sqlx::query_as(
         "SELECT node_id, kind, target_id,
-                (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint
+                (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint,
+                (EXTRACT(EPOCH FROM received_at) * 1000)::bigint
          FROM dag_nodes WHERE space_id = $1 ORDER BY seq",
     )
     .bind(space.0.as_slice())
@@ -473,7 +478,7 @@ pub(crate) async fn load_state(
             .push(id_from_row(parent)?);
     }
     let mut state = passband_dag::SpaceState::new();
-    for (id, kind, target, authored_at_ms) in headers {
+    for (id, kind, target, authored_at_ms, received_at_ms) in headers {
         let id = id_from_row(id)?;
         let kind = u16::try_from(kind)
             .ok()
@@ -487,6 +492,9 @@ pub(crate) async fn load_state(
                 kind,
                 target: target.map(id_from_row).transpose()?,
                 authored_at_ms,
+                // The Hub's own commit instant, which is the `receipt` half of
+                // RFC 001 §4.1's clamp. Stored, never signed.
+                received_at_ms: Some(received_at_ms),
             },
         );
     }
