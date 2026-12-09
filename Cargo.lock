@@ -2899,6 +2899,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "passband-mcp"
+version = "0.1.0"
+dependencies = [
+ "passband-core",
+ "passband-dag",
+ "passband-proto",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "passband-proto"
 version = "0.1.0"
 dependencies = [

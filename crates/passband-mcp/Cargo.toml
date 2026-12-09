@@ -1,0 +1,26 @@
+[package]
+name = "passband-mcp"
+description = "MCP server adapter and quick-prompt agent bridge over passband-core (RFC 005 §5)"
+license = "Apache-2.0 OR MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# RFC 005 §5: both the MCP adapter and the bridge sidecar are ordinary,
+# unprivileged clients of the Hub protocol. They depend on the client engine and
+# the shared wire types only — never on `passband-hub` (AGPL, and its internals
+# are exactly what an unprivileged client must not be able to call), and never
+# on an LLM provider SDK. `tests/boundaries.rs` enforces both.
+[dependencies]
+passband-core.workspace = true
+passband-dag.workspace = true
+passband-proto.workspace = true
+serde_json = "1"
+thiserror = "2"
+# `serve_stdio` reads stdin asynchronously; nothing else here needs a runtime.
+tokio = { version = "1", features = ["io-std", "io-util", "rt", "macros"] }
+
+[lints]
+workspace = true

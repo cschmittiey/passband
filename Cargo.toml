@@ -9,6 +9,7 @@ members = [
     "crates/passband-conformance",
     "crates/passband-sdk-lens",
     "crates/passband-sdk-handler",
+    "crates/passband-mcp",
 ]
 
 [workspace.package]

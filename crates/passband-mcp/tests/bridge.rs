@@ -1,0 +1,256 @@
+//! The quick-prompt bridge: triggers, replies, and that it stays an
+//! unprivileged client.
+
+mod common;
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use common::*;
+use passband_core::{Core, Environment, PostTarget};
+use passband_mcp::bridge::{
+    ALLOWED_CAPABILITIES, Bridge, BridgeConfig, BridgeError, Responder, Trigger, mentions,
+};
+use passband_proto::{Capability, NodeKind, RuntimeKind, node_id};
+use serde_json::{Value, json};
+
+struct Canned(RefCell<Vec<Value>>, Option<&'static str>);
+
+impl Responder for Canned {
+    fn respond(&self, request: &Value) -> Result<Option<String>, String> {
+        self.0.borrow_mut().push(request.clone());
+        Ok(self.1.map(str::to_owned))
+    }
+}
+
+fn config(extra: &Value) -> Result<BridgeConfig, BridgeError> {
+    let mut value = json!({
+        "handle": "helper", "prompt": "be kind", "triggers": ["mention", "thread_settle"],
+        "settle_ms": 60_000, "spaces": [SPACE.to_hex()], "responder": ["true"]
+    });
+    for (key, item) in extra.as_object().expect("object") {
+        value[key] = item.clone();
+    }
+    BridgeConfig::from_json(&value)
+}
+
+fn core() -> (Core, Arc<TestEnv>) {
+    let env = TestEnv::new();
+    let core = Core::open_in_memory(Arc::new(FixedSigner(AGENT)), env.clone()).expect("core");
+    (core, env)
+}
+
+/// Every capability that executes, moderates, edits prompts, invites or
+/// administers is refused in a bridge config.
+#[test]
+fn a_bridge_cannot_request_a_privileged_capability() {
+    for cap in Capability::ALL {
+        let name = format!("{cap:?}")
+            .chars()
+            .fold(String::new(), |mut acc, c| {
+                if c.is_uppercase() && !acc.is_empty() {
+                    acc.push('_');
+                }
+                acc.push(c.to_ascii_lowercase());
+                acc
+            });
+        let result = config(&json!({ "capabilities": ["post", name] }));
+        if ALLOWED_CAPABILITIES.contains(cap) {
+            assert!(result.is_ok(), "{name} is allowed: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(BridgeError::PrivilegedCapability(c)) if c == *cap),
+                "{name} must be refused, got {result:?}"
+            );
+        }
+    }
+}
+
+/// The identity a bridge requests is a `QuickPrompt` agent with no admin
+/// capability, so the Hub's ordinary capability checks (`REQ-AGT-01`) are all
+/// that stand behind its writes.
+#[test]
+fn the_bridge_identity_holds_no_admin_capability() {
+    let cfg = config(&json!({ "capabilities": ["post", "react", "propose"] })).expect("config");
+    let meta = cfg.agent_metadata(MEMBER, "Helper").expect("metadata");
+    assert_eq!(meta.runtime_kind, RuntimeKind::QuickPrompt);
+    assert_eq!(meta.operator, MEMBER);
+    for admin in [
+        Capability::ManageCapabilities,
+        Capability::DecideProposals,
+        Capability::Moderate,
+        Capability::UpdatePrompt,
+        Capability::Invite,
+        Capability::NameTopic,
+        Capability::MoveRun,
+        Capability::RenameTopic,
+        Capability::UnnameTopic,
+        Capability::Crystallize,
+        Capability::ApplyLabel,
+    ] {
+        assert!(!meta.capabilities_requested.contains(&admin), "{admin:?}");
+    }
+    assert!(
+        meta.capabilities_requested
+            .iter()
+            .all(|c| ALLOWED_CAPABILITIES.contains(c))
+    );
+}
+
+#[test]
+fn report_is_refused_until_a_report_record_exists() {
+    let result = config(&json!({ "triggers": ["on_report"] }));
+    assert!(
+        matches!(result, Err(BridgeError::TriggerUnavailable("report"))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn malformed_configs_are_refused() {
+    assert!(config(&json!({ "triggers": [] })).is_err());
+    assert!(config(&json!({ "triggers": ["on_full_moon"] })).is_err());
+    assert!(config(&json!({ "handle": "two words" })).is_err());
+    assert!(config(&json!({ "responder": [] })).is_err());
+    assert!(
+        config(&json!({ "capabilities": ["propose"] })).is_err(),
+        "needs post"
+    );
+    let ok = config(&json!({})).expect("defaults");
+    assert_eq!(
+        ok.triggers,
+        [Trigger::Mention, Trigger::ThreadSettle]
+            .into_iter()
+            .collect()
+    );
+}
+
+#[test]
+fn mention_matching_is_whole_word() {
+    assert!(mentions("hey @helper can you look", "helper"));
+    assert!(mentions("@Helper?", "helper"));
+    assert!(!mentions("hey @helpers", "helper"));
+    assert!(!mentions("mail me at x@helper", "helper"));
+    assert!(!mentions("helper", "helper"));
+}
+
+/// A mention fires once, the reply is an ordinary message parented on the
+/// mention, and everything the bridge sent is a plain `Message` node: no
+/// naming op, no record, nothing a member's client could not send.
+#[test]
+fn a_mention_gets_one_reply_through_the_member_write_path() {
+    let (mut core, env) = core();
+    let seeded = seed(
+        &mut core,
+        "@helper an old mention, before the bridge started",
+    );
+    let hub = StubHub::default();
+    let responder = Canned(RefCell::new(Vec::new()), Some("happy to help"));
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["mention"] })).expect("cfg"),
+        AGENT,
+    );
+
+    let primed = bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("prime");
+    assert!(primed.is_empty(), "history is learned, not answered");
+
+    let ask = message(
+        MEMBER,
+        vec![seeded.c],
+        9,
+        "@helper what changed?",
+        T0 + 5_000,
+    );
+    let ask_id = node_id(&ask.envelope);
+    core.cache_mut().ingest_node(&ask).expect("mirror");
+    let fired = bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("poll");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].trigger, Trigger::Mention);
+    assert_eq!(fired[0].reply_parents, vec![ask_id]);
+    assert!(fired[0].reply.is_some());
+
+    let posts = hub.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].node.envelope.kind, NodeKind::Message);
+    assert_eq!(posts[0].node.envelope.author, AGENT);
+    assert_eq!(posts[0].node.envelope.parents, vec![ask_id]);
+    assert_eq!(posts[0].target, Some(PostTarget::Topic(seeded.topic)));
+    assert!(hub.ops().is_empty(), "a bridge never sends a naming op");
+
+    // Its own reply mentions nobody new; a second poll is quiet.
+    let again = bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("poll");
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(responder.0.borrow().len(), 1);
+}
+
+#[test]
+fn the_bridge_does_not_answer_itself() {
+    let (mut core, env) = core();
+    let seeded = seed(&mut core, "c");
+    let hub = StubHub::default();
+    let responder = Canned(RefCell::new(Vec::new()), Some("x"));
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["mention"] })).expect("cfg"),
+        AGENT,
+    );
+    bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("prime");
+    let own = message(AGENT, vec![seeded.c], 9, "as @helper I say", T0 + 5_000);
+    core.cache_mut().ingest_node(&own).expect("mirror");
+    assert!(
+        bridge
+            .poll(&mut core, &hub, &responder, env.now_ms())
+            .expect("poll")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_settled_thread_fires_once() {
+    let (mut core, env) = core();
+    let seeded = seed(&mut core, "c");
+    let hub = StubHub::default();
+    let responder = Canned(RefCell::new(Vec::new()), None);
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["thread_settle"] })).expect("cfg"),
+        AGENT,
+    );
+    env.set_now(T0 + 3_000);
+    bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("prime");
+
+    let late = message(MEMBER, vec![seeded.c], 9, "one more thought", T0 + 10_000);
+    core.cache_mut().ingest_node(&late).expect("mirror");
+    env.set_now(T0 + 20_000);
+    assert!(
+        bridge
+            .poll(&mut core, &hub, &responder, env.now_ms())
+            .expect("poll")
+            .is_empty(),
+        "not quiet long enough"
+    );
+    env.set_now(T0 + 10_000 + 60_000);
+    let fired = bridge
+        .poll(&mut core, &hub, &responder, env.now_ms())
+        .expect("poll");
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].trigger, Trigger::ThreadSettle);
+    assert_eq!(fired[0].reply_parents, vec![node_id(&late.envelope)]);
+    assert_eq!(fired[0].reply, None, "the responder chose silence");
+    assert!(hub.posts().is_empty());
+    env.set_now(T0 + 500_000);
+    assert!(
+        bridge
+            .poll(&mut core, &hub, &responder, env.now_ms())
+            .expect("poll")
+            .is_empty()
+    );
+}
