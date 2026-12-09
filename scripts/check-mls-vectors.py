@@ -21,18 +21,30 @@ Checks performed on every row:
     a commit ack carries the source epoch (§3.4.6), a commit that addresses
     devices carries a Welcome and vice versa (§3.4.6 rule 7), chunk offsets are
     monotone and the last chunk completes `total_len` (§3.4.8 rules 2 and 3);
+  * every hash-addressed row names the real BLAKE3 of the bytes it carries:
+    §3.4.7 and §3.4.8 rule 5 make a Hub *refuse* a put whose address is not the
+    digest of its payload, so a placeholder `b2b2b2…` is not a neutral fixture —
+    it describes an upload the Hub must reject while §3.4.11 narrates it as a
+    valid exchange. The digest is computed here with a vendored single-chunk
+    BLAKE3, because CI is a bare stdlib `python3` with no `blake3` module and no
+    `b3sum`, and its own correctness is asserted against published digests;
   * the normative prose agrees with the vectors and with itself: acceptance
     criterion 6's `expected` is the source epoch plus one, acceptance criterion
-    10 asserts the put-side `bundle_hash == BLAKE3(sealed)` check, §3.4.10's
-    header admits the one exemption its own bullet grants, §3.4.7 refuses only
-    on facts the Hub is allowed to know and never promises a reply no frame can
-    carry, §3.4.4 states the trigger for both mandatory key-package refusals,
-    OQ-CRY-11 reads as decided rather than open, `MlsWelcomeFetch.after_seq` is
-    an exclusive cursor whose empty batch is not a delivery, and acceptance
-    criteria 5 and 7 assert the cursor boundary and the full nonce key. A vector
-    set can decode perfectly and still be contradicted by the sentence that
-    tells an implementer what to assert; that class of defect is checked here
-    too.
+    10 asserts the put-side `bundle_hash == BLAKE3(sealed)` and `len` checks,
+    §3.4.10's header admits the one exemption its own bullet grants, §3.4.7
+    refuses only on facts the Hub is allowed to know and never promises a reply
+    no frame can carry, §3.4.4 states the trigger for both mandatory
+    key-package refusals and scopes one-use to non-last-resort packages,
+    `MlsKeyPackageFetch.caller_nonce` has a defined replay, an application
+    message is epoch-gated after dedup, §3.4.15 bounds replay pages and
+    concurrent history I/O, §3.4.8 pins the chunk ack/length state machine and
+    the `blob_refs.node_id` derivation, OQ-CRY-11 reads as decided rather than
+    open, `MlsWelcomeFetch.after_seq` is an exclusive cursor whose empty batch
+    is not a delivery, and acceptance criteria 5, 7, 11, 13 and 14 assert the
+    cursor boundary, the full nonce key, the chunk machine, the message gate and
+    both bounds. A vector set can decode perfectly and still be contradicted by
+    the sentence that tells an implementer what to assert; that class of defect
+    is checked here too.
 
 Usage: scripts/check-mls-vectors.py [path/to/002-identity-and-crypto.md]
        scripts/check-mls-vectors.py --self-test
@@ -53,6 +65,93 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RFC = ROOT / "rfcs" / "002-identity-and-crypto.md"
+
+# --- BLAKE3, single chunk, stdlib only ---------------------------------------
+# The vectors are hash-addressed: rows 14–18 declare `bundle_hash` and
+# `ciphertext_hash`, and §3.4.7 / §3.4.8 rule 5 make a Hub *refuse* a put whose
+# address is not the digest of its bytes. So a placeholder hash turns the
+# section's "valid exchange" into a rejected one, and this file has to be able
+# to prove the real digests itself: CI runs on a bare `python3` with no network
+# and no wheels, so no `blake3` module and no `b3sum` binary. Every input here is
+# far below one 1024-byte chunk, which is the only case the vectors use.
+
+_IV = [
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+]
+_MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+_CHUNK_START, _CHUNK_END, _ROOT = 1 << 0, 1 << 1, 1 << 3
+_BLOCK_LEN, _CHUNK_LEN, _MASK = 64, 1024, 0xFFFFFFFF
+
+
+def _rotr(x: int, n: int) -> int:
+    return ((x >> n) | (x << (32 - n))) & _MASK
+
+
+def _g(s: list[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
+    s[a] = (s[a] + s[b] + mx) & _MASK
+    s[d] = _rotr(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & _MASK
+    s[b] = _rotr(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b] + my) & _MASK
+    s[d] = _rotr(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & _MASK
+    s[b] = _rotr(s[b] ^ s[c], 7)
+
+
+def _round(s: list[int], m: list[int]) -> None:
+    _g(s, 0, 4, 8, 12, m[0], m[1])
+    _g(s, 1, 5, 9, 13, m[2], m[3])
+    _g(s, 2, 6, 10, 14, m[4], m[5])
+    _g(s, 3, 7, 11, 15, m[6], m[7])
+    _g(s, 0, 5, 10, 15, m[8], m[9])
+    _g(s, 1, 6, 11, 12, m[10], m[11])
+    _g(s, 2, 7, 8, 13, m[12], m[13])
+    _g(s, 3, 4, 9, 14, m[14], m[15])
+
+
+def _compress(
+    cv: list[int], block_words: list[int], counter: int, block_len: int, flags: int
+) -> list[int]:
+    state = list(cv) + _IV[:4] + [counter & _MASK, (counter >> 32) & _MASK, block_len, flags]
+    m = list(block_words)
+    for _ in range(7):
+        _round(state, m)
+        m = [m[i] for i in _MSG_PERMUTATION]
+    for i in range(8):
+        state[i] ^= state[i + 8]
+        state[i + 8] ^= cv[i]
+    return state
+
+
+def blake3(data: bytes) -> bytes:
+    """BLAKE3-256 of `data`, for inputs of at most one 1024-byte chunk."""
+    if len(data) > _CHUNK_LEN:
+        raise ValueError(f"single-chunk BLAKE3 only; input is {len(data)} bytes")
+    cv = list(_IV)
+    blocks = [data[i : i + _BLOCK_LEN] for i in range(0, len(data), _BLOCK_LEN)] or [b""]
+    for index, block in enumerate(blocks):
+        flags = 0
+        if index == 0:
+            flags |= _CHUNK_START
+        if index == len(blocks) - 1:
+            flags |= _CHUNK_END | _ROOT
+        words = [
+            int.from_bytes(block[i : i + 4].ljust(4, b"\x00"), "little")
+            for i in range(0, _BLOCK_LEN, 4)
+        ]
+        out = _compress(cv, words, 0, len(block), flags)
+        if index == len(blocks) - 1:
+            return b"".join(w.to_bytes(4, "little") for w in out[:8])
+        cv = out[:8]
+    raise AssertionError("unreachable")
+
+
+BLAKE3_TEST_VECTORS = (
+    (b"", "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
+    (b"abc", "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"),
+)
+
 
 # --- strict canonical CBOR ---------------------------------------------------
 
@@ -895,6 +994,213 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
     ):
         checker.check(found, why)
 
+    # --- round 8: hashes, last-resort split, fetch idempotency, the message
+    # epoch gate, the paging/I-O bound, `len`, and the chunk state machine ---
+
+    # F2: last-resort packages were simultaneously reusable, dead, and an
+    # "empty inventory". The store already splits them (take_key_packages).
+    checker.check(
+        "and it is scoped to fresh packages" in keypackages
+        and "non-last-resort" in keypackages,
+        "§3.4.4 rule 2 says every package handed out once is dead, but rule 3 says a "
+        "last-resort package is never consumed: the one-use and tombstone language must be "
+        "scoped to non-last-resort packages, as `take_key_packages` already splits them",
+    )
+    checker.check(
+        "never consumed and never tombstoned" in keypackages
+        or "never tombstoned" in keypackages,
+        "§3.4.4 rule 3 must say a last-resort package is never consumed *and never "
+        "tombstoned*, or a Hub that tombstones it breaks the fallback on the next fetch",
+    )
+    checker.check(
+        "no eligible last-resort package" in keypackages,
+        "§3.4.4 rule 5 must define the empty batch as \"no eligible fresh package **and** no "
+        "eligible last-resort package\"; otherwise a device that still holds a last-resort "
+        "package is described as exhausted and its fallback is unreachable",
+    )
+
+    # F3: `caller_nonce` on the fetch had no semantics at all.
+    checker.check(
+        "idempotent" in keypackages and "caller_nonce" in keypackages,
+        "§3.4.4 never defines `MlsKeyPackageFetch.caller_nonce`, although consumption is "
+        "destructive and a lost batch must be recoverable: the fetch idempotency key, the "
+        "equal-request replay, and the retention window must be stated",
+    )
+    checker.check(
+        "identical" in keypackages
+        and (
+            "without consuming" in keypackages
+            or "MUST NOT consume anything further" in keypackages
+        ),
+        "§3.4.4 must say an equal fetch retry returns the identical `package_ref` set "
+        "*without consuming again*, or two Hubs can answer a lost batch oppositely",
+    )
+    checker.check(
+        "tombstone's" in keypackages or "tombstone retention window" in keypackages,
+        "§3.4.4 must pin the fetch-replay retention window (the same interval as the "
+        "consumed-package tombstone), not leave it unspecified",
+    )
+
+    # F4: application messages had no epoch gate, so a future-epoch message
+    # could be sequenced before the commit that produces its epoch.
+    checker.check(
+        "(b) require `group_epoch` to equal the Space's current group epoch" in ack,
+        "§3.4.6 gates only commits: `MlsMessageSubmit.group_epoch` must be required to equal "
+        "the Space's current group epoch, after the idempotency lookup, or a future-epoch "
+        "message is sequenced before the commit that makes its epoch exist and §3.4.2 rule 2's "
+        "\"in-order application is sufficient\" is false",
+    )
+    checker.check(
+        "after the idempotency lookup" in ack or "after the same idempotency lookup" in text,
+        "§3.4.6 must state that the message epoch check runs *after* the deduplication "
+        "lookup, so a byte-identical retry after an epoch advance is re-acknowledged rather "
+        "than refused — criterion 7 requires exactly that behaviour for messages",
+    )
+    req16_text = req16.group(0) if req16 is not None else ""
+    checker.check(
+        "application message" in req16_text,
+        "REQ-CRY-16 gates only commits; it must also require an application message at a "
+        "non-current `group_epoch` to be refused `Mls(EpochChanged)`, or the normative "
+        "requirement is weaker than §3.4.6",
+    )
+    criterion13 = criteria.get(13)
+    checker.check(
+        criterion13 is not None
+        and "future" in criterion13 and "past" in criterion13
+        and "deduplicated = true" in criterion13,
+        "acceptance criterion 13 must assert both directions of the message epoch gate "
+        "(future-epoch not admitted early, past-epoch not admitted) and that an identical "
+        "retry still deduplicates, or the gate has no acceptance test",
+    )
+
+    # F5: max_events and the concurrent history-I/O bound had no bound.
+    checker.check(
+        "#### 3.4.15" in text,
+        "§3.4 has no subsection bounding replay pages and concurrent history I/O; the Dec 5 "
+        "owner note requires both bounds and neither MAX_FRAME_BYTES nor max_events supplies one",
+    )
+    paging = _section(text, "#### 3.4.15", "\n## ")
+    for phrase, why in (
+        (
+            "clamped",
+            "§3.4.15 must say an over-cap `max_events` is clamped and answered with a normal "
+            "`MlsSyncBatch`, not refused",
+        ),
+        (
+            "`max_events = 0`",
+            "§3.4.15 must define `max_events = 0` as the Hub's default page; answering it "
+            "with an empty batch deadlocks every client that does not care about page size",
+        ),
+        (
+            "no gap and no replay",
+            "§3.4.15 must require a full page to continue contiguously from the cursor with "
+            "no gap and no replay",
+        ),
+        (
+            "pool",
+            "§3.4.15 must bound concurrent history I/O against the Postgres pool: the owner "
+            "note requires that history traffic cannot occupy the whole pool",
+        ),
+    ):
+        checker.check(phrase in paging, why)
+    checker.check(
+        "MAX_FRAME_BYTES" in paging,
+        "§3.4.15 must say explicitly that neither bound may be satisfied by relying on "
+        "`MAX_FRAME_BYTES`, which bounds the encoded frame rather than the rows read",
+    )
+    req21 = re.search(r"\*\*`REQ-CRY-21`[^\n]*", text)
+    checker.check(
+        req21 is not None and "clamped" in req21.group(0) and "pool" in req21.group(0),
+        "the paging and history-I/O bounds exist only as prose: they must be a normative "
+        "requirement (REQ-CRY-21) naming the clamp and the pool bound",
+    )
+    criterion14 = criteria.get(14)
+    checker.check(
+        criterion14 is not None
+        and "clamped, not refused" in criterion14
+        and "max_events = 0" in criterion14
+        and "pool" in criterion14,
+        "acceptance criterion 14 must assert the clamp, `max_events = 0`, and the "
+        "concurrent-history bound, or neither bound has an acceptance test",
+    )
+
+    # F6: `MlsHistoryBundlePut.len` was bound to neither the bytes nor a limit.
+    checker.check(
+        "then `len == sealed.len()`, then `bundle_hash == BLAKE3(sealed)`" in history,
+        "§3.4.7 never binds `MlsHistoryBundlePut.len` to the uploaded bytes: it must require "
+        "`len == sealed.len()` and the configured size bound, or a put can declare any length",
+    )
+    checker.check(
+        "CiphertextTooLarge" in history,
+        "§3.4.7 must name the refusal for an over-size history declaration "
+        "(`Mls(CiphertextTooLarge { limit })`); naming only the hash mismatch leaves the size "
+        "failure unspecified",
+    )
+    checker.check(
+        criterion10 is not None and "`len`" in criterion10,
+        "acceptance criterion 10 must extend to `len` being asserted against the bytes and "
+        "the bound, including that nothing is stored on the refusal",
+    )
+
+    # F7: the chunk upload/ack state machine was under-specified.
+    blob = _section(text, "#### 3.4.8 Bounded ciphertext-only blob transfer", "#### 3.4.9")
+    checker.check(bool(blob), "§3.4.8 Bounded ciphertext-only blob transfer: section not found")
+    for phrase, why in (
+        (
+            "carry the same `total_len`",
+            "§3.4.8 never requires `total_len` to be stable across chunks, so a client can "
+            "reslice the object mid-flight and two Hubs disagree on whether that is legal",
+        ),
+        (
+            "offset + len(chunk) <= total_len",
+            "§3.4.8 never bounds a chunk inside `total_len`, so an overrunning chunk is "
+            "undefined",
+        ),
+        (
+            "ended at `total_len`",
+            "§3.4.8 never says `last: true` must land exactly on `total_len`, so a short "
+            "final chunk leaves the object permanently unfinishable",
+        ),
+        (
+            "**every** accepted `CiphertextBlobPut` chunk with exactly one `CiphertextBlobAck`",
+            "§3.4.8 never says when an ack is emitted; criterion 11 relies on an "
+            "intermediate ack to resume after chunk 1",
+        ),
+        (
+            "partial",
+            "§3.4.8 must state that an intermediate ack is partial (`received < total_len`) "
+            "and is not completion, which is the observable criterion 11 asserts",
+        ),
+        (
+            "`blob_refs.node_id`",
+            "§3.4.8 rule 3 requires a `blob_refs` row but the frame supplies no "
+            "`envelope_ref`: the `node_id` derivation must be pinned without exposing an inner "
+            "DAG `NodeId`",
+        ),
+    ):
+        checker.check(phrase in blob, why)
+    checker.check(
+        "node_id = ciphertext_hash" in blob.replace("**", "").replace("`", ""),
+        "§3.4.8 must fix the `blob_refs.node_id` derivation concretely (`node_id = "
+        "ciphertext_hash`), not merely gesture at an opaque reference",
+    )
+    req18 = re.search(r"\*\*`REQ-CRY-18`[^\n]*", text)
+    checker.check(
+        req18 is not None and "CiphertextBlobAck" in req18.group(0),
+        "REQ-CRY-18 does not mention the per-chunk ack, so the resume cursor criterion 11 "
+        "depends on is not normative",
+    )
+    criterion11 = criteria.get(11)
+    checker.check(
+        criterion11 is not None
+        and "intermediate ack" in criterion11
+        and "overruns" in criterion11
+        and "ranged download" in criterion11,
+        "acceptance criterion 11 must prove the intermediate ack and resume, a changed "
+        "`total_len`, an early/overrunning `last`, and a successful ranged download after "
+        "completion",
+    )
+
     return checker
 
 
@@ -934,6 +1240,7 @@ def run(text: str) -> tuple[int, list[str], dict[int, tuple[str, int, str]]]:
             decoded[number] = value
 
     checker = _cross_field(checker, decoded)
+    checker = _hash_addressed(checker, decoded)
     checker = _prose_contract(checker, text)
     return (1 if checker.failures else 0), checker.failures, rows
 
@@ -970,6 +1277,14 @@ SELF_TEST_CASES = (
     "a criterion 7 that never asserts the device in the key (round-7 defect 1)",
     "a dedup lookup after the epoch check (round-7 defect 1)",
     "a normative refusal that re-refuses a duplicate (round-7 defect 1)",
+    "a placeholder bundle_hash that no rule could accept (round-8 defect 1)",
+    "a placeholder ciphertext_hash on a completed upload (round-8 defect 1)",
+    "a last-resort package that is also one-use (round-8 defect 2)",
+    "a fetch nonce with no retry semantics (round-8 defect 3)",
+    "an application message with no epoch gate (round-8 defect 4)",
+    "an unbounded replay page (round-8 defect 5)",
+    "a history `len` bound to nothing (round-8 defect 6)",
+    "a chunk ack with no intermediate state (round-8 defect 7)",
 )
 
 
@@ -1056,6 +1371,10 @@ def _self_test(path: Path) -> int:
         "a bundle hash bound to nothing (round-4 defect 3)": text.replace(
             "the Hub MUST check `bundle_hash == BLAKE3(sealed)` before it stores a bundle",
             "the Hub stores the bundle unverified",
+        ).replace(
+            "then `len == sealed.len()`, then `bundle_hash == BLAKE3(sealed)`, then reserve "
+            "the TTL and write",
+            "then reserve the TTL and write",
         ),
         "a mandatory refusal with no trigger (round-4 defect 4)": text.replace(
             "`limit` MUST be at most 32; a Hub MAY return fewer. **A request for more is the one "
@@ -1095,13 +1414,11 @@ def _self_test(path: Path) -> int:
             "**fire-and-forget**: the Hub sends no reply",
         ),
         "an enumeration claim comparing a device to a Space (round-5 defect 6)": text.replace(
-            "A fetch for a device whose fresh stock is exhausted, a fetch for a `device_seq` that "
-            "is unknown to this Space, a fetch for a `(principal, device_seq)` that never "
-            "published here, and a fetch for a device that holds neither `invited` nor a member "
-            "role in this Space — including one whose invite has ended (§3.4.14) — MUST all "
-            "return the same well-formed `MlsKeyPackageBatch`",
-            "A fetch for a device with no packages MUST be indistinguishable from a fetch for a "
-            "device in a Space the caller may not read, and returns the same well-formed "
+            "a fetch for a device that holds neither `invited` nor a member role in this Space "
+            "— including one whose invite has ended (§3.4.14) — MUST all return the same "
+            "well-formed `MlsKeyPackageBatch`",
+            "a fetch for a device with no packages MUST be indistinguishable from a fetch for a "
+            "device in a Space the caller may not read and MUST return the same well-formed "
             "`MlsKeyPackageBatch`",
         ),
         # --- round 6: the owner's join-path decision, the `invited` role ------
@@ -1211,6 +1528,63 @@ def _self_test(path: Path) -> int:
             "even though its `source_epoch` is now stale.",
             "",
         ),
+        # --- round 8: real hashes, last-resort split, fetch idempotency, the
+        # message epoch gate, the paging/I-O bound, `len`, the chunk machine ---
+        "a placeholder bundle_hash that no rule could accept (round-8 defect 1)": replace_row(
+            14, [21, [payload_of(14)[0], b"\xb2" * 32, payload_of(14)[2], payload_of(14)[3]]]
+        ),
+        "a placeholder ciphertext_hash on a completed upload (round-8 defect 1)": replace_row(
+            18, [24, [payload_of(18)[0], b"\xa1" * 32, *payload_of(18)[2:]]]
+        ),
+        "a last-resort package that is also one-use (round-8 defect 2)": text.replace(
+            "2. **Consumption is per package, globally — and it is scoped to fresh packages.** "
+            "A **non-last-resort** package handed out once is dead. The tombstone is keyed on "
+            "`package_ref`, not `(space, device)`, so a package consumed in one Space cannot "
+            "be re-armed by publishing it into another.",
+            "2. **Consumption is per package, globally.** A package handed out once is dead.",
+        ).replace(
+            "and that package is never consumed and never tombstoned",
+            "and that package is consumed like any other",
+        ),
+        "a fetch nonce with no retry semantics (round-8 defect 3)": text.replace(
+            "7. **A fetch is idempotent, because consumption is destructive and the batch can "
+            "be lost.**",
+            "7. **A fetch is not idempotent.**",
+        ).replace(
+            "MUST return the **identical** `package_ref` set with the same `package` bytes and "
+            "the same `last_resort` flags, and MUST NOT consume anything further.",
+            "MUST consume the next packages in the inventory.",
+        ),
+        "an application message with no epoch gate (round-8 defect 4)": text.replace(
+            "9. **An application message is admitted at the current group epoch, after the "
+            "idempotency lookup.** Commits are not the only epoch-gated submit: "
+            "`MlsMessageSubmit.group_epoch` is an MLS epoch too, and rule 1 gates only "
+            "commits. The Hub MUST, in this order, (a) run rule 3's deduplication lookup, "
+            "then (b) require `group_epoch` to equal the Space's current group epoch",
+            "9. **Application messages carry no epoch gate.** The Hub MUST accept any "
+            "`group_epoch`",
+        ),
+        "an unbounded replay page (round-8 defect 5)": text.replace(
+            "`max_events` above the cap is **clamped** to the cap",
+            "`max_events` above the cap is refused",
+        ).replace(
+            "`max_events = 0` MUST mean \"the Hub's default page\"",
+            "`max_events = 0` MUST return an empty batch",
+        ),
+        "a history `len` bound to nothing (round-8 defect 6)": text.replace(
+            "The order is: size bound on the declared `len`, then `len == sealed.len()`, then "
+            "`bundle_hash == BLAKE3(sealed)`, then reserve the TTL and write.",
+            "`len` is advisory and is not compared to the bytes.",
+        ),
+        "a chunk ack with no intermediate state (round-8 defect 7)": text.replace(
+            "4. **The ack is per chunk, and says what it received.** A Hub MUST answer "
+            "**every** accepted `CiphertextBlobPut` chunk with exactly one "
+            "`CiphertextBlobAck`",
+            "4. **Chunks are not acknowledged individually.**",
+        ).replace(
+            "a chunk whose `total_len` differs from the first accepted chunk's is",
+            "a chunk may carry any `total_len`;",
+        ),
     }
 
     for label, mutated in cases.items():
@@ -1227,7 +1601,21 @@ def _self_test(path: Path) -> int:
             continue
         print(f"  ok  {label}: {len(failures)} FAIL line(s) — {failures[0]}")
 
-    # 7. the acceptance criterion must enumerate the whole MLS tag range
+    # The vendored single-chunk BLAKE3 is what makes the hash checks possible on a
+    # stdlib-only runner, so its correctness is asserted against pinned digests
+    # rather than assumed: a wrong permutation or rotation would still produce
+    # *a* 32-byte value, and every hash check would then fail or, worse, agree
+    # with itself.
+    for data, want in BLAKE3_TEST_VECTORS:
+        got = blake3(data).hex()
+        if got != want:
+            problems.append(
+                f"vendored BLAKE3 is wrong for a {len(data)}-byte input: {got} != {want}"
+            )
+        else:
+            print(f"  ok  vendored BLAKE3 matches the published digest for {len(data)} bytes")
+
+    # The acceptance criterion must also enumerate the whole MLS tag range.
     criterion = re.search(r"\*\*Golden vectors\.\*\*(.*?)\n", text, re.S)
     if criterion is None:
         problems.append("acceptance criterion 13: not found in the RFC")
@@ -1305,6 +1693,106 @@ def _events(value):
     if not all(isinstance(e, list) and len(e) == 4 and Checker.is_u64(e[1]) for e in value):
         return None
     return value
+
+
+def _hash_addressed(checker: Checker, d: dict[int, list]) -> Checker:
+    """Every hash-addressed vector must name the real BLAKE3 of its bytes.
+
+    §3.4.7 and §3.4.8 rule 5 both *refuse* a put whose declared address is not
+    the digest of the payload, so a vector with a placeholder hash is not a
+    neutral fixture — it describes an upload the Hub must reject, while §3.4.11
+    narrates it as a valid exchange ending in row 20's success ack. Round 8
+    found rows 14–18 in exactly that state, and the fix has to be a test rather
+    than a one-time correction or the next regeneration reintroduces it.
+    """
+    bundle = _row(checker, d, 14, 21, 4)
+    seal = _row(checker, d, 16, 23, 3)
+    if bundle is not None:
+        declared, sealed = bundle[1], bundle[3]
+        if Checker.is_bytes(declared, 32) and Checker.is_bytes(sealed):
+            want = blake3(sealed)
+            checker.check(
+                declared == want,
+                f"row 14: bundle_hash {declared.hex()[:16]}… is not BLAKE3(sealed) "
+                f"{want.hex()[:16]}…; §3.4.7 refuses that put with Mls(CiphertextHashMismatch), "
+                f"so this is not an accepted upload",
+            )
+        if Checker.is_u64(bundle[2]) and Checker.is_bytes(sealed):
+            checker.check(
+                bundle[2] == len(sealed),
+                f"row 14: len {bundle[2]} does not match the {len(sealed)}-byte sealed bundle; "
+                f"§3.4.7 requires len == sealed.len()",
+            )
+    if seal is not None and bundle is not None:
+        checker.check(
+            seal[1] == bundle[1],
+            f"row 16: the fetched bundle names hash {seal[1].hex()[:16]}… but row 14 uploaded "
+            f"{bundle[1].hex()[:16]}…; the exchange is not the same object",
+        )
+        if Checker.is_bytes(seal[2]) and Checker.is_bytes(bundle[3]):
+            checker.check(
+                seal[2] == bundle[3],
+                "row 16: the served bytes differ from row 14's sealed bundle",
+            )
+
+    first = d.get(17)
+    last = d.get(18)
+    pieces: list[bytes] = []
+    declared_ct: bytes | None = None
+    for number, value in ((17, first), (18, last)):
+        if value is None:
+            continue
+        payload = _row(checker, d, number, 24, 6)
+        if payload is None:
+            continue
+        if declared_ct is None:
+            declared_ct = payload[1]
+        else:
+            checker.check(
+                payload[1] == declared_ct,
+                f"row {number}: ciphertext_hash disagrees with row 17's",
+            )
+        if Checker.is_bytes(payload[4]):
+            pieces.append(payload[4])
+    if declared_ct is not None and pieces:
+        want = blake3(b"".join(pieces))
+        checker.check(
+            Checker.is_bytes(declared_ct, 32) and declared_ct == want,
+            f"rows 17/18: ciphertext_hash {declared_ct.hex()[:16]}… is not BLAKE3 over the "
+            f"assembled {sum(len(p) for p in pieces)}-byte chunks ({want.hex()[:16]}…); "
+            f"§3.4.8 rule 5 refuses that completion with Mls(CiphertextHashMismatch)",
+        )
+
+    ack = _row(checker, d, 20, 26, 4)
+    if ack is not None and declared_ct is not None:
+        checker.check(
+            ack[1] == declared_ct,
+            "row 20: the success ack names a different ciphertext_hash than the upload",
+        )
+    data = _row(checker, d, 21, 27, 5)
+    if data is not None and declared_ct is not None:
+        checker.check(
+            data[1] == declared_ct,
+            "row 21: the download names a different ciphertext_hash than the upload",
+        )
+
+    # Refusal vectors echo the hash a client would already hold, not a third
+    # value — otherwise the fixture cannot be produced by the exchange it names.
+    for number in (28, 30):
+        refusal = _row(checker, d, number, 9, 2)
+        if refusal is None or declared_ct is None or bundle is None:
+            continue
+        args = refusal[1]
+        if not (isinstance(args, list) and len(args) == 2):
+            continue
+        sub, echoed = args
+        expected = declared_ct if sub == 6 else bundle[1]
+        checker.check(
+            echoed == expected,
+            f"row {number}: Mls sub-code {sub} echoes {echoed.hex()[:16]}… but no vector in this "
+            f"table names that hash; a refusal must quote the address the caller supplied",
+        )
+    return checker
 
 
 def _cross_field(checker: Checker, d: dict[int, list]) -> Checker:
