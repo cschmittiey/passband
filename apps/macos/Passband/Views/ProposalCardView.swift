@@ -229,8 +229,8 @@ struct ProposalCardView: View {
                 .themeFont(Theme.TypeScale.caption)
                 .monospaced()
                 .foregroundStyle(Roles.inkTertiary)
-                if let stale = staleLine {
-                    Text(stale)
+                if let state = previewStateLine {
+                    Text(state)
                         .themeFont(Theme.TypeScale.caption)
                         .foregroundStyle(Roles.warning)
                         .fixedSize(horizontal: false, vertical: true)
@@ -261,15 +261,10 @@ struct ProposalCardView: View {
         return 0
     }
 
-    /// The stale line beside the preview: the short form. The full sentence is
-    /// in the Approve reasons below, so it is not printed twice verbatim.
-    private var staleLine: String? {
-        for block in gate.blocks {
-            if case let .planStale(_, now) = block {
-                return "The room has moved since this preview: \(now.summary) now."
-            }
-        }
-        return nil
+    /// The preview's own state beside the control. The sentence lives on
+    /// `ApprovalGate` so the model and the view cannot disagree about it.
+    private var previewStateLine: String? {
+        gate.previewStateLine
     }
 
 

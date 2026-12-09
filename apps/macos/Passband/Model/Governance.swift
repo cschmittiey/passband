@@ -553,13 +553,6 @@ struct ProposalReview: Equatable {
             return .planStale(reviewed: plan?.basis ?? PlanBasis(nodes: []), now: basis)
         }
     }
-
-    /// The refusal re-checking produced, when that is why the plan is out of
-    /// date. A card shows the solver's own words rather than "out of date".
-    var currentRefusal: FfiRefusal? {
-        if case let .refused(refusal) = current { return refusal }
-        return nil
-    }
 }
 
 /// Why Approve (or Dismiss / Enacted) is not available, one reason per line.
@@ -721,6 +714,29 @@ struct ApprovalGate: Equatable {
         guard let primary else { return "Ready" }
         if blocks.count == 1 { return primary.summary }
         return "\(primary.summary) · and \(blocks.count - 1) more"
+    }
+
+    /// The short form of whichever preview block this gate carries, for the line
+    /// beside the Preview control — or `nil` when the preview is fine.
+    ///
+    /// All three staleness blocks are here, not only the count comparison: a
+    /// person who has just run Preview needs to know *why* it no longer counts,
+    /// and the long sentence in the panel below is easy to scroll past.
+    var previewStateLine: String? {
+        for block in blocks {
+            switch block {
+            case let .planStale(_, now):
+                return "The room has moved since this preview: \(now.summary) now."
+            case .planNoLongerApplies:
+                return "This can no longer be previewed: the room changed in a way the preview "
+                    + "does not describe. Nothing from it applies."
+            case .planUnchecked:
+                return "This preview has not been checked against the room since it ran."
+            default:
+                continue
+            }
+        }
+        return nil
     }
 }
 

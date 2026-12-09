@@ -1257,6 +1257,12 @@ final class GovernanceTests: XCTestCase {
         let gate = self.gate(card, review: review)
         XCTAssertFalse(gate.isOpen)
         XCTAssertEqual(gate.primary, .planUnchecked(reason: ApprovalBlock.uncheckedReason))
+        // And the line beside the Preview control says the same thing, so a person
+        // who scrolled past the panel still sees why the plan does not count.
+        XCTAssertEqual(
+            gate.previewStateLine,
+            "This preview has not been checked against the room since it ran."
+        )
     }
 
     // MARK: - Duplex sources read in the stream's order
