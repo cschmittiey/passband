@@ -46,16 +46,44 @@ pub struct FrameLog {
     pub frames: Vec<Frame>,
     /// Sender's cursor for the end of the log.
     pub cursor: Option<StreamCursor>,
+    /// Whether `frames` is the Space's `seq` order (RFC 001 §3.6).
+    ///
+    /// A delta batch is (`REQ-SYN-02`: exactly the missed sequence numbers, in
+    /// order). A `FrontierReply` is **not**: it hands over nodes and the naming
+    /// log as two lists with no interleaving, and `causal_order` re-sorts the
+    /// nodes topologically. Nor is an archive whose frame order is whatever the
+    /// exporter wrote. So the log says which it is instead of the cache assuming,
+    /// and a `false` log replays its ops under the seq-less recovery rule
+    /// (RFC 003 §1.4).
+    pub stream_ordered: bool,
 }
 
 impl FrameLog {
-    /// Creates an empty log for one Space.
+    /// Creates an empty log for one Space, in the sender's stream order.
+    ///
+    /// That is the shape a delta batch has. A caller assembling frames from
+    /// several sources, or re-sorting them itself, must clear
+    /// [`Self::stream_ordered`].
     #[must_use]
     pub fn new(space: SpaceId) -> Self {
         Self {
             space: Some(space),
             frames: Vec::new(),
             cursor: None,
+            stream_ordered: true,
+        }
+    }
+
+    /// The same log, declared **not** to be in the Hub's `seq` order.
+    ///
+    /// Use for a `FrontierReply` (two lists, re-sorted by `causal_order`) or an
+    /// archive: the ops must take the recovery order, because the position they
+    /// happen to sit at is not the Space's total order.
+    #[must_use]
+    pub fn unordered(self) -> Self {
+        Self {
+            stream_ordered: false,
+            ..self
         }
     }
 
@@ -75,6 +103,11 @@ impl FrameLog {
 /// Returns [`CoreError::UnknownSpace`], [`CoreError::ParentMissing`], or
 /// [`CoreError::Corrupt`] when the log cannot be applied as given.
 pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
+    let order = if log.stream_ordered {
+        crate::NamingOrder::Stream
+    } else {
+        crate::NamingOrder::Recovery
+    };
     let mut outcome = SyncOutcome {
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
@@ -102,7 +135,7 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                match cache.ingest_naming_op(op)? {
+                match cache.ingest_naming_op(op, order)? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,
                     Ingest::Skipped => outcome.skipped_ops += 1,

@@ -681,6 +681,7 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         space: Some(SPACE),
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
+        stream_ordered: true,
     };
     let replayed = fresh.replay(&log).expect("replay");
     assert_eq!(replayed.nodes, hub.node_count());
@@ -806,6 +807,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         space: Some(SPACE),
         frames: vec![Frame::NamingOp(op.clone())],
         cursor: None,
+        stream_ordered: true,
     };
     let outcome = core.replay(&first).expect("op first");
     assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
@@ -813,6 +815,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         space: Some(SPACE),
         frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
         cursor: None,
+        stream_ordered: true,
     };
     core.replay(&second).expect("node second");
 
@@ -837,6 +840,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         space: Some(SPACE),
         frames: hub.frames(),
         cursor: None,
+        stream_ordered: true,
     };
     core.replay(&seeded).expect("seed");
     other.replay(&seeded).expect("seed");
@@ -851,12 +855,14 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         space: Some(SPACE),
         frames: vec![Frame::Node(header.clone())],
         cursor: None,
+        stream_ordered: true,
     })
     .expect("header");
     core.replay(&FrameLog {
         space: Some(SPACE),
         frames: vec![Frame::Node(full.clone())],
         cursor: None,
+        stream_ordered: true,
     })
     .expect("body");
 
@@ -865,6 +871,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             space: Some(SPACE),
             frames: vec![Frame::Node(full), Frame::Node(header)],
             cursor: None,
+            stream_ordered: true,
         })
         .expect("body first");
 
