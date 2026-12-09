@@ -5,11 +5,14 @@
 // `docs/browser-storage.md` makes:
 //
 //   1. FTS5 exists in this SQLite build.
-//   2. The cache's real schema applies, and its real search statement
-//      (`snippet` + `bm25`) returns ranked hits.
-//   3. A savepoint, an `optional()` miss, and an outbox enqueue all behave.
+//   2. The cache's schema subset applies (`spaces`, `nodes`, `outbox`,
+//      `nodes_fts`), and its real search statement (`snippet` + `bm25`) returns
+//      ranked hits.
+//   3. A *released* savepoint's writes survive; a *rolled-back* one's do not.
+//      An `optional()` miss returns None. The outbox ignores a duplicate nonce
+//      and drains in `ord` order.
 //   4. The database persists: a *second page load* sees the same rows, the same
-//      FTS index, and the same outbox queue.
+//      FTS index, the same outbox queue, and the released payload.
 //
 // Exits non-zero on any failed assertion, so it is usable as a gate.
 //
@@ -125,7 +128,11 @@ function assert(condition, message, checks) {
       `journal_mode degrades to "delete" under the OPFS VFS (got "${written.journal_mode}")`,
       checks,
     );
-    assert(written.nodes === 3, `3 nodes ingested (got ${written.nodes})`, checks);
+    assert(
+      written.nodes_ingested === 3 && written.fts_after_ingest === 3,
+      `3 nodes + 3 FTS rows ingested (got ${written.nodes_ingested}/${written.fts_after_ingest})`,
+      checks,
+    );
     assert(
       written.search_hits === 2,
       `FTS5 MATCH 'quick' ranked 2 hits (got ${written.search_hits})`,
@@ -136,25 +143,97 @@ function assert(condition, message, checks) {
       'each hit carries a snippet with <b> around the term',
       checks,
     );
-    assert(written.savepoint_deleted === 1, 'savepoint deleted 1 row', checks);
+
+    // Savepoints: rusqlite's `Savepoint` drops with ROLLBACK, so the old probe
+    // was observing a rollback and calling it a release. Now each branch is
+    // asserted by the row's presence, and both effects are re-checked after the
+    // page reload below.
+    assert(written.savepoint_commit_released, 'savepoint().commit() released its insert', checks);
+    assert(
+      written.nodes_after_release === 4,
+      `released savepoint left 4 nodes (got ${written.nodes_after_release})`,
+      checks,
+    );
+    assert(
+      written.fts_after_release === 4,
+      `released savepoint left 4 FTS rows (got ${written.fts_after_release})`,
+      checks,
+    );
+    assert(
+      written.savepoint_rollback_deleted === 1,
+      `savepoint error branch deleted 1 FTS row (got ${written.savepoint_rollback_deleted})`,
+      checks,
+    );
+    assert(
+      written.fts_inside_rolled_back_savepoint === 3,
+      `inside the savepoint the delete was visible (got ${written.fts_inside_rolled_back_savepoint})`,
+      checks,
+    );
+    assert(
+      written.fts_after_rollback === 4,
+      `ROLLBACK TO ... RELEASE restored the row: 4 FTS rows (got ${written.fts_after_rollback})`,
+      checks,
+    );
+    assert(
+      written.released_payload === '090909',
+      `RELEASE kept the savepoint's UPDATE (payload ${written.released_payload})`,
+      checks,
+    );
+
     assert(written.optional_miss_is_none, 'optional() miss returns None, not an error', checks);
-    assert(written.outbox_queued, 'outbox enqueue reported a new row', checks);
-    assert(written.outbox_len === 1, `outbox holds 1 draft (got ${written.outbox_len})`, checks);
+
+    // Outbox: one row, a duplicate nonce ignored, then a second nonce.
+    assert(written.outbox_queued, 'first outbox enqueue inserted a row', checks);
+    assert(
+      written.outbox_duplicate_ignored,
+      're-enqueuing the same client_nonce was an INSERT OR IGNORE no-op',
+      checks,
+    );
+    assert(written.outbox_second_queued, 'a different nonce inserted a second row', checks);
+    assert(written.outbox_len === 2, `outbox holds 2 drafts (got ${written.outbox_len})`, checks);
+    assert(
+      Array.isArray(written.outbox_order) && written.outbox_order.length === 2,
+      `ORDER BY ord returned 2 rows (got ${JSON.stringify(written.outbox_order)})`,
+      checks,
+    );
+    // `ord` is 1 then 3, not 1 then 2: with AUTOINCREMENT, the *ignored*
+    // duplicate attempt still reserves a sequence value. So what is asserted is
+    // the property the queue actually depends on — `ord` strictly increases in
+    // enqueue order — not consecutive ids.
+    const ordNumbers = written.outbox_order.map((row) => Number(row.split(':')[0]));
+    assert(
+      ordNumbers.length === 2 &&
+        ordNumbers[0] < ordNumbers[1] &&
+        written.outbox_order[0].endsWith('abababababababababababababababab') &&
+        written.outbox_order[1].endsWith('cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd'),
+      `outbox drains in enqueue order with strictly increasing ord: ${JSON.stringify(written.outbox_order)}`,
+      checks,
+    );
 
     // The persistence claim, measured across a real navigation.
     assert(
-      reopened.nodes === 3,
-      `reopened database still holds 3 nodes (got ${reopened.nodes})`,
+      reopened.nodes === 4,
+      `reopened database still holds the released-savepoint node (got ${reopened.nodes} nodes)`,
       checks,
     );
     assert(
-      reopened.fts_rows === written.fts_rows,
-      `reopened FTS index unchanged (${written.fts_rows} rows)`,
+      reopened.fts_rows === 4,
+      `reopened FTS index still holds 4 rows, rollback restored the fifth (got ${reopened.fts_rows})`,
       checks,
     );
     assert(
-      reopened.outbox_len === 1,
-      `reopened outbox still holds the draft (got ${reopened.outbox_len})`,
+      reopened.released_payload === '090909',
+      `reopened node kept the RELEASEd payload (got ${reopened.released_payload})`,
+      checks,
+    );
+    assert(
+      reopened.outbox_len === 2,
+      `reopened outbox still holds both drafts (got ${reopened.outbox_len})`,
+      checks,
+    );
+    assert(
+      JSON.stringify(reopened.outbox_order) === JSON.stringify(written.outbox_order),
+      `reopened outbox keeps the same ord order: ${JSON.stringify(reopened.outbox_order)}`,
       checks,
     );
     assert(

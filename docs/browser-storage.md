@@ -67,13 +67,16 @@ lives in `spikes/wasm-reader-probe/`.
   feature, which supplies the host hooks (`..._host_sleep`, `_random`,
   `_epoch_timestamp_in_ms`, `_fill_entropy`, `_localtime`) that are otherwise
   undefined symbols.
-* In Chromium, the **real** cache schema and queries run against OPFS:
-  `CREATE VIRTUAL TABLE ... USING fts5`, `snippet(nodes_fts, 2, '<b>', '</b>', '…', 12)`,
-  `bm25(nodes_fts)` ordering, `savepoint()`/drop-to-release, `optional()`,
-  `INSERT OR IGNORE` into `outbox`, `AUTOINCREMENT` ordering. A real page
-  navigation (persistent profile, same origin) then returned the same rows
-  (`persisted_nodes=3 persisted_fts=3 persisted_outbox=1`) and the same ranked
-  hits.
+* In Chromium, the cache's schema subset and its real statements run against
+  OPFS: `CREATE VIRTUAL TABLE ... USING fts5`,
+  `snippet(nodes_fts, 2, '<b>', '</b>', '…', 12)`, `bm25(nodes_fts)` ordering,
+  both savepoint spellings the cache uses (`savepoint()`+`commit()`, and
+  `SAVEPOINT … / RELEASE … / ROLLBACK TO …; RELEASE …`), `optional()`,
+  `INSERT OR IGNORE` into `outbox` with a duplicate nonce ignored, and drain in
+  `ORDER BY ord`. A real page navigation (persistent profile, same origin) then
+  returned the same rows, the same FTS index, the same outbox order, and the
+  same ranked hits — including a payload written inside a released savepoint and
+  an FTS row a rolled-back savepoint had deleted.
 * OPFS sync-access handles require a **dedicated worker** in a secure context.
   Installing on the main thread fails: "OPFS sync access handles require a
   supported dedicated worker in a secure context".
@@ -83,8 +86,8 @@ lives in `spikes/wasm-reader-probe/`.
 `PRAGMA journal_mode = WAL` **silently degrades to `delete`** on the OPFS VFS
 (shared-memory WAL is unsupported there). `SpaceCache::init` ignores the pragma's
 return value, so nothing breaks — but a browser build must not claim WAL
-durability. The probe reports `wal=delete` on wasm and `wal=wal` natively, and no
-test asserts WAL on wasm.
+durability. The probe reports and asserts `delete` on wasm; native still reports
+`wal`, unchanged.
 
 ## Why the implementation is blocked
 
@@ -127,20 +130,27 @@ smuggle into a `crates/passband-core` card.
   `zstd` and `passband-sdk-handler` build as-is. Native output is unchanged
   because the dependency is target-gated.
 * `spikes/wasm-reader-probe/` — an excluded, standalone crate plus a Chromium
-  harness that reproduces every claim above, including persist/reopen, the
-  timeline query, thread ancestor reads, search, and the outbox.
+  harness that reproduces every claim above. It exercises search, both savepoint
+  branches, and the outbox. It does **not** run the timeline query or thread
+  ancestor reads: the probe schema contains `spaces`, `nodes`, `outbox`, and
+  `nodes_fts` only, and those reads need the `topics`/`naming`/`merge`/`move`
+  tables. They remain acceptance gaps (below).
 
 ## Remaining acceptance gaps for #89
 
 1. **Storage backend in `passband-core`.** Blocked on the openmls realignment
    above. Then: `browser.rs` (a `wasm_bindgen` reader surface over
    `SpaceCache`) and `wasm.rs` (OPFS install) behind a `wasm` feature.
-2. **`SpaceCache::journal_mode()`** — a small accessor so a shell can report what
+2. **Timeline and thread reads, unproven in a browser.** The probe never ran
+   `timeline` or `thread_ancestors`; those need the
+   `topics`/`naming`/`merge`/`move` tables and the full `nodes` query set. Proving
+   them is part of the backend work, not the spike.
+3. **`SpaceCache::journal_mode()`** — a small accessor so a shell can report what
    durability it actually has, instead of assuming WAL.
-3. **Worker packaging.** The reader must run in a dedicated worker; #14 owns the
+4. **Worker packaging.** The reader must run in a dedicated worker; #14 owns the
    page and worker split.
-4. **HTTP contract.** Still pending (#106). The browser surface ingests
+5. **HTTP contract.** Still pending (#106). The browser surface ingests
    already-verified frames through `apply_log`; it does not fetch them, and no
    client for the public-reader contract is invented here.
-5. **`apps/web` wiring** (#14) and its 1.5 MiB gzip budget, which the ~1.03 MiB
-   FTS5-enabled probe already fits.
+6. **`apps/web` wiring** (#14) and its 1.5 MiB gzip budget, which the measured
+   probe — 1.29 MiB raw, 0.52 MiB gzipped — already fits.
