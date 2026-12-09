@@ -2640,6 +2640,124 @@ async fn a_two_space_record_frame_holds_both_locks_before_it_writes_either(pool:
     );
 }
 
+// r[verify req-agt-02]
+#[sqlx::test(migrations = false)]
+async fn a_two_space_record_frame_is_refused_when_one_space_revokes_the_submitter(pool: PgPool) {
+    // The multi-Space half of the forced interleaving (round 4 Finding 3): the
+    // variant the lock-ordering control above does not cover, because that one
+    // releases the locks and asserts success.
+    //
+    //   1. We take **both** target Spaces' write locks.
+    //   2. A live `Frame::Record` targeting both is dispatched. With the fix it
+    //      blocks before its verdict, because every verdict runs under its Space's
+    //      lock.
+    //   3. While it waits we commit exactly one admission-changing write through the
+    //      held lock set: a newer empty grant taking the *submitter's*
+    //      `ManageCapabilities` away in `SPACE` only. `OTHER_SPACE` still admits the
+    //      frame, so this is the asymmetric case `record_targets` plus
+    //      all-or-nothing exists for.
+    //   4. The dispatch proceeds. Under the `1e64fef` shape its verdicts had already
+    //      been taken outside the locks, so it would land in both Spaces; here the
+    //      one refusing Space must refuse the whole frame and store nothing.
+    //
+    // The record is a `DelegationRevoke` signed by *another* principal, submitted by
+    // this session. That is what makes the submitter's own `ManageCapabilities`
+    // load-bearing: a record is accepted from its own signer, or from a holder of
+    // `ManageCapabilities` in the Space (see `admit_record_in_space`).
+    let mut world = World::new();
+    let manager = world.member(0x6A);
+    let delegator = world.member(0x6B);
+    let store = prepared(&pool, &world).await;
+    // Both Spaces need a quorate head, or `OTHER_SPACE` could root no grant at all
+    // and the frame would be refused for the wrong reason.
+    world
+        .governance_head_in(&store, OTHER_SPACE, &[world.steward.id], 1)
+        .await;
+    for space in [SPACE, OTHER_SPACE] {
+        let grant = world.grant_record_for(
+            &manager,
+            CapabilityScope::Space { id: space },
+            &[Capability::ManageCapabilities],
+        );
+        store
+            .append_record(space, &SignedRecord::CapabilityGrant { grant })
+            .await
+            .expect("the submitter's authority is stored in both Spaces");
+    }
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for_spaces(&hub, &world, &manager, &[SPACE, OTHER_SPACE]).await;
+
+    let revoke = delegation_revoke(
+        &delegator,
+        passband_proto::DelegationId::from_bytes([0x6C; 32]),
+        T0 + 4_000,
+    );
+    let record = SignedRecord::DelegationRevoke { revoke };
+
+    let mut locked = store
+        .lock_spaces_at(&[SPACE, OTHER_SPACE], NOW)
+        .await
+        .expect("both locks open");
+    let dispatch =
+        tokio::spawn(async move { hub.dispatch(&mut session, Frame::Record(record)).await });
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !dispatch.is_finished(),
+        "the frame waits on the lock set rather than taking its verdicts outside it"
+    );
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        1,
+        "nothing is written while the locks are held beyond the setup grants"
+    );
+    assert_eq!(store.records(OTHER_SPACE).await.unwrap().len(), 1);
+
+    // The capability-removing write, committed on the lock we hold, in `SPACE` only.
+    // Same subject and scope as the setup grant with `issued_at_ms` one millisecond
+    // later, so the supersede rule (`(issued_at_ms, grant_id)` max) really keeps the
+    // empty one. `OTHER_SPACE` is left alone, so it still admits the frame.
+    let index = locked
+        .iter()
+        .position(|space| space.space() == SPACE)
+        .expect("SPACE is in the lock set");
+    let mut target = locked.remove(index);
+    let base = target.base();
+    let emptying = grant_with_window(
+        &world.steward,
+        manager.id,
+        CapabilityScope::Space { id: SPACE },
+        &[],
+        T0 + 1,
+        None,
+    );
+    target
+        .append_record(&SignedRecord::CapabilityGrant { grant: emptying }, base)
+        .await
+        .expect("the held write appends");
+    target.commit().await.expect("the held write commits");
+    drop(locked);
+
+    let reaction = dispatch.await.expect("the dispatch task joins");
+    assert_eq!(
+        reaction,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "the refusing Space's verdict refuses the frame"
+    );
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        2,
+        "the refusing Space holds only the setup grant and our revoking grant: the frame wrote nothing"
+    );
+    assert_eq!(
+        store.records(OTHER_SPACE).await.unwrap().len(),
+        1,
+        "and the Space that would have admitted it is not written either: one frame is one write"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The in-memory graph the fixture computes digests against
 // ---------------------------------------------------------------------------
