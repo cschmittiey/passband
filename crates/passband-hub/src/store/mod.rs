@@ -219,6 +219,7 @@ impl HubStore {
             cursor: cursor_from_row(epoch, seq)?,
             governance_head: governance_head.map(id_from_row).transpose()?,
             self_url: self.self_url.clone(),
+            admitted_at_ms: None,
         })
     }
 }
@@ -249,6 +250,17 @@ pub(super) struct SpaceWrite {
     governance_head: Option<NodeId>,
     /// This Hub's own URL, copied from the store.
     self_url: Option<Arc<str>>,
+    /// The Hub clock the governance verdict for this write ran on, when the
+    /// write is a governance one.
+    ///
+    /// Every event this write appends carries it as `space_events.admitted_at_ms`
+    /// so a rebuild judges the row at the *same* millisecond the verdict did, not
+    /// at the database's transaction-start `created_at` (which is later, on
+    /// another clock). See `crate::store::authority_load`. `None` for a write
+    /// that makes no governance verdict — a Post, a seed, an MLS append — and
+    /// then replay falls back to `created_at`, which is what it always meant for
+    /// those rows.
+    admitted_at_ms: Option<i64>,
 }
 
 /// One Space's write lock, held open while a caller decides and appends.
@@ -267,7 +279,7 @@ pub struct LockedSpace {
 
 impl LockedSpace {
     /// The Space this lock covers.
-    pub(crate) const fn space(&self) -> SpaceId {
+    pub fn space(&self) -> SpaceId {
         self.write.id
     }
 
@@ -275,8 +287,21 @@ impl LockedSpace {
     ///
     /// A verdict computed from [`Self::authority`] describes exactly this prefix,
     /// which is why the appends below can check it against the state they write.
-    pub(crate) const fn base(&self) -> StreamCursor {
+    pub fn base(&self) -> StreamCursor {
         self.base
+    }
+
+    /// The Hub clock the verdict for this write ran on.
+    ///
+    /// Recorded on every event the write appends, so a rebuild judges the row at
+    /// the same millisecond the verdict did
+    /// ([`crate::store::authority_load`]). It is taken when the lock is opened,
+    /// which is the only place that can guarantee it is not later than the
+    /// verdict that reads [`Self::authority`] — the verdict runs under this lock.
+    pub fn admitted_at_ms(&self) -> i64 {
+        self.write
+            .admitted_at_ms
+            .expect("a locked Space always records its verdict clock")
     }
 
     /// Rebuilds this Space's authority inside the lock.
@@ -313,7 +338,7 @@ impl LockedSpace {
     /// # Errors
     /// [`StoreError::StalePlan`] when the Space moved since `base`, or a database
     /// failure.
-    pub(crate) async fn append_record(
+    pub async fn append_record(
         &mut self,
         record: &SignedRecord,
         base: StreamCursor,
@@ -337,7 +362,7 @@ impl LockedSpace {
     ///
     /// # Errors
     /// A database failure. The rows written under this lock are lost.
-    pub(crate) async fn commit(self) -> Result<(), StoreError> {
+    pub async fn commit(self) -> Result<(), StoreError> {
         self.write.tx.commit().await?;
         Ok(())
     }
@@ -350,7 +375,8 @@ impl LockedSpace {
 }
 
 impl HubStore {
-    /// Takes the write locks of `spaces`, in ascending `SpaceId` order.
+    /// Takes the write locks of `spaces`, in ascending `SpaceId` order, recording
+    /// the Hub clock the caller's verdicts will run on.
     ///
     /// Ascending order is the deadlock rule: two sessions that lock the same pair
     /// always take them in the same sequence, so neither can wait on the other's
@@ -358,12 +384,19 @@ impl HubStore {
     /// makes a multi-Space frame's all-or-nothing rule hold against concurrency and
     /// not merely against the sequential cases a test can script.
     ///
+    /// `now_ms` is the verdict clock. It is written on every event these locks
+    /// append, so a rebuild judges the row at the same millisecond the verdict did
+    /// rather than at the database's later transaction-start `created_at`. It is
+    /// taken **by the caller before the locks** so every Space in one frame shares
+    /// it — a frame is one verdict, so it is one admission time.
+    ///
     /// # Errors
     /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure. No lock
     /// is left held on error: the already-opened transactions are dropped.
-    pub(crate) async fn lock_spaces(
+    pub async fn lock_spaces_at(
         &self,
         spaces: &[SpaceId],
+        now_ms: i64,
     ) -> Result<Vec<LockedSpace>, StoreError> {
         let mut ordered = spaces.to_vec();
         ordered.sort_unstable();
@@ -373,6 +406,7 @@ impl HubStore {
             let mut write = self.write_space(space).await?;
             write.require_visibility(false)?;
             write.require_active().await?;
+            write.admitted_at_ms = Some(now_ms);
             let base = write.cursor();
             locked.push(LockedSpace { write, base });
         }
@@ -428,13 +462,17 @@ impl SpaceWrite {
     }
 
     async fn event(&mut self, seq: i64, kind: EventKind, cbor: &[u8]) -> Result<(), StoreError> {
-        sqlx::query("INSERT INTO space_events (space_id, seq, event_kind, payload_cbor) VALUES ($1, $2, $3, $4)")
-            .bind(self.id.0.as_slice())
-            .bind(seq)
-            .bind(kind as i16)
-            .bind(cbor)
-            .execute(&mut *self.tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO space_events (space_id, seq, event_kind, payload_cbor, admitted_at_ms)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(seq)
+        .bind(kind as i16)
+        .bind(cbor)
+        .bind(self.admitted_at_ms)
+        .execute(&mut *self.tx)
+        .await?;
         Ok(())
     }
 }

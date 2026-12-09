@@ -704,14 +704,15 @@ impl SpaceWrite {
         signed: &VerifiedNamingOp,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO space_events (space_id, seq, event_kind, naming_op_id, payload_cbor)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO space_events (space_id, seq, event_kind, naming_op_id, payload_cbor, admitted_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(self.id.0.as_slice())
         .bind(seq)
         .bind(EventKind::Naming as i16)
         .bind(signed.op.op_id.as_slice())
         .bind(signed.cbor())
+        .bind(self.admitted_at_ms)
         .execute(&mut *self.tx)
         .await?;
         Ok(())

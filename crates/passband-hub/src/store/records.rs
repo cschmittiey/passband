@@ -88,16 +88,21 @@ impl HubStore {
         Ok(seq)
     }
 
-    /// Opens one Space's write lock into a [`crate::store::LockedSpace`].
+    /// Opens one Space's write lock into a [`crate::store::LockedSpace`], stamping
+    /// `now_ms` as the verdict clock every event it appends carries.
     ///
     /// The single-Space governance paths use this so their verdict and their append
     /// happen under one lock. See [`crate::store::LockedSpace`].
     ///
     /// # Errors
     /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure.
-    pub async fn lock_one(&self, space: SpaceId) -> Result<crate::store::LockedSpace, StoreError> {
+    pub async fn lock_one(
+        &self,
+        space: SpaceId,
+        now_ms: i64,
+    ) -> Result<crate::store::LockedSpace, StoreError> {
         let spaces = [space];
-        let mut locked = self.lock_spaces(&spaces).await?;
+        let mut locked = self.lock_spaces_at(&spaces, now_ms).await?;
         locked
             .pop()
             .ok_or(StoreError::InvalidRow("a lock set with no Space"))
@@ -215,14 +220,15 @@ impl SpaceWrite {
         }
         let seq = self.next_seq().await?;
         sqlx::query(
-            "INSERT INTO space_events (space_id, seq, event_kind, payload_cbor, record_digest)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO space_events (space_id, seq, event_kind, payload_cbor, record_digest, admitted_at_ms)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(self.id.0.as_slice())
         .bind(seq)
         .bind(EventKind::Record as i16)
         .bind(&cbor)
         .bind(digest.as_bytes().as_slice())
+        .bind(self.admitted_at_ms)
         .execute(&mut *self.tx)
         .await?;
         Ok(seq)

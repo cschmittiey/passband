@@ -95,6 +95,12 @@ pub struct LiveConfig {
     pub limits: crate::ratelimit::AttemptLimits,
     /// Guest stream caps.
     pub guests: crate::fanout::GuestConfig,
+    /// A pinned Hub clock, for tests that need a deterministic admission time.
+    ///
+    /// `None` is the real clock ([`clock_ms`]). A test sets this to prove a
+    /// boundary exactly — a grant expiring at `E` and a verdict at `E - 1` — which
+    /// no real clock can reproduce reliably. Production never sets it.
+    pub now_ms: Option<i64>,
 }
 
 impl Default for LiveConfig {
@@ -103,6 +109,7 @@ impl Default for LiveConfig {
             delta_window: DEFAULT_DELTA_WINDOW,
             limits: crate::ratelimit::AttemptLimits::default(),
             guests: crate::fanout::GuestConfig::default(),
+            now_ms: None,
         }
     }
 }
@@ -765,4 +772,15 @@ pub fn clock_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or_default()
+}
+
+impl LiveHub {
+    /// The Hub clock this Hub judges with.
+    ///
+    /// The real clock, or [`LiveConfig::now_ms`] when a test pinned one. Every
+    /// governance verdict reads it, and the write it appends records the same value
+    /// in `space_events.admitted_at_ms` so a rebuild judges the row identically.
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.config.now_ms.unwrap_or_else(clock_ms)
+    }
 }

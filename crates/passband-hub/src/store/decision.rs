@@ -89,6 +89,12 @@ impl HubStore {
     /// Commits a decided proposal's objects atomically, under the Space write
     /// lock.
     ///
+    /// This is the self-contained form: it opens the lock and then commits. A
+    /// caller that has to *decide* against the same prefix must use
+    /// [`Self::commit_decision_in`] instead, with a lock it took before the
+    /// verdict — otherwise the decision is planned against one prefix and written
+    /// against another.
+    ///
     /// The order inside the transaction is the order a reader replays: the
     /// decision node first, so a stream reader sees the decision before the effect
     /// it authorized; then the naming op; then the modlog row. Reversing it would
@@ -108,15 +114,32 @@ impl HubStore {
         space: SpaceId,
         commit: &DecisionCommit<'_>,
     ) -> Result<DecisionAck, StoreError> {
+        let locked = self.lock_one(space, crate::hub::clock_ms()).await?;
+        self.commit_decision_in(locked, commit).await
+    }
+
+    /// [`Self::commit_decision`] on a lock the caller already holds.
+    ///
+    /// The live decision path uses this so the graph and authority it planned
+    /// against, the cursor it checked, and the transaction it writes are one
+    /// prefix. `commit.base` must be the cursor that lock was taken at.
+    ///
+    /// # Errors
+    /// As [`Self::commit_decision`].
+    pub(crate) async fn commit_decision_in(
+        &self,
+        locked: crate::store::LockedSpace,
+        commit: &DecisionCommit<'_>,
+    ) -> Result<DecisionAck, StoreError> {
+        let space = locked.space();
         let envelope = &commit.decision.wire().envelope;
         if envelope.space_id != space {
             return Err(StoreError::WrongSpace);
         }
-        let mut write = self.write_space(space).await?;
-        // r[impl req-cry-06]
-        write.require_visibility(false)?;
-        // r[impl req-syn-09]
-        write.require_active().await?;
+        // The lock already checked visibility and the governance fence
+        // (`lock_spaces_at`); re-checking here would read the fence a second time
+        // for no extra safety.
+        let mut write = locked.into_write();
         write.require_cursor(commit.base)?;
 
         // The proposal the decision names must already be stored: a decision for a

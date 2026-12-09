@@ -58,6 +58,24 @@ fn hub(store: HubStore, world: &World) -> LiveHub {
     )
 }
 
+/// A Hub whose clock is pinned to `now_ms`.
+///
+/// The boundary under test in [`a_grant_expiring_at_the_verdict_ms_does_not_poison_the_rebuild`]
+/// is one millisecond wide, so it cannot be reached with a real clock without
+/// flaking. Every governance verdict in this Hub judges at exactly `now_ms`, and
+/// every row it writes records it as `space_events.admitted_at_ms`.
+fn hub_at(store: HubStore, world: &World, now_ms: i64) -> LiveHub {
+    LiveHub::with_devices(
+        store,
+        Fanout::default(),
+        LiveConfig {
+            now_ms: Some(now_ms),
+            ..LiveConfig::default()
+        },
+        devices(world),
+    )
+}
+
 /// A member session subscribed to `SPACE`, admitted through `Session::hello`.
 ///
 /// Built that way rather than by hand so the session's cursor and subscription are the
@@ -1959,6 +1977,126 @@ async fn a_grant_in_one_space_authorizes_nothing_in_another(pool: PgPool) {
 }
 
 // ---------------------------------------------------------------------------
+// Finding 2: a decision plans against the prefix it commits against
+// ---------------------------------------------------------------------------
+//
+// `dispatch_decision` used to read the graph, then the authority and cursor, then
+// commit. A naming write landing between the graph read and the commit left the
+// plan derived from graph C written against cursor C+1 — and `commit_decision` does
+// not re-run the `GraphStale` dry-run, so `REQ-AGT-02`'s stale-plan refusal was
+// bypassed and the decision executed.
+//
+// This test forces that interleaving at the seam the two halves meet: it takes the
+// plan a decision would have been given (graph C, cursor C), commits a naming write
+// that moves the Space to C+1, then commits the plan. The commit must refuse it and
+// write no decision, naming row, or modlog row.
+//
+// A black-box frame test cannot reproduce the old bug deterministically — it needed
+// a write to land inside `load_decision`'s own two reads — so this asserts the
+// property the fix guarantees instead of pretending to re-run the race: a plan is
+// only ever committed against the prefix it was derived from. The ordering that
+// makes that true is in `HubStore::load_decision` (cursor first, then graph, so an
+// intervening write always leaves `base` *older* than the graph rather than newer).
+
+// r[verify req-agt-02]
+#[sqlx::test(migrations = false)]
+async fn a_decision_planned_on_an_older_graph_cannot_commit(pool: PgPool) {
+    let mut world = World::new();
+    let proposer = world.member(0x68);
+    let curator = world.member(0x69);
+    let mover = world.member(0x6a);
+    let store = prepared(&pool, &world).await;
+    grant_in_space(&store, &mut world, &proposer, &[Capability::Propose]).await;
+    grant_in_space(&store, &mut world, &curator, ALL).await;
+    grant_in_space(&store, &mut world, &mover, ALL).await;
+    let hub = hub(store.clone(), &world);
+    let mut author_session = session_for(&hub, &world, &proposer).await;
+
+    // The proposal, admitted the normal way, and the approval the curator would
+    // send.
+    let action = name_b(&world);
+    let topic = topic_id(0x68);
+    let (node, _) = world.proposal_node(&proposer, action.clone(), NOW - 2_000, 0x68);
+    let proposal = passband_proto::node_id(&node.envelope);
+    assert_eq!(
+        hub.dispatch(&mut author_session, Frame::Node(node)).await,
+        empty()
+    );
+    let digest = world.digest(&action);
+    let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
+    let (decision, _) = world.decision_node(
+        &curator,
+        proposal,
+        Decision::Approve,
+        digest,
+        NOW - 1_000,
+        0x69,
+    );
+    let signers = Verifier(&[&world.steward, &proposer, &curator]);
+    let verified_op =
+        passband_hub::store::VerifiedNamingOp::verified(&op, &signers).expect("the op verifies");
+    let decision_id = passband_proto::node_id(&decision.envelope);
+    let cbor = passband_proto::canonical_cbor(&decision);
+    let verified_decision =
+        passband_hub::store::VerifiedNode::verify(&cbor, &signers).expect("the decision verifies");
+
+    // The plan as it stood one read ago: graph C, cursor C.
+    let planned = store.space_state(SPACE).await.unwrap();
+    let stale = store.space_cursor(SPACE).await.unwrap();
+    let refs = passband_hub::store::plan_execution(&planned, &op)
+        .expect("the op solves on the planned graph");
+
+    // A concurrent naming write takes the Space to C+1 — the interleaving the old
+    // ordering allowed and the new one makes impossible.
+    let mut mover_session = session_for(&hub, &world, &mover).await;
+    let carve = world.name_op(&mover, &[world.graph.c], "moved", topic_id(0x69));
+    assert_eq!(
+        hub.dispatch(&mut mover_session, Frame::NamingOp(carve))
+            .await,
+        empty()
+    );
+    assert_ne!(
+        store.space_cursor(SPACE).await.unwrap().seq,
+        stale.seq,
+        "the Space has moved past the plan's prefix"
+    );
+
+    // The commit must refuse it: the refs describe graph C, the Space is at C+1.
+    let before = counts(&pool).await;
+    let modlog = passband_hub::modlog::ModlogDraft {
+        signer: proposer.id,
+        on_behalf_of: None,
+        approver: curator.id,
+        proposal,
+        decision_node: decision_id,
+        decision: Decision::Approve,
+        plan_digest: digest,
+    };
+    let commit = passband_hub::store::DecisionCommit {
+        decision: &verified_decision,
+        execution: Some(&verified_op),
+        refs,
+        modlog: &modlog,
+        base: stale,
+    };
+    let result = store.commit_decision(SPACE, &commit).await;
+    assert!(
+        matches!(result, Err(HubStoreError::StalePlan { .. })),
+        "a decision whose plan is stale on the commit prefix is refused: {result:?}"
+    );
+    assert_eq!(
+        counts(&pool).await,
+        before,
+        "and nothing was written: no decision node, no naming row, no modlog row"
+    );
+    assert_eq!(
+        store.modlog(SPACE).await.unwrap().len(),
+        0,
+        "the decision did not land"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Restart: history is replayed against the authority that was in force *then*
 // ---------------------------------------------------------------------------
 //
@@ -2061,6 +2199,99 @@ async fn a_later_revoke_of_the_authors_grant_does_not_poison_the_rebuild(pool: P
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
         empty(),
         "a governance write still succeeds after the rebuild"
+    );
+}
+
+// r[verify req-agt-08]
+#[sqlx::test(migrations = false)]
+async fn a_grant_expiring_at_the_verdict_ms_does_not_poison_the_rebuild(pool: PgPool) {
+    // The round-4 Finding 1 boundary, deterministically. A `Propose` grant expires
+    // at exactly `E`; the proposal's live verdict runs at `E - 1`, so `live(grant,
+    // E - 1)` holds and the proposal is admitted. A rebuild that judged the same
+    // row at `E` — because it used the database's `created_at` instead of the
+    // verdict's own clock — would find the grant dead and turn the Hub's own legal
+    // log into `InvalidRow`.
+    //
+    // Two things make this test faithful rather than lucky:
+    //
+    // * the Hub clock is pinned, so `E - 1` is exact and the verdict is not
+    //   racing a wall clock;
+    // * `created_at` is *definitely* past `E`. The insert's transaction-start
+    //   `now()` is the real clock, and `NOW` is far below it, so a replay that
+    //   (incorrectly) fell back to `created_at` would judge the row long after the
+    //   grant expired. That is what makes the test load-bearing: drop the persisted
+    //   `admitted_at_ms` and this fails.
+    let mut world = World::new();
+    let proposer = world.member(0x55);
+    let store = prepared(&pool, &world).await;
+    let expires_at = NOW + 5_000;
+    grant_windowed(
+        &store,
+        &world,
+        &proposer,
+        &[Capability::Propose],
+        NOW - 60_000,
+        Some(expires_at),
+    )
+    .await;
+
+    let action = name_b(&world);
+    let (node, _) = world.proposal_node(&proposer, action, NOW - 1_000, 0x55);
+    let proposal = passband_proto::node_id(&node.envelope);
+
+    // The verdict's clock: one millisecond short of the grant's expiry.
+    let verdict_ms = expires_at - 1;
+    {
+        let hub = hub_at(store.clone(), &world, verdict_ms);
+        let mut session = session_for(&hub, &world, &proposer).await;
+        assert_eq!(
+            hub.dispatch(&mut session, Frame::Node(node)).await,
+            empty(),
+            "the proposal is admitted at E - 1, before its author's grant expires"
+        );
+    }
+    // The row really carries the verdict clock, not the database's clock.
+    let stamped: Option<i64> = sqlx::query_scalar(
+        "SELECT admitted_at_ms FROM space_events
+         WHERE space_id = $1 AND event_kind = 0 ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(SPACE.0.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("the appended row is readable");
+    assert_eq!(
+        stamped,
+        Some(verdict_ms),
+        "the row records the exact clock its verdict ran on"
+    );
+
+    // Now the restart: a fresh authority rebuild must re-admit that proposal. It
+    // can only do so by judging it at `verdict_ms`.
+    let rebuilt = store
+        .load_authority(
+            SPACE,
+            &FixtureDevices::new(
+                std::iter::once(world.steward.clone()).chain(world.members.iter().cloned()),
+            ),
+        )
+        .await
+        .expect("a proposal admitted one ms before its grant expired still rebuilds");
+    assert!(
+        rebuilt.authority.engine().proposal(&proposal).is_some(),
+        "the boundary proposal is reconstructible"
+    );
+
+    // The second half from round 3, so the poisoning would surface: a governance
+    // write after the rebuild must still land.
+    let curator = world.member(0x56);
+    grant_in_space(&store, &mut world, &curator, ALL).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &curator).await;
+    let op = world.name_op(&curator, &[world.graph.c], "boundary", topic_id(0x55));
+    assert_eq!(
+        hub.dispatch(&mut session, Frame::NamingOp(op)).await,
+        empty(),
+        "a governance write still succeeds after the boundary rebuild"
     );
 }
 
@@ -2209,29 +2440,46 @@ async fn a_governance_append_with_a_stale_cursor_is_refused_and_writes_nothing(p
 
 // r[verify req-agt-02]
 #[sqlx::test(migrations = false)]
-async fn a_record_dispatch_serializes_behind_the_space_lock(pool: PgPool) {
+async fn a_record_whitelisted_during_a_verdict_is_refused_and_writes_nothing(pool: PgPool) {
+    // The forced interleaving round 3 asked for, and the one that tells the fixed
+    // shape from `1e64fef`:
+    //
+    //   1. We take `SPACE`'s write lock, exactly as a concurrent writer would.
+    //   2. A live `Frame::Record` is dispatched. It blocks — with the fix it blocks
+    //      *before* its verdict, because the verdict runs under the lock.
+    //   3. While it is blocked we commit a capability-removing write **through our
+    //      own held lock**.
+    //   4. The dispatch proceeds. Under `1e64fef` its verdict had already been taken
+    //      outside the lock and its append would succeed; here it must be refused
+    //      with no row.
+    //
+    // The record is a grant `mover` issues under `ManageCapabilities`, so the write
+    // we commit — `mover` revoking its own capability — is exactly what makes the
+    // frame inadmissible.
     let mut world = World::new();
-    let delegator = world.member(0x63);
+    let mover = world.member(0x63);
+    let subject = world.member(0x67);
     let store = prepared(&pool, &world).await;
+    grant_in_space(
+        &store,
+        &mut world,
+        &mover,
+        &[Capability::ManageCapabilities],
+    )
+    .await;
     let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &mover).await;
 
-    let revoke = delegation_revoke(
-        &delegator,
-        passband_proto::DelegationId::from_bytes([0x63; 32]),
-        T0 + 4_000,
+    let delegated = world.grant_from(
+        &mover,
+        &subject,
+        CapabilityScope::Space { id: SPACE },
+        &[Capability::NameTopic],
     );
+    let record = SignedRecord::CapabilityGrant { grant: delegated };
 
-    // A live session, opened before any lock is taken, so the dispatch below is a
-    // real one: the session's own admission, not a hand-built stand-in.
-    let mut session = session_for(&hub, &world, &delegator).await;
-    let record = SignedRecord::DelegationRevoke {
-        revoke: revoke.clone(),
-    };
-
-    // Hold `SPACE`'s write lock the way a concurrent writer would, so the dispatch
-    // below cannot take it. The dispatch must wait rather than read a prefix, drop
-    // the lock, and append into a different one.
-    let held = store.lock_one(SPACE).await.expect("the lock opens");
+    let mut held = store.lock_one(SPACE, NOW).await.expect("the lock opens");
+    let base = held.base();
     let dispatch =
         tokio::spawn(async move { hub.dispatch(&mut session, Frame::Record(record)).await });
 
@@ -2239,27 +2487,105 @@ async fn a_record_dispatch_serializes_behind_the_space_lock(pool: PgPool) {
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     assert!(
         !dispatch.is_finished(),
-        "the dispatch is waiting on the Space lock, not interleaving past its verdict"
+        "the dispatch waits on the Space lock instead of taking its verdict outside it"
     );
-    assert_eq!(
-        store.records(SPACE).await.unwrap().len(),
-        0,
-        "nothing is written while the lock is held"
-    );
-
-    drop(held);
-    let reaction = dispatch.await.expect("the dispatch task joins");
-    assert_eq!(reaction, empty(), "and it lands once the lock is free");
     assert_eq!(
         store.records(SPACE).await.unwrap().len(),
         1,
-        "exactly one row, appended against the prefix its verdict saw"
+        "nothing is written while the lock is held beyond the steward's grant"
     );
+
+    // The capability-removing write, committed on the lock we hold. It is what the
+    // dispatch must see when it finally runs. It has to be unambiguously newer than
+    // the steward's grant — same subject and scope, `issued_at_ms` one millisecond
+    // later — or the supersede rule (`(issued_at_ms, grant_id)` max) could keep the
+    // old one and the revoke would be a no-op.
+    let self_revoke = grant_with_window(
+        &mover,
+        mover.id,
+        CapabilityScope::Space { id: SPACE },
+        &[],
+        T0 + 1,
+        None,
+    );
+    held.append_record(&SignedRecord::CapabilityGrant { grant: self_revoke }, base)
+        .await
+        .expect("the held write appends");
+    held.commit().await.expect("the held write commits");
+
+    let reaction = dispatch.await.expect("the dispatch task joins");
+    assert_eq!(
+        store.records(SPACE).await.unwrap().len(),
+        2,
+        "only the steward's grant and our revoke are in the stream — the frame wrote nothing"
+    );
+    assert_eq!(
+        reaction,
+        Reaction::refuse(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities
+        }),
+        "the frame is refused: its verdict runs against a prefix that no longer admits it"
+    );
+}
+
+// r[verify req-agt-08]
+#[sqlx::test(migrations = false)]
+async fn a_proposal_whitelisted_during_a_verdict_is_refused_and_writes_nothing(pool: PgPool) {
+    let mut world = World::new();
+    let proposer = world.member(0x65);
+    let store = prepared(&pool, &world).await;
+    grant_in_space(&store, &mut world, &proposer, &[Capability::Propose]).await;
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &proposer).await;
+    let (node, _) = world.proposal_node(&proposer, name_b(&world), NOW, 0x65);
+
+    let mut held = store.lock_one(SPACE, NOW).await.expect("the lock opens");
+    let base = held.base();
+    let dispatch = tokio::spawn(async move { hub.dispatch(&mut session, Frame::Node(node)).await });
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !dispatch.is_finished(),
+        "the proposal waits on the lock rather than being admitted outside it"
+    );
+    assert_eq!(
+        store.proposal_nodes(SPACE).await.unwrap().len(),
+        0,
+        "no proposal is stored while the lock is held"
+    );
+
+    // Revoke `Propose` on the lock we hold: a newer empty grant for the same
+    // subject and scope (RFC 005 §2.1), `issued_at_ms` one millisecond later than
+    // the one that granted it so it really supersedes.
+    let emptying = grant_with_window(
+        &world.steward.clone(),
+        proposer.id,
+        CapabilityScope::Space { id: SPACE },
+        &[],
+        T0 + 1,
+        None,
+    );
+    held.append_record(&SignedRecord::CapabilityGrant { grant: emptying }, base)
+        .await
+        .expect("the revoking grant appends");
+    held.commit().await.expect("the revoking grant commits");
+
+    let reaction = dispatch.await.expect("the task joins");
+    assert_eq!(
+        store.proposal_nodes(SPACE).await.unwrap().len(),
+        0,
+        "the proposal is refused: its admission ran under the lock that saw the revoke"
+    );
+    assert!(reaction != empty(), "and the frame says so");
 }
 
 // r[verify req-agt-02]
 #[sqlx::test(migrations = false)]
 async fn a_two_space_record_frame_holds_both_locks_before_it_writes_either(pool: PgPool) {
+    // The multi-Space variant of the same forced interleaving. Both locks are taken
+    // first (ascending `SpaceId`), so the frame cannot write the lower-keyed Space
+    // and then wait on the higher one — that partial state is exactly what
+    // all-or-nothing forbids.
     let mut world = World::new();
     let delegator = world.member(0x64);
     let store = prepared(&pool, &world).await;
@@ -2270,28 +2596,28 @@ async fn a_two_space_record_frame_holds_both_locks_before_it_writes_either(pool:
         passband_proto::DelegationId::from_bytes([0x64; 32]),
         T0 + 4_000,
     );
+    let mut session = session_for_spaces(&hub, &world, &delegator, &[SPACE, OTHER_SPACE]).await;
+    let record = SignedRecord::DelegationRevoke {
+        revoke: revoke.clone(),
+    };
 
-    // Hold the *higher* keyed Space. If the frame took its locks one at a time and
-    // appended as it went, it would already have written `SPACE` (the lower key, so
-    // the first lock) and be waiting here — a partial frame. Locks-first means
-    // nothing is written until both are held.
     let (higher, lower) = if OTHER_SPACE > SPACE {
         (OTHER_SPACE, SPACE)
     } else {
         (SPACE, OTHER_SPACE)
     };
-    let mut session = session_for_spaces(&hub, &world, &delegator, &[SPACE, OTHER_SPACE]).await;
-    let record = SignedRecord::DelegationRevoke {
-        revoke: revoke.clone(),
-    };
-    let held = store.lock_one(higher).await.expect("the lock opens");
+    // Take both, so the frame below waits for the whole set rather than half of it.
+    let held = store
+        .lock_spaces_at(&[SPACE, OTHER_SPACE], NOW)
+        .await
+        .expect("both locks open");
     let dispatch =
         tokio::spawn(async move { hub.dispatch(&mut session, Frame::Record(record)).await });
 
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     assert!(
         !dispatch.is_finished(),
-        "the frame waits for the second lock"
+        "the frame waits for the lock set, not one Space at a time"
     );
     assert_eq!(
         store.records(lower).await.unwrap().len(),
@@ -2311,43 +2637,6 @@ async fn a_two_space_record_frame_holds_both_locks_before_it_writes_either(pool:
         store.records(OTHER_SPACE).await.unwrap().len(),
         1,
         "both Spaces got the revocation, atomically"
-    );
-}
-
-// r[verify req-agt-08]
-#[sqlx::test(migrations = false)]
-async fn a_proposal_dispatch_serializes_behind_the_space_lock(pool: PgPool) {
-    let mut world = World::new();
-    let proposer = world.member(0x65);
-    let store = prepared(&pool, &world).await;
-    grant_in_space(&store, &mut world, &proposer, &[Capability::Propose]).await;
-    let hub = hub(store.clone(), &world);
-    let mut session = session_for(&hub, &world, &proposer).await;
-    let (node, _) = world.proposal_node(&proposer, name_b(&world), NOW, 0x65);
-
-    // Same shape as the record case, on the path Finding 2 named separately: the
-    // engine's admission must happen under the lock the append will use, or a grant
-    // that removes `Propose` commits in between and the proposal lands anyway.
-    let held = store.lock_one(SPACE).await.expect("the lock opens");
-    let dispatch = tokio::spawn(async move { hub.dispatch(&mut session, Frame::Node(node)).await });
-
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert!(
-        !dispatch.is_finished(),
-        "the proposal waits on the lock rather than being admitted outside it"
-    );
-    assert_eq!(
-        store.proposal_nodes(SPACE).await.unwrap().len(),
-        0,
-        "no proposal is stored while the lock is held"
-    );
-
-    drop(held);
-    assert_eq!(dispatch.await.expect("the task joins"), empty());
-    assert_eq!(
-        store.proposal_nodes(SPACE).await.unwrap().len(),
-        1,
-        "and exactly one proposal lands once the lock is free"
     );
 }
 

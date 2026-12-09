@@ -12,10 +12,12 @@
 //!
 //! Authority is loaded from the Space's own stream
 //! ([`crate::store::HubStore::load_authority`]) and `now_ms` is
-//! [`crate::hub::clock_ms`]. Nothing here reads a signer-chosen timestamp to decide
-//! whether a principal may act: a lapsed grant cannot be revived by backdating, and
-//! judging a decision at its author's clock is that same hole with extra steps
-//! (RFC 005 §4, `REQ-AGT-07`, `REQ-AGT-08`).
+//! [`LiveHub::now_ms`] — the Hub clock. Nothing here reads a signer-chosen timestamp
+//! to decide whether a principal may act: a lapsed grant cannot be revived by
+//! backdating, and judging a decision at its author's clock is that same hole with
+//! extra steps (RFC 005 §4, `REQ-AGT-07`, `REQ-AGT-08`). The value each verdict used
+//! is recorded on the rows it writes, so replay re-judges them at the same
+//! millisecond rather than at the database's later `created_at`.
 //!
 //! # How a decision and its execution meet
 //!
@@ -23,7 +25,9 @@
 //! together — they are two frame variants — so a client that approves a naming
 //! action sends the op with `proposal_ref` set and then the decision. The Hub
 //! verifies the op when it arrives ([`LiveHub::hold_execution`]) and applies it
-//! inside the decision's transaction ([`crate::store::HubStore::commit_decision`]).
+//! inside the decision's transaction
+//! ([`crate::store::HubStore::commit_decision_in`], on the lock the verdict was
+//! taken under).
 //!
 //! If the op never arrived, the decision is **refused**: the engine reports
 //! `ExecutionMismatch`, nothing is written, and a client retries both frames. That
@@ -41,7 +45,7 @@ use passband_proto::{
 
 use crate::admission::ClaimedDevice;
 use crate::authority::AdmissionError;
-use crate::hub::{LiveHub, clock_ms};
+use crate::hub::LiveHub;
 use crate::prompts::PromptBook;
 use crate::proposals::{ProposalError, Targets};
 use crate::session::{Reaction, Session};
@@ -158,8 +162,8 @@ impl LiveHub {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         }
         let devices = Verified::new(self.devices.clone());
-        let now_ms = clock_ms();
-        let mut locked = match self.store.lock_one(space).await {
+        let now_ms = self.now_ms();
+        let mut locked = match self.store.lock_one(space, now_ms).await {
             Ok(locked) => locked,
             Err(error) => return refusal(error),
         };
@@ -213,10 +217,19 @@ impl LiveHub {
     /// Admits a `ProposalDecision` and commits its execution atomically
     /// (`REQ-AGT-02`, `REQ-AGT-04`).
     ///
-    /// Order: load the graph once, load the authority, take any held execution op,
-    /// run the engine on a clone of that graph, derive the op's Layer 2 rows from the
-    /// same graph, then commit decision + op + refs + modlog in one transaction. A
-    /// refusal at any step writes nothing.
+    /// Order: take the Space lock, rebuild the authority and read the graph **under
+    /// it**, take any held execution op, run the engine on a clone of that graph,
+    /// derive the op's Layer 2 rows from the same graph, then commit decision + op +
+    /// refs + modlog in the transaction that lock already holds. A refusal at any
+    /// step writes nothing.
+    ///
+    /// Doing all of this under one lock is the difference between a plan and a
+    /// guess. Reading the graph, then the authority, then committing was three
+    /// separate prefixes: a naming write landing between the graph read and the
+    /// commit left the plan derived from graph C written against cursor C+1, and
+    /// because `commit_decision` does not re-run the `GraphStale` dry-run, a
+    /// proposal that was stale on the real prefix could execute. Under the lock
+    /// there is no prefix to disagree about.
     async fn dispatch_decision(&self, space: SpaceId, verified: &VerifiedNode<'_>) -> Reaction {
         let Some(bytes) = verified.wire().payload.as_deref() else {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
@@ -227,20 +240,20 @@ impl LiveHub {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         };
         let devices = Verified::new(self.devices.clone());
-        let now_ms = clock_ms();
-        // Read once: the engine's staleness re-run and the committed refs must be the
-        // same read, or "the plan the approver saw" and "the plan that was applied"
-        // could be different plans.
-        let LoadedDecision { authority, graph } =
-            match self.store.load_decision(space, &devices).await {
-                Ok(loaded) => loaded,
-                Err(error) => return refusal(error),
-            };
-        let loaded = &authority;
+        let now_ms = self.now_ms();
+        let mut locked = match self.store.lock_one(space, now_ms).await {
+            Ok(locked) => locked,
+            Err(error) => return refusal(error),
+        };
+        let loaded = match loaded_under_lock(&self.store, &mut locked, &devices).await {
+            Ok(loaded) => loaded,
+            Err(error) => return refusal(error),
+        };
+        let LoadedDecision { authority, graph } = loaded;
         // `UpdateTopicPrompt` executes into a prompt book this schema has no table for
         // (#80 item 4). Recording the decision without the text would claim an effect
         // that did not land, so it is refused until a prompt record exists.
-        if let Some(record) = loaded.authority.engine().proposal(&decision.proposal)
+        if let Some(record) = authority.authority.engine().proposal(&decision.proposal)
             && let passband_proto::ProposedAction::UpdateTopicPrompt { .. } = record.payload.action
         {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
@@ -273,7 +286,7 @@ impl LiveHub {
             verified,
             &decision,
             &devices,
-            loaded,
+            &authority,
             graph,
             now_ms,
             execution.as_ref().map(VerifiedNamingOp::record),
@@ -286,9 +299,9 @@ impl LiveHub {
             execution: execution.as_ref(),
             refs,
             modlog: &outcome.modlog,
-            base: loaded.cursor,
+            base: authority.cursor,
         };
-        match self.store.commit_decision(space, &commit).await {
+        match self.store.commit_decision_in(locked, &commit).await {
             Ok(_) => {
                 self.announce(space).await;
                 Reaction::default()
@@ -366,7 +379,7 @@ impl LiveHub {
         proposal: passband_proto::NodeId,
     ) -> Reaction {
         let devices = Verified::new(self.devices.clone());
-        let now_ms = clock_ms();
+        let now_ms = self.now_ms();
         let LoadedDecision { authority, graph } =
             match self.store.load_decision(space, &devices).await {
                 Ok(loaded) => loaded,
@@ -480,9 +493,10 @@ impl LiveHub {
             });
         }
         let devices = Verified::new(self.devices.clone());
-        let now_ms = clock_ms();
-        // Every target Space's lock, held for the whole verdict-then-append pass.
-        let mut locked = match self.store.lock_spaces(&targets).await {
+        let now_ms = self.now_ms();
+        // Every target Space's lock, held for the whole verdict-then-append pass, and
+        // stamped with the one `now_ms` this frame is judged at.
+        let mut locked = match self.store.lock_spaces_at(&targets, now_ms).await {
             Ok(locked) => locked,
             Err(error) => return refusal(error),
         };
@@ -641,13 +655,13 @@ impl LiveHub {
         if let Some(proposal) = op.proposal_ref {
             return self.hold_execution(space, &verified, proposal).await;
         }
-        let now_ms = clock_ms();
+        let now_ms = self.now_ms();
         // A direct naming op is a write, so its capability check and the plan it
         // justifies have to run under the Space lock: a grant that removes the
         // capability could otherwise commit between the check and `apply_naming`, and
         // the op would land on a prefix that refuses it. `apply_naming` re-checks the
         // same cursor inside this transaction.
-        let mut locked = match self.store.lock_one(space).await {
+        let mut locked = match self.store.lock_one(space, now_ms).await {
             Ok(locked) => locked,
             Err(error) => return refusal(error),
         };
@@ -731,6 +745,31 @@ impl LiveHub {
             Err(error) => refusal(error),
         }
     }
+}
+
+/// The authority and Layer 2 graph of a Space, both read through a lock the caller
+/// already holds.
+///
+/// The point of taking the lock first is that these two reads and the write that
+/// follows describe one prefix: there is no window for a naming write to land
+/// between the graph the plan was derived from and the cursor the commit checks.
+/// The cursor returned is the lock's own base
+/// ([`crate::store::LockedSpace::base`]), read under the lock itself, so
+/// `commit_decision_in` verifies exactly the prefix these reads saw.
+async fn loaded_under_lock(
+    store: &crate::store::HubStore,
+    locked: &mut crate::store::LockedSpace,
+    devices: &Verified,
+) -> Result<LoadedDecision, StoreError> {
+    let authority = locked.authority(store, devices).await?;
+    let graph = locked.state().await?;
+    Ok(LoadedDecision {
+        authority: LoadedAuthority {
+            authority,
+            cursor: locked.base(),
+        },
+        graph,
+    })
 }
 
 /// Maps an engine refusal to the wire code the client is sent.

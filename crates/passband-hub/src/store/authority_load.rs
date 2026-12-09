@@ -17,13 +17,24 @@
 //! into "all records, then all proposals" would put a proposal after a grant that
 //! arrived later, which is not the log the Hub committed.
 //!
-//! Each event is judged at **its own recorded admission time**, the
-//! `space_events.created_at` the Hub wrote when it took the row, not at the clock
-//! of the rebuild. History was admitted against the authority in force *then*: a
-//! grant that has since been revoked or has since expired was live when the
-//! proposal it authorized arrived, and judging it at now would turn a legal log
-//! into `InvalidRow` and poison every later governance write that has to rebuild.
-//! That is the difference between replaying a log and re-deciding it.
+//! Each event is judged at **its own recorded verdict time** — the Hub clock the
+//! live verdict ran on (`space_events.admitted_at_ms`) — not at the database's
+//! `created_at` and not at the clock of the rebuild. History was admitted against
+//! the authority in force *then*: a grant that has since been revoked or has since
+//! expired was live when the proposal it authorized arrived, and judging it at now
+//! would turn a legal log into `InvalidRow` and poison every later governance write
+//! that has to rebuild. That is the difference between replaying a log and
+//! re-deciding it.
+//!
+//! `created_at` alone is not that time. It defaults to PostgreSQL's `now()`, which
+//! is the transaction's **start**, taken after the Hub read its clock and possibly
+//! on a different clock altogether — so an event admitted one millisecond before a
+//! grant expired could be stored with a timestamp past the expiry and fail to
+//! re-admit. The governance paths therefore persist the exact `now_ms` they judged
+//! with ([`crate::store::LockedSpace::admitted_at_ms`]), and this read prefers it.
+//! Rows written by a path that makes no verdict (a seed, a Post, an MLS append)
+//! carry no verdict time and fall back to `created_at`, truncated to the
+//! millisecond so replay never moves a row *later* than it was stored.
 //!
 //! The returned [`StreamCursor`] is where the read stopped, so a write that used it
 //! commits against the same state ([`crate::store::DecisionCommit::base`]).
@@ -84,12 +95,21 @@ impl HubStore {
         space: SpaceId,
         devices: Devices<'_>,
     ) -> Result<LoadedDecision, StoreError> {
-        // Graph first: `space_state` is a `REPEATABLE READ` read, and the authority
-        // load below reads the stream at its own cursor. A row committed between them
-        // makes the cursor newer than the graph, which the commit's `base` check then
-        // refuses rather than mixing the two.
+        // The cursor is read **once, first**, and both halves are then read at it:
+        // the graph through a `REPEATABLE READ` snapshot and the authority through
+        // the cursor this function returns.
+        //
+        // The order matters and used to be wrong. Reading the graph first and the
+        // cursor second meant a row committed between them left `base` *newer* than
+        // the graph, so the commit's `StalePlan` check passed against a prefix the
+        // plan was not derived from — and `commit_decision` does not re-run the
+        // `GraphStale` dry-run, so a proposal that was stale on the real commit
+        // prefix could execute. Reading the cursor first inverts that: any write
+        // that slips in afterwards leaves `base` *older* than the state the graph
+        // was read at, and `require_cursor` refuses it.
+        let base = self.space_cursor(space).await?;
+        let authority = self.load_authority_at(space, base, devices).await?;
         let graph = self.space_state(space).await?;
-        let authority = self.load_authority(space, devices).await?;
         Ok(LoadedDecision { authority, graph })
     }
 
@@ -107,6 +127,20 @@ impl HubStore {
         devices: Devices<'_>,
     ) -> Result<LoadedAuthority, StoreError> {
         let cursor = self.space_cursor(space).await?;
+        self.load_authority_at(space, cursor, devices).await
+    }
+
+    /// [`Self::load_authority`] at an explicit cursor.
+    ///
+    /// The caller that already read the cursor — [`Self::load_decision`] does, so
+    /// its graph and its authority describe one prefix — passes it rather than pay
+    /// a second read that could return a different one.
+    async fn load_authority_at(
+        &self,
+        space: SpaceId,
+        cursor: StreamCursor,
+        devices: Devices<'_>,
+    ) -> Result<LoadedAuthority, StoreError> {
         let mut conn = self.pool.acquire().await?;
         let authority = self.rebuild_authority(&mut conn, space, devices).await?;
         Ok(LoadedAuthority { authority, cursor })
@@ -348,14 +382,21 @@ impl HubStore {
 /// comes from `dag_nodes`, which is also where a purge clears it — the join
 /// preserves the row with `payload_cbor` NULL, which is the legal purged state.
 ///
-/// `created_at` is the Hub-admission time the append stamped, converted to the ms
-/// the engines judge at. Every column here is read, so a row either replays as
-/// itself or fails loudly.
+/// `created_at` is a fallback for a row written by a path that makes no governance
+/// verdict (a seed, a Post, an MLS append); every governance row carries the exact
+/// Hub clock its verdict ran on in `admitted_at_ms`, which is what replay judges at.
+/// `FLOOR`, not a bare cast: a cast rounds, so a row stored at `E - 0.2 ms` would
+/// be judged at `E` and could cross a grant's expiry that the live verdict did not.
+/// Every column here is read, so a row either replays as itself or fails loudly.
 const STREAM_SQL: &str = "SELECT e.seq,
-        -- The admission time as the engines' millisecond clock. `EXTRACT` on a
-        -- TIMESTAMPTZ yields seconds since the epoch in UTC, which is what the
-        -- stored `now()` meant.
-        (EXTRACT(EPOCH FROM e.created_at) * 1000)::bigint AS admitted_at_ms,
+        -- The exact clock the live verdict ran on. `created_at` is only a
+        -- fallback: it is the database's transaction-start time, later than the
+        -- Hub's read and on another clock, and it is truncated rather than
+        -- rounded so replay never judges a row later than it was stored.
+        COALESCE(
+            e.admitted_at_ms,
+            FLOOR(EXTRACT(EPOCH FROM e.created_at) * 1000)::bigint
+        ) AS admitted_at_ms,
         e.payload_cbor AS record_cbor,
         n.kind,
         n.envelope_cbor,
