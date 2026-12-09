@@ -31,6 +31,27 @@ bash "$ROOT/apps/macos/scripts/check-theme.sh"
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
+# RFC 002 §3.4.11's worked vectors are the only evidence §3.4's frame grammar
+# offers, so a vector that disagrees with the grammar is a spec defect, not a
+# typo. This decodes every row with an independent strict canonical-CBOR
+# decoder, checks it against the declared shape and the section's cross-field
+# rules, and checks that the normative prose still agrees with them: acceptance
+# criteria 5, 6, 7, 10, 11 and 14, §3.4.10's exemption header, §3.4.7's refusal
+# and `after_seq` cursor rules, §3.4.4's two key-package refusal triggers, its
+# fetch-answer retention window, §3.4.6's dedup-before-epoch-check ordering,
+# OQ-CRY-11's decided state, §3.4.8's two upload resume paths and its
+# completion-idempotency and unavailable-object rules, REQ-CRY-18's normative
+# text, and §3.4.14's `invited` join role (one role, two frames, REQ-CRY-20).
+# Pure stdlib, no build required.
+step "RFC 002 §3.4.11 vectors and prose match the §3.4.3 grammar"
+python3 "$ROOT/scripts/check-mls-vectors.py"
+
+# The check above is only useful if a defect comes out as a named rule rather
+# than a Python traceback, so its own error handling is tested: each known
+# defect class is reintroduced in memory and must yield a `FAIL` line.
+step "RFC 002 §3.4.11 vector checker reports defects instead of crashing"
+python3 "$ROOT/scripts/check-mls-vectors.py" --self-test
+
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 

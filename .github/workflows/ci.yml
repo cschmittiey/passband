@@ -37,6 +37,21 @@ jobs:
       - name: Verify Apache-2.0 OR MIT vs AGPL-3.0-only boundary
         run: bash scripts/check-licenses.sh
 
+  mls-vectors:
+    name: RFC 002 MLS vectors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # §3.4.11's vectors are the only evidence §3.4's frame grammar offers, so
+      # a vector that contradicts the grammar is a spec defect. Pure stdlib
+      # Python: no cargo, no network, no secrets, a few milliseconds.
+      - name: Decode every vector against the §3.4.3 grammar
+        run: python3 scripts/check-mls-vectors.py
+      # Proves the check above fails with a named rule rather than a traceback,
+      # by reintroducing each known defect class in memory.
+      - name: The checker reports defects instead of crashing
+        run: python3 scripts/check-mls-vectors.py --self-test
+
   spec-coverage:
     name: RFC spec coverage
     runs-on: ubuntu-latest
