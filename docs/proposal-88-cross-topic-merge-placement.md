@@ -11,13 +11,13 @@ the §5 clarification below has to amend. Landing a second rewrite of that
 paragraph in another PR would make both unreviewable, so the contract change is
 spelled out here and left for the owner to apply — or to reject — as one piece.
 This is the *only* line that forces the separation, and it is worth being exact
-about the rest, because offsets in a sibling PR move on every one of its commits
-so the citations below are by quoted text and PR head rather than by line number
-(#83 head `a83e6fd`): #83's other RFC 003 hunk rewrites the `mls_key_packages`
-and `mls_messages` rows of §2.3's schema list, so the `merge_homes` row beside
-them is untouched context there; and #83's one RFC 001 hunk is the `Refusals
-outside the naming layer` sentence in §4 (`Mls` and its sub-codes), not §5, which
-is where this decision's requirement text would land.
+about the rest. Offsets in a sibling PR move on every one of its commits, so the
+citations below are by quoted text and by the #83 head as it stood when this was
+written, rather than by line number. #83's other RFC 003 hunk rewrites the
+`mls_key_packages` and `mls_messages` rows of §2.3's schema list, so the
+`merge_homes` row beside them is untouched context there; and #83's one RFC 001
+hunk is the `Refusals outside the naming layer` sentence in §4 (`Mls` and its
+sub-codes), not §5, which is where this decision's requirement text would land.
 
 ---
 
@@ -867,12 +867,12 @@ is treated as submission order anywhere in §3.
   moves a node on reversal.
 - **No RFC edits.** Deliberately none. The one hard reason is RFC 003 §2.3's
   "It MUST also deliver Layer 2 state as the verified `SignedNamingOp` suffix"
-  paragraph, which #83 is rewriting in place right now (head `a83e6fd`); the
-  `merge_homes` row is *not* edited by #83 (its other §2.3 hunk rewrites the
-  `mls_key_packages`/`mls_messages` rows of the schema list), and no open PR
-  touches RFC 001 §5 — those could have been edited directly in a smaller diff,
-  and the note at the top says so rather than overstating the collision. The draft
-  text in §5 is for the owner.
+  paragraph, which #83 is rewriting in place right now (at the #83 head when
+  this was written); the `merge_homes` row is *not* edited by #83 (its other
+  §2.3 hunk rewrites the `mls_key_packages`/`mls_messages` rows of the schema
+  list), and no open PR touches RFC 001 §5 — those could have been edited
+  directly in a smaller diff, and the note at the top says so rather than
+  overstating the collision. The draft text in §5 is for the owner to apply.
 - **No claim that sync is implemented.** It is not, for this node shape; the
   defect is reported and pinned by a passing test, which is the honest state. I
   also do not claim the Hub *creates* the anchor — it refuses the merge (§2.5).
