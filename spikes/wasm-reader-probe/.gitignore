@@ -1,0 +1,7 @@
+# Build output from `wasm-bindgen`; regenerate with the commands in README.md.
+# The bundle is ~1.29 MiB raw, which does not belong in Git.
+web/*.wasm
+web/*.js
+web/*.d.ts
+!web/worker.js
+!web/index.html

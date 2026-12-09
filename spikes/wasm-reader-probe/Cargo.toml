@@ -1,0 +1,45 @@
+[package]
+name = "wasm-reader-probe"
+description = "Spike: prove the browser reader's storage surface on wasm32-unknown-unknown (#89)"
+license = "Apache-2.0 OR MIT"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# Standalone: deliberately outside the workspace so this spike's rustc/SQLite
+# requirements cannot leak into the library crates' dependency graph. That
+# isolation is also what lets it use a newer rusqlite than the workspace's
+# `openmls` chain pins (see docs/browser-storage.md, "Why the implementation is
+# blocked").
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The storage candidate this spike evaluates, and the point of the spike:
+# `rusqlite` with its own `ffi-sqlite-wasm-rs` backend. On wasm32-unknown-unknown
+# this routes libsqlite3-sys to `sqlite-wasm-rs` (SQLite compiled against a
+# musl-derived shim instead of libc, with SQLITE_ENABLE_FTS5 on) while keeping the
+# *identical* rusqlite API. The SQL below is copied unmodified from
+# crates/passband-core/src/lib.rs and search.rs.
+rusqlite = { version = "0.42" }
+# OPFS sync-access-handle pool VFS, so a database is a real durable file.
+sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
+wasm-bindgen = "0.2"
+# `#[wasm_bindgen]` on an `async fn` needs this to hand JavaScript a Promise.
+wasm-bindgen-futures = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Naming this turns on sqlite-wasm-rs's `wasm-bindgen` feature, which supplies the
+# host hooks (sleep, randomness, epoch clock) the C code calls out to. Without it
+# the link fails on `rust_sqlite_wasm_host_*` symbols. The version must stay in
+# rusqlite's own range because the crate declares `links = "wsqlite3"`.
+sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+# Shared crates the reader surface actually shares with native. That they build
+# for wasm32-unknown-unknown is part of what this spike demonstrates.
+passband-proto = { path = "../../crates/passband-proto" }
+passband-dag = { path = "../../crates/passband-dag" }
+
+[profile.release]
+opt-level = "s"
+lto = true

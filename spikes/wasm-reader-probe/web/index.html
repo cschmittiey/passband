@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>wasm reader probe (#89)</title>
+<!--
+  Harness page for spikes/wasm-reader-probe.
+
+  The SQLite work runs in a dedicated worker because OPFS sync-access handles
+  are only available there (a main-thread install fails by platform design). The
+  page's only job is to relay the phase from the query string and publish the
+  result where the runner can read it.
+-->
+<script type="module">
+  window.__done = false;
+  const phase = new URLSearchParams(location.search).get('phase') || 'write';
+  const worker = new Worker('./worker.js', { type: 'module' });
+  worker.onmessage = (event) => {
+    window.__result = event.data.result;
+    window.__error = event.data.error;
+    window.__done = true;
+  };
+  worker.onerror = (event) => {
+    window.__error = `worker: ${event.message}`;
+    window.__done = true;
+  };
+  worker.postMessage({ phase });
+</script>

@@ -13,6 +13,13 @@ blake3 = "1.8.9"
 minicbor = { version = "2.3.1", features = ["std"] }
 uuid = { version = "1.26.1", default-features = false, features = ["v7"] }
 
+# `uuid` refuses to compile on `wasm32-unknown-unknown` without a randomness
+# source, because a v7 id embeds one; the `js` feature routes it to the
+# browser's CSPRNG. Target-gated so native keeps exactly the dependency it had
+# (`#89`, RFC 000 §3: the web reader shares this crate).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1.26.1", default-features = false, features = ["v7", "js"] }
+
 [dev-dependencies]
 proptest = "1.9"
 
