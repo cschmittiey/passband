@@ -201,9 +201,26 @@ fails when:
   else, and the window tint is pinned to the primary accent so a purple system
   accent cannot leak into ordinary controls.
 
-The token export has no dark-mode accent values and no line heights yet
-(#93). In dark mode the app uses the exported dark surfaces and ink, and it
-uses the system's line spacing, until the export carries them.
+`docs/design-tokens.json` is generated from `DESIGN.md` by
+`scripts/export-design-tokens.sh` (the exporter is pinned to
+`@google/design.md@0.4.0`); `--check` fails when the export drifts, and
+`check-theme.sh` runs it where `npx` exists.
+
+Dark appearance uses DESIGN.md's documented dark accents — `primary-dark`,
+`primary-fill-dark`, `private-dark`, `signed-ok-dark`, `warning-dark`,
+`danger-dark` — plus the dark sidebar and grouped surfaces, so each accent is
+an exported token rather than a single light value reused on a dark canvas.
+Every type scale carries DESIGN.md's `lineHeight` and the view modifier lays
+text out at it, by adding the difference between that target and the font's own
+line, measured on the font actually used.
+
+What DESIGN.md still does not state, and therefore what the app does not
+invent: a dark secondary/tertiary gray (dark appearance uses the separator gray,
+10-13:1 on the surfaces it is drawn on), a dark soft chip for the warning and
+encryption labels (those chips stay light in both appearances, as DESIGN.md
+pairs them only with the light ink), and a dark selection fill that is visible
+against a card — `accentSoft` still resolves to `surface-dark-elevated` there,
+which is #123's decision to make now that the tokens exist.
 
 ## Screenshots for review
 
@@ -232,7 +249,20 @@ Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
 shell, `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
 inspector and the Command Deck, and `m1-13c/` is the Structure pane: selection
 resolved by core, Preview, the departure stub with its Undo, Rename/Dissolve,
-and the typed refusals inline.
+and the typed refusals inline. `93-dark-tokens/` is not a letter: it is the #93
+design-token evidence — every type scale and a warning chip, in both
+appearances, rendered from the theme sources by
+`scripts/render-theme-samples.swift` (no cargo, no Xcode, so it reproduces at a
+review head where a build is not allowed):
+
+```shell
+swiftc -o /tmp/render-theme-samples \
+  apps/macos/Passband/Theme/Theme.swift \
+  apps/macos/Passband/Theme/ThemeRoles.swift \
+  apps/macos/Passband/Theme/ThemeSupport.swift \
+  apps/macos/scripts/render-theme-samples.swift
+/tmp/render-theme-samples /tmp/theme-samples
+```
 
 The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
 window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed

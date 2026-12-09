@@ -6,11 +6,15 @@ colors:
   primary: "#0062C4"
   primary-fill: "#0071E3"
   primary-soft: "#E8F2FC"
+  primary-dark: "#5EB1FF"
+  primary-fill-dark: "#0A84FF"
   secondary: "#6E6E73"
   tertiary: "#636368"
   neutral: "#FFFFFF"
   surface-grouped: "#F5F5F7"
   surface-sidebar: "#F0F0F2"
+  surface-grouped-dark: "#262628"
+  surface-sidebar-dark: "#2A2A2D"
   surface-dark: "#1E1E20"
   surface-dark-elevated: "#2C2C2F"
   ink: "#1D1D1F"
@@ -18,11 +22,16 @@ colors:
   private: "#8944AB"
   private-fill: "#7D39A0"
   private-soft: "#F6EFFB"
+  private-dark: "#D9A6F5"
+  private-fill-dark: "#BF5AF2"
   signed-ok: "#1F7A36"
   signed-ok-soft: "#E8F7EC"
+  signed-ok-dark: "#30D158"
   warning: "#8A4B00"
   warning-soft: "#FFF4E5"
+  warning-dark: "#FFCC80"
   danger: "#D70015"
+  danger-dark: "#FF3B30"
   highlight: "#FFE58F"
   separator: "#D8D8DC"
 typography:
@@ -30,45 +39,45 @@ typography:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif"
     fontSize: 1.5rem
     fontWeight: 700
-    lineHeight: 1.2
+    lineHeight: "1.2"
     letterSpacing: "-0.02em"
   h2:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
     fontSize: 1.0625rem
     fontWeight: 700
-    lineHeight: 1.3
+    lineHeight: "1.3"
     letterSpacing: "-0.01em"
   title-bar:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
     fontSize: 0.9375rem
     fontWeight: 700
-    lineHeight: 1.3
+    lineHeight: "1.3"
   board-headline:
     fontFamily: "'New York', ui-serif, Georgia, serif"
     fontSize: 1.375rem
     fontWeight: 600
-    lineHeight: 1.25
+    lineHeight: "1.25"
     letterSpacing: "-0.01em"
   body-md:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
     fontSize: 0.875rem
     fontWeight: 400
-    lineHeight: 1.45
+    lineHeight: "1.45"
   body-sm:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
     fontSize: 0.78125rem
     fontWeight: 400
-    lineHeight: 1.4
+    lineHeight: "1.4"
   caption:
     fontFamily: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif"
     fontSize: 0.71875rem
     fontWeight: 600
-    lineHeight: 1.3
+    lineHeight: "1.3"
   mono:
     fontFamily: "'SF Mono', ui-monospace, Menlo, monospace"
     fontSize: 0.78125rem
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: "1.5"
 rounded:
   xs: 5px
   sm: 8px
@@ -208,6 +217,10 @@ In-app UI follows the host OS's light and dark appearance (and macOS Liquid Glas
 - **Danger (`#D70015` light / `#FF3B30` dark):** Leave call button and destructive moderation/revocation actions.
 - **Surfaces & Ink:** Light mode uses `#FFFFFF` canvas, `#F0F0F2` floating sidebar, `#F5F5F7` grouped inspector/cards, `#1D1D1F` primary ink, `#6E6E73` secondary ink, and `#636368` tertiary headers. Dark mode maps to `#1E1E20` canvas, `#2A2A2D` sidebar, `#262628` grouped surfaces, and `#2C2C2F` elevated cards.
 
+Every dark value above is a token, not only prose: `primary-dark` / `primary-fill-dark`, `private-dark` / `private-fill-dark`, `signed-ok-dark`, `warning-dark`, `danger-dark`, `surface-sidebar-dark` and `surface-grouped-dark` (with `surface-dark`, `surface-dark-elevated` and `ink-inverse` as before). A client pairs each light token with its `-dark` sibling so a mode switch is one token lookup, and the pair is what carries the contrast claim — take `#0062C4` above into dark and it is 2.35:1 on an elevated card.
+
+Not yet stated, and so not yet tokens: a dark secondary/tertiary gray, a dark `*-soft` chip (the soft chips stay light in both appearances and are paired only with the light ink), and a dark selection fill. Those are open on purpose — inventing a value here would move the design decision into a generator.
+
 ## Typography
 
 Use native system typography for all body UI so platform metrics, optical sizing, and Dynamic Type work automatically:
@@ -215,6 +228,8 @@ Use native system typography for all body UI so platform metrics, optical sizing
 - **UI Sans (`body-md` 14px, `body-sm` 12.5px, `title-bar` 15px, `caption` 11.5px):** SF Pro on Apple platforms, Roboto/system sans on Android, system-ui stack on `apps/web`. Timestamps and unread counters use `tabular-nums`.
 - **Editorial Serif (`board-headline` 22px):** `'New York'` / system serif reserved strictly for durable Board posts and crystallized living write-ups — never used for fast chat chrome.
 - **Monospace (`mono` 12.5px):** `'SF Mono'` / system monospace for code blocks, NodeId/commit citations, latency/bitrate telemetry, and diagnostic CBOR inspection.
+
+Each scale's `lineHeight` (1.2 to 1.5, a multiple of the size) is exported with it. A client that sets line spacing should apply the *difference* between that target and the font's own line box — not the multiple minus one times the size, which over-spaces every scale whose font is taller than 1em (SF Pro's line box is about 1.18x the size, so body-md's 1.45 needs 3.3pt of extra spacing at 14px, not 6.3pt).
 
 ## Layout
 

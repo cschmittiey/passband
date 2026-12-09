@@ -36,6 +36,28 @@
         "hex": "#e8f2fc"
       }
     },
+    "primary-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.369,
+          0.694,
+          1
+        ],
+        "hex": "#5eb1ff"
+      }
+    },
+    "primary-fill-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.039,
+          0.518,
+          1
+        ],
+        "hex": "#0a84ff"
+      }
+    },
     "secondary": {
       "$value": {
         "colorSpace": "srgb",
@@ -89,6 +111,28 @@
           0.949
         ],
         "hex": "#f0f0f2"
+      }
+    },
+    "surface-grouped-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.149,
+          0.149,
+          0.157
+        ],
+        "hex": "#262628"
+      }
+    },
+    "surface-sidebar-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.165,
+          0.165,
+          0.176
+        ],
+        "hex": "#2a2a2d"
       }
     },
     "surface-dark": {
@@ -168,6 +212,28 @@
         "hex": "#f6effb"
       }
     },
+    "private-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.851,
+          0.651,
+          0.961
+        ],
+        "hex": "#d9a6f5"
+      }
+    },
+    "private-fill-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.749,
+          0.353,
+          0.949
+        ],
+        "hex": "#bf5af2"
+      }
+    },
     "signed-ok": {
       "$value": {
         "colorSpace": "srgb",
@@ -188,6 +254,17 @@
           0.925
         ],
         "hex": "#e8f7ec"
+      }
+    },
+    "signed-ok-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          0.188,
+          0.82,
+          0.345
+        ],
+        "hex": "#30d158"
       }
     },
     "warning": {
@@ -212,6 +289,17 @@
         "hex": "#fff4e5"
       }
     },
+    "warning-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          0.8,
+          0.502
+        ],
+        "hex": "#ffcc80"
+      }
+    },
     "danger": {
       "$value": {
         "colorSpace": "srgb",
@@ -221,6 +309,17 @@
           0.082
         ],
         "hex": "#d70015"
+      }
+    },
+    "danger-dark": {
+      "$value": {
+        "colorSpace": "srgb",
+        "components": [
+          1,
+          0.231,
+          0.188
+        ],
+        "hex": "#ff3b30"
       }
     },
     "highlight": {
@@ -331,7 +430,8 @@
         "letterSpacing": {
           "value": -0.02,
           "unit": "em"
-        }
+        },
+        "lineHeight": 1.2
       }
     },
     "h2": {
@@ -346,7 +446,8 @@
         "letterSpacing": {
           "value": -0.01,
           "unit": "em"
-        }
+        },
+        "lineHeight": 1.3
       }
     },
     "title-bar": {
@@ -357,7 +458,8 @@
           "value": 0.9375,
           "unit": "rem"
         },
-        "fontWeight": 700
+        "fontWeight": 700,
+        "lineHeight": 1.3
       }
     },
     "board-headline": {
@@ -372,7 +474,8 @@
         "letterSpacing": {
           "value": -0.01,
           "unit": "em"
-        }
+        },
+        "lineHeight": 1.25
       }
     },
     "body-md": {
@@ -383,7 +486,8 @@
           "value": 0.875,
           "unit": "rem"
         },
-        "fontWeight": 400
+        "fontWeight": 400,
+        "lineHeight": 1.45
       }
     },
     "body-sm": {
@@ -394,7 +498,8 @@
           "value": 0.78125,
           "unit": "rem"
         },
-        "fontWeight": 400
+        "fontWeight": 400,
+        "lineHeight": 1.4
       }
     },
     "caption": {
@@ -405,7 +510,8 @@
           "value": 0.71875,
           "unit": "rem"
         },
-        "fontWeight": 600
+        "fontWeight": 600,
+        "lineHeight": 1.3
       }
     },
     "mono": {
@@ -416,7 +522,8 @@
           "value": 0.78125,
           "unit": "rem"
         },
-        "fontWeight": 400
+        "fontWeight": 400,
+        "lineHeight": 1.5
       }
     }
   }

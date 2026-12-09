@@ -172,7 +172,10 @@ def generate(tokens):
         weight = int(value.get("fontWeight", 400))
         if weight not in WEIGHTS:
             raise ValueError("typography %s has unsupported weight %s" % (name, weight))
-        # The DTCG export currently omits lineHeight; never invent one.
+        # A scale with no lineHeight keeps `nil` (which means "the font's own
+        # line", not zero). Since #93 the DTCG export carries all eight, so a
+        # `nil` here means DESIGN.md dropped one, not that the exporter cannot
+        # express it. Never invent a value the spec does not state.
         line_height = value.get("lineHeight")
         line_height = "nil" if line_height is None else num(line_height)
         emit(

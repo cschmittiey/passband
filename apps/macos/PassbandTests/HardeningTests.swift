@@ -132,6 +132,8 @@ final class HardeningTests: XCTestCase {
     func testRolePairsMeetAAInBothAppearances() {
         let pairs: [(String, Color, Color)] = [
             ("ink on canvas", Roles.ink, Roles.canvas),
+            // The rail draws its rows on its own surface, not on the canvas.
+            ("ink on sidebar", Roles.ink, Roles.sidebar),
             ("secondary on canvas", Roles.inkSecondary, Roles.canvas),
             ("tertiary on card", Roles.inkTertiary, Roles.card),
             ("secondary on card", Roles.inkSecondary, Roles.card),
@@ -139,8 +141,13 @@ final class HardeningTests: XCTestCase {
             ("ink on reply tint", Roles.ink, Roles.accentSoft),
             // Row metadata and reply-chip excerpts sit on the reply tint.
             ("tertiary on reply tint", Roles.inkTertiary, Roles.accentSoft),
+            // Text that draws straight on a surface, not on a chip.
+            ("accent on card", Roles.accent, Roles.card),
+            ("warning on canvas", Roles.warning, Roles.canvas),
+            ("warning on card", Roles.warning, Roles.card),
+            // ...and the chips, which keep their light fill in both appearances.
             ("encrypted on its chip", Roles.encrypted, Roles.encryptedSoft),
-            ("warning on its chip", Roles.warning, Roles.warningSoft),
+            ("warning on its chip", Roles.warningOnChip, Roles.warningSoft),
             ("danger on warning chip", Roles.danger, Roles.warningSoft),
         ]
         for dark in [false, true] {
@@ -151,6 +158,87 @@ final class HardeningTests: XCTestCase {
                 )
             }
         }
+    }
+
+    /// #93: the export carries DESIGN.md's dark accents, and the roles use them.
+    ///
+    /// The single light accent on a dark surface was the defect this closes:
+    /// `primary` was 2.35:1 on the elevated card, `warning` 2.05:1. Asserting
+    /// the resolved dark value *is* the exported dark token is what stops a
+    /// future edit from quietly reverting to one value for both appearances.
+    func testDarkAppearanceUsesTheExportedDarkAccents() {
+        let expected: [(String, Color, TokenColor)] = [
+            ("accent", Roles.accent, Theme.Palette.primaryDark),
+            ("warning", Roles.warning, Theme.Palette.warningDark),
+            ("healthy", Roles.healthy, Theme.Palette.signedOkDark),
+            // The rail keeps its own dark surface: DESIGN.md's dark sidebar is
+            // #2A2A2D, not the elevated card gray it used to borrow.
+            ("sidebar", Roles.sidebar, Theme.Palette.surfaceSidebarDark),
+        ]
+        for (name, role, token) in expected {
+            let dark = resolved(role, dark: true)
+            XCTAssertEqual(dark.redComponent, CGFloat(token.red), accuracy: 0.0005, "\(name) red in dark")
+            XCTAssertEqual(dark.greenComponent, CGFloat(token.green), accuracy: 0.0005, "\(name) green in dark")
+            XCTAssertEqual(dark.blueComponent, CGFloat(token.blue), accuracy: 0.0005, "\(name) blue in dark")
+        }
+        // The light values are untouched: this issue adds dark variants, it does
+        // not change what light appearance draws.
+        let lightAccent = resolved(Roles.accent, dark: false)
+        XCTAssertEqual(lightAccent.redComponent, CGFloat(Theme.Palette.primary.red), accuracy: 0.0005)
+        XCTAssertEqual(lightAccent.greenComponent, CGFloat(Theme.Palette.primary.green), accuracy: 0.0005)
+        XCTAssertEqual(lightAccent.blueComponent, CGFloat(Theme.Palette.primary.blue), accuracy: 0.0005)
+    }
+
+    /// #93: every type scale has a real `lineHeight` from DESIGN.md, and the
+    /// *view modifier* lays text out at that line height.
+    ///
+    /// This measures rendered height through `themeFont`, not the helper's
+    /// arithmetic, because the regression it guards is the modifier calling the
+    /// wrong thing: with the old `(lineHeight - 1) * size` the helper could be
+    /// right while every row on screen was spaced wrong. So the size the
+    /// modifier actually resolved is what the line height is judged against —
+    /// `@ScaledMetric` rounds up (body-sm's 12.5pt comes out at 13pt), and
+    /// judging the nominal size instead would fail for a rounding the token
+    /// never promised.
+    func testEveryTypeScaleLaysOutAtItsDesignLineHeight() throws {
+        let scales: [(String, TypeToken, Double)] = [
+            ("h1", Theme.TypeScale.h1, 1.2),
+            ("h2", Theme.TypeScale.h2, 1.3),
+            ("title-bar", Theme.TypeScale.titleBar, 1.3),
+            ("board-headline", Theme.TypeScale.boardHeadline, 1.25),
+            ("body-md", Theme.TypeScale.bodyMd, 1.45),
+            ("body-sm", Theme.TypeScale.bodySm, 1.4),
+            ("caption", Theme.TypeScale.caption, 1.3),
+            ("mono", Theme.TypeScale.mono, 1.5),
+        ]
+        for (name, token, declared) in scales {
+            let lineHeight = try XCTUnwrap(token.lineHeight, "\(name) has no lineHeight")
+            XCTAssertEqual(lineHeight, declared, accuracy: 0.0001, "\(name) lineHeight is DESIGN.md's")
+
+            let measured = try rendered(layoutOf: token)
+            let target = CGFloat(declared) * measured.size
+            XCTAssertEqual(
+                measured.advance, target, accuracy: 1.5,
+                "\(name) lays out at \(String(format: "%.2f", measured.advance))pt per line, "
+                    + "DESIGN.md's \(declared)x\(String(format: "%.2f", measured.size))pt is \(String(format: "%.2f", target))pt"
+            )
+        }
+    }
+
+    /// The resolved text size and per-line advance of a token rendered through
+    /// `themeFont`, measured from the view layout rather than recomputed here.
+    @MainActor
+    private func rendered(layoutOf token: TypeToken) throws -> (size: CGFloat, advance: CGFloat) {
+        let box = MeasuredText.Box()
+        func measure(lines: Int) -> CGFloat {
+            let text = String(repeating: "Ag\n", count: lines - 1) + "Ag"
+            let host = NSHostingView(rootView: MeasuredText(text: text, token: token, size: box))
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+        let one = measure(lines: 1)
+        let three = measure(lines: 3)
+        return (box.size, (three - one) / 2)
     }
 
     /// The `New · N` divider and the Catch-up card border are rules drawn *on*
@@ -177,5 +265,42 @@ final class HardeningTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(
             light, 1.4, "the New · N divider in light is \(String(format: "%.2f", light)):1"
         )
+    }
+}
+
+/// `themeFont` plus the size it resolved, so a test can judge a line height
+/// against the font that was really used.
+@MainActor
+private struct MeasuredText: View {
+    let text: String
+    let token: TypeToken
+    let size: Box
+
+    final class Box { var size: CGFloat = 0 }
+
+    var body: some View {
+        ThemeSizeReporter(token: token, box: size) {
+            Text(text).themeFont(token).fixedSize()
+        }
+    }
+}
+
+/// Reports the `@ScaledMetric` size `themeFont` resolves for a token.
+@MainActor
+private struct ThemeSizeReporter<Content: View>: View {
+    let token: TypeToken
+    let box: MeasuredText.Box
+    @ViewBuilder let content: () -> Content
+    @ScaledMetric private var size: CGFloat
+
+    init(token: TypeToken, box: MeasuredText.Box, @ViewBuilder content: @escaping () -> Content) {
+        self.token = token
+        self.box = box
+        self.content = content
+        _size = ScaledMetric(wrappedValue: token.size, relativeTo: token.relativeTo)
+    }
+
+    var body: some View {
+        content().onAppear { box.size = size }
     }
 }

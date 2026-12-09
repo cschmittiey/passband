@@ -73,7 +73,7 @@ private struct ErrorStrip: View {
             Spacer()
         }
         .themeFont(Theme.TypeScale.bodySm)
-        .foregroundStyle(Roles.warning)
+        .foregroundStyle(Roles.warningOnChip)
         .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, Theme.Spacing.sm)
         .background(Roles.warningSoft)
