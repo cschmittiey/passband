@@ -6,6 +6,10 @@ use passband_proto::{
     canonical_cbor, canonical_decode, decode_node, decode_wire_node, node_id_from_signed_bytes,
 };
 
+use crate::StreamCursor;
+use crate::modlog::ModlogDraft;
+
+use super::modlog::decision_columns;
 use super::{
     EventKind, HubStore, PostPlan, SignatureVerifier, SpaceWrite, StoreError, id_from_row,
     read_seq, timestamp,
@@ -127,7 +131,27 @@ impl HubStore {
         space: SpaceId,
         verified: &VerifiedNode<'_>,
     ) -> Result<AppendAck, StoreError> {
-        self.append_signed(space, verified, None).await
+        self.append_signed(space, verified, None, None).await
+    }
+
+    /// Appends a verified Layer 1 node that must commit against `base`.
+    ///
+    /// The governance paths use this: a `Proposal` or a `Vote` is admitted against
+    /// the authority of one stream prefix, and appending it after a concurrent
+    /// writer moved the cursor would commit it against another. The check is
+    /// unconditional here — unlike [`Self::append_post`], where the cursor rides on
+    /// the `PostPlan` — because a governance node carries no plan to hang it on.
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when the Space moved since `base` was read, plus
+    /// every error [`Self::append_node`] returns.
+    pub async fn append_node_at(
+        &self,
+        space: SpaceId,
+        verified: &VerifiedNode<'_>,
+        base: StreamCursor,
+    ) -> Result<AppendAck, StoreError> {
+        self.append_signed(space, verified, None, Some(base)).await
     }
 
     /// Persists a live Post and the caller's admitted Layer 2 changes under
@@ -139,7 +163,7 @@ impl HubStore {
         verified: &VerifiedNode<'_>,
         plan: PostPlan<'_>,
     ) -> Result<AppendAck, StoreError> {
-        self.append_signed(space, verified, Some(plan)).await
+        self.append_signed(space, verified, Some(plan), None).await
     }
 
     async fn append_signed(
@@ -147,6 +171,7 @@ impl HubStore {
         space: SpaceId,
         verified: &VerifiedNode<'_>,
         plan: Option<PostPlan<'_>>,
+        base: Option<StreamCursor>,
     ) -> Result<AppendAck, StoreError> {
         let node = &verified.wire.envelope;
         if node.space_id != space {
@@ -210,62 +235,14 @@ impl HubStore {
         if let Some(plan) = plan {
             write.require_cursor(plan.base)?;
         }
-        let seq = write.next_seq().await?;
-        // r[related req-eco-09] Both signed tiers store vectors. An eventual
-        // search API must apply read/membership scope before it ranks hits.
-        let new_search = verified.search_text.as_deref();
-        // r[related req-dag-09] This initial store supports same-space edges.
-        // Fork-ancestor edges require a verified lineage store, not a lookup
-        // in arbitrary Spaces. Full Post admission belongs to the caller.
-        for parent in &node.parents {
-            write.check_reference(*parent, false).await?;
+        // A governance append names the prefix it was admitted against directly.
+        // `plan` and `base` are mutually exclusive by construction (a Post carries
+        // its base inside the plan; a governance node has no plan), and this check
+        // is what makes the two arrive at the same guarantee.
+        if let Some(base) = base {
+            write.require_cursor(base)?;
         }
-        if let Some(target) = node.target {
-            write
-                .check_reference(target, node.kind == NodeKind::Vote)
-                .await?;
-        }
-        sqlx::query(
-            "INSERT INTO dag_nodes (node_id, space_id, author_id, device_seq, kind, target_id, authored_at, seq,
-             client_nonce, envelope_cbor, payload_cbor, search_tsv)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_tsvector('simple', $12))",
-        )
-        .bind(verified.node_id.0.as_slice())
-        .bind(space.0.as_slice())
-        .bind(node.author.0.as_slice())
-        .bind(i32::from_ne_bytes(node.device_seq.to_ne_bytes()))
-        .bind(node.kind as i16)
-        .bind(node.target.as_ref().map(|id| id.0.as_slice()))
-        .bind(timestamp(node.authored_at_ms)?)
-        .bind(seq)
-        .bind(node.client_nonce.as_slice())
-        .bind(verified.envelope_cbor)
-        .bind(verified.wire.payload.as_deref())
-        .bind(new_search)
-        .execute(&mut *write.tx)
-        .await?;
-
-        if !node.parents.is_empty() {
-            let parents = node
-                .parents
-                .iter()
-                .map(|id| id.0.to_vec())
-                .collect::<Vec<_>>();
-            sqlx::query(
-                "INSERT INTO dag_edges (child_id, parent_id, ord)
-                 SELECT $1, parent_id, (ord - 1)::smallint FROM unnest($2::bytea[]) WITH ORDINALITY AS p(parent_id, ord)",
-            )
-            .bind(verified.node_id.0.as_slice())
-            .bind(parents)
-            .execute(&mut *write.tx)
-            .await?;
-        }
-
-        // Event replay resolves the node by reference, so a purge does not
-        // leave its old payload behind in a second table.
-        write
-            .event(seq, EventKind::Node, &canonical_cbor(&verified.node_id))
-            .await?;
+        let seq = write.insert_node(verified).await?;
         if let Some(plan) = plan {
             write.apply_post_refs(plan, verified).await?;
         }
@@ -368,6 +345,200 @@ impl NodeRow {
 }
 
 impl SpaceWrite {
+    /// Refuses unless `node` is stored in this Space with `kind`.
+    ///
+    /// Used by the decision path, where the object a write names has to be
+    /// present before the write means anything: a decision about a proposal the
+    /// Space does not hold is a decision about nothing.
+    pub(super) async fn require_stored_kind(
+        &mut self,
+        node: NodeId,
+        kind: NodeKind,
+    ) -> Result<(), StoreError> {
+        let found: Option<i16> = sqlx::query_scalar(
+            "SELECT kind FROM dag_nodes WHERE space_id = $1 AND node_id = $2 AND target_id IS NULL",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(node.0.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        match found {
+            Some(found) if found == kind as i16 => Ok(()),
+            _ => Err(StoreError::UnknownNode(node)),
+        }
+    }
+
+    /// Appends one modlog row inside the caller's transaction.
+    ///
+    /// The checks are the same ones [`HubStore::append_modlog`] makes, and for the
+    /// same reason: every column of the row has to be readable from the stored,
+    /// signed nodes, so a writer cannot record someone else's name. They are here
+    /// as well because the decision path commits the row in the same transaction as
+    /// the decision node, where the standalone entry point cannot reach.
+    ///
+    /// Returns the row's `applied_seq`.
+    pub(super) async fn modlog_row(&mut self, draft: &ModlogDraft) -> Result<u64, StoreError> {
+        let (signer, _, proposal_cbor) = self
+            .modlog_author(draft.proposal, passband_proto::NodeKind::Proposal)
+            .await?
+            .ok_or(StoreError::UnknownNode(draft.proposal))?;
+        let (approver, seq, decision_cbor) = self
+            .modlog_author(
+                draft.decision_node,
+                passband_proto::NodeKind::ProposalDecision,
+            )
+            .await?
+            .ok_or(StoreError::UnknownNode(draft.decision_node))?;
+        if signer != draft.signer.0 || approver != draft.approver.0 {
+            return Err(StoreError::InvalidPlan(
+                "modlog principals differ from the stored node authors",
+            ));
+        }
+        // A purged payload cannot vouch for a row: the bytes that justified it are
+        // gone, so the row would assert provenance nothing can check.
+        let (Some(proposal_cbor), Some(decision_cbor)) = (proposal_cbor, decision_cbor) else {
+            return Err(StoreError::InvalidPlan(
+                "a purged payload cannot vouch for a modlog row",
+            ));
+        };
+        let (NodePayload::Proposal(proposal), NodePayload::ProposalDecision(decision)) = (
+            passband_proto::canonical_decode::<NodePayload>(&proposal_cbor)?,
+            passband_proto::canonical_decode::<NodePayload>(&decision_cbor)?,
+        ) else {
+            return Err(StoreError::InvalidRow("node payload kind"));
+        };
+        if proposal.on_behalf_of != draft.on_behalf_of
+            || decision.proposal != draft.proposal
+            || decision.decision != draft.decision
+            || *decision.plan_digest != draft.plan_digest
+        {
+            return Err(StoreError::InvalidPlan(
+                "modlog row differs from the signed proposal or decision",
+            ));
+        }
+        let (kind, note) = decision_columns(&draft.decision);
+        let existing: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT applied_seq, decision_node FROM modlog
+             WHERE space_id = $1 AND decision_node = $2",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(draft.decision_node.0.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        // A decision is logged once. A second write for the same decision node is a
+        // retry, so the row it already has is the answer.
+        if let Some((applied, _)) = existing {
+            return read_seq(applied);
+        }
+        sqlx::query(
+            "INSERT INTO modlog (space_id, applied_seq, decision_node, proposal_id, signer_id,
+                 on_behalf_of_id, on_behalf_of_cert, approver_id, decision, decision_note, plan_digest)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(seq)
+        .bind(draft.decision_node.0.as_slice())
+        .bind(draft.proposal.0.as_slice())
+        .bind(draft.signer.0.as_slice())
+        .bind(draft.on_behalf_of.as_ref().map(|r| r.delegator.0.as_slice()))
+        .bind(draft.on_behalf_of.as_ref().map(|r| r.cert_id.0.as_slice()))
+        .bind(draft.approver.0.as_slice())
+        .bind(kind)
+        .bind(note)
+        .bind(draft.plan_digest.as_slice())
+        .execute(&mut *self.tx)
+        .await?;
+        read_seq(seq)
+    }
+
+    /// The author, stream position and payload of one stored node of `kind`.
+    async fn modlog_author(
+        &mut self,
+        node: NodeId,
+        kind: passband_proto::NodeKind,
+    ) -> Result<Option<(Vec<u8>, i64, Option<Vec<u8>>)>, StoreError> {
+        Ok(sqlx::query_as::<_, (Vec<u8>, i64, Option<Vec<u8>>)>(
+            "SELECT author_id, seq, payload_cbor FROM dag_nodes
+              WHERE space_id = $1 AND node_id = $2 AND kind = $3",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(node.0.as_slice())
+        .bind(kind as i16)
+        .fetch_optional(&mut *self.tx)
+        .await?)
+    }
+
+    /// Appends one verified node as a new event, returning its sequence.
+    ///
+    /// Split out of `append_signed` so a write that has to commit several
+    /// objects together — a live decision plus the approver's naming op, for
+    /// instance — can build one transaction out of the same primitives instead
+    /// of a second copy of this SQL. Every check here is scoped to the node
+    /// itself: parent/target existence, the payload range, the timestamp range.
+    /// Policy (visibility, fence, cursor, nonce) stays with the caller, which is
+    /// the only place that knows what else the write is committing.
+    pub(super) async fn insert_node(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<i64, StoreError> {
+        let node = &verified.wire.envelope;
+        let seq = self.next_seq().await?;
+        // r[related req-eco-09] Both signed tiers store vectors. An eventual
+        // search API must apply read/membership scope before it ranks hits.
+        let new_search = verified.search_text.as_deref();
+        // r[related req-dag-09] This initial store supports same-space edges.
+        // Fork-ancestor edges require a verified lineage store, not a lookup
+        // in arbitrary Spaces. Full Post admission belongs to the caller.
+        for parent in &node.parents {
+            self.check_reference(*parent, false).await?;
+        }
+        if let Some(target) = node.target {
+            self.check_reference(target, node.kind == NodeKind::Vote)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO dag_nodes (node_id, space_id, author_id, device_seq, kind, target_id, authored_at, seq,
+             client_nonce, envelope_cbor, payload_cbor, search_tsv)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, to_tsvector('simple', $12))",
+        )
+        .bind(verified.node_id.0.as_slice())
+        .bind(self.id.0.as_slice())
+        .bind(node.author.0.as_slice())
+        .bind(i32::from_ne_bytes(node.device_seq.to_ne_bytes()))
+        .bind(node.kind as i16)
+        .bind(node.target.as_ref().map(|id| id.0.as_slice()))
+        .bind(timestamp(node.authored_at_ms)?)
+        .bind(seq)
+        .bind(node.client_nonce.as_slice())
+        .bind(verified.envelope_cbor)
+        .bind(verified.wire.payload.as_deref())
+        .bind(new_search)
+        .execute(&mut *self.tx)
+        .await?;
+
+        if !node.parents.is_empty() {
+            let parents = node
+                .parents
+                .iter()
+                .map(|id| id.0.to_vec())
+                .collect::<Vec<_>>();
+            sqlx::query(
+                "INSERT INTO dag_edges (child_id, parent_id, ord)
+                 SELECT $1, parent_id, (ord - 1)::smallint FROM unnest($2::bytea[]) WITH ORDINALITY AS p(parent_id, ord)",
+            )
+            .bind(verified.node_id.0.as_slice())
+            .bind(parents)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+
+        // Event replay resolves the node by reference, so a purge does not
+        // leave its old payload behind in a second table.
+        self.event(seq, EventKind::Node, &canonical_cbor(&verified.node_id))
+            .await?;
+        Ok(seq)
+    }
+
     pub(super) async fn check_reference(
         &mut self,
         id: NodeId,

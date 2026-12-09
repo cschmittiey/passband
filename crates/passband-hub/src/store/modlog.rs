@@ -125,9 +125,27 @@ impl HubStore {
 
     /// The space's log, oldest first.
     pub async fn modlog(&self, space: SpaceId) -> Result<Vec<ModlogEntry>, StoreError> {
+        self.modlog_in(&self.pool, space).await
+    }
+
+    /// [`Self::modlog`] through the caller's transaction.
+    ///
+    /// The in-lock authority rebuild uses this: it must read the log it replays
+    /// without taking a second pooled connection while the Space lock is held.
+    ///
+    /// # Errors
+    /// A database failure, or an unrepresentable stored row.
+    pub(super) async fn modlog_in<'c, E>(
+        &self,
+        executor: E,
+        space: SpaceId,
+    ) -> Result<Vec<ModlogEntry>, StoreError>
+    where
+        E: sqlx::PgExecutor<'c>,
+    {
         let rows: Vec<Row> = sqlx::query_as(SELECT_ROWS)
             .bind(space.0.as_slice())
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await?;
         rows.into_iter().map(entry_from_row).collect()
     }
@@ -141,7 +159,7 @@ const SELECT_ROW_BY_DECISION: &str =
         proposal_id, signer_id, approver_id, decision, decision_note, plan_digest
    FROM modlog WHERE space_id = $1 AND decision_node = $2";
 
-fn decision_columns(decision: &Decision) -> (i16, Option<&str>) {
+pub(super) fn decision_columns(decision: &Decision) -> (i16, Option<&str>) {
     match decision {
         Decision::Approve => (0, None),
         Decision::Dismiss => (1, None),

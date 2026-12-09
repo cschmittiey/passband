@@ -101,7 +101,7 @@ pub use agent::{
 pub use delegation::{
     DelegatedOperation, authorize_delegation, can_delegate, check_delegation_reference,
     check_delegation_revoked, verify_delegation_cert, verify_delegation_revoke,
-    verify_no_delegation_chain,
+    verify_delegation_revoke_signature, verify_no_delegation_chain,
 };
 pub use error::{
     CryptoError, HistoryNodeFault, HistoryRefusal, HumanOnlyScope, KeyIneligibility, MlsFault,

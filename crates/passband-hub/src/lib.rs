@@ -17,12 +17,14 @@
 
 pub mod admission;
 pub mod agents;
+pub mod authority;
 pub mod blobs;
 pub mod fanout;
 pub mod governance;
 pub mod http;
 pub mod hub;
 pub mod layer2;
+mod live_governance;
 pub mod mls;
 pub mod modlog;
 pub mod prompts;
