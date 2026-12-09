@@ -1318,8 +1318,10 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     // is what makes authority reconstructible from the log), 0006 the exact Hub
     // clock each governance verdict ran on (so a rebuild re-judges a row at the
     // same millisecond the live verdict did, not at PostgreSQL's later
-    // transaction-start `created_at`).
-    assert_eq!(first.len(), 6);
+    // transaction-start `created_at`), and 0007 signed labels in the Space stream
+    // (RFC 004 §3.3, RFC 008 §4.1.1 — a label is never a DAG node, so it needs its
+    // own Space `seq`, which is what `/labels?after=` filters on).
+    assert_eq!(first.len(), 7);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 

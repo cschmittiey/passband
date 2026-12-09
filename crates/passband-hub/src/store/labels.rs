@@ -407,7 +407,9 @@ mod tests {
         let cbor = wire_node_cbor(&envelope, Some(payload));
         assert_eq!(cbor[0], 0x82, "two-element array");
         assert_eq!(&cbor[1..1 + envelope.len()], &envelope);
-        assert_eq!(&cbor[1 + envelope.len() + 2..], payload);
+        // A 4-byte payload needs a one-byte header, so it starts one byte after
+        // the envelope.
+        assert_eq!(&cbor[1 + envelope.len() + 1..], payload);
     }
 
     #[test]

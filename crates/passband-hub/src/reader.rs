@@ -499,11 +499,9 @@ impl Reader {
             if pairs.iter().any(|(existing, _)| *existing == principal) {
                 continue;
             }
-            let head = heads
-                .get(&principal)
-                .copied()
-                .ok_or(ReaderError::NotFound)?;
-            pairs.push((principal, head));
+            if let Some(head) = heads.get(&principal).copied() {
+                pairs.push((principal, head));
+            }
         }
         Ok(distinct_authors(&pairs)
             .into_iter()
