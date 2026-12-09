@@ -1149,6 +1149,18 @@ final class AppModel {
 
     // MARK: Governance — proposals, Duplex (RFC 005 §4, ui-direction §1.4, §2)
 
+    /// What a card may draw for a poll's results.
+    ///
+    /// Deliberately not "call `TallyDisplay.display` with the ballots I have":
+    /// this device holds no ballot whose target it can read, and `display` with an
+    /// empty list answers `.masked(count: 0)` — which the card would print as "0
+    /// people have voted", a claim about votes it cannot see. The model is the
+    /// only thing that knows whether ballots are readable, so it owns the answer,
+    /// and a test can hold it to it.
+    var pollTally: TallyDisplay {
+        .unavailable(reason: GovernanceAvailability.tallyReason)
+    }
+
     /// The proposal cards in the room on screen, newest last, in the stream's
     /// own order.
     ///

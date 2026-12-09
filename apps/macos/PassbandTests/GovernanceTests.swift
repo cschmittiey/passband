@@ -792,6 +792,35 @@ final class GovernanceTests: XCTestCase {
         XCTAssertEqual(tally.ballotsMalformed, 0)
     }
 
+    /// **The model's own answer, so the view cannot substitute zero.** The card
+    /// draws `AppModel.pollTally`; feeding `TallyDisplay.display` an empty ballot
+    /// list instead would answer `.masked(count: 0)`, and the panel would print
+    /// "0 people have voted" — a claim about ballots this device cannot read.
+    func testTheModelNeverSubstitutesZeroForAnUnreadableTally() async throws {
+        let (model, _) = try await seededModel()
+        let unreadable = model.pollTally
+        guard case let .unavailable(reason) = unreadable else {
+            return XCTFail("a build with no readable ballots must say so, got \(unreadable)")
+        }
+        XCTAssertEqual(reason, GovernanceAvailability.tallyReason)
+        let line = unreadable.maskLine(canVote: false) ?? ""
+        XCTAssertTrue(line.contains("cannot yet tell which ballots"), line)
+        XCTAssertFalse(line.contains("0 people"), "never a count it cannot see: \(line)")
+
+        // What the tempting call would have produced, so the difference is pinned
+        // rather than assumed: an empty list is not an empty poll.
+        let tempting = TallyDisplay.display(
+            PollContent(
+                question: "Which?", options: ["A"], multiSelect: false,
+                allowChangeUntilClose: false, closesAt: Date(timeIntervalSince1970: 1_800_000_000),
+                ballotPermission: .pinned(.post)
+            ),
+            ballots: [], viewer: model.people.me, policy: .afterYouVote, now: Date()
+        )
+        XCTAssertNotEqual(tempting, unreadable)
+        XCTAssertTrue(tempting.maskLine(canVote: false)?.contains("0 people have voted") ?? false)
+    }
+
     /// **The acceptance rule, on the UI path.** No ballot reaches this device, so
     /// the card must say the count is unavailable rather than draw "0 people have
     /// voted" from an empty list. Empty input is not evidence.

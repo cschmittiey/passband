@@ -511,17 +511,11 @@ private struct PollPanel: View {
     /// promise a reveal.
     private var canVote: Bool { GovernanceAvailability.ballotEndpoint.isLive }
 
-    /// What can honestly be drawn of this poll's results.
-    ///
-    /// No ballot reaches this device (`GovernanceAvailability.tallyReason`): a
-    /// vote's target is payload data, so nothing here can say which ballots answer
-    /// this proposal. Feeding `TallyDisplay.display` an empty array would make it
-    /// report "0 people have voted", which is a claim about an election this
-    /// device cannot see. So the tally is `unavailable` — a state with words —
-    /// and the option rows draw no numbers at all.
-    private var display: TallyDisplay {
-        .unavailable(reason: GovernanceAvailability.tallyReason)
-    }
+    /// What can honestly be drawn of this poll's results — the model's answer, so
+    /// the view cannot substitute an empty ballot list (which would read as "0
+    /// people have voted") for a read it cannot do. The option rows draw no
+    /// numbers unless the tally is `shown`.
+    private var display: TallyDisplay { model.pollTally }
 
     private func tallySummary(_ tally: PollTally) -> String {
         var parts: [String] = []

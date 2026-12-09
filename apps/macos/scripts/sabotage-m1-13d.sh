@@ -675,7 +675,7 @@ s = s.replace(
 )
 p.write_text(s)
 PYEOF
-run 43 "a poll never draws a count it cannot see" "$VIEW"
+run 43 "a poll never draws a count it cannot see" "$MODEL"
 
 # 44. a purged governance row is not a compatibility gap
 cat > "$work/44.py" <<'PYEOF'
@@ -715,19 +715,12 @@ p.write_text(s)
 PYEOF
 run 45 "a plan is re-checked in the room it was previewed in" "$MODEL"
 
-# 46. a reload re-checks only the previews of the room it reloaded
-cat > "$work/46.py" <<'PYEOF'
-import sys, pathlib
-p = pathlib.Path(sys.argv[1])
-s = p.read_text()
-old = """        let ids = proposalReviews
-            .filter { $0.value.room == room }
-            .map(\.key)"""
-assert old in s
-s = s.replace(old, "        let ids = proposalReviews.keys", 1)
-p.write_text(s)
-PYEOF
-run 46 "a reload only re-checks its own room's previews" "$MODEL"
+# 46 is deliberately absent: filtering `refreshProposalBases` by room is an
+# optimisation, not the invariant. What protects a plan is `ProposalReview.room`
+# (mutation 45): removing that makes a reload in another room re-ask the question
+# against the wrong graph. Mutating the filter alone changes nothing observable,
+# and a "mutation" that cannot fail is not coverage.
+
 
 # 47. an advisory's panel explains the controls the card offers
 cat > "$work/47.py" <<'PYEOF'
