@@ -169,7 +169,7 @@ final class GovernanceTests: XCTestCase {
         let card = self.card()
         let reviewedNodes = [Data(repeating: 1, count: 32)]
         var review = reviewed(card, nodes: reviewedNodes)
-        review.current = PlanBasis(nodes: reviewedNodes + [Data(repeating: 2, count: 32)])
+        review.current = .solved(PlanBasis(nodes: reviewedNodes + [Data(repeating: 2, count: 32)]))
 
         let stale = gate(card, review: review)
         XCTAssertFalse(stale.isOpen)
@@ -534,6 +534,26 @@ final class GovernanceTests: XCTestCase {
         XCTAssertFalse(note.contains("secret ballot,"), "it must not say ballots are secret")
     }
 
+    /// A poll has no decision pair at all: ballots and its own clock decide it.
+    /// Before this, a poll card offered Approve/Dismiss and led with "Preview
+    /// first" — advice about a plan a poll cannot have.
+    func testAPollHasNoApproveOrDismiss() {
+        let closes = Date(timeIntervalSince1970: 1_800_000_000)
+        let card = self.card(authority: .none, content: .poll(poll(allowChange: true, closesAt: closes)))
+        let approve = gate(card, decision: .approve)
+        XCTAssertFalse(approve.isOpen)
+        XCTAssertEqual(approve.primary, .pollHasNothingToApprove)
+        let dismiss = gate(card, decision: .dismiss)
+        XCTAssertFalse(dismiss.isOpen)
+        XCTAssertNotNil(
+            dismiss.primary,
+            "a poll offers no dismissal either, so the reason must be there"
+        )
+        XCTAssertNotNil(card.previewOmittedReason, "and no Preview section")
+        XCTAssertTrue(card.isPoll)
+        XCTAssertFalse(card.isAdvisory, "a poll is its own kind, not an advisory")
+    }
+
     /// This build has no ballot permission to assume, so a poll says so.
     func testAPollWithoutASettledBallotRuleSaysSo() {
         let content = PollContent(
@@ -543,8 +563,15 @@ final class GovernanceTests: XCTestCase {
         )
         let card = self.card(authority: .deciding(false), content: .poll(content))
         let result = gate(card, decision: .dismiss)
-        guard case let .ballotPermissionUnpinned(reason)? = result.primary else {
-            return XCTFail("expected the unsettled ballot rule, got \(String(describing: result.primary))")
+        // A poll is never decided by Approve or Dismiss, so that is the leading
+        // reason; the unsettled ballot rule follows it, because it is the thing
+        // that would let a person actually take part.
+        XCTAssertEqual(result.primary, .pollHasNothingToApprove)
+        guard case let .ballotPermissionUnpinned(reason)? = result.blocks.first(where: {
+            if case .ballotPermissionUnpinned = $0 { return true }
+            return false
+        }) else {
+            return XCTFail("expected the unsettled ballot rule, got \(String(describing: result.blocks))")
         }
         XCTAssertEqual(reason, GovernanceAvailability.ballotPermission.reasonForTest)
     }
@@ -737,6 +764,62 @@ final class GovernanceTests: XCTestCase {
         let room = try XCTUnwrap(model.selectedRoomID)
         XCTAssertEqual(model.authority(in: room, action: .nameTopic), .none)
         XCTAssertNil(model.people.heldCapabilities(in: room), "no grant has reached this device")
+    }
+
+    // MARK: - Copy is for the person, not the repo (ui-review-checklist rule 6)
+
+    /// The string literals on one source line, in order. Good enough for a copy
+    /// grep: it splits on `"` and takes the odd-numbered pieces, which is every
+    /// literal on a line of hand-written Swift (no multi-line raw strings are
+    /// used for UI copy).
+    private func literals(in line: String) -> [String] {
+        line.split(separator: "\"", omittingEmptySubsequences: false)
+            .enumerated()
+            .filter { $0.offset % 2 == 1 }
+            .map { String($0.element) }
+    }
+
+    /// The governing-pane strings are read by people, so they say what happened
+    /// and what to do — never an RFC section, a requirement id, an issue number or
+    /// an FFI name. `UnreadTests.testEveryVerbNamesItsGap` pins the deck's own
+    /// reason; this is the same rule over every string in the governance model and
+    /// its views, which is where the proposal copy lives.
+    ///
+    /// A source grep rather than a string walk: the rule is about the literal that
+    /// ships, and a view's interpolations cannot be enumerated at runtime. Comments
+    /// are skipped — the README and the code comment are exactly where a citation
+    /// belongs.
+    func testGovernanceCopyNeverCitesTheRepo() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Passband")
+        let files = [
+            "Model/Governance.swift", "Model/GovernancePresentation.swift",
+            "Model/ProposalCard.swift", "Model/ProposalRefusal.swift",
+            "Model/Refusal.swift", "Views/ProposalCardView.swift", "Views/AgentBadge.swift",
+        ]
+        let leaks = ["RFC ", "REQ-", "OQ-", "M1-", "passband-core", "FFI ", "preview_carve",
+                     "carve_closure", "node_homes", "CreateTopic", "DecideProposals"]
+        var found: [String] = []
+        for name in files {
+            let text = try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+            for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                // A comment is where a citation belongs.
+                guard !trimmed.hasPrefix("//") else { continue }
+                // Only the literal a person reads: a Swift identifier that happens
+                // to spell a word (`missingDecideProposals`) is not UI copy, and
+                // matching it would make this test demand a rename instead of a
+                // copy fix.
+                for literal in literals(in: String(line)) {
+                    for leak in leaks where literal.contains(leak) {
+                        found.append("\(name):\(index + 1) leaks “\(leak)” in “\(literal)”")
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(found.isEmpty, found.joined(separator: "; "))
     }
 
     // MARK: - Proposal refusals (RFC 005 §6)
@@ -1080,6 +1163,100 @@ final class GovernanceTests: XCTestCase {
         XCTAssertNil(model.review(for: advisory))
         // And no card-wide plan was created as a side effect.
         XCTAssertTrue(model.proposalReviews.isEmpty)
+
+        // Each kind says its own true reason. The one thing an advisory must not
+        // say is that its contents are unreadable: its own rationale is on screen
+        // right above the sentence.
+        XCTAssertEqual(advisory.previewOmittedReason, ProposalCard.advisoryNoPlanReason)
+        XCTAssertFalse(
+            advisory.previewOmittedReason?.contains("not what it asks for") ?? true,
+            "an advisory with visible contents must not claim they are unreadable"
+        )
+        let poll = self.card(
+            authority: .none,
+            content: .poll(
+                PollContent(
+                    question: "Thursdays?", options: ["Yes", "No"], multiSelect: false,
+                    allowChangeUntilClose: true, closesAt: Date(timeIntervalSince1970: 1_900_000_000),
+                    ballotPermission: .pinned(.post)
+                )
+            )
+        )
+        XCTAssertEqual(poll.previewOmittedReason, ProposalCard.pollNoPlanReason)
+        XCTAssertNotEqual(advisory.previewOmittedReason, poll.previewOmittedReason)
+        // And an unreadable card is the only one that says contents are missing.
+        let unreadable = self.card(authority: .none, content: .unreadable)
+        XCTAssertEqual(unreadable.previewOmittedReason, GovernanceAvailability.contentsReason)
+    }
+
+    /// **The fail-open edge.** A refreshed proposal must not count as current when
+    /// the *full* Preview now refuses.
+    ///
+    /// The node set is unchanged in this scenario, so comparing closures alone
+    /// reports "current": a `Name` previewed over one reply is legal, and after
+    /// that reply's run is carved into its own topic the closure for the same top
+    /// is the same set of nodes — but the run is now the whole topic, which
+    /// `Name` refuses (`WholeTopic`) and `CarvePlan.permits(.name)` forbids. The
+    /// old plan therefore cannot be the plan an approval refers to.
+    func testARefreshFailsClosedWhenTheActionCanNoLongerBePreviewed() async throws {
+        let (model, _) = try await seededModel()
+        let rows = model.rows
+        let tip = rows[1]
+        let card = self.card(
+            action: .nameTopic(slug: "tangent", tops: [tip.id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+
+        let previewed = await model.previewProposal(card)
+        XCTAssertTrue(previewed)
+        let reviewed = try XCTUnwrap(model.review(for: card)?.plan?.basis.nodes)
+        XCTAssertFalse(reviewed.isEmpty)
+        XCTAssertNil(model.gate(for: card).blocks.first { $0.isStaleness }, "current to start with")
+
+        // The room really changes: Structure carves that very run into a topic.
+        model.toggleSelectionMode()
+        _ = await model.select(tip)
+        model.carveFlow.slug = "tangent"
+        _ = await model.previewCarve()
+        guard case .applied = await model.apply(.name, slug: "tangent") else {
+            return XCTFail("the carve must land, or the scenario is not the one under test")
+        }
+
+        // The closure for the same top is still the same set of nodes — which is
+        // exactly why a closure-only refresh could not tell this had happened.
+        let client = try CoreClient(databaseURL: database, signer: try DemoSigner(name: "You"))
+        let closure = try await client.carveClosure(
+            space: try XCTUnwrap(model.selectedRoomID), tops: [tip.id]
+        )
+        guard case let .run(run) = closure else { return XCTFail("the run still resolves") }
+        XCTAssertEqual(Set(run.nodes), Set(reviewed), "the members did not change; the verdict did")
+
+        // No extra nudge: the commit already reloaded the room, and the reload is
+        // what re-checks open previews. This is the path a person actually takes.
+        let gate = model.gate(for: card)
+        guard case let .planNoLongerApplies(reason)? = gate.blocks.first(where: \.isStaleness) else {
+            return XCTFail("expected the refusal to close the plan, got \(String(describing: gate.blocks))")
+        }
+        XCTAssertTrue(reason.lowercased().contains("whole topic"), reason)
+        XCTAssertFalse(gate.isOpen, "an approval cannot refer to a plan the solver now refuses")
+
+        // And explicitly re-checking says the same thing, so the answer is the
+        // model's, not a side effect of one call order.
+        await model.refreshProposalBasis(card)
+        XCTAssertEqual(model.gate(for: card).blocks.first(where: \.isStaleness), .planNoLongerApplies(reason: reason))
+        XCTAssertFalse(model.gate(for: card).isOpen)
+    }
+
+    /// A re-check that cannot answer is not evidence that the plan holds: the card
+    /// fails closed rather than leaving Approve open on an unverified plan.
+    func testAnUnansweredRefreshIsNotACurrentPlan() {
+        let card = self.card()
+        let nodes = [Data(repeating: 1, count: 32)]
+        var review = reviewed(card, nodes: nodes)
+        review.current = .unknown
+        let gate = self.gate(card, review: review)
+        XCTAssertFalse(gate.isOpen)
+        XCTAssertEqual(gate.primary, .planUnchecked(reason: ApprovalBlock.uncheckedReason))
     }
 
     // MARK: - Duplex sources read in the stream's order

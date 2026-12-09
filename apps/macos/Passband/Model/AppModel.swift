@@ -1235,11 +1235,13 @@ final class AppModel {
     /// no path that unlocks a decision without it.
     func recordProposalPreview(
         _ card: ProposalCard, basis: PlanBasis, summary: String,
-        tops: [Data]? = nil, at now: Date = Date()
+        tops: [Data]? = nil, verb: NamingVerb? = nil, slug: String? = nil,
+        at now: Date = Date()
     ) {
         var review = proposalReviews[card.id] ?? ProposalReview(proposal: card.id)
         review.record(
-            ReviewedPlan(basis: basis, summary: summary, computedAt: now), tops: tops
+            ReviewedPlan(basis: basis, summary: summary, computedAt: now),
+            tops: tops, verb: verb, slug: slug
         )
         proposalReviews[card.id] = review
         proposalRefusal = nil
@@ -1305,7 +1307,10 @@ final class AppModel {
         switch carveFlow.answer {
         case let .plan(plan):
             let basis = PlanBasis(nodes: plan.nodes)
-            recordProposalPreview(card, basis: basis, summary: basis.summary, tops: tops)
+            recordProposalPreview(
+                card, basis: basis, summary: basis.summary, tops: tops,
+                verb: verb, slug: carveFlow.slug
+            )
             return true
         case let .refused(refusal):
             invalidateProposalPreview(card)
@@ -1333,14 +1338,16 @@ final class AppModel {
         return review
     }
 
-    /// Re-solves every open preview against the room as it is now.
+    /// Re-checks every open preview against the room as it is now.
     ///
     /// Staleness has to be observed, not assumed: the model cannot tell from
     /// rows whether a new message joined the run a preview described (that walk
-    /// is core's, `AGENTS.md` rule 2). So the same solver call the preview made —
-    /// `carveClosure` over the same tops — answers what the run is *now*, and
-    /// `ProposalGate` compares the two node sets. A closure that now refuses is
-    /// recorded on the card rather than silently treated as unchanged.
+    /// is core's, `AGENTS.md` rule 2). So the same *question* the preview asked
+    /// is asked again — the same rows, the same verb, the same slug — through
+    /// `previewCarve`, which is the solver call a commit would make. Comparing
+    /// only the closure's members would miss the case that matters most: a `Name`
+    /// previewed over a run that later became its whole carved topic keeps every
+    /// member the same while ceasing to be previewable at all (`WholeTopic`).
     ///
     /// It walks the *reviews*, not the projected cards: a review is the state a
     /// preview created, and the projection is only what this device can read
@@ -1361,33 +1368,59 @@ final class AppModel {
     private func refreshProposalBasis(forProposal id: Data) async {
         guard let review = proposalReviews[id], review.plan != nil,
               let tops = review.previewedTops, !tops.isEmpty,
+              let verb = review.previewedVerb,
               let room = selectedRoomID
         else { return }
-        do {
-            switch try await client.carveClosure(space: room, tops: tops) {
-            case let .run(closure):
-                noteCurrentBasis(PlanBasis(nodes: closure.nodes), forProposal: id)
-            case let .refused(refusal):
-                noteProposalRefusal(refusal, onProposal: id)
+
+        // The pane's selection and flow are the person's, so the re-check borrows
+        // them and puts them back — the same rule the card's Preview follows. A
+        // fresh flow, not the pane's: any answer already in it belongs to a
+        // question the person asked, and reusing it would let a failed re-check
+        // read as an answer.
+        let savedSelection = selection
+        let savedFlow = carveFlow
+        defer {
+            selection = savedSelection
+            carveFlow = savedFlow
+        }
+        selection.setTops(tops)
+        carveFlow = CarveFlow()
+        carveFlow.verb = verb
+        carveFlow.slug = review.previewedSlug ?? ""
+        guard await resolveSelection() else {
+            // Core refused the run itself, so no plan refers to it any more. If it
+            // refused by failing rather than answering, nothing vouches for the
+            // plan either — both close the card, with different words.
+            if let refusal = selection.refusal {
+                noteCurrency(.refused(refusal), forProposal: id)
+            } else {
+                noteCurrency(.unknown, forProposal: id)
             }
-        } catch {
-            report(error)
+            return
+        }
+        await previewCarve(space: room)
+        switch carveFlow.answer {
+        case let .plan(plan):
+            noteCurrency(.solved(PlanBasis(nodes: plan.nodes)), forProposal: id)
+        case let .refused(refusal):
+            noteCurrency(.refused(refusal), forProposal: id)
+        case nil:
+            // The re-check answered nothing at all. Fail closed: an unverified
+            // plan is not a current one.
+            noteCurrency(.unknown, forProposal: id)
         }
     }
 
-    /// Records the basis the room now answers for a proposal's preview.
+    /// Records what re-solving a proposal's preview answered.
     ///
-    /// `ProposalGate` compares it with the recorded plan's basis; when they
-    /// differ the card says `planStale` with both counts instead of drawing an
-    /// Approve that would apply a plan nobody saw.
-    func noteCurrentBasis(_ basis: PlanBasis, forProposal id: Data) {
+    /// `ProposalGate` reads it: a different basis is `planStale` with both counts,
+    /// a refusal is `planNoLongerApplies` in the solver's own words, and an
+    /// answer that never came is `planUnchecked`. Approve never gets to be open
+    /// on a plan nobody re-checked.
+    func noteCurrency(_ currency: PlanCurrency, forProposal id: Data) {
         guard var review = proposalReviews[id] else { return }
-        review.current = basis
+        review.current = currency
         proposalReviews[id] = review
-    }
-
-    func noteCurrentBasis(_ basis: PlanBasis, for card: ProposalCard) {
-        noteCurrentBasis(basis, forProposal: card.id)
     }
 
     /// Attaches a proposal refusal to the card that caused it.

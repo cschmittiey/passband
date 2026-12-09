@@ -349,6 +349,12 @@ struct ProposalCard: Identifiable, Equatable {
         if case .advisory = content { return true }
         return false
     }
+
+    /// Whether this is a poll: counted by ballots, closed by its own clock.
+    var isPoll: Bool {
+        if case .poll = content { return true }
+        return false
+    }
 }
 
 // MARK: - Preview, staleness, and the approval gate
@@ -425,6 +431,25 @@ struct ReviewedPlan: Equatable {
     var digest: Data { basis.fingerprint }
 }
 
+/// What re-solving a recorded preview answers *now*.
+///
+/// Staleness is usually a comparison between two node sets, but not always: the
+/// same run can stop being previewable at all (a `Name` over a run that has
+/// since become the whole carved topic), and a re-check that could not answer is
+/// not evidence that the plan still holds. Both of those mean the recorded plan
+/// no longer describes what an approval would do, so both are kept apart here and
+/// the card says which happened rather than calling every one of them "stale".
+enum PlanCurrency: Equatable {
+    /// Core still plans this change, over these rows.
+    case solved(PlanBasis)
+    /// Core now refuses to plan it: the action cannot be previewed, so nothing
+    /// an approval carried could be applied.
+    case refused(FfiRefusal)
+    /// The re-check could not answer (a read failed, or the solver returned
+    /// nothing). Fail closed: an unchecked plan is not a current one.
+    case unknown
+}
+
 /// The reviewer's flow: what has been previewed, and which decision is chosen.
 ///
 /// This is the proposal counterpart of `CarveFlow`: a `ReviewedPlan` is bound to
@@ -441,9 +466,16 @@ struct ProposalReview: Equatable {
     /// beside the plan because a stale check is a second solver call over the
     /// same question, and the answer's members are not the question.
     private(set) var previewedTops: [Data]?
-    /// The current basis, supplied by whoever can answer it (the model, from
-    /// core). Comparing it with the plan's is the one staleness definition.
-    var current: PlanBasis?
+    /// The verb and slug the preview was computed for. A re-check has to ask the
+    /// *same* question the preview asked: `Name` refuses a whole-topic run where
+    /// `Move` allows it, so a re-check that only re-solved the closure would
+    /// report a plan as current that its own verb can no longer produce.
+    private(set) var previewedVerb: NamingVerb?
+    private(set) var previewedSlug: String?
+    /// What re-solving the recorded question answered last time it was checked,
+    /// supplied by whoever can answer it (the model, from core). Comparing it
+    /// with the plan is the one staleness definition.
+    var current: PlanCurrency?
 
     enum Decision: Equatable {
         case approve
@@ -463,10 +495,14 @@ struct ProposalReview: Equatable {
         self.proposal = proposal
     }
 
-    mutating func record(_ plan: ReviewedPlan, tops: [Data]? = nil) {
+    mutating func record(
+        _ plan: ReviewedPlan, tops: [Data]? = nil, verb: NamingVerb? = nil, slug: String? = nil
+    ) {
         self.plan = plan
         self.previewedTops = tops
-        current = plan.basis
+        self.previewedVerb = verb
+        self.previewedSlug = slug
+        current = .solved(plan.basis)
     }
 
     /// Drops the preview. Called when the thing it described changes, so a stale
@@ -474,16 +510,55 @@ struct ProposalReview: Equatable {
     mutating func invalidate() {
         plan = nil
         previewedTops = nil
+        previewedVerb = nil
+        previewedSlug = nil
         current = nil
     }
 
-    /// Whether the preview still describes the room. A changed basis, a changed
-    /// proposal or no plan at all is not a plan for what would happen now.
+    /// Whether the preview still describes what an approval would apply.
+    ///
+    /// One definition, and it is `stalenessBlock`: a bool here and a sentence
+    /// there would be two ways to disagree about the same fact.
     func isStale(for proposal: Data) -> Bool {
-        guard let plan else { return false }
-        guard proposal == self.proposal else { return true }
-        guard let current else { return false }
-        return current != plan.basis
+        stalenessBlock(for: proposal) != nil
+    }
+
+    /// The block a card shows when its preview no longer describes what an
+    /// approval would apply, or `nil` when the plan is current.
+    ///
+    /// One definition, read by the gate: the three ways a plan can stop
+    /// applying each get their own sentence, because "out of date" is not the
+    /// same fact as "core refuses this now" or "nothing re-checked it".
+    func stalenessBlock(for proposal: Data) -> ApprovalBlock? {
+        guard plan != nil else { return nil }
+        guard proposal == self.proposal else {
+            return .planUnchecked(
+                reason: "This preview belongs to a different proposal, so it says nothing about "
+                    + "what would happen here. Preview again."
+            )
+        }
+        switch current {
+        case .none:
+            return nil
+        case .unknown:
+            return .planUnchecked(reason: ApprovalBlock.uncheckedReason)
+        case let .refused(refusal):
+            let reason = refusal.explanation.detail
+            return .planNoLongerApplies(
+                reason: "Re-checking this preview now answers: \(refusal.explanation.summary.lowercased()). "
+                    + reason + " Preview again once the room allows it."
+            )
+        case let .solved(basis):
+            guard basis != plan?.basis else { return nil }
+            return .planStale(reviewed: plan?.basis ?? PlanBasis(nodes: []), now: basis)
+        }
+    }
+
+    /// The refusal re-checking produced, when that is why the plan is out of
+    /// date. A card shows the solver's own words rather than "out of date".
+    var currentRefusal: FfiRefusal? {
+        if case let .refused(refusal) = current { return refusal }
+        return nil
     }
 }
 
@@ -501,6 +576,11 @@ enum ApprovalBlock: Equatable {
     case previewRequired
     /// The preview described something else.
     case planStale(reviewed: PlanBasis, now: PlanBasis)
+    /// Re-checking the recorded preview no longer produces a plan at all: the
+    /// action it described cannot be previewed (or applied) any more.
+    case planNoLongerApplies(reason: String)
+    /// The preview could not be re-checked, so nothing vouches for it.
+    case planUnchecked(reason: String)
     /// The reader is the author, or the delegator it represents.
     case selfApproval(name: String, delegator: String?)
     /// `DecideProposals` is missing.
@@ -509,6 +589,8 @@ enum ApprovalBlock: Equatable {
     case missingActionCapability(GovernanceCapability)
     /// An advisory has nothing to approve: it is enacted or dismissed.
     case advisoryHasNothingToApprove
+    /// A poll has nothing to approve either: ballots and the clock decide it.
+    case pollHasNothingToApprove
     /// The digest an approval would carry cannot be checked elsewhere.
     case digestUnpinned(reason: String)
     /// There is nowhere to record a decision.
@@ -530,11 +612,14 @@ enum ApprovalBlock: Equatable {
             }
         case .previewRequired: "Preview first"
         case .planStale: "The preview is out of date"
+        case .planNoLongerApplies: "The preview no longer applies"
+        case .planUnchecked: "The preview needs checking"
         case .selfApproval: "You can't approve your own proposal"
         case .missingDecideProposals: "You can't decide proposals here"
         case let .missingActionCapability(capability):
             "Approving needs “\(capability.title)” too"
         case .advisoryHasNothingToApprove: "Nothing to approve"
+        case .pollHasNothingToApprove: "Nothing to approve"
         case .digestUnpinned: "Approvals can't be checked yet"
         case .noEndpoint: "Decisions can't be recorded yet"
         case .ballotPermissionUnpinned: "Voting rules aren't settled"
@@ -563,7 +648,7 @@ enum ApprovalBlock: Equatable {
             switch phase {
             case .proposed: ""
             case .approved:
-                "A proposal is decided once (RFC 005 §6). Approving an approved proposal changes "
+                "A proposal is decided once. Approving an approved proposal changes "
                     + "nothing."
             case .dismissed: "It was dismissed, and a dismissal is final for this proposal."
             case .enacted: "It was recorded as enacted, which closed it."
@@ -576,12 +661,16 @@ enum ApprovalBlock: Equatable {
         case let .planStale(reviewed, now):
             "The preview covered \(reviewed.summary); the room now holds \(now.summary). "
                 + "Preview again so the approval refers to what would really happen."
+        case let .planNoLongerApplies(reason):
+            reason
+        case let .planUnchecked(reason):
+            reason
         case let .selfApproval(name, delegator):
             if let delegator {
                 "\(name) signed it on behalf of \(delegator). Neither of you may approve it: a "
-                    + "proposal needs a second person (RFC 005 §4)."
+                    + "proposal needs a second person."
             } else {
-                "\(name) signed it. A proposal needs a second person to approve it (RFC 005 §4)."
+                "\(name) signed it. A proposal needs a second person to approve it."
             }
         case .missingDecideProposals:
             "Approving any proposal needs the right to decide proposals in this room, and this "
@@ -589,15 +678,34 @@ enum ApprovalBlock: Equatable {
         case let .missingActionCapability(capability):
             "Approving carries the change out, so it needs the right to “\(capability.title)” as "
                 + "well as the right to decide proposals — and this device has not been granted "
-                + "the first (RFC 005 §2.1)."
+                + "the first."
         case .advisoryHasNothingToApprove:
             "An advisory changes nothing on the hub, so there is nothing to approve. A steward or "
-                + "an assignee closes it by marking it enacted or dismissed (RFC 005 §4.3)."
+                + "an assignee closes it by marking it enacted or dismissed."
+        case .pollHasNothingToApprove:
+            "A poll changes nothing on the hub: it counts ballots, and when its closing time "
+                + "passes the result stands. There is nothing for an approval to carry out."
         case let .digestUnpinned(reason): reason
         case let .noEndpoint(reason): reason
         case let .ballotPermissionUnpinned(reason): reason
         }
     }
+
+    /// Whether this block is about the preview, rather than about the proposal or
+    /// the reader. A card shows the preview's own state beside the Preview
+    /// control; the rest belong in the reasons panel.
+    var isStaleness: Bool {
+        switch self {
+        case .planStale, .planNoLongerApplies, .planUnchecked: true
+        default: false
+        }
+    }
+
+    /// The sentence for a preview whose re-check never answered. One value, so
+    /// the gate and the test cannot drift.
+    static let uncheckedReason =
+        "The room could not be checked since this preview, so nothing vouches for the plan you "
+        + "saw. Preview again."
 }
 
 /// The gate's answer: every reason Approve is unavailable, in reading order.
@@ -660,17 +768,31 @@ enum ProposalGate {
         if card.isAdvisory, decision == .approve {
             blocks.append(.advisoryHasNothingToApprove)
         }
+        // 3b. A poll has no decision at all: ballots and its closing time decide
+        //     it, so all three of Approve, Dismiss and Mark enacted are refused —
+        //     and "Preview first" would be advice about a plan a poll cannot have.
+        if card.isPoll {
+            blocks.append(.pollHasNothingToApprove)
+            // The poll's own walls follow, in the order a reader can act on them:
+            // whether a ballot may be cast at all comes before this build's two.
+            if case let .poll(poll) = card.content,
+               case let .unpinned(reason) = poll.ballotPermission
+            {
+                blocks.append(.ballotPermissionUnpinned(reason: reason))
+            }
+            if let reason = endpoint.reason {
+                blocks.append(.noEndpoint(reason: reason))
+            }
+            return ApprovalGate(blocks: blocks)
+        }
         // 4. Preview before Approve, and a preview that still describes the room.
         //    An advisory is exempt on purpose: RFC 005 §4.3 closes it by
         //    enactment or dismissal, so there is no plan for it to refer to.
         let reviewForCard = review.flatMap { $0.proposal == card.id ? $0 : nil }
-        if !card.isAdvisory, decision == .approve {
+        if !card.isAdvisory, !card.isPoll, decision == .approve {
             if let reviewForCard {
-                if reviewForCard.isStale(for: card.id) {
-                    let reviewed = reviewForCard.plan?.basis ?? PlanBasis(nodes: [])
-                    blocks.append(
-                        .planStale(reviewed: reviewed, now: reviewForCard.current ?? reviewed)
-                    )
+                if let block = reviewForCard.stalenessBlock(for: card.id) {
+                    blocks.append(block)
                 }
             } else {
                 blocks.append(.previewRequired)
@@ -955,7 +1077,7 @@ struct AgentIdentity: Equatable {
 
     /// Why there is no operator line, for the card's small print.
     static let operatorWithheldNote =
-        "No verified operator attestation, so no operator is shown (RFC 005 §2)."
+        "No verified operator attestation reached this device, so no operator is shown."
 }
 
 // MARK: - Crystallization (ui-direction §2, RFC 005 §4)

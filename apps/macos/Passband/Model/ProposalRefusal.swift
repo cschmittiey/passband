@@ -55,7 +55,7 @@ struct ProposalRefusalExplanation: Equatable {
         switch known {
         case .alreadyApproved:
             summary = "Already approved"
-            detail = "This proposal was approved before, and a decision is final (RFC 005 §6)."
+            detail = "This proposal was approved before, and a decision is final."
             recovery = .refresh
         case .alreadyDismissed:
             summary = "Already dismissed"
@@ -63,7 +63,7 @@ struct ProposalRefusalExplanation: Equatable {
             recovery = .refresh
         case .expired:
             summary = "Expired"
-            detail = "Its expiry passed before this decision, so nothing changed (RFC 005 §6)."
+            detail = "Its expiry passed before this decision, so nothing changed."
             recovery = .refresh
         case .graphStale:
             summary = "The plan changed"
@@ -72,7 +72,7 @@ struct ProposalRefusalExplanation: Equatable {
             recovery = .previewAgain
         case .selfApproval:
             summary = "You can't approve your own proposal"
-            detail = "A proposal needs a second person (RFC 005 §4), so nothing changed."
+            detail = "A proposal needs a second person, so nothing changed."
             recovery = nil
         }
     }

@@ -135,6 +135,50 @@ extension ProposalCard {
         return title
     }
 
+    /// Why this card has no Preview section at all, or `nil` when it has one.
+    ///
+    /// A Preview describes a *plan*: the rows an approval would move. An advisory
+    /// and a poll have no such plan — an advisory changes nothing, a poll counts
+    /// ballots — so those cards omit Preview and say the true reason. Only a card
+    /// whose contents this build cannot read may say so; saying it while the
+    /// mirror rationale is printed right above is the contradiction this
+    /// separation removes.
+    var previewOmittedReason: String? {
+        switch content {
+        case .action:
+            return nil
+        case .advisory:
+            return Self.advisoryNoPlanReason
+        case .poll:
+            return Self.pollNoPlanReason
+        case .unreadable:
+            return GovernanceAvailability.contentsReason
+        }
+    }
+
+    /// An advisory has no plan to preview: it changes nothing. Said once, so the
+    /// card, the test and the README cannot disagree.
+    static let advisoryNoPlanReason =
+        "An advisory changes nothing on the Hub, so there is no plan to preview. A steward or an "
+        + "assignee closes it by marking it enacted or dismissed."
+
+    /// A poll has no plan either: it counts ballots.
+    static let pollNoPlanReason =
+        "A poll counts ballots; nothing would be applied, so there is no plan to preview. "
+        + "Results appear after it closes, or once you have voted."
+
+    /// Why a Preview cannot run for this card's *action*, or `nil` when the
+    /// action is one this build previews at all. Whether its rows are held here
+    /// is a question about this device's store, so the caller asks the model.
+    var previewUnavailableReason: String? {
+        guard case let .action(action) = content else { return nil }
+        guard action.previewableTops != nil else {
+            return "This build previews carves and moves. A different kind of action has nothing "
+                + "to show here yet."
+        }
+        return nil
+    }
+
     /// The gate for this card, in this build's honest state.
     ///
     /// A thin convenience over `ProposalGate.gate` that supplies the two walls

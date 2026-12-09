@@ -142,7 +142,9 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   disabled button with no reason.
 - **The gate is a rule of the model, not view order.** `ProposalGate.gate` is the
   only definition of "may approve": no preview → `previewRequired`; a preview
-  whose plan no longer matches the room → `planStale` with both counts; the
+  whose plan no longer matches the room → `planStale` with both counts; a
+  re-check that now *refuses* the same question → `planNoLongerApplies` in the
+  solver's words; a re-check that could not answer → `planUnchecked`; the
   author or the represented delegator → `selfApproval` (`REQ-AGT-05`); half of
   the paired authority → `missingDecideProposals` or `missingActionCapability`
   (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control
@@ -152,17 +154,26 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   path the Structure pane runs, then records the plan on that proposal's
   `ProposalReview` — so "Preview first" clears only because a preview really ran,
   and the card shows what would move plus this device's reading of the plan. A
-  review also remembers the rows it was asked about: a plan cannot answer a
-  different run, and a refused Preview drops the plan rather than leaving one
-  beside a refusal. Staleness is *observed*, not assumed — after a reload the
-  model re-solves the same question and the card reports both counts
-  ("The preview is out of date").
+  review also remembers the rows, the verb and the slug it was asked about: a
+  plan cannot answer a different run, and a refused Preview drops the plan rather
+  than leaving one beside a refusal. Staleness is *observed*, not assumed — after
+  a reload the model asks the same question again through the full Preview, and
+  the card reports both counts ("The preview is out of date"), the solver's
+  refusal when the action can no longer be previewed at all, or "needs checking"
+  when the re-check could not answer. All three close Approve; comparing closure
+  members alone would have missed the middle case, because a run that has since
+  become its whole carved topic keeps the same members while `Name` refuses it.
 - **Advisory and Poll** are drawn as what they are. An advisory has nothing to
   approve — enact/dismiss by an assignee is the only close, and approving says so
-  (`REQ-AGT-09`). A poll's tally is counted only one way (`PollTally`): one ballot
-  per principal, latest-wins only when the poll allows changes, votes after close
-  ignored and *reported*. Tallies are masked until you vote, and the caption says
-  that is a courtesy rather than a secret ballot.
+  (`REQ-AGT-09`). A poll has no Approve, Dismiss or Mark enacted at all: ballots
+  and its own closing time decide it, and `PollPanel` says how the count stands
+  and why a ballot cannot be cast here. Neither card draws a Preview section; each
+  says its own reason (no plan exists for an advisory or a poll), and only a card
+  whose contents this build cannot read says that. A poll's tally is counted only
+  one way (`PollTally`): one ballot per principal, latest-wins only when the poll
+  allows changes, votes after close ignored and *reported*. Tallies are masked
+  until you vote, and the caption says that is a courtesy rather than a secret
+  ballot.
 - **Agent badges** (`Views/AgentBadge.swift`). The badge always appears on the
   profile/identity card in Context, and inline beside a name only when the
   Attention pane's switch is on — default **off** (ui-direction §1.4). An

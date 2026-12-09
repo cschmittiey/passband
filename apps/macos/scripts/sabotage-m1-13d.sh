@@ -14,7 +14,7 @@
 #      as caught reports a typo as coverage.
 #   3. **A run that executed no tests is BROKEN.** A renamed test filter can run
 #      zero tests and exit 0, which looks like a MISSED mutation.
-set -uo pipefail
+set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../.." && pwd)"
 cd "$ROOT"
@@ -26,9 +26,10 @@ PRES=$APP/$B/Model/GovernancePresentation.swift
 DECK=$APP/$B/Model/CommandDeck.swift
 MODEL=$APP/$B/Model/AppModel.swift
 ROLES=$APP/$B/Theme/ThemeRoles.swift
+CARD=$APP/$B/Model/ProposalCard.swift
 EXTRA=("$APP/$B/Model/ProposalCard.swift" "$APP/$B/Model/ProposalRefusal.swift"
        "$APP/$B/Views/ProposalCardView.swift" "$APP/$B/Views/StreamRowView.swift")
-FILES=("$GOV" "$PRES" "$DECK" "$MODEL" "$ROLES" "${EXTRA[@]}")
+FILES=("$GOV" "$PRES" "$DECK" "$MODEL" "$ROLES" "$CARD" "${EXTRA[@]}")
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pb-sabotage-13d.XXXXXX")
 for file in "${FILES[@]}"; do
@@ -55,14 +56,29 @@ run() {
     echo "NOT-APPLIED  $name  <-- the mutation matched nothing"
     notapplied=$((notapplied + 1)); restore; return
   fi
+  # `xcodebuild` exits non-zero when a test fails, which is the normal case for a
+  # caught mutation. Capture its status instead of letting `set -e` end the run:
+  # the outcome is decided from its output below, so a non-zero rc here is data,
+  # not an error.
+  local rc=0
   out="$(xcodebuild -project "$APP/Passband.xcodeproj" -scheme Passband \
-    -destination 'platform=macOS' test 2>&1)"
-  if grep -qE 'Failing tests:|TEST FAILED' <<<"$out"; then
-    echo "CAUGHT  $name"; caught=$((caught + 1))
-  elif grep -qE '^[^ ]*error: |TEST BUILD FAILED|TEST EXECUTE FAILED' <<<"$out"; then
+    -destination 'platform=macOS' test 2>&1)" || rc=$?
+  # A compiler diagnostic is `<path>:<line>:<col>: error: …`. The earlier pattern
+  # anchored the path at column 0, which a *silenced* warning quoted under a
+  # diagnostic (indented by eight spaces) does not satisfy — it also matched
+  # nothing at all on a real build failure, so the run read as "no failing test".
+  # It cannot be loosened to `: error: ` either: the runtime prints
+  # "Unable to get remoteObjectProxy, error: Error Domain=…" on every launch.
+  if grep -qE '\.swift:[0-9]+:[0-9]+: (fatal )?error: |TEST BUILD FAILED|TEST EXECUTE FAILED' <<<"$out"; then
     echo "BROKEN  $name  <-- the mutation did not build"; broken=$((broken + 1))
   elif ! grep -qE 'Executed [0-9]+ tests' <<<"$out"; then
     echo "BROKEN  $name  <-- no test ran at all"; broken=$((broken + 1))
+  elif grep -qE 'Failing tests:|TEST FAILED' <<<"$out"; then
+    echo "CAUGHT  $name"; caught=$((caught + 1))
+  elif [ "$rc" -ne 0 ]; then
+    # Non-zero without a failing test line: the run died somewhere I do not
+    # understand, so it proves nothing about the mutation either way.
+    echo "BROKEN  $name  <-- xcodebuild exited $rc with no failing test"; broken=$((broken + 1))
   else
     echo "MISSED  $name  <-- no test bites"; missed=$((missed + 1))
   fi
@@ -74,11 +90,12 @@ cat > "$work/1.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
+assert 'blocks.append(.previewRequired)' in s
 s = s.replace("""            } else {
                 blocks.append(.previewRequired)
             }""", """            } else {
-                pass
-            }""")
+                _ = reviewForCard
+            }""", 1)
 p.write_text(s)
 PYEOF
 run 1 "Approve needs a Preview first" "$GOV"
@@ -88,7 +105,11 @@ cat > "$work/2.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""if reviewForCard.isStale(for: card.id) {""", """if false, reviewForCard.isStale(for: card.id) {""")
+old = """                if let block = reviewForCard.stalenessBlock(for: card.id) {
+                    blocks.append(block)
+                }"""
+assert old in s
+s = s.replace(old, """                _ = reviewForCard""", 1)
 p.write_text(s)
 PYEOF
 run 2 "a preview goes stale when the room changes" "$GOV"
@@ -98,7 +119,9 @@ cat > "$work/3.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""let selfApproval = card.author.selfApprovalPrincipals().contains(viewer)""", """let selfApproval = false""")
+assert "card.author.selfApprovalPrincipals().contains(viewer)" in s
+s = s.replace("""let selfApproval = card.author.selfApprovalPrincipals().contains(viewer)""",
+              """let selfApproval = card.author.selfApprovalPrincipals().count > 1""", 1)
 p.write_text(s)
 PYEOF
 run 3 "the author cannot approve their own proposal" "$GOV"
@@ -108,7 +131,9 @@ cat > "$work/4.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""        if let onBehalfOf { principals.insert(onBehalfOf.principal) }""", """        _ = onBehalfOf""")
+assert "principals.insert(onBehalfOf.principal)" in s
+s = s.replace("""        if let onBehalfOf { principals.insert(onBehalfOf.principal) }""",
+              """        if onBehalfOf != nil { principals.insert(signer) }""", 1)
 p.write_text(s)
 PYEOF
 run 4 "the represented delegator cannot approve either" "$GOV"
@@ -297,9 +322,15 @@ cat > "$work/20.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-i = s.index("        case let .missingActionCapability(capability):")
-j = s.index("        case .advisoryHasNothingToApprove:", i)
-s = s[:i] + "        case let .missingActionCapability(capability):\n            \"You cannot do that.\"\n" + s[j:]
+old = """            \"Approving carries the change out, so it needs the right to “\\(capability.title)” as \"
+                + \"well as the right to decide proposals — and this device has not been granted \"
+                + \"the first.\""""
+assert old in s
+# The bug the review caught: the sentence read like a second, different
+# permission the proposal lacked, instead of the approval's other half. The
+# capability stays in the string so this is a copy mutation, not a dead binding.
+s = s.replace(old, """            \"Approving needs “\\(capability.title)”, which only someone who may approve can \"
+                + \"hold.\"""", 1)
 p.write_text(s)
 PYEOF
 run 20 "a missing action capability is not phrased as an impossibility" "$GOV"
@@ -369,7 +400,10 @@ cat > "$work/26.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = "            recordProposalPreview(card, basis: basis, summary: basis.summary, tops: tops)"
+old = """            recordProposalPreview(
+                card, basis: basis, summary: basis.summary, tops: tops,
+                verb: verb, slug: carveFlow.slug
+            )"""
 assert old in s
 # The bug class is exactly the one that shipped: Preview runs, a plan renders in
 # `carveFlow`, and nothing is ever recorded against the proposal.
@@ -393,16 +427,16 @@ p.write_text(s)
 PYEOF
 run 27 "a recorded plan is bound to the run it was computed for" "$MODEL"
 
-# 28. staleness is observed, not assumed (the re-solve)
+# 28. staleness is observed, not assumed (the re-check runs the same question)
 cat > "$work/28.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = """            case let .run(closure):
-                noteCurrentBasis(PlanBasis(nodes: closure.nodes), forProposal: id)"""
+old = """        case let .plan(plan):
+            noteCurrency(.solved(PlanBasis(nodes: plan.nodes)), forProposal: id)"""
 assert old in s
-s = s.replace(old, """            case let .run(closure):
-                _ = closure""", 1)
+s = s.replace(old, """        case let .plan(plan):
+            _ = plan""", 1)
 p.write_text(s)
 PYEOF
 run 28 "staleness is observed by re-solving the same question" "$MODEL"
@@ -441,6 +475,77 @@ s = s.replace(old, """    func sources(in rows: [StreamRow]) -> [StreamRow] {
 p.write_text(s)
 PYEOF
 run 30 "the Duplex sources read in the stream's order" "$GOV"
+
+# 31. a re-check that now refuses closes the plan (the fail-open edge)
+cat > "$work/31.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case let .refused(refusal):
+            noteCurrency(.refused(refusal), forProposal: id)"""
+assert old in s
+s = s.replace(old, """        case let .refused(refusal):
+            _ = refusal""", 1)
+p.write_text(s)
+PYEOF
+run 31 "a re-check that now refuses closes the plan" "$MODEL"
+
+# 32. an unanswered re-check fails closed
+cat > "$work/32.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case .unknown:
+            return .planUnchecked(reason: ApprovalBlock.uncheckedReason)"""
+assert old in s
+s = s.replace(old, """        case .unknown:
+            return nil""", 1)
+p.write_text(s)
+PYEOF
+run 32 "an unanswered re-check fails closed" "$GOV"
+
+# 33. a re-check asks the verb the preview asked
+cat > "$work/33.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        selection.setTops(tops)
+        carveFlow = CarveFlow()
+        carveFlow.verb = verb"""
+assert old in s
+s = s.replace(old, """        _ = verb
+        selection.setTops(tops)
+        carveFlow = CarveFlow()
+        carveFlow.verb = .move""", 1)
+p.write_text(s)
+PYEOF
+run 33 "a re-check asks the question the preview asked" "$MODEL"
+
+# 34. an advisory never claims its visible contents are unreadable
+cat > "$work/34.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case .advisory:
+            return Self.advisoryNoPlanReason"""
+assert old in s
+s = s.replace(old, """        case .advisory:
+            return GovernanceAvailability.contentsReason""", 1)
+p.write_text(s)
+PYEOF
+run 34 "an advisory never claims its visible contents are unreadable" "$CARD"
+
+# 35. UI copy never cites an RFC (ui-review-checklist rule 6)
+cat > "$work/35.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = '"A proposal is decided once. Approving an approved proposal changes "'
+assert old in s
+s = s.replace(old, '"A proposal is decided once (RFC 005 \u00a76). Approving an approved proposal changes "', 1)
+p.write_text(s)
+PYEOF
+run 35 "UI copy never cites an RFC" "$GOV"
 
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"

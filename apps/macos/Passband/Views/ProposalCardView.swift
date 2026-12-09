@@ -43,7 +43,9 @@ struct ProposalCardView: View {
             if let refusal = model.previewRefusal(for: card) {
                 PreviewRefusalNote(explanation: refusal)
             }
-            preview
+            if showsPreviewSection {
+                preview
+            }
             decisions
         }
         .padding(Theme.Spacing.md)
@@ -271,19 +273,22 @@ struct ProposalCardView: View {
     }
 
 
-    /// Why Preview is not available, when it is not. Two different facts: a
-    /// proposal whose contents cannot be read, and an action this build does not
-    /// preview at all (a label, a moderation, a prompt change).
+    /// Why Preview is not available, when it is not. Each fact has its own home
+    /// on `ProposalCard`, so a card and a test read the same sentence: contents
+    /// this build cannot read, an action it has no plan for, and rows the device
+    /// does not hold.
     private var unavailablePreviewReason: String {
-        guard case let .action(action) = card.content else {
-            return GovernanceAvailability.contentsReason
-        }
-        guard action.previewableTops != nil else {
-            return "This build previews carves and moves. A different kind of action has nothing "
-                + "to show here yet."
-        }
+        if let reason = card.previewOmittedReason { return reason }
+        if let reason = card.previewUnavailableReason { return reason }
         return "The messages this would act on are not all on this device, so a preview would be "
             + "half a picture. Nothing here is guessed."
+    }
+
+    /// Whether this card has a Preview section at all. A non-action card has
+    /// nothing to preview, so it draws no Preview row rather than a disabled
+    /// button and a paragraph about it.
+    private var showsPreviewSection: Bool {
+        card.previewOmittedReason == nil
     }
 
     /// Preview is offered exactly when this build could compute a plan: the
@@ -298,79 +303,102 @@ struct ProposalCardView: View {
 
     // MARK: Decisions
 
+    @ViewBuilder
     private var decisions: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+        if card.isPoll {
+            // A poll has no Approve or Dismiss: ballots are its decisions, and its
+            // own closing time ends it. Offering a decision pair here would be two
+            // controls that could never mean anything, and `PollPanel` already
+            // says how the count is going and why a ballot cannot be cast yet.
+            Text(
+                "This closes on its own at \(pollClosesLine). The result is whatever the "
+                    + "ballots say then."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            decisionButtons
+            approvalReasons
+            dismissReasons
+        }
+    }
+
+    private var pollClosesLine: String {
+        guard case let .poll(poll) = card.content else { return "its closing time" }
+        return poll.closesAt.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private var decisionButtons: some View {
+        HStack(spacing: Theme.Spacing.sm) {
             if card.isAdvisory {
                 // Enacting or dismissing an advisory is still a decision, so it
                 // goes through the same gate: an advisory offering two live
                 // buttons beside "decisions can't be recorded yet" is the defect
                 // this closes.
-                HStack(spacing: Theme.Spacing.sm) {
-                    Button("Mark enacted") {
-                        model.proposalDecision = .enacted(note: "")
-                    }
-                    .disabled(!enactGate.isOpen)
-                    Button("Dismiss") {
-                        model.proposalDecision = .dismiss
-                    }
-                    .disabled(!dismissGate.isOpen)
-                    Spacer(minLength: 0)
+                Button("Mark enacted") {
+                    model.proposalDecision = .enacted(note: "")
                 }
-                .themeFont(Theme.TypeScale.bodySm)
+                .disabled(!enactGate.isOpen)
             } else {
-                HStack(spacing: Theme.Spacing.sm) {
-                    // Choosing is not approving: these record which decision the
-                    // person is looking at, and the gate says whether *either* can
-                    // be recorded anywhere. Dismiss is gated by the same rule —
-                    // a dismissal is a decision too, so a card that says
-                    // "decisions can't be recorded yet" must not offer one
-                    // enabled.
-                    Button("Approve") {
-                        model.proposalDecision = .approve
-                    }
-                    .disabled(!gate.isOpen)
-                    Button("Dismiss") {
-                        model.proposalDecision = .dismiss
-                    }
-                    .disabled(!dismissGate.isOpen)
-                    Spacer(minLength: 0)
+                // Choosing is not approving: these record which decision the
+                // person is looking at, and the gate says whether *either* can be
+                // recorded anywhere. Dismiss is gated by the same rule — a
+                // dismissal is a decision too, so a card that says "decisions
+                // can't be recorded yet" must not offer one enabled.
+                Button("Approve") {
+                    model.proposalDecision = .approve
                 }
-                .themeFont(Theme.TypeScale.bodySm)
+                .disabled(!gate.isOpen)
             }
-            // A disabled control always explains itself, and each cause gets
-            // its own line: three reasons run together read as one confusing
-            // sentence rather than as three things to clear.
-            if let primary = gate.primary {
-                VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-                    Text("Approve is not available")
-                        .themeFont(Theme.TypeScale.bodySm)
-                        .foregroundStyle(Roles.warning)
-                    ReasonLine(block: primary)
-                    ForEach(Array(gate.blocks.dropFirst().enumerated()), id: \.offset) { _, block in
-                        ReasonLine(block: block)
-                    }
+            Button("Dismiss") {
+                model.proposalDecision = .dismiss
+            }
+            .disabled(!dismissGate.isOpen)
+            Spacer(minLength: 0)
+        }
+        .themeFont(Theme.TypeScale.bodySm)
+    }
+
+    /// A disabled control always explains itself, and each cause gets its own
+    /// line: three reasons run together read as one confusing sentence rather than
+    /// as three things to clear.
+    @ViewBuilder
+    private var approvalReasons: some View {
+        if let primary = gate.primary {
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Text(card.isAdvisory ? "Neither decision is available" : "Approve is not available")
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.warning)
+                ReasonLine(block: primary)
+                ForEach(Array(gate.blocks.dropFirst().enumerated()), id: \.offset) { _, block in
+                    ReasonLine(block: block)
                 }
-                .padding(Theme.Spacing.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
             }
-            // Dismiss can be closed for a reason Approve's list does not carry
-            // (no decide right, nowhere to record), and saying so is required:
-            // otherwise an enabled-looking Dismiss silently does nothing.
-            if !card.isAdvisory, !dismissGate.isOpen, let dismissPrimary = dismissGate.primary {
-                VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
-                    Text("Dismissing is not available either")
-                        .themeFont(Theme.TypeScale.bodySm)
-                        .foregroundStyle(Roles.warning)
-                    Text(dismissPrimary.detail(for: .dismiss))
-                        .themeFont(Theme.TypeScale.caption)
-                        .foregroundStyle(Roles.inkOnWarning)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(Theme.Spacing.sm)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
+            .padding(Theme.Spacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
+        }
+    }
+
+    /// Dismiss can be closed for a reason Approve's list does not carry (no decide
+    /// right, nowhere to record), and saying so is required: otherwise an
+    /// enabled-looking Dismiss silently does nothing.
+    @ViewBuilder
+    private var dismissReasons: some View {
+        if !card.isAdvisory, !dismissGate.isOpen, let dismissPrimary = dismissGate.primary {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+                Text("Dismissing is not available either")
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.warning)
+                Text(dismissPrimary.detail(for: .dismiss))
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkOnWarning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(Theme.Spacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
         }
     }
 
