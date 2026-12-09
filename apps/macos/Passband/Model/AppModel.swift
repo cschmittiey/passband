@@ -1215,6 +1215,20 @@ final class AppModel {
         )
     }
 
+    /// The decisions a card draws, each with its own gate — the model's answer, so
+    /// the buttons, the panels and a test read one list.
+    func offeredDecisions(for card: ProposalCard, now: Date = Date()) -> [OfferedDecision] {
+        ProposalGate.offered(
+            card: card,
+            review: review(for: card),
+            viewer: people.me,
+            now: now,
+            trust: GovernanceAvailability.digestTrust,
+            endpoint: GovernanceAvailability.endpoint,
+            isStewardOrAssignee: isStewardOrAssignee(of: card)
+        )
+    }
+
     /// Whether the reader is one of an advisory's assignees (RFC 005 §4.3: an
     /// advisory is closed by a steward or an assignee).
     ///

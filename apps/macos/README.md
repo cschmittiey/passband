@@ -164,16 +164,27 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   members alone would have missed the middle case, because a run that has since
   become its whole carved topic keeps the same members while `Name` refuses it.
 - **Advisory and Poll** are drawn as what they are. An advisory has nothing to
-  approve — enact/dismiss by an assignee is the only close, and approving says so
-  (`REQ-AGT-09`). A poll has no Approve, Dismiss or Mark enacted at all: ballots
-  and its own closing time decide it, and `PollPanel` says how the count stands
-  and why a ballot cannot be cast here. Neither card draws a Preview section; each
-  says its own reason (no plan exists for an advisory or a poll), and only a card
-  whose contents this build cannot read says that. A poll's tally is counted only
-  one way (`PollTally`): one ballot per principal, latest-wins only when the poll
-  allows changes, votes after close ignored and *reported*. Tallies are masked
-  until you vote, and the caption says that is a courtesy rather than a secret
-  ballot.
+  approve — a steward or an assignee closes it, and approving says so
+  (`REQ-AGT-09`). Being able to decide other proposals does not stand in for
+  either role, which is the rule the Hub applies before it looks at a grant at
+  all. A poll has no Approve, Dismiss or Mark enacted: ballots and its own closing
+  time decide it. Every card explains the controls it *actually offers* — an
+  advisory's reasons panel used to lead with "Nothing to approve" and the
+  approval's digest wall while Mark enacted and Dismiss were the controls on
+  screen. Neither card draws a Preview section; each says its own reason (no plan
+  exists for an advisory or a poll), and only a card whose contents this build
+  cannot read says that.
+- **A poll's tally is counted one way** (`PollTally`), matching the Hub's
+  `tally_votes` rule for rule: one valid ballot per principal, ordered by
+  `(authored_at_ms, NodeId)` so "the first ballot" is a fact rather than an array
+  position, latest-wins only when the poll allows changes, malformed ballots
+  counted for nothing at all rather than partly, and the close boundary at
+  `now > closes_at`. But no ballot reaches this device — a vote's target is
+  payload data — so the card does **not** draw a count at all. It says the count
+  is unavailable, because an empty list is not evidence that nobody voted and
+  "0 people have voted" would be a claim about ballots nothing here can see.
+  Masked-until-you-vote remains the policy where a count is known, with the
+  caption saying that is a courtesy rather than a secret ballot.
 - **Agent badges** (`Views/AgentBadge.swift`). The badge always appears on the
   profile/identity card in Context, and inline beside a name only when the
   Attention pane's switch is on — default **off** (ui-direction §1.4). An
@@ -204,7 +215,7 @@ Three separate facts, each shown in the UI and named here:
 | --- | --- |
 | Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says the rest does not reach this device. That is also why there is no proposal *authoring*: a `Proposal` enqueue does not exist on the FFI. |
 | An approval that means anything | RFC 005 §4 has an approval carry the `plan_digest` the approver was shown, and how that digest is encoded is still being settled for every client. A fingerprint computed here could not be checked elsewhere, so the card says exactly that rather than signing one. |
-| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically, and there is no live Hub session yet. A ballot is a `Vote` whose target is payload data, which cannot be read here either. `passband-hub`'s live write path is #78, execution of approved proposals is #79; the digest encoding is #80. |
+| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically. The Hub side now takes proposals, decisions and grants through its live write path (#78, merged), but this app has no live Hub session client yet, so nothing it signs here would reach one. A ballot is a `Vote` whose target is payload data, which cannot be read here either. Execution of approved proposals is #79; the digest encoding is #80. |
 
 `DeckVerb.propose` therefore stays listed-and-unavailable with a person's words,
 and `crystallize` is available because it really opens the split (what it cannot
@@ -251,7 +262,7 @@ for the visit only, so nothing is badged for a room you are looking at.
 
 | Feature | Waits on |
 | --- | --- |
-| A carve's signed op reaching the Hub | the Hub has no live naming-op admission yet (#78). `apply_naming_op` is a local apply, so a commit is this device's derived partition until the signed op syncs; the pane does not claim otherwise. |
+| A carve's signed op reaching the Hub | this app has no live Hub session client, so a signed op has no route out of the device. The Hub's admission side landed in #78; `apply_naming_op` is still a local apply, so a commit is this device's derived partition until a session client can sync it. The pane does not claim otherwise. |
 | Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces and MLS is not on the FFI yet (#92 item 11, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
@@ -373,8 +384,8 @@ see `../../docs/ui-review-checklist.md` rule 13.
 - **Stream, Board, and DAG rail.** Linear chat, asymmetric board feed, and the
   `mux`-style graph rail that makes after-the-fact carving legible.
 - **Carving over a real connection.** The four verbs and their Preview run
-  against this device's DAG today; what is missing is the signed naming op
-  reaching a Hub, which needs live naming-op admission (#78).
+  against this device's DAG today; what is missing is a live Hub session client
+  to carry the signed naming op out (the Hub's admission side landed in #78).
 - **Saved Vault and DMs.** OpenMLS X-Wing groups hosted locally, keys in the
   Secure Enclave / Keychain rather than in app storage.
 - **Lens and handler host.** Renders `passband_sdk_lens` `LensNode` trees with

@@ -820,6 +820,82 @@ struct ApprovalGate: Equatable {
     }
 }
 
+/// One decision a card offers, with the gate that says whether it is available.
+///
+/// A card draws exactly two controls, and which two depends on the kind of
+/// proposal: an advisory offers Mark enacted and Dismiss, an action offers
+/// Approve and Dismiss. The reasons panel has to explain *these* controls — an
+/// advisory used to show the approval gate's reasons ("Nothing to approve", plus
+/// the approval's digest wall) beside buttons that were not approvals at all.
+/// Kept as a value so a test can hold the panel's contents to the buttons.
+struct OfferedDecision: Equatable {
+    let decision: ProposalReview.Decision
+    let gate: ApprovalGate
+}
+
+/// The reasons a card shows, grouped so one cause is said once.
+///
+/// When every offered decision is closed for the same reasons they share one
+/// panel ("Neither decision is available"); when they differ each keeps its own,
+/// because two identical paragraphs imply two different problems.
+struct ReasonPanel: Equatable {
+    let heading: String
+    let decision: ProposalReview.Decision
+    let gate: ApprovalGate
+}
+
+extension ProposalGate {
+    /// The decisions `card` really offers, each with its own gate.
+    static func offered(
+        card: ProposalCard,
+        review: ProposalReview?,
+        viewer: Data,
+        now: Date,
+        trust: DigestTrust,
+        endpoint: DecisionEndpoint,
+        isStewardOrAssignee: Bool = false
+    ) -> [OfferedDecision] {
+        func gate(_ decision: ProposalReview.Decision) -> ApprovalGate {
+            Self.gate(
+                card: card, review: review, viewer: viewer, now: now, decision: decision,
+                trust: trust, endpoint: endpoint, isStewardOrAssignee: isStewardOrAssignee
+            )
+        }
+        let dismiss = OfferedDecision(decision: .dismiss, gate: gate(.dismiss))
+        // A poll has no decision pair: `PollPanel` explains how it closes.
+        guard !card.isPoll else { return [] }
+        if card.isAdvisory {
+            return [OfferedDecision(decision: .enacted(note: ""), gate: gate(.enacted(note: ""))), dismiss]
+        }
+        return [OfferedDecision(decision: .approve, gate: gate(.approve)), dismiss]
+    }
+
+    /// The panels a card draws under its buttons: only the decisions that are
+    /// actually closed, with their own sentences.
+    static func reasonPanels(_ offered: [OfferedDecision]) -> [ReasonPanel] {
+        let closed = offered.filter { !$0.gate.isOpen }
+        guard let first = closed.first else { return [] }
+        let sameCause = closed.count == offered.count
+            && closed.allSatisfy { $0.gate.blocks == first.gate.blocks }
+        if sameCause {
+            return [
+                ReasonPanel(
+                    heading: offered.count > 1
+                        ? "Neither decision is available"
+                        : "\(first.decision.title) is not available",
+                    decision: first.decision, gate: first.gate
+                ),
+            ]
+        }
+        return closed.map {
+            ReasonPanel(
+                heading: "\($0.decision.title) is not available",
+                decision: $0.decision, gate: $0.gate
+            )
+        }
+    }
+}
+
 /// The single place a proposal becomes (or fails to become) approvable.
 ///
 /// Read by the card's buttons and by the tests. There is no second definition of

@@ -31,6 +31,13 @@ struct ProposalCardView: View {
         model.gate(for: card, decision: .enacted(note: ""))
     }
 
+    /// The decisions this card draws, each with its own gate — read from the model
+    /// so a view cannot offer a control the gate would refuse, and so the reasons
+    /// panel explains exactly these.
+    private var offeredDecisions: [OfferedDecision] {
+        model.offeredDecisions(for: card)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             header
@@ -359,66 +366,28 @@ struct ProposalCardView: View {
         .themeFont(Theme.TypeScale.bodySm)
     }
 
-    /// The decisions this card actually offers, each with its own gate.
+    /// The panels under the buttons: one per closed decision, in the card's own
+    /// reading order.
     ///
-    /// One list, because the reasons panel has to explain *these* controls. An
-    /// advisory offers Mark enacted and Dismiss; an action offers Approve and
-    /// Dismiss. Reading the approval gate beside an advisory's buttons — "Nothing
-    /// to approve", plus the approval's digest wall — explained controls that are
-    /// not on screen and hid the ones that are.
-    private var offeredDecisions: [(ProposalReview.Decision, ApprovalGate)] {
-        if card.isAdvisory {
-            return [(.enacted(note: ""), enactGate), (.dismiss, dismissGate)]
-        }
-        return [(.approve, gate), (.dismiss, dismissGate)]
-    }
-
-    /// A disabled control always explains itself, and each cause gets its own
-    /// line: three reasons run together read as one confusing sentence rather than
-    /// as three things to clear.
-    ///
-    /// When every offered decision is closed for *the same* reasons, they share one
-    /// panel — "Neither decision is available" — because saying the same paragraph
-    /// twice implies two different problems. When they differ, each decision keeps
-    /// its own panel and its own sentence.
+    /// `ProposalGate.reasonPanels` decides the grouping, so the panel and the
+    /// controls cannot disagree about what is on screen — the round-3 defect was an
+    /// advisory explaining the approval's wall next to Mark enacted and Dismiss.
     @ViewBuilder
     private var approvalReasons: some View {
-        let closed = offeredDecisions.filter { !$0.1.isOpen }
-        if let first = closed.first {
-            let shared = closed.count == offeredDecisions.count
-                && closed.allSatisfy { $0.1.blocks == first.1.blocks }
-            if shared {
-                reasonsPanel(
-                    heading: offeredDecisions.count == 2
-                        ? "Neither decision is available"
-                        : "\(first.0.title) is not available",
-                    gate: first.1, decision: first.0
-                )
-            } else {
-                ForEach(Array(closed.enumerated()), id: \.offset) { _, entry in
-                    reasonsPanel(
-                        heading: "\(entry.0.title) is not available",
-                        gate: entry.1, decision: entry.0
-                    )
+        let panels = ProposalGate.reasonPanels(offeredDecisions)
+        ForEach(Array(panels.enumerated()), id: \.offset) { _, panel in
+            VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+                Text(panel.heading)
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.warning)
+                ForEach(Array(panel.gate.blocks.enumerated()), id: \.offset) { _, block in
+                    ReasonLine(block: block, decision: panel.decision)
                 }
             }
+            .padding(Theme.Spacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
         }
-    }
-
-    private func reasonsPanel(
-        heading: String, gate: ApprovalGate, decision: ProposalReview.Decision
-    ) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Text(heading)
-                .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.warning)
-            ForEach(Array(gate.blocks.enumerated()), id: \.offset) { _, block in
-                ReasonLine(block: block, decision: decision)
-            }
-        }
-        .padding(Theme.Spacing.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
     }
 
     private var accessibilityLabel: String {

@@ -27,9 +27,10 @@ DECK=$APP/$B/Model/CommandDeck.swift
 MODEL=$APP/$B/Model/AppModel.swift
 ROLES=$APP/$B/Theme/ThemeRoles.swift
 CARD=$APP/$B/Model/ProposalCard.swift
+VIEW=$APP/$B/Views/ProposalCardView.swift
 EXTRA=("$APP/$B/Model/ProposalCard.swift" "$APP/$B/Model/ProposalRefusal.swift"
        "$APP/$B/Views/ProposalCardView.swift" "$APP/$B/Views/StreamRowView.swift")
-FILES=("$GOV" "$PRES" "$DECK" "$MODEL" "$ROLES" "$CARD" "${EXTRA[@]}")
+FILES=("$GOV" "$PRES" "$DECK" "$MODEL" "$ROLES" "$CARD" "$VIEW" "${EXTRA[@]}")
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pb-sabotage-13d.XXXXXX")
 for file in "${FILES[@]}"; do
@@ -561,6 +562,193 @@ s = s[:start] + "        _ = blocks\n        return nil" + s[end:]
 p.write_text(s)
 PYEOF
 run 36 "the line beside Preview says why the plan stopped counting" "$GOV"
+
+# 37. a decide right does not stand in for a steward or an assignee
+cat > "$work/37.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            if !isStewardOrAssignee && !assignee {
+                blocks.append(.advisoryNeedsStewardOrAssignee(assignees: assignees))
+            }"""
+assert old in s
+s = s.replace(old, """            if !isStewardOrAssignee && !assignee && !card.authority.canDecide {
+                blocks.append(.advisoryNeedsStewardOrAssignee(assignees: assignees))
+            }""", 1)
+p.write_text(s)
+PYEOF
+run 37 "a decide right does not stand in for a steward or an assignee" "$GOV"
+
+# 38. dismissing needs the same paired authority an approval does
+cat > "$work/38.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        } else {
+            if !card.authority.canDecide {
+                blocks.append(.missingDecideProposals)
+            } else if !card.authority.holdsAction, let capability = card.actionCapability {
+                blocks.append(.missingActionCapability(capability))
+            }
+        }"""
+assert old in s
+s = s.replace(old, """        } else if decision == .approve {
+            if !card.authority.canDecide {
+                blocks.append(.missingDecideProposals)
+            } else if !card.authority.holdsAction, let capability = card.actionCapability {
+                blocks.append(.missingActionCapability(capability))
+            }
+        }""", 1)
+p.write_text(s)
+PYEOF
+run 38 "dismissing needs the same paired authority an approval does" "$GOV"
+
+# 39. only an advisory may be marked enacted
+cat > "$work/39.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        if !card.isAdvisory, decision != .approve, case .enacted = decision {
+            blocks.append(.enactmentNeedsAnAdvisory)
+        }"""
+assert old in s
+s = s.replace(old, "        // (mutation: enacted allowed on any proposal)", 1)
+p.write_text(s)
+PYEOF
+run 39 "only an advisory may be marked enacted" "$GOV"
+
+# 40. a poll's tally orders ballots by (authored_at, NodeId), not array position
+cat > "$work/40.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        let ordered = ballots.sorted(by: Self.precedes)"
+assert old in s
+s = s.replace(old, "        let ordered = ballots", 1)
+p.write_text(s)
+PYEOF
+run 40 "a poll's tally orders ballots by their own time and id" "$GOV"
+
+# 41. a malformed ballot counts for nothing
+cat > "$work/41.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            guard Self.wellFormed(ballot, poll: poll) else {
+                malformed += 1
+                continue
+            }"""
+assert old in s
+s = s.replace(old, "            // (mutation: malformed ballots counted anyway)", 1)
+p.write_text(s)
+PYEOF
+run 41 "a malformed ballot counts for nothing" "$GOV"
+
+# 42. the poll closes on `now > closes_at`, not `now >=`
+cat > "$work/42.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        let closed = now > poll.closesAt"
+assert old in s
+s = s.replace(old, "        let closed = now >= poll.closesAt", 1)
+p.write_text(s)
+PYEOF
+run 42 "the poll closes one instant later, as the Hub does" "$GOV"
+
+# 43. a poll with no readable ballots shows no count rather than zero
+cat > "$work/43.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "        .unavailable(reason: GovernanceAvailability.tallyReason)"
+assert old in s
+s = s.replace(
+    old,
+    """        TallyDisplay.display(
+            poll, ballots: [], viewer: model.people.me,
+            policy: GovernanceAvailability.tallyReveal, now: Date()
+        )""",
+    1,
+)
+p.write_text(s)
+PYEOF
+run 43 "a poll never draws a count it cannot see" "$VIEW"
+
+# 44. a purged governance row is not a compatibility gap
+cat > "$work/44.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+# Index slicing over the two arms, because the Swift string literals contain
+# quotes and interpolations that are painful to survive a heredoc.
+start = s.index("        case .purged:\n            return \"A ")
+end = s.index("        case .unreadable:", start)
+# The defect: a purged row falls through to the unreadable sentence, so a
+# takedown reads as a decoder this build lacks.
+s = s[:start] + s[end:]
+s = s.replace("        case .unreadable:\n            switch kind {",
+              "        case .purged, .unreadable:\n            switch kind {", 1)
+p.write_text(s)
+PYEOF
+run 44 "a purged row keeps the kind and says purged" "$CARD"
+
+# 45. a plan's re-check is scoped to the room it was previewed in
+cat > "$work/45.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        guard let review = proposalReviews[id], review.plan != nil,
+              let tops = review.previewedTops, !tops.isEmpty,
+              let verb = review.previewedVerb,
+              let room = review.room
+        else { return }"""
+assert old in s
+s = s.replace(old, """        guard let review = proposalReviews[id], review.plan != nil,
+              let tops = review.previewedTops, !tops.isEmpty,
+              let verb = review.previewedVerb,
+              let room = selectedRoomID
+        else { return }""", 1)
+p.write_text(s)
+PYEOF
+run 45 "a plan is re-checked in the room it was previewed in" "$MODEL"
+
+# 46. a reload re-checks only the previews of the room it reloaded
+cat > "$work/46.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        let ids = proposalReviews
+            .filter { $0.value.room == room }
+            .map(\.key)"""
+assert old in s
+s = s.replace(old, "        let ids = proposalReviews.keys", 1)
+p.write_text(s)
+PYEOF
+run 46 "a reload only re-checks its own room's previews" "$MODEL"
+
+# 47. an advisory's panel explains the controls the card offers
+cat > "$work/47.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+start = s.index("    static func reasonPanels(")
+end = s.index("\n/// The single place a proposal becomes", start)
+s = s[:start] + """    static func reasonPanels(_ offered: [OfferedDecision]) -> [ReasonPanel] {
+        offered
+            .filter { !$0.gate.isOpen }
+            .map {
+                ReasonPanel(
+                    heading: "\($0.decision.title) is not available",
+                    decision: $0.decision, gate: $0.gate
+                )
+            }
+    }
+}
+""" + s[end:]
+p.write_text(s)
+PYEOF
+run 47 "an advisory's panel explains the controls on screen" "$GOV"
 
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"

@@ -496,6 +496,75 @@ final class GovernanceTests: XCTestCase {
         )
     }
 
+    /// **The panel explains the buttons that are on screen.** An advisory drew the
+    /// approval gate's reasons — "Nothing to approve" and the approval's digest
+    /// wall — beside Mark enacted and Dismiss, so the person was told why a control
+    /// they did not have was unavailable, and not why the ones they did have were
+    /// shut.
+    func testAnAdvisorysPanelExplainsItsOwnControls() {
+        let advisory = AdvisoryContent(
+            title: "Second mirror", details: "",
+            assignees: [.init(principal: Data.demoID("person:Ada"), name: "Ada")]
+        )
+        // A person who may decide proposals, but is not a steward or assignee.
+        let card = self.card(authority: .deciding(true), content: .advisory(advisory))
+        let offered = ProposalGate.offered(
+            card: card, review: nil, viewer: me, now: Date(timeIntervalSince1970: 1_800_000_000),
+            trust: pinned, endpoint: live
+        )
+        XCTAssertEqual(
+            offered.map(\.decision), [.enacted(note: ""), .dismiss],
+            "an advisory offers enact and dismiss, not approve"
+        )
+        let panels = ProposalGate.reasonPanels(offered)
+        XCTAssertEqual(panels.count, 1, "both are closed for the same reason, so it is said once")
+        let panel = try? XCTUnwrap(panels.first)
+        guard let panel else { return XCTFail("expected a panel") }
+        XCTAssertEqual(panel.heading, "Neither decision is available")
+        for block in panel.gate.blocks {
+            XCTAssertNotEqual(
+                block.summary(for: panel.decision), "Nothing to approve",
+                "an advisory's panel must not explain an approval"
+            )
+            XCTAssertNotEqual(
+                block.summary(for: panel.decision), "Approvals can't be checked yet",
+                "and it must not quote the approval-only digest wall"
+            )
+        }
+        XCTAssertEqual(
+            panel.gate.primary, .advisoryNeedsStewardOrAssignee(assignees: ["Ada"]),
+            "it names the role rule that actually closes these controls"
+        )
+    }
+
+    /// A card with no decision at all (a poll) draws no reasons panel, and one
+    /// whose two decisions are closed for *different* reasons keeps them apart.
+    func testReasonPanelsSeparateDifferentCauses() {
+        // A poll: no decisions offered, so no panel.
+        let poll = self.card(
+            authority: .none,
+            content: .poll(poll(allowChange: true, closesAt: Date(timeIntervalSince1970: 1_800_000_000)))
+        )
+        let offered = ProposalGate.offered(
+            card: poll, review: nil, viewer: me, now: Date(timeIntervalSince1970: 1_700_000_000),
+            trust: pinned, endpoint: live
+        )
+        XCTAssertTrue(offered.isEmpty, "a poll has no Approve/Dismiss at all")
+        XCTAssertTrue(ProposalGate.reasonPanels(offered).isEmpty)
+
+        // Different causes: Dismiss needs no preview, so an unpinned-digest build
+        // closes Approve on the digest while Dismiss is open — one panel, for
+        // Approve, and it does not pretend to be about Dismiss.
+        let card = self.card(authority: ProposalAuthority(canDecide: true, holdsAction: true))
+        let mixed = ProposalGate.offered(
+            card: card, review: nil, viewer: me, now: Date(timeIntervalSince1970: 1_800_000_000),
+            trust: GovernanceAvailability.digestTrust, endpoint: live
+        )
+        let panels = ProposalGate.reasonPanels(mixed)
+        XCTAssertEqual(panels.map(\.decision), [.approve], "only Approve is closed")
+        XCTAssertEqual(panels.first?.heading, "Approve is not available")
+    }
+
     /// A dismissal's explanation is about dismissing. The defect this pins: both
     /// panels showed the approval's paragraph, so a disabled Dismiss explained a
     /// decision the person was not making.
