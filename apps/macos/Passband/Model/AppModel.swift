@@ -168,6 +168,13 @@ final class AppModel {
             entriesByRoom[space] = try await client.timeline(space: space)
             await reloadPartition(space)
             rebuildRows(space)
+            // A preview describes a run; if the room has moved since, the card
+            // must say so rather than keep drawing a plan that no longer applies
+            // (ui-direction §3, plan_digest staleness). Only the room on screen
+            // has cards, so only it is re-solved.
+            if space == selectedRoomID {
+                await refreshProposalBases()
+            }
         } catch {
             if isLoading { loadFailures += 1 }
             report(error)
@@ -1198,7 +1205,7 @@ final class AppModel {
     ) -> ApprovalGate {
         ProposalGate.gate(
             card: card,
-            review: proposalReviews[card.id],
+            review: review(for: card),
             viewer: people.me,
             now: now,
             decision: decision ?? proposalDecision,
@@ -1224,55 +1231,163 @@ final class AppModel {
     /// Preview-before-Approve, as a state transition rather than view order: the
     /// plan is bound to the basis (`PlanBasis`) it was computed against, and
     /// `gate(for:)` refuses Approve when that basis no longer describes the
-    /// room. Called by the pane once the solver has answered; there is no path
-    /// that unlocks a decision without it.
+    /// room. Called by `previewProposal` from the solver's own answer; there is
+    /// no path that unlocks a decision without it.
     func recordProposalPreview(
-        _ card: ProposalCard, basis: PlanBasis, summary: String, at now: Date = Date()
+        _ card: ProposalCard, basis: PlanBasis, summary: String,
+        tops: [Data]? = nil, at now: Date = Date()
     ) {
         var review = proposalReviews[card.id] ?? ProposalReview(proposal: card.id)
-        review.record(ReviewedPlan(basis: basis, summary: summary, computedAt: now))
+        review.record(
+            ReviewedPlan(basis: basis, summary: summary, computedAt: now), tops: tops
+        )
         proposalReviews[card.id] = review
         proposalRefusal = nil
     }
 
-    /// Sends the person to the one surface that can preview a proposal's action.
+    /// Drops a proposal's plan, so a preview that can no longer describe the
+    /// room cannot be the one an approval refers to.
     ///
-    /// A carve proposal's plan is core's containment + descendant-closure answer
-    /// over the rows it names, and M1-13c already runs that flow: selection mode
-    /// over the run, then Preview. So there is no second solver here and no
-    /// second "preview" concept — this selects those rows and resolves them
-    /// through core, and the pane's own Preview produces the plan the card then
-    /// shows (`recordProposalPreview`). A build that could compute a plan here
-    /// would be the second implementation `AGENTS.md` rule 2 forbids.
-    @discardableResult
-    func beginProposalPreview(_ card: ProposalCard) async -> Bool {
-        guard case let .action(action) = card.content,
-              let tops = action.previewableTops, !tops.isEmpty
-        else { return false }
-        let held = Set(rows.map(\.id))
-        guard tops.allSatisfy(held.contains), selectedRoomID != nil else { return false }
-        if !selectionMode { toggleSelectionMode() }
-        selection.setTops(tops)
-        carveFlow.verb = action.carveVerb ?? .name
-        if case let .nameTopic(slug, _) = action { carveFlow.slug = slug }
-        inspectorMode = .structure
-        inspectorPresented = true
-        selectedRowID = tops.first
-        return await resolveSelection()
+    /// Used when a fresh Preview answers with a refusal: leaving the old plan in
+    /// place would draw "Previewed: 3 messages" beside a refusal and let the
+    /// gate pass on a plan nobody just saw.
+    private func invalidateProposalPreview(_ card: ProposalCard) {
+        proposalReviews[card.id]?.invalidate()
     }
 
-    /// The review on screen for a proposal, if one was opened.
-    func review(for card: ProposalCard) -> ProposalReview? { proposalReviews[card.id] }
-
-    /// Marks a review stale against the room as it is now.
+    /// Runs Preview for a proposal, from the rows the proposal names.
     ///
-    /// The model cannot re-solve a proposal it cannot read, so this only records
-    /// the basis the pane was told; when the two differ the gate's `planStale`
-    /// says so with both counts.
-    func noteCurrentBasis(_ basis: PlanBasis, for card: ProposalCard) {
-        guard var review = proposalReviews[card.id] else { return }
+    /// This is the card's Preview control, and it is the only writer of
+    /// `proposalReviews` besides the identity path — so "Preview first" can only
+    /// change because a person ran a preview. There is no second solver here:
+    /// a carve proposal's plan is core's containment + descendant-closure answer
+    /// over the rows it names, which is exactly what M1-13c's pane asks for, so
+    /// this drives `selection` + `carveFlow` and records the answer onto the
+    /// card. A build that computed a plan locally would be the second
+    /// implementation `AGENTS.md` rule 2 forbids.
+    ///
+    /// It does not open the Structure pane: the card is where the person is, and
+    /// the result (`Previewed`, the plan digest) is drawn there.
+    @discardableResult
+    func previewProposal(_ card: ProposalCard) async -> Bool {
+        guard case let .action(action) = card.content,
+              let tops = action.previewableTops, !tops.isEmpty,
+              let verb = action.carveVerb,
+              selectedRoomID != nil
+        else { return false }
+        let held = Set(rows.map(\.id))
+        guard tops.allSatisfy(held.contains) else { return false }
+
+        // The pane's own selection and flow belong to the person using it, so a
+        // preview run from a card borrows them and puts them back. Nothing of the
+        // preview lives there: the plan is recorded on the card's review.
+        let savedSelection = selection
+        let savedFlow = carveFlow
+        defer {
+            selection = savedSelection
+            carveFlow = savedFlow
+        }
+
+        selection.setTops(tops)
+        carveFlow.verb = verb
+        carveFlow.destination = nil
+        if case let .nameTopic(slug, _) = action { carveFlow.slug = slug }
+
+        guard await resolveSelection() else {
+            // Core refused the run itself (`StrandedReply`, `TopsSpanTopics`).
+            // That is a preview that answered, so the card says why and keeps no
+            // plan it can no longer stand behind.
+            invalidateProposalPreview(card)
+            if let refusal = selection.refusal { noteProposalRefusal(refusal, on: card) }
+            return false
+        }
+        await previewCarve()
+        switch carveFlow.answer {
+        case let .plan(plan):
+            let basis = PlanBasis(nodes: plan.nodes)
+            recordProposalPreview(card, basis: basis, summary: basis.summary, tops: tops)
+            return true
+        case let .refused(refusal):
+            invalidateProposalPreview(card)
+            noteProposalRefusal(refusal, on: card)
+            return false
+        case nil:
+            return false
+        }
+    }
+
+    /// The review for a card, when it still describes *this* card.
+    ///
+    /// Two things have to hold, and both are checked here rather than trusted
+    /// from a caller: the review is for this proposal id, and it was computed for
+    /// the run this card names. A proposal whose action changed under a recorded
+    /// plan is the same defect as one whose room changed — an approval that
+    /// refers to a plan nobody is looking at — so it reports no review and the
+    /// card asks for a Preview again.
+    func review(for card: ProposalCard) -> ProposalReview? {
+        guard let review = proposalReviews[card.id], review.proposal == card.id else { return nil }
+        guard let previewed = review.previewedTops,
+              case let .action(action) = card.content,
+              let tops = action.previewableTops, tops == previewed
+        else { return nil }
+        return review
+    }
+
+    /// Re-solves every open preview against the room as it is now.
+    ///
+    /// Staleness has to be observed, not assumed: the model cannot tell from
+    /// rows whether a new message joined the run a preview described (that walk
+    /// is core's, `AGENTS.md` rule 2). So the same solver call the preview made —
+    /// `carveClosure` over the same tops — answers what the run is *now*, and
+    /// `ProposalGate` compares the two node sets. A closure that now refuses is
+    /// recorded on the card rather than silently treated as unchanged.
+    ///
+    /// It walks the *reviews*, not the projected cards: a review is the state a
+    /// preview created, and the projection is only what this device can read
+    /// today. Walking the cards would leave every plan unrefreshed the moment a
+    /// proposal's payload stopped being decodable.
+    func refreshProposalBases() async {
+        for id in proposalReviews.keys {
+            await refreshProposalBasis(forProposal: id)
+        }
+    }
+
+    /// Re-checks one proposal's preview. A proposal with no plan has nothing to
+    /// compare, so this is a no-op for it.
+    func refreshProposalBasis(_ card: ProposalCard) async {
+        await refreshProposalBasis(forProposal: card.id)
+    }
+
+    private func refreshProposalBasis(forProposal id: Data) async {
+        guard let review = proposalReviews[id], review.plan != nil,
+              let tops = review.previewedTops, !tops.isEmpty,
+              let room = selectedRoomID
+        else { return }
+        do {
+            switch try await client.carveClosure(space: room, tops: tops) {
+            case let .run(closure):
+                noteCurrentBasis(PlanBasis(nodes: closure.nodes), forProposal: id)
+            case let .refused(refusal):
+                noteProposalRefusal(refusal, onProposal: id)
+            }
+        } catch {
+            report(error)
+        }
+    }
+
+    /// Records the basis the room now answers for a proposal's preview.
+    ///
+    /// `ProposalGate` compares it with the recorded plan's basis; when they
+    /// differ the card says `planStale` with both counts instead of drawing an
+    /// Approve that would apply a plan nobody saw.
+    func noteCurrentBasis(_ basis: PlanBasis, forProposal id: Data) {
+        guard var review = proposalReviews[id] else { return }
         review.current = basis
-        proposalReviews[card.id] = review
+        proposalReviews[id] = review
+    }
+
+    func noteCurrentBasis(_ basis: PlanBasis, for card: ProposalCard) {
+        noteCurrentBasis(basis, forProposal: card.id)
     }
 
     /// Attaches a proposal refusal to the card that caused it.
@@ -1282,7 +1397,11 @@ final class AppModel {
     /// rule that moved a refused Undo onto its departure stub, and the reason
     /// `lastError` is not used here (that strip is for reads that failed).
     func noteProposalRefusal(_ refusal: FfiRefusal, on card: ProposalCard) {
-        proposalRefusal = (card.id, refusal)
+        noteProposalRefusal(refusal, onProposal: card.id)
+    }
+
+    func noteProposalRefusal(_ refusal: FfiRefusal, onProposal id: Data) {
+        proposalRefusal = (id, refusal)
     }
 
     /// The refusal to draw on one card, when it has one.
@@ -1291,14 +1410,24 @@ final class AppModel {
         return refusal.reason.proposalExplanation
     }
 
+    /// A *carve* refusal raised by this card's own Preview.
+    ///
+    /// Preview runs the solver a commit would, so it can answer with a refusal
+    /// that is not a proposal code at all — `WholeTopic` for a `Name` over an
+    /// entire topic, `StrandedReply` for a run that would leave a reply behind.
+    /// Those come from `Refusal.swift` (the one place a wire code becomes prose,
+    /// with its recovery), so the card shows that explanation rather than
+    /// inventing a proposal-flavoured one for it.
+    func previewRefusal(for card: ProposalCard) -> RefusalExplanation? {
+        guard let refusal = proposalRefusal, refusal.proposal == card.id,
+              !refusal.reason.isProposalRefusal
+        else { return nil }
+        return refusal.reason.explanation
+    }
+
     /// Dismisses a card's refusal without changing anything else.
     func dismissProposalRefusal() {
         proposalRefusal = nil
-    }
-
-    /// The row a card belongs to, so "show in the stream" has a scroll target.
-    func rowID(for card: ProposalCard) -> Data? {
-        rows.contains { $0.id == card.id } ? card.id : nil
     }
 
     // MARK: Duplex (ui-direction §2, §3)

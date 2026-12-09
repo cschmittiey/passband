@@ -241,9 +241,14 @@ cat > "$work/16.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = "        proposalRefusal = (card.id, refusal)"
+old = """    func noteProposalRefusal(_ refusal: FfiRefusal, onProposal id: Data) {
+        proposalRefusal = (id, refusal)
+    }"""
 assert old in s
-s = s.replace(old, "        _ = (card.id, refusal)\n        lastError = \"refused\"")
+s = s.replace(old, """    func noteProposalRefusal(_ refusal: FfiRefusal, onProposal id: Data) {
+        _ = (id, refusal)
+        lastError = "refused"
+    }""", 1)
 p.write_text(s)
 PYEOF
 run 16 "a proposal refusal lands on its card, not the error strip" "$MODEL"
@@ -358,6 +363,84 @@ s = s.replace("""        guard best > 0, counts.filter({ $0 == best }).count == 
 p.write_text(s)
 PYEOF
 run 25 "a tie has no winner" "$GOV"
+
+# 26. the card's Preview records the plan it showed (the acceptance item)
+cat > "$work/26.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "            recordProposalPreview(card, basis: basis, summary: basis.summary, tops: tops)"
+assert old in s
+# The bug class is exactly the one that shipped: Preview runs, a plan renders in
+# `carveFlow`, and nothing is ever recorded against the proposal.
+s = s.replace(old, "            _ = basis", 1)
+p.write_text(s)
+PYEOF
+run 26 "a card Preview records the plan it showed" "$MODEL"
+
+# 27. a recorded plan is bound to the run it was computed for
+cat > "$work/27.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        guard let previewed = review.previewedTops,
+              case let .action(action) = card.content,
+              let tops = action.previewableTops, tops == previewed
+        else { return nil }"""
+assert old in s
+s = s.replace(old, """        guard review.previewedTops != nil, case .action = card.content else { return nil }""", 1)
+p.write_text(s)
+PYEOF
+run 27 "a recorded plan is bound to the run it was computed for" "$MODEL"
+
+# 28. staleness is observed, not assumed (the re-solve)
+cat > "$work/28.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            case let .run(closure):
+                noteCurrentBasis(PlanBasis(nodes: closure.nodes), forProposal: id)"""
+assert old in s
+s = s.replace(old, """            case let .run(closure):
+                _ = closure""", 1)
+p.write_text(s)
+PYEOF
+run 28 "staleness is observed by re-solving the same question" "$MODEL"
+
+# 29. a refused Preview drops the plan it can no longer stand behind
+cat > "$work/29.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case let .refused(refusal):
+            invalidateProposalPreview(card)
+            noteProposalRefusal(refusal, on: card)
+            return false"""
+assert old in s
+s = s.replace(old, """        case let .refused(refusal):
+            noteProposalRefusal(refusal, on: card)
+            return false""", 1)
+p.write_text(s)
+PYEOF
+run 29 "a refused Preview keeps no plan" "$MODEL"
+
+# 30. the Duplex sources read in the stream's order, not the closure's
+cat > "$work/30.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """    func sources(in rows: [StreamRow]) -> [StreamRow] {
+        let held = Set(sources)
+        return rows.filter { held.contains($0.id) }
+    }"""
+assert old in s
+s = s.replace(old, """    func sources(in rows: [StreamRow]) -> [StreamRow] {
+        let held = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return sources.compactMap { held[$0] }
+    }""", 1)
+p.write_text(s)
+PYEOF
+run 30 "the Duplex sources read in the stream's order" "$GOV"
 
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"

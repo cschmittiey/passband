@@ -26,9 +26,9 @@ struct DuplexPane: View {
     /// not a guess about which row a span came from.
     @State private var citing: Data?
 
+    /// The session's sources, in the *stream's* order (`DuplexSession.sources(in:)`).
     private var sources: [StreamRow] {
-        let held = Dictionary(model.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return session.sources.compactMap { held[$0] }
+        session.sources(in: model.rows)
     }
 
     var body: some View {
@@ -120,8 +120,7 @@ struct DuplexPane: View {
     }
 
     private var unheld: [Data] {
-        let held = Set(sources.map(\.id))
-        return session.sources.filter { !held.contains($0) }
+        session.sourcesNotHeld(in: model.rows)
     }
 
     // MARK: Right — the living post

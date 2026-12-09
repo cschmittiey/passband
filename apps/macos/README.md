@@ -147,6 +147,16 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   the paired authority → `missingDecideProposals` or `missingActionCapability`
   (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control
   the model would refuse.
+- **Preview is a real solver call, and its result is bound to the card.**
+  `AppModel.previewProposal` drives the same `carveClosure` + `preview_carve`
+  path the Structure pane runs, then records the plan on that proposal's
+  `ProposalReview` — so "Preview first" clears only because a preview really ran,
+  and the card shows what would move plus this device's reading of the plan. A
+  review also remembers the rows it was asked about: a plan cannot answer a
+  different run, and a refused Preview drops the plan rather than leaving one
+  beside a refusal. Staleness is *observed*, not assumed — after a reload the
+  model re-solves the same question and the card reports both counts
+  ("The preview is out of date").
 - **Advisory and Poll** are drawn as what they are. An advisory has nothing to
   approve — enact/dismiss by an assignee is the only close, and approving says so
   (`REQ-AGT-09`). A poll's tally is counted only one way (`PollTally`): one ballot
@@ -162,7 +172,13 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   **Crystallize this run** in Structure, opens immutable sources on the left and
   a living board post with exact citations on the right. It opens only from a
   resolved run, `Esc` closes it first, and it is *not* a stream row — so closing
-  it restores the stream unchanged, which a test asserts.
+  it restores the stream unchanged, which a test asserts. The sources column
+  reads in the stream's order, not core's id-sorted closure
+  (`DuplexSession.sources(in:)`), because `NodeId`s are per-install random and
+  drawing them as they come would show a different order on every machine.
+- **Agent prose on the card.** The card names a verified operator (`Run by …`)
+  beside the badge when an attestation verified, exactly as the profile card
+  does; an unverified claim has nowhere to be stored, so it cannot appear.
 - **Governance refusals** (`Model/ProposalRefusal.swift`) go through one mapping
   beside `Refusal.swift`: each `ProposalRefusal` gets a sentence, and the two
   whose fix the card can run (`AlreadyApproved`/`AlreadyDismissed`/`Expired` →
@@ -305,9 +321,11 @@ would come out black.
 
 Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
 shell, `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
-inspector and the Command Deck, and `m1-13c/` is the Structure pane: selection
+inspector and the Command Deck, `m1-13c/` is the Structure pane: selection
 resolved by core, Preview, the departure stub with its Undo, Rename/Dissolve,
-and the typed refusals inline. `93-dark-tokens/` is not a letter: it is the #93
+and the typed refusals inline, and `m1-13d/` is a proposal card (before and after
+a real Preview, and with that preview gone stale), the gate's disabled state, the
+agent badge and the Duplex split. `93-dark-tokens/` is not a letter: it is the #93
 design-token evidence — every type scale and a warning chip, in both
 appearances, rendered from the theme sources by
 `scripts/render-theme-samples.swift` (no cargo, no Xcode, so it reproduces at a
@@ -322,8 +340,10 @@ swiftc -o /tmp/render-theme-samples \
 /tmp/render-theme-samples /tmp/theme-samples
 ```
 
-`m1-13d/` is a proposal card, the gate's disabled state, the agent badge and the
-Duplex split.
+The `m1-13d/4z-duplex-alone-560.png` frame is the Duplex pane on its own at a
+narrow width. It is not the window: it exists to tell a pane that overflows from
+a split that mis-sizes it, which is a question the whole-window frames cannot
+answer.
 
 The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
 window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed

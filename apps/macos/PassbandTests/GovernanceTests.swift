@@ -141,7 +141,7 @@ final class GovernanceTests: XCTestCase {
         let card = self.card(action: .nameTopic(slug: "release-notes", tops: []))
         XCTAssertEqual(card.title, "A new topic · #release-notes")
         if case let .action(action) = card.content {
-            XCTAssertEqual(action.summary, "Start #release-notes from 0 messages")
+            XCTAssertEqual(action.summary, "Start #release-notes from 0 starting messages")
             XCTAssertNotEqual(card.title, action.summary)
         } else {
             XCTFail("expected an action")
@@ -930,6 +930,196 @@ final class GovernanceTests: XCTestCase {
         let other = try XCTUnwrap(model.rooms.first { $0.id != model.selectedRoomID && $0.hasStream })
         model.selectRoom(other.id)
         XCTAssertEqual(model.duplex, .closed)
+    }
+
+    // MARK: - Preview binds a plan (the acceptance item, against a real store)
+
+    /// **The model path, not the value:** running the card's Preview has to end
+    /// with a plan recorded on *that proposal*, or "Preview first" never changes
+    /// and "plan_digest staleness" can never occur.
+    ///
+    /// This is the test whose absence let `recordProposalPreview` ship with no
+    /// caller: the gate's value semantics were pinned, but nothing proved the
+    /// app ever reaches them.
+    func testPreviewingAProposalRecordsItsPlanAgainstTheRealSolver() async throws {
+        let (model, _) = try await seededModel()
+
+        // A proposal over a real run: row 1 is a reply, so its closure is a
+        // carveable (not whole-topic) run and `nameTopic` is legal.
+        let rows = model.rows
+        XCTAssertGreaterThan(rows.count, 2)
+        let card = self.card(
+            action: .nameTopic(slug: "release-notes", tops: [rows[1].id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+
+        // Before a Preview: no plan, and the gate says so.
+        XCTAssertNil(model.review(for: card))
+        XCTAssertEqual(model.gate(for: card).primary, .previewRequired)
+
+        // Preview runs the same solver the commit would, and records the answer.
+        let previewed = await model.previewProposal(card)
+        XCTAssertTrue(previewed, "core can resolve and plan this run")
+        let review = try XCTUnwrap(model.review(for: card), "Preview records a plan on the card")
+        let plan = try XCTUnwrap(review.plan)
+        XCTAssertFalse(plan.basis.nodes.isEmpty)
+        XCTAssertEqual(review.previewedTops, [rows[1].id], "bound to the rows it was asked about")
+        XCTAssertEqual(plan.summary, plan.basis.summary)
+        XCTAssertFalse(review.isStale(for: card.id), "a fresh preview describes the room")
+
+        // And the gate that said "Preview first" now says the *next* real reason
+        // instead — this build's own walls, not a missing preview.
+        let after = model.gate(for: card)
+        XCTAssertNotEqual(after.primary, .previewRequired, "the preview is what unlocked that")
+        XCTAssertEqual(after.primary, .digestUnpinned(reason: GovernanceAvailability.digestReason))
+
+        // The pane's own selection and flow are the person's: a card preview
+        // borrows them and gives them back.
+        XCTAssertTrue(model.selection.isEmpty, "a card preview does not leave a selection behind")
+    }
+
+    /// Staleness as a *state with a cause*, observed: when the run a preview
+    /// described changes, the card reports both counts and Approve closes.
+    func testAPreviewOfAProposalGoesStaleWhenTheRunGrows() async throws {
+        let (model, _) = try await seededModel()
+        let rows = model.rows
+        // One reply's run: rows[1] plus its descendants in the topic.
+        let tops = [rows[1].id]
+        let card = self.card(
+            action: .nameTopic(slug: "tangent", tops: tops),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let previewed = await model.previewProposal(card)
+        XCTAssertTrue(previewed)
+        let reviewed = try XCTUnwrap(model.review(for: card)?.plan?.basis.nodes)
+        XCTAssertFalse(reviewed.isEmpty)
+
+        // The room moves: a message lands in the same topic, below the run.
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows.last ?? rows[0])
+        model.toggleSelectionMode()
+        model.draft = "and one more thing"
+        await model.send()
+        XCTAssertNil(model.lastError)
+
+        // Re-solving the same question is what observes the change.
+        await model.refreshProposalBasis(card)
+        let gate = model.gate(for: card)
+        guard case let .planStale(before, now)? = gate.primary else {
+            return XCTFail("expected planStale, got \(String(describing: gate.primary))")
+        }
+        XCTAssertEqual(before.nodes.count, reviewed.count)
+        XCTAssertGreaterThan(now.nodes.count, before.nodes.count, "the run grew under the preview")
+        XCTAssertTrue(gate.primary?.detail.contains(before.summary) ?? false)
+        XCTAssertTrue(gate.primary?.detail.contains(now.summary) ?? false)
+    }
+
+    /// A Preview that refuses leaves no plan behind, and a plan can never be
+    /// borrowed by a card asking a different question.
+    func testARefusedPreviewLeavesNoPlanAndAPlanCannotBeBorrowed() async throws {
+        let (model, _) = try await seededModel()
+        let rows = model.rows
+
+        // The whole topic in one run: `Name` refuses that (RFC 001 §3.3), so the
+        // preview answers with a refusal instead of a plan.
+        let wholeTopic = self.card(
+            action: .nameTopic(slug: "everything", tops: [rows[0].id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let refused = await model.previewProposal(wholeTopic)
+        XCTAssertFalse(refused)
+        XCTAssertNil(model.review(for: wholeTopic), "a refused preview records no plan")
+        XCTAssertNotNil(
+            model.previewRefusal(for: wholeTopic),
+            "and it says why, on the card, in the solver's own words"
+        )
+
+        // A plan is bound to the run it was computed for. Recorded against one
+        // question, it must not answer another — even for the same proposal id.
+        let asked = self.card(
+            action: .nameTopic(slug: "tangent", tops: [rows[1].id]),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        let previewed = await model.previewProposal(asked)
+        XCTAssertTrue(previewed)
+        XCTAssertNotNil(model.review(for: asked)?.plan)
+
+        let other = ProposalCard(
+            id: asked.id, author: asked.author, authored: asked.authored,
+            content: .action(.nameTopic(slug: "tangent", tops: [rows[2].id])),
+            expiresAt: nil, phase: .proposed, authority: asked.authority, agent: nil
+        )
+        XCTAssertNil(model.review(for: other), "a plan answers the run it was asked about")
+        XCTAssertEqual(model.gate(for: other).primary, .previewRequired)
+
+        // And a Preview that refuses drops the plan recorded for the same
+        // proposal: leaving it would draw "Previewed" beside a refusal, and let
+        // the gate pass on a plan nobody just saw.
+        let refusedAgain = ProposalCard(
+            id: asked.id, author: asked.author, authored: asked.authored,
+            content: .action(.nameTopic(slug: "everything", tops: [rows[0].id])),
+            expiresAt: nil, phase: .proposed, authority: asked.authority, agent: nil
+        )
+        let refusedSecond = await model.previewProposal(refusedAgain)
+        XCTAssertFalse(refusedSecond)
+        XCTAssertNil(model.review(for: asked)?.plan, "the refused preview took the old plan with it")
+    }
+
+    /// An advisory (or any non-carve action) has nothing to preview, and says so
+    /// instead of offering a control that cannot answer.
+    func testANonCarveActionHasNothingToPreview() async throws {
+        let (model, _) = try await seededModel()
+        let advisory = self.card(
+            authority: .none,
+            content: .advisory(
+                AdvisoryContent(title: "Mirror", details: "A second mirror.", assignees: [])
+            )
+        )
+        let previewed = await model.previewProposal(advisory)
+        XCTAssertFalse(previewed)
+        XCTAssertNil(model.review(for: advisory))
+        // And no card-wide plan was created as a side effect.
+        XCTAssertTrue(model.proposalReviews.isEmpty)
+    }
+
+    // MARK: - Duplex sources read in the stream's order
+
+    /// The left column is the run in the timeline's order, not core's id-sorted
+    /// closure: the closure is a `BTreeSet<NodeId>`, and ids are per-install
+    /// random, so drawing it directly gives a different reading order per
+    /// install and never matches the stream beside it.
+    func testDuplexSourcesAreOrderedAsTheStreamReadsThem() async throws {
+        let (model, _) = try await seededModel()
+        model.toggleSelectionMode()
+        _ = await model.select(model.rows[1])
+        XCTAssertTrue(model.beginDuplex())
+        let session = try XCTUnwrap(model.duplexSession)
+        XCTAssertGreaterThan(session.sources.count, 1, "one source cannot show an order")
+
+        // The open pane's left column is the stream's subsequence of the run —
+        // whichever order core's closure happened to come back in.
+        let drawn = session.sources(in: model.rows)
+        XCTAssertEqual(drawn.map(\.id), model.rows.filter { session.sources.contains($0.id) }.map(\.id))
+        let timelinePositions = drawn.map { row in
+            model.rows.firstIndex(where: { $0.id == row.id }) ?? -1
+        }
+        XCTAssertEqual(timelinePositions, timelinePositions.sorted())
+
+        // Deterministic half: a run whose closure order is *not* the stream's
+        // order must still be drawn in the stream's order. A fixture whose two
+        // orders happen to coincide would prove nothing, and node ids are random
+        // per install, so this cannot rely on the seeded store.
+        let rows = model.rows
+        let run = rows.prefix(3).map(\.id)
+        let session2 = DuplexSession(room: try XCTUnwrap(model.selectedRoomID), sources: run.reversed())
+        XCTAssertEqual(session2.sources(in: rows).map(\.id), run, "drawn in the stream's order")
+        XCTAssertNotEqual(session2.sources, run, "and the session really did hold them reversed")
+        XCTAssertEqual(session2.sourcesNotHeld(in: rows), [], "every source is held here")
+        XCTAssertEqual(
+            session2.sourcesNotHeld(in: Array(rows.dropFirst())),
+            [run[0]],
+            "a source this device lost is named, not silently dropped"
+        )
     }
 
     // MARK: - Command Deck

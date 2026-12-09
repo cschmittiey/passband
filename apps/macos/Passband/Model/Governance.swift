@@ -79,18 +79,6 @@ struct ProposalAuthority: Equatable {
     /// Whether this person holds the capability the proposal's action needs.
     var holdsAction: Bool
 
-    /// Both halves present, for a real action capability.
-    func isPaired(with capability: GovernanceCapability?) -> Bool {
-        canDecide && holdsAction && capability != nil
-    }
-
-    /// The half that is missing, when one is.
-    func missing(with capability: GovernanceCapability?) -> GovernanceCapability? {
-        if !canDecide { return .decideProposals }
-        if !holdsAction { return capability }
-        return nil
-    }
-
     /// Nothing known: the honest default when no grant has reached this device.
     static let none = ProposalAuthority(canDecide: false, holdsAction: false)
 
@@ -204,12 +192,17 @@ enum ProposalAction: Equatable {
     }
 
     /// What approving it would do, in one line.
+    ///
+    /// A carve proposal names *starting points*, not a total: core takes each
+    /// whole run below them (RFC 001 §3.4), so the count here is the number of
+    /// messages named and the preview reports what would move. Saying "starting
+    /// messages" keeps those two counts from reading as a contradiction.
     var summary: String {
         switch self {
         case let .nameTopic(slug, tops):
-            "Start #\(slug) from \(Self.count(tops.count))"
+            "Start #\(slug) from \(Self.startingPoints(tops.count))"
         case let .moveRun(tops, destination):
-            "Move \(Self.count(tops.count)) into #\(destination)"
+            "Move \(Self.startingPoints(tops.count)) into #\(destination)"
         case let .renameTopic(topic): "Rename #\(topic)"
         case let .unnameTopic(topic): "Dissolve #\(topic)"
         case let .crystallize(board, nodes, title):
@@ -244,6 +237,11 @@ enum ProposalAction: Equatable {
 
     private static func count(_ nodes: Int) -> String {
         nodes == 1 ? "1 message" : "\(nodes) messages"
+    }
+
+    /// The named starting points, said as starting points.
+    private static func startingPoints(_ nodes: Int) -> String {
+        nodes == 1 ? "1 starting message" : "\(nodes) starting messages"
     }
 }
 
@@ -438,8 +436,11 @@ struct ProposalReview: Equatable {
     let proposal: Data
     /// The plan that rendered, or `nil` before one has.
     private(set) var plan: ReviewedPlan?
-    /// The decision the person has selected. Choosing is not approving.
-    var chosen: Decision = .approve
+    /// The rows the plan was asked about — the proposal's own `tops`, which is
+    /// what has to be re-solved to tell whether the plan still applies. Kept
+    /// beside the plan because a stale check is a second solver call over the
+    /// same question, and the answer's members are not the question.
+    private(set) var previewedTops: [Data]?
     /// The current basis, supplied by whoever can answer it (the model, from
     /// core). Comparing it with the plan's is the one staleness definition.
     var current: PlanBasis?
@@ -462,8 +463,9 @@ struct ProposalReview: Equatable {
         self.proposal = proposal
     }
 
-    mutating func record(_ plan: ReviewedPlan) {
+    mutating func record(_ plan: ReviewedPlan, tops: [Data]? = nil) {
         self.plan = plan
+        self.previewedTops = tops
         current = plan.basis
     }
 
@@ -471,6 +473,8 @@ struct ProposalReview: Equatable {
     /// plan can never be the one an approval refers to.
     mutating func invalidate() {
         plan = nil
+        previewedTops = nil
+        current = nil
     }
 
     /// Whether the preview still describes the room. A changed basis, a changed
@@ -1073,6 +1077,29 @@ struct DuplexSession: Equatable {
         self.room = room
         self.sources = sources
         draft = CrystallizationDraft(sources: sources)
+    }
+
+    /// The sources this device holds, in the *stream's* order.
+    ///
+    /// `sources` is core's closure (`FfiCarveClosure.nodes`), which is a
+    /// `BTreeSet` of `NodeId`s — id-sorted, and ids are per-install random. Drawn
+    /// as-is, the left column would read in a different order on every install
+    /// and never match the stream beside it. Putting it in `rows` order is
+    /// *reading* the timeline order core already gave (`(authored_at_ms,
+    /// NodeId)`), not deriving an order here — so this stays inside AGENTS.md
+    /// rule 2.
+    ///
+    /// A source this device no longer holds is left out; the pane names it
+    /// separately rather than dropping it silently.
+    func sources(in rows: [StreamRow]) -> [StreamRow] {
+        let held = Set(sources)
+        return rows.filter { held.contains($0.id) }
+    }
+
+    /// Sources named by the run that this device cannot draw.
+    func sourcesNotHeld(in rows: [StreamRow]) -> [Data] {
+        let present = Set(rows.map(\.id))
+        return sources.filter { !present.contains($0) }
     }
 
     /// What the pane says while it is open: it is a draft, and it is not a post.

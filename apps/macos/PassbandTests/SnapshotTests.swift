@@ -426,6 +426,35 @@ extension SnapshotTests {
             size: NSSize(width: 620, height: 700), into: dir
         )
 
+        // 1c/1d. The same card after a real Preview, and after the room moved
+        //    under that preview. These are the plan_digest states — a preview is
+        //    a property of the model, so this frame is rendered from a model that
+        //    really ran one, not from a hand-built `ProposalReview`.
+        let previewable = try await seededModel()
+        let carved = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [previewable.rows[1].id])),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                onBehalfOf: .init(principal: Data.demoID("person:Ines"), name: "Ines")
+            ),
+            agent: agentIdentity(),
+            expires: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        _ = await previewable.previewProposal(carved)
+        try renderView(
+            ProposalCardSnapshot(cards: [(carved, previewable)]),
+            named: "1c-proposal-card-previewed", size: NSSize(width: 620, height: 760), into: dir
+        )
+        // The room moves, then the open preview is re-checked: the card must say
+        // what the preview covered and what the room holds now.
+        previewable.draft = "One more message, after the preview."
+        await previewable.send()
+        await previewable.refreshProposalBasis(carved)
+        try renderView(
+            ProposalCardSnapshot(cards: [(carved, previewable)]),
+            named: "1d-proposal-card-stale", size: NSSize(width: 620, height: 820), into: dir
+        )
+
         // 2. An advisory, which can never be approved, and a poll with a masked
         //    tally until you vote — including the note that it is not secret.
         let advisory = governanceCard(

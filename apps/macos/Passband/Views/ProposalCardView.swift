@@ -40,6 +40,9 @@ struct ProposalCardView: View {
             if let refusal = model.refusalToShow(for: card) {
                 ProposalRefusalNote(explanation: refusal)
             }
+            if let refusal = model.previewRefusal(for: card) {
+                PreviewRefusalNote(explanation: refusal)
+            }
             preview
             decisions
         }
@@ -97,6 +100,7 @@ struct ProposalCardView: View {
             Text(signerFacts)
                 .themeFont(Theme.TypeScale.caption)
                 .foregroundStyle(Roles.inkTertiary)
+            operatorLine
             expiryLine
         }
     }
@@ -110,6 +114,23 @@ struct ProposalCardView: View {
             parts.append("no delegation")
         }
         return parts.joined(separator: " · ")
+    }
+
+    /// The verified operator, when this device holds an attestation for it.
+    ///
+    /// RFC 005 §2 / `REQ-AGT-06`: an operator is named only when an
+    /// `OperatorAttestation` verified, which `OperatorDisclosure` makes structural
+    /// — there is no way to build one from an unverified claim. The profile card
+    /// always shows this; the proposal card shows it too, because "who is really
+    /// behind this agent" is part of a proposal's provenance.
+    @ViewBuilder
+    private var operatorLine: some View {
+        if let runBy = card.agent?.operatorLine {
+            Text(runBy)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     @ViewBuilder
@@ -139,12 +160,14 @@ struct ProposalCardView: View {
         switch card.content {
         case let .action(action):
             Fact(label: "Would do", value: action.summary)
-            // The capability the *approval* must be paired with (REQ-AGT-08).
-            // Phrased as a requirement of the action so it cannot read as
-            // "you cannot do this" beside a proposal that does exactly it.
+            // `REQ-AGT-08`: an approval carries the action out, so it needs the
+            // action's capability *as well as* `DecideProposals`. Said as two
+            // rights rather than as "also needs …", so it cannot read as a
+            // second, different permission that the proposal itself lacks.
             Fact(
-                label: "Approving also needs",
-                value: "the right to \(action.capability.title.lowercased())"
+                label: "Approving needs",
+                value: "the right to decide proposals, and the right to "
+                    + action.capability.title.lowercased()
             )
         case let .advisory(advisory):
             if !advisory.details.isEmpty {
@@ -169,20 +192,34 @@ struct ProposalCardView: View {
     @ViewBuilder
     private var preview: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            // In this build Preview runs against core's own carve solver, in the
-            // Structure pane, from the rows the proposal names — so it is offered
-            // only when the action is a carve and those rows are held here, and
-            // it sends the person to that surface rather than faking an answer.
+            // In this build Preview runs against core's own carve solver, over
+            // the rows the proposal names — so it is offered only when the action
+            // is a carve and those rows are held here. What it records is bound
+            // to the plan it computed (`PlanBasis`), which is what makes the
+            // approval refer to the plan the person saw.
             HStack(spacing: Theme.Spacing.sm) {
-                Button("Preview") {
-                    Task { await model.beginProposalPreview(card) }
+                Button(previewTitle) {
+                    Task { await model.previewProposal(card) }
                 }
                 .disabled(!canPreview)
                 Spacer(minLength: 0)
             }
             .themeFont(Theme.TypeScale.bodySm)
             if let plan = model.review(for: card)?.plan {
-                Fact(label: "Previewed", value: plan.summary)
+                // "would move" is the plan's own claim, and it is the thing an
+                // approval refers to. It can be more messages than "Would do"
+                // names, because a proposal names starting points and core's carve
+                // takes each whole run below them (RFC 001 §3.4) — so the caption
+                // says which is which rather than leaving two counts to argue.
+                Fact(label: "Previewed", value: "\(plan.summary) would move")
+                Text(
+                    "That is the whole run below the "
+                        + (namedStartingPoints == 1 ? "starting message" : "starting messages")
+                        + " this proposal names."
+                )
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
                 Text(
                     "Plan digest on this device \(plan.digest.shortHex) · "
                         + plan.computedAt.formatted(date: .omitted, time: .shortened)
@@ -190,6 +227,12 @@ struct ProposalCardView: View {
                 .themeFont(Theme.TypeScale.caption)
                 .monospaced()
                 .foregroundStyle(Roles.inkTertiary)
+                if let stale = staleLine {
+                    Text(stale)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if !canPreview {
                 Text(unavailablePreviewReason)
@@ -199,6 +242,34 @@ struct ProposalCardView: View {
             }
         }
     }
+
+    /// "Preview" before a plan exists, "Preview again" once it has: the second
+    /// press is what clears a stale plan, so the control says what it will do.
+    private var previewTitle: String {
+        model.review(for: card)?.plan == nil ? "Preview" : "Preview again"
+    }
+
+    /// How many starting points the proposal itself names. The preview's count can
+    /// be larger, and both are correct: the proposal names tops, the plan is the
+    /// whole run below them.
+    private var namedStartingPoints: Int {
+        if case let .action(action) = card.content, let tops = action.previewableTops {
+            return tops.count
+        }
+        return 0
+    }
+
+    /// The stale line beside the preview: the short form. The full sentence is
+    /// in the Approve reasons below, so it is not printed twice verbatim.
+    private var staleLine: String? {
+        for block in gate.blocks {
+            if case let .planStale(_, now) = block {
+                return "The room has moved since this preview: \(now.summary) now."
+            }
+        }
+        return nil
+    }
+
 
     /// Why Preview is not available, when it is not. Two different facts: a
     /// proposal whose contents cannot be read, and an action this build does not
@@ -467,6 +538,39 @@ private struct ProposalRefusalNote: View {
                 Text(recovery.title)
                     .themeFont(Theme.TypeScale.caption)
                     .foregroundStyle(Roles.inkTertiary)
+            }
+        }
+        .padding(Theme.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.sm).fill(Roles.warningSoft))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A carve refusal raised by a card's own Preview (`WholeTopic`,
+/// `StrandedReply`, …).
+///
+/// Preview runs the solver a commit would run, so its answer can be one of
+/// `Refusal.swift`'s codes rather than a proposal code. It is drawn with that
+/// explanation — the same words the Structure pane uses, with the same recovery —
+/// so a person reading the card and a person reading the pane are told one thing.
+private struct PreviewRefusalNote: View {
+    let explanation: RefusalExplanation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs / 2) {
+            Text(explanation.summary)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.warning)
+            Text(explanation.detail)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkOnWarning)
+                .fixedSize(horizontal: false, vertical: true)
+            if let recovery = explanation.recovery {
+                Text("What would clear it: \(recovery.title.lowercased()).")
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkOnWarning)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(Theme.Spacing.sm)
