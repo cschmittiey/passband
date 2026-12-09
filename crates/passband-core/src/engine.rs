@@ -620,7 +620,11 @@ impl Core {
         // Stored, verified-by-construction, and applied through the cache's
         // replay. `AlreadyPresent`/`Skipped` both mean the partition already
         // reflects it, which is still the success the probe predicted.
-        let _ = self.cache.ingest_naming_op(&record)?;
+        // Applied here before the Hub sequenced it, so its storage position is
+        // not a stream position (RFC 001 §3.6, #131).
+        let _ = self
+            .cache
+            .ingest_naming_op(&record, crate::NamingOrder::Recovery)?;
         // `ingest_naming_op` only says the op was stored: an op the replay
         // skipped reports `Skipped`, and replying `Applied` to one would be the
         // silent divergence this path exists to prevent. So the resulting
@@ -989,10 +993,13 @@ impl Core {
                 if u64::try_from(frames.len()).ok() != Some(current.seq - from.seq) {
                     return Err(protocol("delta batch does not cover the gap exactly"));
                 }
+                // A delta batch is exactly the missed sequence numbers in
+                // order, so these positions are the Space's `seq` order.
                 let log = FrameLog {
                     space: Some(space),
                     frames,
                     cursor: Some(current.clone()),
+                    stream_ordered: true,
                 };
                 let outcome = self.cache.atomically(|cache| {
                     let outcome = apply_log(cache, &log)?;
@@ -1040,10 +1047,14 @@ impl Core {
                     if frames.is_empty() {
                         break;
                     }
+                    // A frontier reply is two lists with no interleaving, and
+                    // `causal_order` re-sorts the nodes, so the ops are not at
+                    // their Hub positions here (RFC 001 §3.6, RFC 003 §1.4).
                     let log = FrameLog {
                         space: Some(space),
                         frames: causal_order(&self.cache, &frames)?,
                         cursor: None,
+                        stream_ordered: false,
                     };
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;

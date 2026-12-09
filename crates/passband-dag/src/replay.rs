@@ -144,6 +144,18 @@ fn replay_in_order(
 
 /// Applies one op. `Ok(false)` means the state already matched its
 /// postcondition, which is what makes replaying a log idempotent.
+///
+/// Shared with [`crate::stream::replay_stream`], which has to apply a single op
+/// at its own position in an interleaved stream rather than over a whole log:
+/// there is one implementation of each operation and this is it.
+pub(crate) fn apply_one(
+    space: &mut SpaceState,
+    op: &SignedNamingOp,
+    ctx: OpContext,
+) -> Result<bool, RefusalCode> {
+    apply(space, op, ctx)
+}
+
 fn apply(space: &mut SpaceState, op: &SignedNamingOp, ctx: OpContext) -> Result<bool, RefusalCode> {
     match &op.op {
         NamingOpKind::CreateTopic {

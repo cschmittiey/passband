@@ -541,33 +541,34 @@ impl HubStore {
     /// This is the seeding half of `REQ-SYN-10` and the only naming writer that
     /// derives its own plan. It runs under the Space write lock and:
     ///
-    /// 1. reads the ops the Space already holds plus the Layer 2 rows they
-    ///    produced,
-    /// 2. drops ops whose `op_id` is already in the stream (so uploading the same
-    ///    cache twice appends nothing and writes nothing),
-    /// 3. replays the **stored** prefix in space `seq` order
-    ///    ([`passband_dag::replay_seq`]), then the uploaded suffix in the
-    ///    deterministic recovery order ([`passband_dag::replay`]),
-    /// 4. diffs the result against the stored rows and writes only the
-    ///    difference,
-    /// 5. appends each newly accepted op as its own `space_events` row with its
-    ///    original signed bytes.
+    /// 1. reads the Space's own **stream** — nodes and naming ops at the one
+    ///    `seq` the Hub minted for both (`load_stream`),
+    /// 2. drops uploaded ops whose `op_id` is already in that stream (so
+    ///    uploading the same cache twice appends nothing and writes nothing),
+    /// 3. replays the stored stream in `seq` order
+    ///    ([`passband_dag::replay_stream`]), so every node and op is applied at
+    ///    the position it actually had,
+    /// 4. then replays the uploaded suffix in the deterministic recovery order
+    ///    ([`passband_dag::replay`]), over the state the stream produced,
+    /// 5. diffs the result against the stored rows and writes only the
+    ///    difference, and
+    /// 6. appends each newly accepted op with its original signed bytes.
     ///
-    /// Replaying the **whole** stored prefix rather than just the new ops is
-    /// deliberate: an op that causally precedes an already-stored one would apply
-    /// in the wrong place if it were folded in alone. Replaying everything makes
-    /// the stored Layer 2 a function of the stored log, which is exactly what a
-    /// Mirror is told to do (RFC 003 §1.2) and what makes a resurrection
-    /// comparable to the Hub that died.
+    /// **Why both orders, and why they cannot be conflated (#131).** The stored
+    /// stream is this Hub's own: real `seq`s, and RFC 001 §3.6's total order
+    /// applies to the ops in it. It must not be re-sorted, and it must not be
+    /// flattened into "all nodes then all ops" either — `dag_nodes.seq` and
+    /// `space_events.seq` come from one counter, so a node sequenced after a
+    /// carve was not present when that carve ran. Rebuilding with every node
+    /// first lets the carve's descendant closure take a node the Hub left where
+    /// it was, silently (RFC 001 §3.4; the owner's counterexample on #131).
     ///
-    /// **The two halves have different orders, and conflating them is #131.**
-    /// The stored prefix is this Hub's own stream: real `seq`s, so RFC 001 §3.6's
-    /// total order applies and it must not be re-sorted. The uploaded suffix has
-    /// no `seq` at all — a `HealPush` cannot reuse a deposed Hub's numbers
-    /// (RFC 003 §1.3) — so the deterministic
+    /// The uploaded suffix has no `seq` at all — a `HealPush` cannot reuse a
+    /// deposed Hub's numbers (RFC 003 §1.3) — so the deterministic
     /// `(prev_op_id, authored_at_ms, op_id)` order is the only one its signatures
-    /// support, and that pass runs over the state the seq prefix produced. Nothing
-    /// the suffix does can move a stored op.
+    /// support. It runs after the stream, and each op it applies is committed
+    /// with the next `seq` in the order it was applied, so a later rebuild of
+    /// this Hub reads back the same order that produced these rows.
     ///
     /// # Errors
     /// Unknown Space, an op for another Space, an unrepresentable row, or a diff
@@ -588,8 +589,14 @@ impl HubStore {
             }
         }
         let before = load_state(&mut write.tx, space).await?;
-        let stored = load_naming_log(&mut write.tx, space).await?;
-        let stored_ids: BTreeSet<[u8; 32]> = stored.iter().map(|op| *op.op_id).collect();
+        let stream = load_stream(&mut write.tx, space).await?;
+        let stored_ids: BTreeSet<[u8; 32]> = stream
+            .iter()
+            .filter_map(|(_, step)| match step {
+                passband_dag::StreamStep::Naming(op) => Some(*op.op_id),
+                passband_dag::StreamStep::Node { .. } => None,
+            })
+            .collect();
         let mut fresh: Vec<&VerifiedNamingOp> = Vec::new();
         let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
         for op in ops {
@@ -599,10 +606,30 @@ impl HubStore {
             }
             fresh.push(op);
         }
-        let mut after = before.clone();
-        let stored_applied = passband_dag::replay_seq(&mut after, &stored)
-            .map_err(|_| StoreError::InvalidPlan("stored naming log cannot be applied"))?;
+        // The stored stream, at the positions it actually had. A node the stream
+        // cannot place is a `refused` entry rather than a silent drop.
+        //
+        // Replayed from an **empty** state, not from the stored rows: `before` is
+        // the partition the last write left, and replaying an op over it would let
+        // the op see nodes that were sequenced *after* it. That is the whole
+        // divergence — a carve's descendant closure taken against a graph that
+        // already contained a later reply (#131).
+        let mut after = passband_dag::SpaceState::new();
+        let stored_steps: Vec<passband_dag::StreamStep> =
+            stream.into_iter().map(|(_, step)| step).collect();
+        let stream_report = passband_dag::replay_stream(&mut after, &stored_steps);
+        if !stream_report.refused.is_empty() {
+            // A Hub's own stream has its parents before its children, so this is
+            // a corrupt row, not a caller mistake.
+            return Err(StoreError::InvalidPlan(
+                "stored stream has a node it cannot place",
+            ));
+        }
         let fresh_ops: Vec<SignedNamingOp> = fresh.iter().map(|op| op.op.clone()).collect();
+        // The state the stream produced, before any uploaded suffix is folded in:
+        // a `Move` in the suffix is judged against this, not against the state its
+        // own successors left.
+        let stream_state = after.clone();
         let fresh_applied = passband_dag::replay(&mut after, &fresh_ops)
             .map_err(|_| StoreError::InvalidPlan("seeded naming ops cannot be applied"))?;
         // Replaying an already-applied log is a no-op, which is what makes a
@@ -630,8 +657,15 @@ impl HubStore {
         // from it, and inserting a row that is already there would collide. The
         // allowance therefore carries the whole log's ops *minus* the ones whose
         // topic is already stored.
+        let stored_ops: Vec<&SignedNamingOp> = stored_steps
+            .iter()
+            .filter_map(|step| match step {
+                passband_dag::StreamStep::Naming(op) => Some(op.as_ref()),
+                passband_dag::StreamStep::Node { .. } => None,
+            })
+            .collect();
         let mut allowance =
-            Layer2Allowance::from_ops(stored.iter().chain(fresh_ops.iter()).filter(
+            Layer2Allowance::from_ops(stored_ops.iter().copied().chain(fresh_ops.iter()).filter(
                 |op| match &op.op {
                     // Only these two populate the allowance's `new_topics` set, so
                     // only these can misclassify a stored row as new.
@@ -648,13 +682,16 @@ impl HubStore {
         // pass is rebuilt by applying exactly the ops the replays applied, in the
         // order they applied them, so each `Move` is judged against the state it
         // actually saw rather than a second guess at the ordering rule.
-        let mut replayed = before.clone();
-        for op_id in &stored_applied.applied {
-            let Some(op) = stored.iter().find(|op| op.op_id.as_slice() == op_id) else {
+        let mut replayed = stream_state;
+        for op_id in &stream_report.applied_ops {
+            let Some(op) = stored_ops.iter().find(|op| op.op_id.as_slice() == op_id) else {
                 continue;
             };
-            allowance.consume(op, &replayed);
-            let _ = passband_dag::replay_seq(&mut replayed, std::slice::from_ref(op));
+            // `consume` needs the graph *before* the move, and that state is the
+            // stream replayed without it.
+            let mut upto = passband_dag::SpaceState::new();
+            let _ = passband_dag::replay_stream(&mut upto, &steps_through(&stored_steps, op_id));
+            allowance.consume(op, &upto);
         }
         for op_id in &fresh_applied.applied {
             let Some(op) = fresh_ops.iter().find(|op| op.op_id.as_slice() == op_id) else {
@@ -667,15 +704,21 @@ impl HubStore {
         allowance.assert_justified(&refs, &existing)?;
         allowance.assert_removals_consumed(&refs)?;
         let mut seeded = SeededNaming {
-            skipped: stored_applied.skipped.clone(),
+            skipped: stream_report.skipped.clone(),
             ..SeededNaming::default()
         };
         if !refs.is_empty() {
             write.apply_refs(&refs, &allowance).await?;
             seeded.refs_written = true;
         }
+        // Append in the order the suffix was *applied*, not the order it was
+        // uploaded: the rows just written are the ones that order produced, so a
+        // later rebuild reading them back by `seq` has to replay them in it.
         let mut last_seq = None;
-        for op in &fresh {
+        for op_id in &fresh_applied.applied {
+            let Some(op) = fresh.iter().find(|op| op.op.op_id.as_slice() == op_id) else {
+                continue;
+            };
             let seq = write.next_seq().await?;
             write.naming_event(seq, op).await?;
             last_seq = Some(read_seq(seq)?);
@@ -959,25 +1002,141 @@ fn node_ids<'a>(ids: impl Iterator<Item = &'a NodeId>) -> Vec<Vec<u8>> {
     ids.map(|id| id.0.to_vec()).collect()
 }
 
-/// The Space's stored `SignedNamingOp` log, in stream order.
+/// The prefix of `steps` up to and **excluding** the naming step whose op id is
+/// `op_id`.
 ///
-/// Read inside the caller's transaction so the seeder replays exactly the log it
-/// is about to extend, under the same lock.
-async fn load_naming_log(
+/// Used to rebuild the graph one `Move` was judged against: `consume` needs the
+/// state *before* the move, and that state is the stream replayed without it.
+fn steps_through(
+    steps: &[passband_dag::StreamStep],
+    op_id: &[u8; 32],
+) -> Vec<passband_dag::StreamStep> {
+    let mut out = Vec::new();
+    for step in steps {
+        if let passband_dag::StreamStep::Naming(op) = step
+            && op.op_id.as_slice() == op_id
+        {
+            break;
+        }
+        out.push(step.clone());
+    }
+    out
+}
+
+/// `(seq, node_id, kind, target_id, authored_at_ms)` from `dag_nodes`.
+type StreamHeaderRow = (i64, Vec<u8>, i16, Option<Vec<u8>>, i64);
+
+/// One Space's stored stream, ready to replay (RFC 001 §3.6, `REQ-DAG-13`).
+///
+/// `dag_nodes.seq` and `space_events.seq` are minted by one `next_seq`
+/// (`SpaceWrite::next_seq`), so the two lists are positions in **one** order.
+/// Reading them apart and concatenating is what made a rebuild diverge from the
+/// live partition: a carve's descendant closure takes whatever nodes are already
+/// in the graph, so "every node, then every op" is not the state any op actually
+/// saw (#131, and the owner's addition to it).
+///
+/// Every node is a [`passband_dag::StreamStep::Node`] and its placement is
+/// derived by the replayer at its stream position (RFC 001 §3.2 rule 2). The one
+/// placement the stream cannot supply is a multi-parent merge's **continuing
+/// side**: that is a client choice no signature carries (RFC 001 §3.4, and why
+/// `Frame` has no field for it yet, #69), recorded in `merge_homes` when the node
+/// was admitted.
+///
+/// A detached annotation is seated by its target, which is signed.
+///
+/// The ops are the stored `SignedNamingOp` bytes, unmodified.
+pub(super) async fn load_stream(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space: SpaceId,
-) -> Result<Vec<SignedNamingOp>, StoreError> {
-    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT payload_cbor FROM space_events
+) -> Result<Vec<(i64, passband_dag::StreamStep)>, StoreError> {
+    // `dag_edges` orders by `ord`, so the vector is the order the author stated
+    // (RFC 001 §2.2), which `merge_homes` resolution depends on.
+    let edges: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT e.child_id, e.parent_id FROM dag_edges e
+         JOIN dag_nodes n ON n.node_id = e.child_id AND n.space_id = $1
+         ORDER BY e.child_id, e.ord",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut parents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (child, parent) in edges {
+        parents
+            .entry(id_from_row(child)?)
+            .or_default()
+            .push(id_from_row(parent)?);
+    }
+    let anchors: BTreeMap<NodeId, NodeId> = sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+        "SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|(node, parent)| Ok((id_from_row(node)?, id_from_row(parent)?)))
+    .collect::<Result<_, StoreError>>()?;
+
+    let headers: Vec<StreamHeaderRow> = sqlx::query_as(
+        "SELECT seq, node_id, kind, target_id,
+                (EXTRACT(EPOCH FROM authored_at) * 1000)::bigint
+         FROM dag_nodes WHERE space_id = $1 ORDER BY seq",
+    )
+    .bind(space.0.as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut steps: Vec<(i64, passband_dag::StreamStep)> = Vec::with_capacity(headers.len());
+    for (seq, node_bytes, kind, target, authored_at_ms) in headers {
+        let node_id = id_from_row(node_bytes)?;
+        let kind = u16::try_from(kind)
+            .ok()
+            .and_then(passband_proto::NodeKind::from_u16)
+            .ok_or(StoreError::InvalidRow("node kind"))?;
+        let mut node_parents = parents.remove(&node_id).unwrap_or_default();
+        // A merge is seated by the parent it continues (RFC 001 §3.1 records the
+        // anchor as a parent of the node). Pass that parent so the replayer uses
+        // the client's choice rather than guessing one.
+        let anchor = anchors
+            .get(&node_id)
+            .copied()
+            .filter(|anchor| node_parents.contains(anchor));
+        if let Some(anchor) = anchor
+            && let Some(at) = node_parents.iter().position(|parent| *parent == anchor)
+        {
+            // `post` records `merge_homes` as the first target-owned parent, so
+            // put the admitted anchor first and the row reproduces byte-exactly.
+            node_parents.swap(0, at);
+        }
+        let header = passband_dag::NodeHeader {
+            node_id,
+            parents: node_parents,
+            kind,
+            target: target.map(id_from_row).transpose()?,
+            authored_at_ms,
+        };
+        let step = match anchor {
+            Some(anchor) => passband_dag::StreamStep::merge(header, anchor),
+            None => passband_dag::StreamStep::node(header),
+        };
+        steps.push((seq, step));
+    }
+
+    let naming: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT seq, payload_cbor FROM space_events
          WHERE space_id = $1 AND event_kind = $2 ORDER BY seq",
     )
     .bind(space.0.as_slice())
     .bind(EventKind::Naming as i16)
     .fetch_all(&mut **tx)
     .await?;
-    rows.iter()
-        .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
-        .collect()
+    for (seq, bytes) in naming {
+        let op: SignedNamingOp = canonical_decode(&bytes)?;
+        steps.push((seq, passband_dag::StreamStep::naming(op)));
+    }
+
+    // One counter, so one sort: this is the interleaving the Hub sequenced, not
+    // two lists that happen to be individually ordered.
+    steps.sort_by_key(|(seq, _)| *seq);
+    Ok(steps)
 }
 
 async fn replace_topic_refs(
