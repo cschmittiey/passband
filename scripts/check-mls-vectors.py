@@ -35,9 +35,13 @@ Checks performed on every row:
     refuses only on facts the Hub is allowed to know and never promises a reply
     no frame can carry, §3.4.4 states the trigger for both mandatory
     key-package refusals and scopes one-use to non-last-resort packages,
-    `MlsKeyPackageFetch.caller_nonce` has a defined replay, an application
+    `MlsKeyPackageFetch.caller_nonce` has a defined replay keyed without
+    `target`/`limit`, an application
     message is epoch-gated after dedup, §3.4.15 bounds replay pages and
-    concurrent history I/O, §3.4.8 pins the chunk ack/length state machine and
+    concurrent history I/O without inventing an overload refusal, §3.4.8 pins
+    the chunk ack/length state machine, that a refused chunk gets a named
+    refusal rather than an ack, and that a partial upload is never downloadable,
+    plus
     the `blob_refs.node_id` derivation, OQ-CRY-11 reads as decided rather than
     open, `MlsWelcomeFetch.after_seq` is an exclusive cursor whose empty batch
     is not a delivery, and acceptance criteria 5, 7, 11, 13 and 14 assert the
@@ -1201,6 +1205,117 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
         "completion",
     )
 
+    # --- round 9: the fetch key, partial-upload recovery, and the history
+    # queue's overflow policy ------------------------------------------------
+
+    # F1: `target` in the lookup key made the target-mismatch refusal unreachable.
+    checker.check(
+        "`(space, principal, device_seq, caller_nonce)`" in keypackages,
+        "§3.4.4 rule 7 still keys the fetch idempotency on `target`, so a changed `target` "
+        "misses the recorded request and is answered as a brand-new fetch: the key must be "
+        "`(space, principal, device_seq, caller_nonce)` with `target`/`limit` compared "
+        "against the recorded request, or `Mls(NonceReuse)` for a changed target is "
+        "unreachable by construction",
+    )
+    checker.check(
+        "target, caller_nonce" not in keypackages.replace("`", ""),
+        "§3.4.4 still writes the fetch key with `target` inside it; that is the defect, not "
+        "an emphasis",
+    )
+    req14 = re.search(r"\*\*`REQ-CRY-14`[^\n]*", text)
+    checker.check(
+        req14 is not None
+        and "`(space, principal, device_seq, caller_nonce)`" in req14.group(0)
+        and "MUST NOT include `target`" in req14.group(0),
+        "REQ-CRY-14 must state the fetch key without `target`/`limit` and say so explicitly, "
+        "or the normative requirement contradicts rule 7 and criterion 1",
+    )
+    checker.check(
+        criterion1 is not None and "deliberately omits `target`/`limit`" in criterion1,
+        "acceptance criterion 1 requires a changed target/limit to be `NonceReuse`, but "
+        "nothing binds the lookup key that makes it reachable; assert the key's shape in "
+        "the criterion",
+    )
+
+    # F2: partial-upload recovery named a download the section forbids, and a
+    # refused chunk was assigned an ack.
+    checker.check(
+        "`CiphertextBlobGet` at `offset = received`" not in blob,
+        "§3.4.8 rule 4 still recovers a partial upload by asking `CiphertextBlobGet` at "
+        "`received`, but rules 5/7/9 forbid a read before completion (no `blob_refs` row "
+        "exists yet, and downloads are defined only for a completed object): a partial "
+        "object cannot be served, so the recovery path must be a re-send and "
+        "`ChunkOutOfOrder.expected_offset`, not a partial Get",
+    )
+    checker.check(
+        "A partial object is not downloadable" in blob
+        or "partial upload is not a readable resource" in blob,
+        "§3.4.8 must state outright that a partial object is not downloadable, so no "
+        "implementer invents a partial `CiphertextBlobGet` from the resume prose",
+    )
+    checker.check(
+        "There is no \"refused ack\"" in blob or "There is no “refused ack”" in blob,
+        "§3.4.8 still lets a refused chunk be answered with a `CiphertextBlobAck` carrying "
+        "`total_len: null`, although a failed chunk is a named `Mls` refusal and no "
+        "refused-chunk ack is defined",
+    )
+    checker.check(
+        "**A failed chunk is a named refusal, never an ack.**" in blob,
+        "§3.4.8 must say that a refused chunk is answered with the named `Mls` refusal and "
+        "never with an ack, or an implementer will invent a refused-chunk ack",
+    )
+    checker.check(
+        "authoritative resume cursor for the upload" in blob,
+        "§3.4.8 rule 4 must name `expected_offset` as the authoritative upload resume cursor, "
+        "or the client has no defined way to learn where it stands after a lost ack",
+    )
+    checker.check(
+        "resumes an interrupted *upload* from `CiphertextBlobAck.received`" not in blob,
+        "§3.4.8 rule 7 still says an upload resumes from `CiphertextBlobAck.received` alone, "
+        "but that ack is exactly what was lost in the case the rule exists for: the "
+        "`ChunkOutOfOrder.expected_offset` path must be named too",
+    )
+    checker.check(
+        criterion11 is not None
+        and "no `CiphertextBlobAck` is ever sent for a refused chunk" in criterion11
+        and "not a readable resource" in criterion11
+        and "accepted and acked again" in criterion11,
+        "acceptance criterion 11 must assert that a refused chunk gets no ack, that a "
+        "partial upload is not readable, and that the re-send at `received` really is "
+        "accepted again (otherwise the only asserted retry path is the failing one)",
+    )
+
+    # F3: the bounded history queue required a typed refusal no code can send.
+    checker.check(
+        "refused with a typed refusal" not in paging,
+        "§3.4.15 still says an overflowing history queue is \"refused with a typed "
+        "refusal\", but §3.4.9's closed `Mls` set has no busy/overload code: `FrameInvalid` "
+        "is false for a well-formed request. Either add the code and a vector, or define "
+        "bounded waiting instead",
+    )
+    checker.check(
+        "there is no overload refusal" in paging.lower()
+        or "there is no overload refusal, and none may be invented" in paging,
+        "§3.4.15 must state the overflow policy explicitly — the chosen policy is bounded "
+        "waiting, with no invented overload refusal — rather than leaving it "
+        "implementation-defined",
+    )
+    checker.check(
+        "MUST NOT answer a history request with a refusal because it is busy" in paging,
+        "§3.4.15 must forbid answering a busy history request with a refusal, or the "
+        "rejected alternative reappears as an implementation choice",
+    )
+    checker.check(
+        req21 is not None and "refused" not in req21.group(0),
+        "REQ-CRY-21 still permits excess history requests to be \"refused\", which the "
+        "closed refusal set cannot express: it must require waiting",
+    )
+    checker.check(
+        criterion14 is not None and "**waits**" in criterion14 and "neither refused nor admitted" in criterion14,
+        "acceptance criterion 14 must assert that the over-bound history request waits "
+        "(neither refused nor admitted), not that it \"queues (or is refused)\"",
+    )
+
     return checker
 
 
@@ -1285,6 +1400,9 @@ SELF_TEST_CASES = (
     "an unbounded replay page (round-8 defect 5)",
     "a history `len` bound to nothing (round-8 defect 6)",
     "a chunk ack with no intermediate state (round-8 defect 7)",
+    "a fetch key that includes `target` (round-9 defect 1)",
+    "a partial upload recovered with a download (round-9 defect 2)",
+    "a history queue refusing when full (round-9 defect 3)",
 )
 
 
@@ -1584,6 +1702,38 @@ def _self_test(path: Path) -> int:
         ).replace(
             "a chunk whose `total_len` differs from the first accepted chunk's is",
             "a chunk may carry any `total_len`;",
+        ),
+        # --- round 9: the fetch key, partial-upload recovery, the queue ------
+        "a fetch key that includes `target` (round-9 defect 1)": text.replace(
+            "The key is **`(space, principal, device_seq, caller_nonce)`**",
+            "The key is **`(space, principal, device_seq, target, caller_nonce)`**",
+        ).replace(
+            "A fetch MUST be idempotent on `(space, principal, device_seq, caller_nonce)` — the key "
+            "MUST NOT include `target` or `limit`, which are compared against the recorded "
+            "request instead: an",
+            "A fetch MUST be idempotent on `(space, principal, device_seq, target, "
+            "caller_nonce)`: an",
+        ),
+        "a partial upload recovered with a download (round-9 defect 2)": text.replace(
+            "A client that lost an ack re-sends the last chunk it did not receive an ack for, "
+            "at the `offset` it sent, and the Hub answers it with its ack if the bytes are "
+            "already there and the offset is exactly `received` (rule 2: a chunk's `offset` "
+            "MUST equal the accepted byte count).",
+            "A client that lost an ack asks `CiphertextBlobGet` at `offset = received` to "
+            "learn what the Hub holds.",
+        ).replace(
+            "   - **A failed chunk is a named refusal, never an ack.**",
+            "   - **A refused chunk is acknowledged with `total_len: null`.**",
+        ),
+        "a history queue refusing when full (round-9 defect 3)": text.replace(
+            "when every permit is held, a further history request **waits** for one rather "
+            "than opening a new pool connection.",
+            "when every permit is held, a further history request is refused with a typed "
+            "refusal instead of growing without limit.",
+        ).replace(
+            "**Waiting is the whole overflow policy: there is no overload refusal, and none "
+            "may be invented.**",
+            "**Overflow is a typed refusal.**",
         ),
     }
 
@@ -1933,6 +2083,20 @@ def _cross_field(checker: Checker, d: dict[int, list]) -> Checker:
             isinstance(args, list) and len(args) == 3 and args[0] == 9 and args[1] == last[2],
             f"row 31: ChunkOutOfOrder should name the expected offset {last[2]!r}, got "
             f"{args[1:] if isinstance(args, list) else args!r}",
+        )
+        # §3.4.8 rule 4 makes this vector the fixture for the stale re-send: the
+        # client's own offset is *below* the byte count the Hub is waiting for,
+        # which is what a re-send after a lost ack looks like. A row where
+        # `got_offset >= expected_offset` would be a different defect (a skip, or
+        # an overrun) and would not exercise the resume cursor.
+        checker.check(
+            isinstance(args, list)
+            and len(args) == 3
+            and Checker.is_u64(args[2])
+            and args[2] < args[1],
+            "row 31 must encode a stale re-send (`got_offset` below `expected_offset`), "
+            "because §3.4.8 rule 4 names that refusal as the upload's resume cursor; a "
+            "skipping offset does not exercise the recovery path",
         )
     return checker
 
