@@ -249,7 +249,20 @@ Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
 shell, `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
 inspector and the Command Deck, and `m1-13c/` is the Structure pane: selection
 resolved by core, Preview, the departure stub with its Undo, Rename/Dissolve,
-and the typed refusals inline.
+and the typed refusals inline. `93-dark-tokens/` is not a letter: it is the #93
+design-token evidence — every type scale and a warning chip, in both
+appearances, rendered from the theme sources by
+`scripts/render-theme-samples.swift` (no cargo, no Xcode, so it reproduces at a
+review head where a build is not allowed):
+
+```shell
+swiftc -o /tmp/render-theme-samples \
+  apps/macos/Passband/Theme/Theme.swift \
+  apps/macos/Passband/Theme/ThemeRoles.swift \
+  apps/macos/Passband/Theme/ThemeSupport.swift \
+  apps/macos/scripts/render-theme-samples.swift
+/tmp/render-theme-samples /tmp/theme-samples
+```
 
 The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
 window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed
