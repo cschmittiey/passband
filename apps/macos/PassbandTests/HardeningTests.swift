@@ -132,6 +132,8 @@ final class HardeningTests: XCTestCase {
     func testRolePairsMeetAAInBothAppearances() {
         let pairs: [(String, Color, Color)] = [
             ("ink on canvas", Roles.ink, Roles.canvas),
+            // The rail draws its rows on its own surface, not on the canvas.
+            ("ink on sidebar", Roles.ink, Roles.sidebar),
             ("secondary on canvas", Roles.inkSecondary, Roles.canvas),
             ("tertiary on card", Roles.inkTertiary, Roles.card),
             ("secondary on card", Roles.inkSecondary, Roles.card),
@@ -169,6 +171,9 @@ final class HardeningTests: XCTestCase {
             ("accent", Roles.accent, Theme.Palette.primaryDark),
             ("warning", Roles.warning, Theme.Palette.warningDark),
             ("healthy", Roles.healthy, Theme.Palette.signedOkDark),
+            // The rail keeps its own dark surface: DESIGN.md's dark sidebar is
+            // #2A2A2D, not the elevated card gray it used to borrow.
+            ("sidebar", Roles.sidebar, Theme.Palette.surfaceSidebarDark),
         ]
         for (name, role, token) in expected {
             let dark = resolved(role, dark: true)

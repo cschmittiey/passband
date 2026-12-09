@@ -188,56 +188,6 @@ components:
     textColor: "{colors.ink-inverse}"
     rounded: "{rounded.md}"
     padding: "{spacing.md}"
-  dark-sidebar-panel:
-    backgroundColor: "{colors.surface-sidebar-dark}"
-    textColor: "{colors.ink-inverse}"
-    rounded: "{rounded.lg}"
-    padding: "{spacing.sm}"
-  dark-surface-card:
-    backgroundColor: "{colors.surface-grouped-dark}"
-    textColor: "{colors.ink-inverse}"
-    rounded: "{rounded.md}"
-    padding: "{spacing.md}"
-  dark-button-primary:
-    backgroundColor: "{colors.primary-fill-dark}"
-    textColor: "{colors.ink}"
-    typography: "{typography.body-md}"
-    rounded: "{rounded.pill}"
-    padding: "{spacing.sm}"
-  dark-selection-tint:
-    backgroundColor: "{colors.primary-fill-dark}"
-    textColor: "{colors.ink}"
-    rounded: "{rounded.md}"
-  dark-link:
-    textColor: "{colors.primary-dark}"
-  dark-badge-encrypted:
-    backgroundColor: "{colors.surface-dark-elevated}"
-    textColor: "{colors.private-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.xs}"
-    padding: "{spacing.xs}"
-  dark-badge-encrypted-solid:
-    backgroundColor: "{colors.private-fill-dark}"
-    textColor: "{colors.ink}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.pill}"
-    padding: "{spacing.xs}"
-  dark-badge-signed:
-    backgroundColor: "{colors.surface-dark-elevated}"
-    textColor: "{colors.signed-ok-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.xs}"
-    padding: "{spacing.xs}"
-  dark-badge-warning:
-    backgroundColor: "{colors.surface-dark-elevated}"
-    textColor: "{colors.warning-dark}"
-    typography: "{typography.caption}"
-    rounded: "{rounded.xs}"
-    padding: "{spacing.xs}"
-  dark-danger:
-    backgroundColor: "{colors.surface-dark}"
-    textColor: "{colors.danger-dark}"
-    typography: "{typography.body-sm}"
   divider-hairline:
     backgroundColor: "{colors.separator}"
     height: 1px

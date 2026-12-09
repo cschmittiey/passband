@@ -13,6 +13,11 @@ enum Roles {
     // MARK: Surfaces
 
     static let canvas = Color.appearance(light: P.neutral, dark: P.surfaceDark)
+    /// The floating left rail. Dark uses `surface-sidebar-dark`, the value
+    /// DESIGN.md's "Surfaces & Ink" states for the dark sidebar; the elevated
+    /// card gray it pointed at before was the closest old token, not the
+    /// documented one.
+    static let sidebar = Color.appearance(light: P.surfaceSidebar, dark: P.surfaceSidebarDark)
     /// Raised cards and stubs: DESIGN.md's `surface-dark-elevated`.
     static let card = Color.appearance(light: P.surfaceGrouped, dark: P.surfaceDarkElevated)
 

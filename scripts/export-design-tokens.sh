@@ -53,9 +53,32 @@ printf '%s' "$lint" | grep -q '"errors": 0' || {
   printf 'error: DESIGN.md has lint errors; fix them before exporting\n' >&2
   exit 1
 }
-printf '%s' "$lint" | grep -q '"warnings": 0' || {
+
+# Orphans are expected, and only for the dark tokens. The exporter warns when a
+# colour is declared but no `components.*` entry references it, and the dark
+# tokens are deliberately not wired into component semantics: DESIGN.md leaves
+# the dark soft chips, the dark selection fill and friends as open decisions
+# (#123), so a client pairs each light token with its `-dark` sibling itself.
+# Inventing components only to silence the lint would move those decisions into
+# DESIGN.md. Every other warning still fails.
+orphans_ok="primary-dark primary-fill-dark surface-grouped-dark surface-sidebar-dark
+  private-dark private-fill-dark signed-ok-dark warning-dark danger-dark"
+printf '%s' "$lint" | python3 -c '
+import json, sys
+allowed = set(sys.argv[1].split())
+lint = json.load(sys.stdin)
+def is_expected(finding):
+    return finding.get("severity") == "warning" \
+        and finding.get("rule") == "orphaned-tokens" \
+        and finding.get("path", "").split(".")[-1] in allowed
+unexpected = [f for f in lint["findings"] if f.get("severity") == "warning" and not is_expected(f)]
+for finding in unexpected:
+    print("%s: %s (%s)" % (finding.get("path", "-"), finding.get("message", ""), finding.get("rule", "-")))
+sys.exit(1 if unexpected else 0)
+' "$orphans_ok" || {
   printf '%s\n' "$lint" >&2
-  printf 'error: DESIGN.md has lint warnings (an orphaned or misunderstood token)\n' >&2
+  printf 'error: DESIGN.md has unexpected lint warnings (above); an orphaned or\n' >&2
+  printf '       misunderstood token outside the documented dark set must be fixed\n' >&2
   exit 1
 }
 
