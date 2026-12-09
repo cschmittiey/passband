@@ -636,12 +636,11 @@ cat > "$work/41.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = """            guard Self.wellFormed(ballot, poll: poll) else {
-                malformed += 1
-                continue
-            }"""
-assert old in s
-s = s.replace(old, "            // (mutation: malformed ballots counted anyway)", 1)
+start = s.index("            guard Self.wellFormed(ballot, poll: poll) else {")
+end = s.index("            if kept[ballot.principal] != nil {", start)
+# The defect: a malformed ballot walks straight into the tally. The counter is
+# still touched, so the mutation compiles under warnings-as-errors.
+s = s[:start] + "            if !Self.wellFormed(ballot, poll: poll) { malformed += 0 }\n" + s[end:]
 p.write_text(s)
 PYEOF
 run 41 "a malformed ballot counts for nothing" "$GOV"
@@ -658,21 +657,16 @@ p.write_text(s)
 PYEOF
 run 42 "the poll closes one instant later, as the Hub does" "$GOV"
 
-# 43. a poll with no readable ballots shows no count rather than zero
+# 43. the model never substitutes an empty ballot list for a read it cannot do
 cat > "$work/43.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
 old = "        .unavailable(reason: GovernanceAvailability.tallyReason)"
 assert old in s
-s = s.replace(
-    old,
-    """        TallyDisplay.display(
-            poll, ballots: [], viewer: model.people.me,
-            policy: GovernanceAvailability.tallyReveal, now: Date()
-        )""",
-    1,
-)
+# The shipped bug: the card asked `TallyDisplay.display` with no ballots, which
+# answers `.masked(count: 0)` and prints "0 people have voted".
+s = s.replace(old, "        .masked(count: 0)", 1)
 p.write_text(s)
 PYEOF
 run 43 "a poll never draws a count it cannot see" "$MODEL"
@@ -682,15 +676,15 @@ cat > "$work/44.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-# Index slicing over the two arms, because the Swift string literals contain
-# quotes and interpolations that are painful to survive a heredoc.
 start = s.index("        case .purged:\n            return \"A ")
 end = s.index("        case .unreadable:", start)
 # The defect: a purged row falls through to the unreadable sentence, so a
-# takedown reads as a decoder this build lacks.
+# takedown reads as a decoder this build lacks. The unused kind noun goes too,
+# because an unused `let` is a warning and this build treats those as errors.
 s = s[:start] + s[end:]
 s = s.replace("        case .unreadable:\n            switch kind {",
               "        case .purged, .unreadable:\n            switch kind {", 1)
+s = s.replace("        let what = kind.noun\n", "", 1)
 p.write_text(s)
 PYEOF
 run 44 "a purged row keeps the kind and says purged" "$CARD"
