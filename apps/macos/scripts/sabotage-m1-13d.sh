@@ -300,7 +300,7 @@ start = s.index("            guard decision != .approve else { return reason }")
 end = s.index("        case let .missingActionCapability", start)
 # The defect: the dismissal branch falls through to the approval's words, so a
 # disabled Dismiss explains a decision the person was not making.
-s = s[:start] + "            return reason\n" + s[end:]
+s = s[:start] + "            _ = decision\n            return reason\n" + s[end:]
 p.write_text(s)
 PYEOF
 run 18 "the dismissal explanation is about dismissing" "$GOV"
@@ -400,7 +400,7 @@ p = pathlib.Path(sys.argv[1])
 s = p.read_text()
 old = """            recordProposalPreview(
                 card, basis: basis, summary: basis.summary, tops: tops,
-                verb: verb, slug: carveFlow.slug
+                verb: verb, slug: carveFlow.slug, room: room
             )"""
 assert old in s
 # The bug class is exactly the one that shipped: Preview runs, a plan renders in
@@ -598,7 +598,7 @@ s = s.replace(old, """        } else if decision == .approve {
         }""", 1)
 p.write_text(s)
 PYEOF
-run 38 "dismissing needs the same paired authority an approval does" "$GOV"
+run 38 'dismissing needs the same paired authority an approval does' "$GOV"
 
 # 39. only an advisory may be marked enacted
 cat > "$work/39.py" <<'PYEOF'
@@ -737,7 +737,7 @@ s = s[:start] + """    static func reasonPanels(_ offered: [OfferedDecision]) ->
             .map {
                 ReasonPanel(
                     heading: "\($0.decision.title) is not available",
-                    decision: $0.decision, gate: $0.gate
+                    decision: $0.decision as ProposalReview.Decision?, gate: $0.gate
                 )
             }
     }
