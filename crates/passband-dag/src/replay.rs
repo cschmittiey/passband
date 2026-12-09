@@ -8,6 +8,31 @@
 //! There is no separate "replay implementation": every op runs through the same
 //! functions a live write uses, so a live write and a recovered write cannot
 //! diverge.
+//!
+//! # Two orders, one of them conditional
+//!
+//! RFC 001 §3.6 fixes the total order of `SignedNamingOp`s **by space `seq`**.
+//! `prev_op_id` is an "optional causal hint" and `authored_at_ms` is a client
+//! clock that §2.5 lets lag, so neither is the order — only the stream the Hub
+//! minted is.
+//!
+//! The topological/timestamp order is therefore a *recovery* order, for a copy
+//! rebuilt from a union of client caches "without an unbroken `seq` stream"
+//! (RFC 003 §1.4). The two entry points say which one a caller is in:
+//!
+//! - [`replay_seq`] applies the log **in the order given**, which is the seq
+//!   order the caller's stream supplied. Every Hub seeding from its own log, and
+//!   every Mirror or client catching up from a Hub's stream, is in this case.
+//! - [`replay`] sorts by `(prev_op_id causal edges, authored_at_ms, op_id)`.
+//!   Seq-less recovery only: it cannot see the stream, so it reconstructs an
+//!   order the signatures alone can support.
+//!
+//! The partition is *not* a function of the op set alone — it is a function of
+//! the op order. A log where a client's clock ran behind (a carve at
+//! `authored_at_ms` 2000, a dependent `Rename` at 1000) applies fully in seq
+//! order and loses the `Rename` under the recovery order, because the timestamp
+//! sort runs the `Rename` before the topic it names exists. That is why the
+//! distinction is enforced by the API rather than left to each caller.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,26 +54,72 @@ pub struct ReplayReport {
     pub proposals: BTreeMap<[u8; 32], NodeId>,
 }
 
-/// Replays a verified naming-op log into `space` (RFC 001 §3.6, `REQ-DAG-13`).
+/// Replays a verified naming-op log **in the order given** (RFC 001 §3.6,
+/// `REQ-DAG-13`).
 ///
-/// Ops are applied in deterministic topological order `(prev_op_id causal
-/// edges, authored_at_ms, op_id)`, so the same log handed over in any arrival
-/// order produces the same partition. `TopicId`s always come from inside the
-/// signed op. An op that no longer satisfies §3.4 is skipped rather than
-/// corrupting the partition; applying the same log twice is a no-op.
+/// Use this wherever the caller holds a `seq` stream: a Hub seeding from its own
+/// `space_events`, a Mirror folding a batch it synced, a client catching up from
+/// a Hub. RFC 001 §3.6 fixes the total order of `SignedNamingOp`s by space `seq`,
+/// so the order the stream supplies **is** the order, and re-sorting it would
+/// substitute a client clock for the one thing that decides.
+///
+/// The log is applied verbatim and never re-ordered. `TopicId`s always come from
+/// inside the signed op. An op that no longer satisfies §3.4 is skipped rather
+/// than corrupting the partition; applying the same log twice is a no-op, because
+/// each op's pre-check recognises its own postcondition.
+///
+/// A reversed or otherwise mis-ordered input is *not* repaired: the ops whose
+/// preconditions the order does not meet land in [`ReplayReport::skipped`]. That
+/// is deliberate — it makes "did the caller really pass seq order" observable
+/// instead of silently answered by a sort.
 ///
 /// # Errors
-/// Returns an error only when the log itself cannot be ordered (duplicate op
-/// ids for different content cannot be distinguished by this crate, so they are
-/// skipped instead); currently no error path exists and the signature is kept so
-/// callers handle refusals uniformly.
+/// Returns an error only when the log itself cannot be applied; one op that no
+/// longer fits is a skip, not an error. No error path exists today and the
+/// signature is kept so callers handle refusals uniformly.
+// r[impl req-dag-13]
+pub fn replay_seq(
+    space: &mut SpaceState,
+    ops_log: &[SignedNamingOp],
+) -> Result<ReplayReport, RefusalCode> {
+    replay_in_order(space, ops_log, (0..ops_log.len()).collect())
+}
+
+/// Replays a verified naming-op log into `space` in the **recovery** order
+/// (RFC 001 §3.6, RFC 003 §1.4, `REQ-DAG-13`).
+///
+/// This sorts by `(prev_op_id causal edges, authored_at_ms, op_id)`. It exists
+/// for exactly one case: a copy rebuilt from a union of client caches "without an
+/// unbroken `seq` stream" (RFC 003 §1.4), where no stream order is available and
+/// the signatures must supply one.
+///
+/// **Do not call this when the caller has `seq`s.** The sort substitutes a client
+/// clock for the Hub's order, so a log whose author's clock lagged can lose an op
+/// that applied live (see the module docs). Use [`replay_seq`] there.
+///
+/// The same log handed over in any arrival order produces the same partition
+/// under *this* order, which is the property recovery needs. `TopicId`s always
+/// come from inside the signed op. An op that no longer satisfies §3.4 is skipped
+/// rather than corrupting the partition; applying the same log twice is a no-op.
+///
+/// # Errors
+/// See [`replay_seq`]; ordering problems are not errors.
 // r[impl req-dag-13]
 pub fn replay(
     space: &mut SpaceState,
     ops_log: &[SignedNamingOp],
 ) -> Result<ReplayReport, RefusalCode> {
+    replay_in_order(space, ops_log, deterministic_order(ops_log))
+}
+
+/// The one pass both entry points share: the only difference between them is
+/// where `order` came from.
+fn replay_in_order(
+    space: &mut SpaceState,
+    ops_log: &[SignedNamingOp],
+    order: Vec<usize>,
+) -> Result<ReplayReport, RefusalCode> {
     let mut report = ReplayReport::default();
-    let order = deterministic_order(ops_log);
 
     for index in order {
         let op = &ops_log[index];

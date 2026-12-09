@@ -514,9 +514,14 @@ impl SpaceCache {
     /// Applies one already-verified naming op and persists the resulting Layer 2
     /// rows.
     ///
-    /// The op is replayed through [`passband_dag::replay`], so one whose
-    /// preconditions are gone is *skipped* rather than corrupting the partition
-    /// (RFC 001 §3.6). Applying the same op twice is a no-op.
+    /// The op is appended to the stored log and the whole log is replayed **in
+    /// storage order**, which is the order the Hub streamed it in — RFC 001 §3.6
+    /// fixes the total order of `SignedNamingOp`s by space `seq`, so a client
+    /// that holds the stream must not re-sort it (see
+    /// [`passband_dag::replay_seq`]).
+    ///
+    /// One whose preconditions are gone is *skipped* rather than corrupting the
+    /// partition. Applying the same op twice is a no-op.
     ///
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
@@ -540,7 +545,7 @@ impl SpaceCache {
         let mut log = self.naming_ops(op.space_id)?;
         let mut state = self.space_state(op.space_id)?;
         log.push(op.clone());
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        let report = replay::replay_seq(&mut state, &log).map_err(CoreError::Refused)?;
         let applied = report.applied.contains(&op.op_id);
 
         let tx = self.conn.savepoint()?;
@@ -909,7 +914,10 @@ impl SpaceCache {
         let log = self.naming_ops(space)?;
         let waiting = self.unapplied_ops(space)?;
         let mut state = self.space_state(space)?;
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        // Storage order is stream order: `naming_ops` reads by insertion, and
+        // every op enters this cache from a Hub frame or the local outbox in the
+        // order the Space sequenced it (RFC 001 §3.6). See `ingest_naming_op`.
+        let report = replay::replay_seq(&mut state, &log).map_err(CoreError::Refused)?;
         let applied: Vec<[u8; 32]> = waiting
             .iter()
             .filter(|id| report.applied.contains(*id))
