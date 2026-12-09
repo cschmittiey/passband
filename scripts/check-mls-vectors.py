@@ -272,7 +272,7 @@ PAYLOAD_FIELDS = {
 }
 
 REFUSAL_ARITY = {  # Mls sub-code -> number of fields after the sub-tag
-    0: 1, 1: 2, 2: 3, 3: 2, 4: 2, 5: 1, 6: 2, 7: 2, 8: 2, 9: 3, 10: 2,
+    0: 1, 1: 2, 2: 3, 3: 2, 4: 2, 5: 1, 6: 2, 7: 2, 8: 2, 9: 3, 10: 2, 11: 2,
 }
 
 
@@ -474,7 +474,7 @@ class Checker:
         )
         if len(args) != want:
             return
-        if sub in (6, 8):
+        if sub in (6, 8, 11):
             self.check(
                 self.is_bytes(args[1], 32),
                 f"row {number}: Mls sub-code {sub} must echo a bstr(32) hash",
@@ -1040,9 +1040,40 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
         "*without consuming again*, or two Hubs can answer a lost batch oppositely",
     )
     checker.check(
-        "tombstone's" in keypackages or "tombstone retention window" in keypackages,
-        "§3.4.4 must pin the fetch-replay retention window (the same interval as the "
-        "consumed-package tombstone), not leave it unspecified",
+        "MLS_KEYPACKAGE_FETCH_REPLAY_TTL" in keypackages
+        and "MUST be finite" in keypackages
+        and "cap" in keypackages,
+        "§3.4.4 must pin the fetch-replay retention window as a *finite operator setting of "
+        "its own* (`MLS_KEYPACKAGE_FETCH_REPLAY_TTL`) plus a per-device cap on retained "
+        "answers, not leave it unspecified and not define it by reference to a tombstone",
+    )
+    checker.check(
+        "When a record expires, the same nonce is a new fetch" in keypackages,
+        "§3.4.4 must define what a same-nonce request means *after* its answer record "
+        "expires: it is a new fetch under rules 1–5, which is what makes a finite window "
+        "safe (it can cost one extra consumption and can never re-serve a package)",
+    )
+    checker.check(
+        "Tombstone lifetime is not specified here" in keypackages,
+        "§3.4.4 must stop defining the fetch-answer window by the tombstone's lifetime — "
+        "no rule pins one, `take_key_packages` sets `key_package = NULL` without a "
+        "timestamp, and RFC 003 defines no fetch-answer record at all: the window needs "
+        "its own finite bound",
+    )
+    checker.check(
+        "draw a fresh random 16-byte `caller_nonce` for each logical fetch" in keypackages,
+        "§3.4.4 must require a client to draw a fresh nonce per logical fetch, or a client "
+        "that reuses one across distinct fetches has no defined answer once the record "
+        "expires",
+    )
+    checker.check(
+        criterion1 is not None
+        and "replay record's bounds are asserted too" in criterion1
+        and "never a re-served package" in criterion1,
+        "acceptance criterion 1 must assert the replay record's window and per-device cap, "
+        "including that an expired record answers as a new fetch and never re-serves a "
+        "consumed package: without an acceptance test the bound exists only as prose and an "
+        "implementation can retain caller-driven records indefinitely",
     )
 
     # F4: application messages had no epoch gate, so a future-epoch message
@@ -1316,6 +1347,112 @@ def _prose_contract(checker: Checker, text: str) -> Checker:
         "(neither refused nor admitted), not that it \"queues (or is refused)\"",
     )
 
+    # --- round 10: REQ-CRY-18's resume paths, completion idempotency, the
+    # fetch-answer window, and the unavailable-Get refusal ------------------
+
+    req18 = re.search(r"\*\*`REQ-CRY-18`[^\n]*", text)
+    req18_text = req18.group(0) if req18 is not None else ""
+    checker.check(
+        "the only resume cursor" not in req18_text,
+        "REQ-CRY-18 still calls the ack \"the only resume cursor for an upload\", but §3.4.8 "
+        "rule 4 makes `Mls(ChunkOutOfOrder).expected_offset` the cursor when the ack itself "
+        "was lost: the requirement must name both paths or it forbids the recovery the "
+        "section defines",
+    )
+    checker.check(
+        "exactly **two** resume paths" in req18_text,
+        "REQ-CRY-18 must state that an upload has two resume paths — the ack's `received` "
+        "and the `expected_offset` of the re-send's refusal — rather than only one",
+    )
+    checker.check(
+        "MUST equal the bytes the Hub has accepted so far" in req18_text,
+        "REQ-CRY-18 must require upload-side `expected_offset` to equal the bytes accepted "
+        "so far, or a Hub emitting `expected_offset = 0` on a stale re-send satisfies the "
+        "traced requirement while making the client restart",
+    )
+    checker.check(
+        "Completion is idempotent" in req18_text,
+        "REQ-CRY-18 must make completion idempotent: after a lost final ack the only frame "
+        "that can tell the client the upload landed is the final ack again",
+    )
+    checker.check(
+        "a further put for that `(space, ciphertext_hash)` MUST be answered with that "
+        "object's final ack" in req18_text,
+        "REQ-CRY-18 must pin what a put aimed at an already-complete object receives — the "
+        "final ack, never `Mls(ChunkOutOfOrder)` — and must say the answer is scoped to the "
+        "Space that references the object, so a put cannot probe another Space's storage",
+    )
+
+    # The completion bullet in §3.4.8 rule 4 is where criterion 11's new case points.
+    checker.check(
+        "**A lost final ack is recovered by the same ack, never by an offset refusal — "
+        "completion is idempotent.**" in blob,
+        "§3.4.8 rule 4 must state the completed-upload rule outright: rule 2 measures every "
+        "re-sent chunk against the accepted byte count, which after completion is "
+        "`total_len`, so without this bullet the final-ack retry is refused "
+        "`Mls(ChunkOutOfOrder)` and the client can never learn the upload finished",
+    )
+    checker.check(
+        "A Hub MUST NOT clear or rewind a completed object's state" in blob,
+        "§3.4.8 must forbid rewinding a completed object to answer a re-upload, or an "
+        "implementation can satisfy \"the object is content-addressed\" by clearing state and "
+        "accepting the bytes again, which returns offset 0 to a client that is already done",
+    )
+    checker.check(
+        "the offset test of this rule applies only while the object is incomplete" in blob,
+        "§3.4.8 rule 2 must scope its offset test to an incomplete upload, or it contradicts "
+        "rule 4's completion bullet: at completion the accepted count is `total_len` and no "
+        "legal chunk offset can equal it",
+    )
+    checker.check(
+        criterion11 is not None
+        and "A lost final ack is recovered by the final ack itself" in criterion11
+        and "never `Mls(ChunkOutOfOrder)`" in criterion11,
+        "acceptance criterion 11 must assert the lost-final-ack case: re-sending the final "
+        "chunk, an earlier chunk, and the whole upload after completion each return the "
+        "final ack and leave one `blobs` row",
+    )
+
+    # The unavailable-Get refusal: one code, one shape, byte-identical for
+    # every reason, with its grammar line, vector and criterion.
+    checker.check(
+        "CiphertextUnavailable" in _section(text, "#### 3.4.9", "#### 3.4.10"),
+        "§3.4.9's refusal grammar must carry the unavailable-blob sub-code "
+        "(`[11, ciphertext_hash: bstr(32)] ; CiphertextUnavailable`), or a `CiphertextBlobGet` "
+        "for an unknown, partial or cross-Space hash has no specified wire outcome and each "
+        "implementer picks a different code",
+    )
+    checker.check(
+        "Mls(CiphertextUnavailable { ciphertext_hash })" in blob,
+        "§3.4.8 rule 7 must name the refusal for an unavailable object, not only the "
+        "out-of-range offset refusal: unknown hashes, partial uploads and hashes referenced "
+        "only by another Space otherwise have no pinned outcome",
+    )
+    checker.check(
+        "and all of those MUST be byte-identical" in blob,
+        "§3.4.8 must require the unavailable-object refusal to be byte-identical for every "
+        "reason it is returned, or the code becomes a cross-Space existence oracle",
+    )
+    checker.check(
+        "criterion11 is not None" and criterion11 is not None
+        and "byte-identical** to a Get naming a hash that was never stored" in criterion11,
+        "acceptance criterion 11 must assert the three unavailable-Get answers are equal "
+        "byte for byte (cross-Space, never-stored, in-flight), because that equality is the "
+        "whole property",
+    )
+    checker.check(
+        33 in {n for n, (name, _b, _h) in load_rows_from(text).items() if "CiphertextUnavailable" in name},
+        "the new `Mls(CiphertextUnavailable)` refusal needs a golden vector (row 33), or the "
+        "sub-code exists only as prose and `REQ-WIRE-01`'s sweep cannot reproduce it",
+    )
+    checker.check(
+        "Mls(CiphertextUnavailable { ciphertext_hash })` is the same kind of uniform answer"
+        in _section(text, "#### 3.4.9", "#### 3.4.10").replace("\n", " ")
+        or "is the same kind of uniform answer for a blob that cannot be served" in _section(text, "#### 3.4.9", "#### 3.4.10"),
+        "§3.4.9 must state the unavailable-blob code's indistinguishability once, next to the "
+        "other uniform refusal, so it is read as a shape and not as a stray sub-tag",
+    )
+
     return checker
 
 
@@ -1323,7 +1460,7 @@ def run(text: str) -> tuple[int, list[str], dict[int, tuple[str, int, str]]]:
     """Check the vector table in `text`. Returns (exit, failures, rows)."""
     rows = load_rows_from(text)
     checker = Checker()
-    checker.check(len(rows) == 32, f"expected 32 vectors in the table, found {len(rows)}")
+    checker.check(len(rows) == 33, f"expected 33 vectors in the table, found {len(rows)}")
 
     decoded: dict[int, list] = {}
     for number, (name, claimed, hex_bytes) in sorted(rows.items()):
@@ -1403,6 +1540,11 @@ SELF_TEST_CASES = (
     "a fetch key that includes `target` (round-9 defect 1)",
     "a partial upload recovered with a download (round-9 defect 2)",
     "a history queue refusing when full (round-9 defect 3)",
+    "REQ-CRY-18 naming the ack as the only resume cursor (round-10 defect 1)",
+    "a completed upload answered with an offset refusal (round-10 defect 2)",
+    "a fetch-answer window tied to a tombstone (round-10 defect 3)",
+    "an unavailable blob Get with no typed refusal (round-10 defect 4)",
+    "a replay-record bound with no acceptance test (round-10 defect 3)",
 )
 
 
@@ -1734,6 +1876,47 @@ def _self_test(path: Path) -> int:
             "**Waiting is the whole overflow policy: there is no overload refusal, and none "
             "may be invented.**",
             "**Overflow is a typed refusal.**",
+        ),
+        # --- round 10: req-18's cursors, completion idempotency, the fetch
+        # window, the unavailable-Get refusal --------------------------------
+        "REQ-CRY-18 naming the ack as the only resume cursor (round-10 defect 1)": text.replace(
+            "An upload has exactly **two** resume paths and both are normative: the "
+            "`received` of the last accepted chunk's ack, and — when that ack was lost — the "
+            "`expected_offset` of the `Mls(ChunkOutOfOrder)` the re-send produced, which "
+            "MUST equal the bytes the Hub has accepted so far so that it can be continued "
+            "from and can never rewind the upload.",
+            "The ack is the only resume cursor for an upload.",
+        ),
+        "a completed upload answered with an offset refusal (round-10 defect 2)": text.replace(
+            "   - **A lost final ack is recovered by the same ack, never by an offset refusal "
+            "— completion is idempotent.** Once every byte of an object has been accepted "
+            "and the object is complete (rule 5), the Hub MUST answer any further "
+            "`CiphertextBlobPut` for that `(space, ciphertext_hash)` with **that object's "
+            "final `CiphertextBlobAck`** — `received == total_len`, `total_len` echoing the "
+            "stored length — and MUST NOT answer it with `Mls(ChunkOutOfOrder)`.",
+            "   Any put whose offset is not the accepted byte count is "
+            "`Mls(ChunkOutOfOrder)`, including one against a completed object.",
+        ).replace(
+            "A Hub MUST NOT clear or rewind a completed object's state to make the re-send "
+            "look like a fresh upload;",
+            "A Hub MAY clear a completed object's state;",
+        ),
+        "a fetch-answer window tied to a tombstone (round-10 defect 3)": text.replace(
+            "   - **The retention window is a finite operator setting of its own, and it is "
+            "not the tombstone's.**",
+            "   - **The retention window is the tombstone's.**",
+        ).replace(
+            "**When a record expires, the same nonce is a new fetch.**",
+            "A record is retained indefinitely.",
+        ),
+        "an unavailable blob Get with no typed refusal (round-10 defect 4)": text.replace(
+            "CiphertextUnavailable",
+            "BlobGetFailed",
+        ),
+        "a replay-record bound with no acceptance test (round-10 defect 3)": text.replace(
+            "**The replay record's bounds are asserted too (§3.4.4 rule 7), because they are "
+            "what keep the record from being unbounded caller-driven state:**",
+            "**The replay record is unbounded.**",
         ),
     }
 

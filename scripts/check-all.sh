@@ -30,10 +30,12 @@ cargo fmt --all -- --check
 # typo. This decodes every row with an independent strict canonical-CBOR
 # decoder, checks it against the declared shape and the section's cross-field
 # rules, and checks that the normative prose still agrees with them: acceptance
-# criteria 5, 6, 7 and 10, §3.4.10's exemption header, §3.4.7's refusal and
-# `after_seq` cursor rules, §3.4.4's two key-package refusal triggers, §3.4.6's
-# dedup-before-epoch-check ordering, OQ-CRY-11's decided state, and §3.4.14's
-# `invited` join role (one role, two frames, REQ-CRY-20).
+# criteria 5, 6, 7, 10, 11 and 14, §3.4.10's exemption header, §3.4.7's refusal
+# and `after_seq` cursor rules, §3.4.4's two key-package refusal triggers, its
+# fetch-answer retention window, §3.4.6's dedup-before-epoch-check ordering,
+# OQ-CRY-11's decided state, §3.4.8's two upload resume paths and its
+# completion-idempotency and unavailable-object rules, REQ-CRY-18's normative
+# text, and §3.4.14's `invited` join role (one role, two frames, REQ-CRY-20).
 # Pure stdlib, no build required.
 step "RFC 002 §3.4.11 vectors and prose match the §3.4.3 grammar"
 python3 "$ROOT/scripts/check-mls-vectors.py"
