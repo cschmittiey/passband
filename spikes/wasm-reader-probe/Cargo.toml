@@ -34,7 +34,7 @@ wasm-bindgen-futures = "0.4"
 # host hooks (sleep, randomness, epoch clock) the C code calls out to. Without it
 # the link fails on `rust_sqlite_wasm_host_*` symbols. The version must stay in
 # rusqlite's own range because the crate declares `links = "wsqlite3"`.
-sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+sqlite-wasm-rs = { version = "0.7.0", features = ["wasm-bindgen"] }
 # Shared crates the reader surface actually shares with native. That they build
 # for wasm32-unknown-unknown is part of what this spike demonstrates.
 passband-proto = { path = "../../crates/passband-proto" }
