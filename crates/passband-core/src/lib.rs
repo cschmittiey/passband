@@ -89,6 +89,29 @@ pub enum Ingest {
     Skipped,
 }
 
+/// Whether a naming op's position in this cache is the Hub's `seq` order
+/// (RFC 001 §3.6).
+///
+/// The cache stores no `seq` of its own: `naming_ops` orders by `rowid`, which is
+/// insertion order. That is the Hub's total order only while every op entered from
+/// a stream the Hub sequenced end to end. The caller knows which kind of input it
+/// is handing over, so it says — this is not something the cache can infer.
+///
+/// This is separate from whether the caller also knows the *number*: a delta batch
+/// knows it is in stream order even if the transport could not say where the run
+/// started. See [`SpaceCache::ingest_naming_op_at`](crate::SpaceCache) for the
+/// position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamingOrder {
+    /// The op arrived in the Hub's `seq` order (a delta batch or a frontier
+    /// reply, RFC 003 §2.3), so storage order is stream order.
+    Stream,
+    /// The op has no Hub position in this input: an optimistic local apply, or an
+    /// archive whose frame order is whatever the exporter wrote. Replay uses the
+    /// seq-less recovery rule (RFC 003 §1.4).
+    Recovery,
+}
+
 /// The three persisted Layer 2 tables, already typed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layer2Snapshot {
@@ -283,6 +306,55 @@ impl SpaceCache {
         Ok(())
     }
 
+    /// Records `node -> the parent it continues` for merges a Hub told us about
+    /// (RFC 001 §3.4).
+    ///
+    /// A multi-parent merge's continuing side is a client choice no signature
+    /// carries (`Frame` has no field for it, issue #69), so a client that
+    /// receives such a node from a Hub cannot derive its home on its own. The
+    /// Hub's `merge_homes` rows are the record; this stores what it sent, so a
+    /// later rebuild lands on the same partition the Hub did.
+    ///
+    /// Idempotent: re-sending the same anchor is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write, and
+    /// [`CoreError::UnknownSpace`] for an unregistered Space.
+    pub fn record_merge_anchors(
+        &mut self,
+        space: SpaceId,
+        anchors: &[(NodeId, NodeId)],
+    ) -> Result<usize, CoreError> {
+        if self.visibility(space)?.is_none() {
+            return Err(CoreError::UnknownSpace(space));
+        }
+        if anchors.is_empty() {
+            return Ok(0);
+        }
+        // Which anchors name a node this cache actually holds. A Hub's row for a
+        // node outside this client's closure is not yet meaningful, and storing
+        // it would be a home for a node the partition does not contain.
+        let held: Vec<(NodeId, NodeId)> = anchors
+            .iter()
+            .filter(|(node, _)| self.has_node(space, *node).unwrap_or(false))
+            .copied()
+            .collect();
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        let mut written = 0;
+        for (node, parent) in &held {
+            written += tx.execute(
+                "INSERT INTO merge_homes (space_id, node_id, home_node_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(space_id, node_id) DO UPDATE SET home_node_id = excluded.home_node_id",
+                params![space.0.as_slice(), node.0.as_slice(), parent.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
     /// One cached node with its payload, or `None`.
     ///
     /// # Errors
@@ -458,6 +530,24 @@ impl SpaceCache {
     /// - [`CoreError::NonceReuse`] when `(space, author, nonce)` already holds a
     ///   different node (RFC 003 §2.3, `REQ-SYN-07`).
     pub fn ingest_node(&mut self, node: &passband_proto::WireNode) -> Result<Ingest, CoreError> {
+        self.ingest_node_at(node, None)
+    }
+
+    /// [`Self::ingest_node`], recording the Hub's `dag_nodes.seq` for this node.
+    ///
+    /// `seq` is what lets a later catch-up replay the Space **interleaved**
+    /// instead of laying the naming log over every cached node (RFC 001 §3.6,
+    /// finding 1 on #131). It is `None` for a node with no Hub position — an
+    /// optimistic local write, or an archive that carries no positions — and the
+    /// cache never invents one.
+    ///
+    /// # Errors
+    /// See [`Self::ingest_node`].
+    pub fn ingest_node_at(
+        &mut self,
+        node: &passband_proto::WireNode,
+        seq: Option<u64>,
+    ) -> Result<Ingest, CoreError> {
         let space = node.envelope.space_id;
         let Some(visibility) = self.visibility(space)? else {
             return Err(CoreError::UnknownSpace(space));
@@ -470,7 +560,21 @@ impl SpaceCache {
             // that holds both). Storing "whichever came first" would make the
             // bytes depend on arrival order (REQ-SYN-02), so upgrade a
             // header-only row when the body finally appears.
-            return self.upgrade_payload(space, node_id, node, visibility);
+            let outcome = self.upgrade_payload(space, node_id, node, visibility)?;
+            // A node first seen from a position-less source gains its position
+            // when the stream finally carries it; that only adds information.
+            if let Some(seq) = seq {
+                self.conn.execute(
+                    "UPDATE nodes SET stream_seq = ?3
+                     WHERE space_id = ?1 AND node_id = ?2 AND stream_seq IS NULL",
+                    params![
+                        space.0.as_slice(),
+                        node_id.0.as_slice(),
+                        i64::from_ne_bytes(seq.to_ne_bytes())
+                    ],
+                )?;
+            }
+            return Ok(outcome);
         }
         self.check_nonce(space, node)?;
         self.check_parents(space, &node.envelope.parents)?;
@@ -486,8 +590,8 @@ impl SpaceCache {
         tx.execute(
             "INSERT INTO nodes (
                 space_id, node_id, author_id, device_seq, kind, target_id,
-                authored_at_ms, client_nonce, envelope, payload
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                authored_at_ms, client_nonce, envelope, payload, stream_seq
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 space.0.as_slice(),
                 node_id.0.as_slice(),
@@ -499,6 +603,7 @@ impl SpaceCache {
                 node.envelope.client_nonce.as_slice(),
                 passband_proto::canonical_cbor(&node.envelope),
                 node.payload,
+                seq.map(|seq| i64::from_ne_bytes(seq.to_ne_bytes())),
             ],
         )?;
         if let Some(text) = body {
@@ -514,14 +619,68 @@ impl SpaceCache {
     /// Applies one already-verified naming op and persists the resulting Layer 2
     /// rows.
     ///
-    /// The op is replayed through [`passband_dag::replay`], so one whose
-    /// preconditions are gone is *skipped* rather than corrupting the partition
-    /// (RFC 001 §3.6). Applying the same op twice is a no-op.
+    /// # Where the op's order comes from
+    ///
+    /// RFC 001 §3.6 fixes the total order of `SignedNamingOp`s by space `seq`, and
+    /// this cache does not store `seq`: `naming_ops` orders by `rowid`, which is
+    /// insertion order. The two agree only when every op entered from a Hub frame
+    /// in the order the Hub sent it — which is the common case, and not the only
+    /// one:
+    ///
+    /// * an op applied optimistically here (a carve the user just made) is stored
+    ///   *before* the Hub sequences it, so later-arriving ops the Hub sequenced
+    ///   earlier land above it;
+    /// * an op that arrived ahead of its node is stored unapplied, and a later
+    ///   pass replays the whole table.
+    ///
+    /// So the parameter is the caller's statement about provenance, not something
+    /// this function can infer:
+    ///
+    /// * [`NamingOrder::Stream`] — this op's position is the Hub's `seq` order.
+    ///   The stored table is then a stream, and it is replayed **in storage
+    ///   order** ([`passband_dag::replay_seq`]).
+    /// * [`NamingOrder::Recovery`] — this op has no Hub position in this input:
+    ///   an optimistic local apply, a `FrontierReply`, or an archive whose frame
+    ///   order is whatever the exporter wrote. The table is then not a stream,
+    ///   so replay uses the seq-less rule ([`passband_dag::replay`], RFC 003
+    ///   §1.4).
+    ///
+    /// Once any recovery-positioned op is stored, every later replay of the
+    /// Space takes the recovery path until the Hub's stream arrives and the
+    /// cursor proves the client is current. That is the honest reading: a table
+    /// mixing two orders is not ordered by either.
+    ///
+    /// One whose preconditions are gone is *skipped* rather than corrupting the
+    /// partition. Applying the same op twice is a no-op.
     ///
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
     /// [`CoreError::Refused`] when replay rejects the log outright.
-    pub fn ingest_naming_op(&mut self, op: &SignedNamingOp) -> Result<Ingest, CoreError> {
+    pub fn ingest_naming_op(
+        &mut self,
+        op: &SignedNamingOp,
+        order: NamingOrder,
+    ) -> Result<Ingest, CoreError> {
+        self.ingest_naming_op_at(op, order, None)
+    }
+
+    /// [`Self::ingest_naming_op`], also recording the Hub's `space_events.seq`.
+    ///
+    /// `seq` is optional and independent of `order`: a delta batch knows it is in
+    /// stream order even when the transport could not say where the run started.
+    /// With it the table holds real positions, and a catch-up replays the Space
+    /// **interleaved** — nodes and ops at their one Hub order — instead of laying
+    /// the op log over every cached node, which is what let a later op reapply an
+    /// earlier carve over an already-cached node (finding 1 on #131).
+    ///
+    /// # Errors
+    /// See [`Self::ingest_naming_op`].
+    pub fn ingest_naming_op_at(
+        &mut self,
+        op: &SignedNamingOp,
+        order: NamingOrder,
+        seq: Option<u64>,
+    ) -> Result<Ingest, CoreError> {
         if self.visibility(op.space_id)?.is_none() {
             return Err(CoreError::UnknownSpace(op.space_id));
         }
@@ -537,20 +696,27 @@ impl SpaceCache {
                 Ingest::Skipped
             });
         }
-        let mut log = self.naming_ops(op.space_id)?;
-        let mut state = self.space_state(op.space_id)?;
-        log.push(op.clone());
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
-        let applied = report.applied.contains(&op.op_id);
-
+        // The pending op is handed to the replay explicitly: it is not in the
+        // table yet, and the interleaved pass has to include its position.
+        let (state, applied_ops) = self.replay_from_topology(op.space_id, Some((op, seq)))?;
+        let applied = applied_ops.contains(&*op.op_id);
+        // The table is a stream only if every op already stored arrived in stream
+        // order **and** this one did. One locally-authored op makes the table a
+        // mixture of two orders, and neither is the Space's total order
+        // (RFC 001 §3.6).
+        let stream_ordered =
+            order == NamingOrder::Stream && self.naming_log_is_stream_ordered(op.space_id)?;
         let tx = self.conn.savepoint()?;
         tx.execute(
-            "INSERT INTO naming_ops (space_id, op_id, body, applied) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO naming_ops (space_id, op_id, body, applied, stream_ordered, stream_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 op.space_id.0.as_slice(),
                 op.op_id.as_slice(),
                 passband_proto::canonical_cbor(op),
                 i64::from(applied),
+                i64::from(stream_ordered),
+                seq.map(|seq| i64::from_ne_bytes(seq.to_ne_bytes())),
             ],
         )?;
         if applied {
@@ -562,6 +728,67 @@ impl SpaceCache {
         } else {
             Ingest::Skipped
         })
+    }
+
+    /// Replays the Space from its node topology and returns the resulting Layer 2
+    /// state plus the op ids that applied.
+    ///
+    /// **Interleaved wherever the cache holds Hub positions** (finding 1 on #131):
+    /// `dag_nodes.seq` and `space_events.seq` come from one Hub counter, so an op
+    /// log laid over the final node set lets an earlier carve take a node the Hub
+    /// sequenced after it, silently moving it. When a position is missing for
+    /// either half the stream cannot be claimed, and the rule that *can* be
+    /// supported is used: seq order if the op log is stream-ordered, otherwise the
+    /// seq-less recovery rule (RFC 003 §1.4).
+    ///
+    /// Replay always starts from [`Self::topology_only_state`], never from the
+    /// stored rows: the rows are this pass's output, so replaying over them would
+    /// let every op see what a later op produced (`REQ-DAG-13`).
+    fn replay_from_topology(
+        &self,
+        space: SpaceId,
+        pending: Option<(&SignedNamingOp, Option<u64>)>,
+    ) -> Result<(SpaceState, Vec<[u8; 32]>), CoreError> {
+        let mut state = self.topology_only_state(space)?;
+        if let Some(steps) = self.stream_steps(space, pending)? {
+            let report = passband_dag::replay_stream(&mut state, &steps);
+            return Ok((state, report.applied_ops));
+        }
+        let mut log = self.naming_ops(space)?;
+        let ordered = self.naming_log_is_stream_ordered(space)?;
+
+        if let Some((op, _)) = pending {
+            log.push(op.clone());
+        }
+        let report = if ordered {
+            replay::replay_seq(&mut state, &log)
+        } else {
+            replay::replay(&mut state, &log)
+        }
+        .map_err(CoreError::Refused)?;
+        Ok((state, report.applied))
+    }
+
+    /// Whether every stored naming op of `space` is at its Hub stream position.
+    ///
+    /// `false` as soon as one op was applied locally before the Hub sequenced it:
+    /// the table then mixes two orders, and neither is the Space's total order
+    /// (RFC 001 §3.6). Callers use this to decide between
+    /// [`passband_dag::replay_seq`] and the seq-less recovery rule.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn naming_order_is_stream_order(&self, space: SpaceId) -> Result<bool, CoreError> {
+        self.naming_log_is_stream_ordered(space)
+    }
+
+    fn naming_log_is_stream_ordered(&self, space: SpaceId) -> Result<bool, CoreError> {
+        let unordered: i64 = self.conn.query_row(
+            "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND stream_ordered = 0",
+            params![space.0.as_slice()],
+            |row| row.get(0),
+        )?;
+        Ok(unordered == 0)
     }
 
     /// The Layer 2 rows for a Space, with every topic's `leaves` derived from
@@ -650,16 +877,51 @@ impl SpaceCache {
     /// This is the bridge that lets every derived read reuse `passband-dag`
     /// instead of reimplementing the partition.
     ///
+    /// # Why the nodes come back without the Layer 2 rows
+    ///
+    /// The returned state holds the cached node headers and **no** topics,
+    /// `merge_homes` or `move_ledger`. That is deliberate: `topics` is not data,
+    /// it is the *result* of replaying the naming log in an order, so a caller
+    /// that is about to replay a log has to start from a state where the
+    /// partition has not been decided yet. Handing it the stored rows would let
+    /// each op see rows a later op had produced, which both hides the order
+    /// (`REQ-DAG-13`) and makes a "replay" a no-op that merely re-asserts what
+    /// is on disk.
+    ///
+    /// Use [`Self::stored_state`] to read what the cache actually holds, and
+    /// [`Self::space_state`] to read the derived view (topics plus `leaves`).
+    ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
-    pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+    pub fn topology_only_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
         let mut state = SpaceState::new();
         for header in self.headers(space)? {
             state.nodes.insert(header.node_id, header);
         }
-        state.topics = read_topics(&self.conn, space)?;
+        // The anchors are not derived from the op order — a merge's continuing
+        // side is a client choice no signature carries (issue #69) — so they are
+        // restored, not recomputed.
         state.merge_homes = read_merge_homes(&self.conn, space)?;
+        Ok(state)
+    }
+
+    /// The Layer 2 rows exactly as stored, with no re-derivation.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn stored_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = self.topology_only_state(space)?;
+        state.topics = read_topics(&self.conn, space)?;
         state.move_ledger = read_move_ledger(&self.conn, space)?;
+        Ok(state)
+    }
+
+    /// The cache's own view of a Space: stored rows plus the derived `leaves`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = self.stored_state(space)?;
         // Stored topics carry no leaves (see `layer2`); derive them with the
         // same pure resolver a Hub uses.
         let ownership = resolve(&state);
@@ -905,14 +1167,12 @@ impl SpaceCache {
         u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
     }
 
-    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        let log = self.naming_ops(space)?;
+    pub(crate) fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
         let waiting = self.unapplied_ops(space)?;
-        let mut state = self.space_state(space)?;
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        let (state, applied_ids) = self.replay_from_topology(space, None)?;
         let applied: Vec<[u8; 32]> = waiting
             .iter()
-            .filter(|id| report.applied.contains(*id))
+            .filter(|id| applied_ids.contains(*id))
             .copied()
             .collect();
         if applied.is_empty() {
@@ -928,6 +1188,91 @@ impl SpaceCache {
         }
         tx.commit()?;
         Ok(u64::try_from(applied.len()).unwrap_or(u64::MAX))
+    }
+
+    /// The Space's stream as `passband_dag` steps, in Hub `seq` order, when every
+    /// cached node and op carries a position.
+    ///
+    /// `None` means the cache cannot claim the interleaving: at least one node or
+    /// op has no known Hub position (a node that only ever existed locally, or an
+    /// optimistic op the Hub has not sequenced yet). The caller then falls back to
+    /// the op-log rule it can honestly support.
+    ///
+    /// A multi-parent merge's continuing side is not a function of the op order —
+    /// no signature carries it (#69) — so it is read from the stored
+    /// `merge_homes` rows rather than derived at the position.
+    fn stream_steps(
+        &self,
+        space: SpaceId,
+        pending: Option<(&SignedNamingOp, Option<u64>)>,
+    ) -> Result<Option<Vec<passband_dag::StreamStep>>, CoreError> {
+        let mut steps: Vec<(i64, passband_dag::StreamStep)> = Vec::new();
+        let anchors = read_merge_homes(&self.conn, space)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, authored_at_ms, envelope, stream_seq
+             FROM nodes WHERE space_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, authored_at_ms, envelope, seq) = row?;
+            let Some(seq) = seq else {
+                return Ok(None);
+            };
+            let node: passband_proto::Node = passband_proto::decode_node(&envelope)?;
+            let header = passband_dag::NodeHeader {
+                node_id: id_of(&id)?,
+                parents: node.parents.clone(),
+                kind: node.kind,
+                target: node.target,
+                authored_at_ms,
+            };
+            let step = if node.parents.len() > 1 {
+                match anchors.get(&header.node_id).copied() {
+                    Some(anchor) => passband_dag::StreamStep::merge(header, anchor),
+                    // A merge with no recorded continuing side cannot be placed,
+                    // and guessing one would move the node.
+                    None => return Ok(None),
+                }
+            } else {
+                passband_dag::StreamStep::node(header)
+            };
+            steps.push((seq, step));
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body, stream_seq FROM naming_ops WHERE space_id = ?1")?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?;
+        for row in rows {
+            let (body, seq) = row?;
+            let Some(seq) = seq else {
+                return Ok(None);
+            };
+            let op: SignedNamingOp = passband_proto::canonical_decode(&body)?;
+            steps.push((seq, passband_dag::StreamStep::naming(op)));
+        }
+        // The op being ingested is not stored yet, so its position is supplied by
+        // the caller rather than read back. An op with no Hub position means the
+        // interleaving cannot be claimed at all.
+        if let Some((op, seq)) = pending {
+            let Some(seq) = seq else {
+                return Ok(None);
+            };
+            steps.push((
+                i64::from_ne_bytes(seq.to_ne_bytes()),
+                passband_dag::StreamStep::naming(op.clone()),
+            ));
+        }
+        steps.sort_by_key(|(seq, _)| *seq);
+        Ok(Some(steps.into_iter().map(|(_, step)| step).collect()))
     }
 
     /// Op ids stored but not yet reflected in the layer 2 tables.
@@ -1122,6 +1467,15 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             client_nonce   BLOB    NOT NULL CHECK (length(client_nonce) = 16),
             envelope       BLOB    NOT NULL,
             payload        BLOB,
+            -- The Hub's `dag_nodes.seq` for this node, when the client learned it
+            -- (RFC 001 §3.6). NULL for a node that only ever existed locally.
+            --
+            -- The cache needs it because replay is a *stream* problem: a node
+            -- posted after a carve was not present when the carve ran, so
+            -- replaying the naming log over the whole node set places it in the
+            -- wrong room. `rowid` cannot stand in for this, for the same reason it
+            -- cannot for ops: an optimistic local write lands first.
+            stream_seq     INTEGER,
             PRIMARY KEY (space_id, node_id),
             -- The client half of REQ-SYN-01/07: one nonce, one node.
             UNIQUE (space_id, author_id, client_nonce)
@@ -1135,6 +1489,20 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             op_id    BLOB    NOT NULL CHECK (length(op_id) = 32),
             body     BLOB    NOT NULL,
             applied  INTEGER NOT NULL DEFAULT 1,
+            -- 1 when this op's position in this table is the Hub's `seq` order,
+            -- 0 when it is merely where the client happened to store it.
+            --
+            -- RFC 001 §3.6 fixes the total order by space `seq`, and this table
+            -- has no `seq` column: `rowid` is insertion order. An op applied
+            -- optimistically (a carve the user just made, before the Hub saw it)
+            -- inserts at the end while ops the Hub sequenced earlier may still
+            -- arrive, so `rowid` order is not stream order. Replay consults this
+            -- flag rather than assuming.
+            stream_ordered INTEGER NOT NULL DEFAULT 1,
+            -- The Hub's `space_events.seq` for this op, when the client learned
+            -- it. NULL for an op with no Hub position (an optimistic local apply),
+            -- which keeps the table from claiming an order it does not have.
+            stream_seq     INTEGER,
             PRIMARY KEY (space_id, op_id)
         );
 
@@ -1182,6 +1550,30 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
         .exists([])?;
     if !present {
         conn.execute_batch("ALTER TABLE naming_ops ADD COLUMN applied INTEGER NOT NULL DEFAULT 1")?;
+    }
+    // A cache created before `naming_ops.stream_ordered` existed cannot prove its
+    // rows are in stream order, so it starts pessimistic. A row that is really in
+    // stream order replays the same under recovery order, so the only cost is a
+    // sort; claiming stream order it does not have would reorder the Hub.
+    let ordered: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('naming_ops') WHERE name = 'stream_ordered'")?
+        .exists([])?;
+    if !ordered {
+        conn.execute_batch(
+            "ALTER TABLE naming_ops ADD COLUMN stream_ordered INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    // A cache created before `stream_seq` existed knows no Hub positions, so the
+    // columns start NULL — the honest answer, not a made-up order.
+    for (table, column) in [("nodes", "stream_seq"), ("naming_ops", "stream_seq")] {
+        let present: bool = conn
+            .prepare(&format!(
+                "SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}'"
+            ))?
+            .exists([])?;
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER"))?;
+        }
     }
     Ok(())
 }

@@ -29,9 +29,9 @@ use std::sync::Arc;
 
 use passband_dag::ownership::{leaves_for, resolve};
 use passband_proto::{
-    Frame, NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, RefusalCode,
-    Signature, SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, TopicRhythm,
-    WireNode, canonical_cbor, node_id, payload_digest,
+    NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, RefusalCode, Signature,
+    SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, TopicRhythm, WireNode,
+    canonical_cbor, node_id, payload_digest,
 };
 
 use crate::error::CoreError;
@@ -39,7 +39,8 @@ use crate::outbox::PendingWrite;
 use crate::search::SearchHit;
 use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{
-    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply, TransportError,
+    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError, frontier_frames_with_seqs,
 };
 use crate::{SpaceCache, SpaceConfig};
 
@@ -620,7 +621,11 @@ impl Core {
         // Stored, verified-by-construction, and applied through the cache's
         // replay. `AlreadyPresent`/`Skipped` both mean the partition already
         // reflects it, which is still the success the probe predicted.
-        let _ = self.cache.ingest_naming_op(&record)?;
+        // Applied here before the Hub sequenced it, so its storage position is
+        // not a stream position (RFC 001 §3.6, #131).
+        let _ = self
+            .cache
+            .ingest_naming_op(&record, crate::NamingOrder::Recovery)?;
         // `ingest_naming_op` only says the op was stored: an op the replay
         // skipped reports `Skipped`, and replying `Applied` to one would be the
         // silent divergence this path exists to prevent. So the resulting
@@ -989,10 +994,22 @@ impl Core {
                 if u64::try_from(frames.len()).ok() != Some(current.seq - from.seq) {
                     return Err(protocol("delta batch does not cover the gap exactly"));
                 }
+                // A delta batch is exactly the missed sequence numbers in
+                // order, so these positions are the Space's `seq` order.
+                // A delta batch is exactly the missed sequence numbers in order,
+                // so frame `i` sits at `from.seq + 1 + i`.
+                let start_seq = Some(from.seq.saturating_add(1));
                 let log = FrameLog {
                     space: Some(space),
                     frames,
                     cursor: Some(current.clone()),
+                    stream_ordered: true,
+                    start_seq,
+                    frame_seqs: Vec::new(),
+                    // A delta batch is the Hub's own frames; a merge anchor is
+                    // not in any of them (#69), so the cache keeps the rows it
+                    // already has and none are claimed here.
+                    merge_anchors: Vec::new(),
                 };
                 let outcome = self.cache.atomically(|cache| {
                     let outcome = apply_log(cache, &log)?;
@@ -1029,22 +1046,42 @@ impl Core {
                         return Err(protocol("frontier cursor is older than the plan's"));
                     }
                     heal_candidates.extend(reply.missing_from_hub.iter().copied());
-                    let mut frames: Vec<Frame> = reply
-                        .missing_from_client
-                        .iter()
-                        .cloned()
-                        .map(Frame::Node)
-                        .collect();
-                    frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
+                    // A frontier reply that carries the Hub's shared `seq` is a
+                    // stream: nodes and ops at the positions the Hub minted for
+                    // both, so applying it in that order is applying the live
+                    // writes (RFC 001 §3.6). A reply that carries no positions
+                    // is the legacy two-list shape, and re-sorting it is the only
+                    // honest thing left (RFC 003 §1.4).
+                    let (frames, stream_ordered, frame_seqs) = frontier_frames_with_seqs(&reply);
                     cursor = reply.current;
                     if frames.is_empty() {
                         break;
                     }
-                    let log = FrameLog {
-                        space: Some(space),
-                        frames: causal_order(&self.cache, &frames)?,
-                        cursor: None,
+                    let anchors = reply.merge_anchors.clone();
+                    let log = if stream_ordered {
+                        FrameLog {
+                            space: Some(space),
+                            frames,
+                            cursor: None,
+                            stream_ordered: true,
+                            start_seq: frame_seqs.first().copied(),
+                            frame_seqs: frame_seqs.clone(),
+                            merge_anchors: anchors.clone(),
+                        }
+                    } else {
+                        FrameLog {
+                            space: Some(space),
+                            frames: causal_order(&self.cache, &frames)?,
+                            cursor: None,
+                            stream_ordered: false,
+                            start_seq: None,
+                            frame_seqs: Vec::new(),
+                            merge_anchors: anchors.clone(),
+                        }
                     };
+                    // Committed inside the same savepoint as the frames: a merge
+                    // that spans two topics has no derivable home without its
+                    // anchor (#69), so the rows and the nodes land together.
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;
                         Ok(applied)
@@ -1102,13 +1139,27 @@ impl Core {
         if self.cache.visibility(space)?.is_none() {
             return Err(CoreError::UnknownSpace(space));
         }
-        // Parents before children and nodes before the ops that name them:
-        // an archive's frame order is whatever the exporter wrote, and this is
-        // the same ordering the frontier path applies.
-        let frames = causal_order(&self.cache, &log.frames)?;
-        let log = FrameLog {
-            frames,
-            ..log.clone()
+        // A log that says it is the Space's `seq` order is applied **as given**.
+        // Re-sorting it would destroy exactly what makes it a stream: `seq` is
+        // one counter for nodes and ops, so a node sequenced after a carve was
+        // not present when that carve ran. `causal_order` emits every node
+        // before every naming op, which is the recovery shape (RFC 003 §1.4) —
+        // right for an archive whose order is whatever the exporter wrote, wrong
+        // for a stream.
+        //
+        // An unordered log is re-sorted here, and the result is marked
+        // not-stream-ordered in the same step: `FrameLog::new` defaults the flag
+        // to `true`, so carrying it through a re-sort would have `apply_log`
+        // replay an arbitrary exporter order as if the Hub had minted it
+        // (`NamingOrder::Stream`, `sync.rs`).
+        let log = if log.stream_ordered {
+            log.clone()
+        } else {
+            FrameLog {
+                frames: causal_order(&self.cache, &log.frames)?,
+                stream_ordered: false,
+                ..log.clone()
+            }
         };
         self.cache.atomically(|cache| {
             let outcome = apply_log(cache, &log)?;

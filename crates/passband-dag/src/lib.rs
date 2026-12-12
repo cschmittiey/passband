@@ -16,13 +16,17 @@ pub mod ownership;
 pub mod replay;
 pub mod rhythm;
 pub mod state;
+pub mod stream;
 
 pub use carve::{CarveClosure, CarvePlan, closure, preview, solve};
-pub use ops::{PostTarget, create_topic, move_run, name, new_topic_id, post, rename, unname};
+pub use ops::{
+    PostTarget, create_topic, move_run, name, new_topic_id, placement_of, post, rename, unname,
+};
 pub use ownership::{Ownership, OwnershipDefect, Resolution, is_top_level, resolve};
-pub use replay::{ReplayReport, replay};
+pub use replay::{ReplayReport, replay, replay_seq};
 pub use rhythm::rhythm;
 pub use state::{NodeHeader, OpContext, SpaceState, TopicRow, new_topic};
+pub use stream::{StreamReport, StreamStep, replay_stream};
 
 use std::collections::{BTreeMap, BTreeSet};
 
