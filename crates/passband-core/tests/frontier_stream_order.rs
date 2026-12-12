@@ -444,3 +444,130 @@ fn a_later_op_does_not_replay_an_earlier_carve_over_a_cached_merge() {
     );
     let _ = (carved, m);
 }
+
+// r[verify req-dag-13]
+#[test]
+fn a_later_op_still_places_a_merge_whose_anchor_the_partition_pruned() {
+    // The client half of finding 4 on #131 round 3, in the form where it is
+    // observable from the cache.
+    //
+    // `q` merges `m` (carved into `c`) with `x` (still in `general`), so it is
+    // admitted continuing through `x`. `d` is then carved from `[q]`, and only
+    // afterwards does `Unname(c)` reunite `m` with `x`. That prunes `q`'s row
+    // from the Layer 2 `merge_homes` projection (`REQ-DAG-04`): correct for a
+    // live read, but `q`'s own earlier stream position still needs the anchor.
+    // A replay that reads anchors from the pruned projection cannot place `q`,
+    // skips `Name(d,[q])`, and the topic disappears on the next op.
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let carved = topic(0x72);
+    let split = topic(0x74);
+
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let x = hub.post(wire(vec![a], 2, "x"));
+    let m = hub.post(wire(vec![a], 3, "m"));
+    hub.name(naming_op(
+        None,
+        2_000,
+        NamingOpKind::Name {
+            topic_id: carved,
+            tops: vec![m],
+            slug: "c".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let q = hub.post_merge(wire(vec![m, x], 4, "q"), x);
+    hub.name(naming_op(
+        None,
+        3_000,
+        NamingOpKind::Name {
+            topic_id: split,
+            tops: vec![q],
+            slug: "d".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    hub.name(naming_op(
+        None,
+        4_000,
+        NamingOpKind::Unname { topic_id: carved },
+    ));
+
+    let mut client = core();
+    client.sync(&hub).expect("frontier sync");
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(split),
+        "precondition: the sync reproduced the Hub, with q carved into d"
+    );
+
+    // A later op that touches nothing about `q`: the next replay must still
+    // find the anchor `q` was admitted with.
+    let mut later = passband_core::sync::FrameLog::new(SPACE);
+    later.push(Frame::NamingOp(common::naming_op(
+        None,
+        5_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "lobby".to_owned(),
+        },
+    )));
+    later.frame_seqs = vec![99];
+    passband_core::sync::apply_log(client.cache_mut(), &later).expect("apply the later op");
+    // ...and a second one. The first replay writes Layer 2, which is where the
+    // projection prunes `q`'s row; the second replay is the one that has to find
+    // the anchor somewhere the partition does not prune.
+    let mut later = passband_core::sync::FrameLog::new(SPACE);
+    later.push(Frame::NamingOp(common::naming_op(
+        None,
+        6_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "hall".to_owned(),
+        },
+    )));
+    later.frame_seqs = vec![100];
+    passband_core::sync::apply_log(client.cache_mut(), &later).expect("apply the second op");
+
+    // The Layer 2 projection has legitimately dropped `q`'s row by now: both its
+    // parents are back in `general`.
+    assert_eq!(
+        client.cache().stored_state(SPACE).expect("rows").merge_homes.get(&q),
+        None,
+        "precondition: the partition pruned q's anchor (REQ-DAG-04)"
+    );
+    // The final partition of this fixture happens to agree under the recovery
+    // rule too, so what has to be pinned is the path: every node and op has a
+    // Hub position, so the cache must still be able to replay the interleaved
+    // stream. Reading anchors from the pruned projection makes `q` a merge with
+    // no continuing side, and the cache silently falls back to the op-log rule
+    // for the rest of its life.
+    assert!(
+        client.cache().can_replay_as_stream(SPACE).expect("stream check"),
+        "a pruned Layer 2 anchor must not cost the cache its stream order"
+    );
+
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        topics(&client),
+        vec![(general, "hall".to_owned()), (split, "d".to_owned())],
+        "the later op applied and d survived it"
+    );
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(split),
+        "q stays carved into d: its admitted anchor x is history, not projection"
+    );
+    let _ = (m, x);
+}

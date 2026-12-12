@@ -782,6 +782,19 @@ impl SpaceCache {
         self.naming_log_is_stream_ordered(space)
     }
 
+    /// Whether the cache can replay `space` as the Hub's interleaved stream
+    /// (`passband_dag::replay_stream`, RFC 001 §3.6) rather than falling back to
+    /// an op-log rule.
+    ///
+    /// `true` exactly when every cached node and naming op carries a Hub
+    /// position and every multi-parent merge has a recorded continuing side.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
+    pub fn can_replay_as_stream(&self, space: SpaceId) -> Result<bool, CoreError> {
+        Ok(self.stream_steps(space, None)?.is_some())
+    }
+
     fn naming_log_is_stream_ordered(&self, space: SpaceId) -> Result<bool, CoreError> {
         let unordered: i64 = self.conn.query_row(
             "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND stream_ordered = 0",
