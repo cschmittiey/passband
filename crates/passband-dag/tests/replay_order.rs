@@ -169,3 +169,132 @@ fn the_seq_order_entry_point_is_idempotent() {
     );
     assert!(second.skipped.is_empty(), "and skips nothing: {second:?}");
 }
+
+// r[verify req-dag-13]
+#[test]
+fn a_stream_replay_needs_the_anchor_at_the_nodes_own_position() {
+    // Finding 4 on #131 round 3, in the form where it is observable.
+    //
+    // A multi-parent merge's continuing side is a client choice no signature
+    // carries (RFC 001 §3.4; the reason `Frame` has no field for it, #69), so
+    // `replay_stream` can only place the merge if the caller hands it over.
+    //
+    // The Hub's `merge_homes` table cannot be that source: it is Layer 2, holding
+    // only the split records the *current* partition needs, and
+    // `prune_merge_homes` deletes one as soon as the node's parents are back in
+    // one topic (`REQ-DAG-04`). A later `Unname` legitimately removes an anchor
+    // that the node's own earlier stream position still needed.
+    //
+    // Here `q` merges `m` (carved into `c`) with `x` (still in `general`), so it
+    // continues through `x`. `d` is then carved from `[q]`, and only afterwards
+    // does `Unname(c)` reunite `m` with `x` — which prunes `q`'s anchor from the
+    // live projection. The stream still has to place `q` at its own position.
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100); // x
+    reply(&mut space, 3, &[1], general, 1_200); // m
+
+    let c = tid(3);
+    let carve_c = sign(2_000, name(c, &[3], "c"));
+    let mut after_c = space.clone();
+    replay_seq(&mut after_c, std::slice::from_ref(&carve_c)).expect("carve c");
+
+    // `q` merges `m` (now in `c`) with `x` (in `general`) and lands in `general`,
+    // continuing through `x`.
+    let q = nid(4);
+    post(
+        &mut after_c,
+        NodeHeader::topology(q, vec![nid(3), nid(2)], NodeKind::Message, 1_300),
+        PostTarget::Topic(general),
+    )
+    .expect("the merge is admitted");
+    assert_eq!(
+        after_c.merge_homes.get(&q),
+        Some(&nid(2)),
+        "the live admission records x as the continuing side"
+    );
+
+    let d = tid(4);
+    let carve_d = sign(3_000, name(d, &[4], "d"));
+    let unname_c = sign(4_000, NamingOpKind::Unname { topic_id: c });
+
+    // The stream, in seq order, with the anchor at `q`'s own position.
+    let mut with_anchor = vec![
+        passband_dag::StreamStep::node(NodeHeader::topology(
+            nid(1),
+            vec![],
+            NodeKind::Message,
+            1_000,
+        )),
+        passband_dag::StreamStep::naming(sign(
+            1_000,
+            NamingOpKind::CreateTopic {
+                topic_id: general,
+                root: nid(1),
+                slug: "general".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )),
+        passband_dag::StreamStep::node(NodeHeader::topology(
+            nid(2),
+            vec![nid(1)],
+            NodeKind::Message,
+            1_100,
+        )),
+        passband_dag::StreamStep::node(NodeHeader::topology(
+            nid(3),
+            vec![nid(1)],
+            NodeKind::Message,
+            1_200,
+        )),
+        passband_dag::StreamStep::naming(carve_c.clone()),
+        passband_dag::StreamStep::merge(
+            NodeHeader::topology(q, vec![nid(3), nid(2)], NodeKind::Message, 1_300),
+            nid(2),
+        ),
+        passband_dag::StreamStep::naming(carve_d.clone()),
+        passband_dag::StreamStep::naming(unname_c.clone()),
+    ];
+
+    let mut replayed = SpaceState::new();
+    let report = passband_dag::replay_stream(&mut replayed, &with_anchor);
+    assert!(
+        report.skipped.is_empty(),
+        "with the anchor the whole stream applies: {report:?}"
+    );
+    assert!(
+        report.deferred.is_empty(),
+        "and nothing is left unseated: {report:?}"
+    );
+    assert_eq!(
+        passband_dag::ownership::resolve(&replayed).home_of(&q),
+        Some(d),
+        "q was carved into d while its parents were still split"
+    );
+    // The projection the Hub keeps has legitimately dropped the anchor by now.
+    assert_eq!(
+        replayed.merge_homes.get(&q),
+        None,
+        "precondition: the final partition no longer needs q's anchor"
+    );
+
+    // The same stream without the anchor — what reading the pruned `merge_homes`
+    // table would supply. The merge cannot be placed, so the carve that depends
+    // on it is skipped and topic `d` never exists.
+    with_anchor[5] = passband_dag::StreamStep::node(NodeHeader::topology(
+        q,
+        vec![nid(3), nid(2)],
+        NodeKind::Message,
+        1_300,
+    ));
+    let mut without = SpaceState::new();
+    let lost = passband_dag::replay_stream(&mut without, &with_anchor);
+    assert_eq!(
+        lost.skipped,
+        vec![*carve_d.op_id],
+        "without the anchor the dependent carve is skipped: {lost:?}"
+    );
+    assert!(
+        !without.topics.contains_key(&d),
+        "and the topic it would have opened is missing — the silent divergence"
+    );
+}

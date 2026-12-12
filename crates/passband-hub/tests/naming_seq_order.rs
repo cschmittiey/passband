@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 
 use common::{
     FixtureVerifier, T0, key, layer2_snapshot, message, post_root, post_root_at, replayed,
-    sign_op_at, store, submit_post, topic,
+    sign_op_at, store, submit, submit_post, topic,
 };
 use passband_dag::PostTarget;
 use passband_hub::store::{
@@ -213,26 +213,28 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
     // The card's second required case: the **first-sequenced** of two conflicting
     // ops wins, on both paths.
     //
-    // "Both paths" only means something if the rebuild is handed *both* ops. A
-    // pair where the live Hub refuses the second one proves nothing: recovery
-    // order and seq order then agree trivially, because only one op is in the
-    // log. So this fixture stores two ops that both apply on their own but
-    // disagree as a pair, with client clocks reversed against the stream:
+    // The conflict has to be *visible in the rebuilt history*, or the test proves
+    // nothing: a pair where only the winner is stored replays identically under
+    // either order. So the loser reaches the stream the way a heal push delivers
+    // it — through `seed_naming`, which records a signed op even when the replay
+    // skips it (RFC 001 §3.6, RFC 003 §2.3). Both ops are then in
+    // `space_events`, and the only thing that decides the outcome is their order.
     //
-    //   seq n   : Unname(tangent)        authored t=9000
-    //   seq n+1 : Rename(tangent, "keep") authored t=1000
+    // Two `Name`s claim the *same slug* for *different topic ids*, which is the
+    // one genuinely conflicting shape: each applies alone from an empty state, so
+    // the conflict is not "the Hub refused an op it would refuse anywhere".
     //
-    // Under the stream order the topic is unnamed at the end, and the later
-    // `Rename` is skipped (`UnknownTopic`) — the live Hub's own outcome.
-    // Under recovery order the two swap: `Rename` runs first, `Unname` dissolves
-    // the topic afterwards, and the *slug* the rebuild reports is the renamed
-    // one. Different partition, different Layer 2, both from the same signed log
-    // — which is the divergence #131 is about.
+    //   seq n     : Name(T5, tops=[b], "tangent")  authored t=9000   ← first
+    //   seq n + 1 : Name(T6, tops=[c], "tangent")  authored t=1000   ← loser
+    //
+    // Seq order keeps T5 and skips T6 on the slug. Timestamp order runs T6 first,
+    // keeps T6, and skips T5 — a different topic id, so the assertion can tell
+    // the two orders apart instead of commuting to the same answer.
     let store = store(&pool).await;
-    let (_a, b_id, _c_id) = seeded_space(&store).await;
+    let (_a, b_id, c_id) = seeded_space(&store).await;
 
-    // The topic both ops act on.
-    let carve = sign_op_at(
+    // Sequenced first, stamped with the *later* clock: the winner under seq order.
+    let first = sign_op_at(
         SPACE,
         NamingOpKind::Name {
             topic_id: topic(5),
@@ -240,56 +242,60 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
             slug: "tangent".into(),
             default_lens: LensKind::Stream,
         },
-        T0 + 5_000,
-        &key(),
-    );
-    live_apply(&store, &carve).await;
-
-    // Sequenced first, stamped with the *later* clock.
-    let unname = sign_op_at(
-        SPACE,
-        NamingOpKind::Unname { topic_id: topic(5) },
         T0 + 9_000,
         &key(),
     );
-    live_apply(&store, &unname).await;
+    live_apply(&store, &first).await;
 
-    // Recreates the topic so the second conflicting op has a subject, stamped
-    // *earlier* than the `Unname` above. Recovery order therefore runs it first.
-    let recreate = sign_op_at(
+    // Sequenced second, stamped *earlier*: the recovery order would run it first
+    // and keep it instead. The live Hub refuses it on the slug, which is exactly
+    // the outcome a first-sequenced-wins rule predicts for the loser.
+    let second = sign_op_at(
         SPACE,
         NamingOpKind::Name {
-            topic_id: topic(5),
-            tops: vec![b_id],
+            topic_id: topic(6),
+            tops: vec![c_id],
             slug: "tangent".into(),
             default_lens: LensKind::Stream,
         },
         T0 + 1_000,
         &key(),
     );
-    live_apply(&store, &recreate).await;
-
-    // The conflicting pair: both apply, in this order, to the same topic.
-    let rename = sign_op_at(
-        SPACE,
-        NamingOpKind::Rename {
-            topic_id: topic(5),
-            slug: "keep".into(),
-        },
-        T0 + 2_000,
-        &key(),
+    let refused_live = try_live_apply(&store, &second).await;
+    assert!(
+        refused_live.is_err(),
+        "the live Hub refuses the second claimant on the slug: {refused_live:?}"
     );
-    live_apply(&store, &rename).await;
+
+    // The loser still belongs in the signed history: a client that authored it
+    // holds it, and a heal push delivers it. `seed_naming` records it at the next
+    // `seq` even though the replay skips it.
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&second, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .expect("a skipped upload is still seedable");
+    assert!(
+        seeded.appended.contains(&second.op_id.into()),
+        "the losing op must be in the stream, not dropped: {:?}",
+        seeded.appended
+    );
 
     let live = replayed(&pool, SPACE).await;
     assert_eq!(
         live.topics.get(&topic(5)).map(|row| row.slug.as_str()),
-        Some("keep"),
-        "live: the later-sequenced rename is the last write"
+        Some("tangent"),
+        "live: the first-sequenced claimant owns the slug"
+    );
+    assert!(
+        !live.topics.contains_key(&topic(6)),
+        "live: the later-sequenced claimant was refused"
     );
     let live_layer2 = layer2_snapshot(&pool).await;
 
-    // Both ops the fixture is about are really in the stored log: without this
+    // Both ops the fixture is about really are in the stored log: without this
     // the test would be the vacuous shape the last round shipped.
     let stored: Vec<[u8; 32]> = store
         .naming_log(SPACE)
@@ -298,10 +304,10 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
         .iter()
         .map(|op| op.op_id.into())
         .collect();
-    for op in [&unname, &recreate, &rename] {
+    for op in [&first, &second] {
         assert!(
             stored.contains(&op.op_id.into()),
-            "the signed op must be in the rebuilt history, not refused out of it"
+            "both signed ops must be in the rebuilt history, not only the winner"
         );
     }
 
@@ -309,16 +315,23 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
     let rebuilt = rebuild_from_stored_stream(&store).await;
     let after = replayed(&pool, SPACE).await;
 
-    assert!(
-        rebuilt.skipped.is_empty(),
-        "no skip in a seq-ordered stream, got {}: {:?}",
-        rebuilt.skipped.len(),
-        rebuilt.skipped
-    );
     assert_eq!(
         after.topics.get(&topic(5)).map(|row| row.slug.as_str()),
-        Some("keep"),
-        "the rebuild keeps the same winner the live Hub did"
+        Some("tangent"),
+        "the rebuild keeps the first-sequenced claimant, like the live Hub did"
+    );
+    assert!(
+        !after.topics.contains_key(&topic(6)),
+        "the rebuild must not hand the slug to the later-sequenced claimant \
+         (a timestamp sort would: it is stamped t={})",
+        T0 + 1_000
+    );
+    let expected_skip: [u8; 32] = second.op_id.into();
+    assert_eq!(
+        rebuilt.skipped,
+        vec![expected_skip],
+        "and the loser is reported as the skipped op, not silently dropped: {:?}",
+        rebuilt.skipped
     );
     assert_eq!(
         layer2_snapshot(&pool).await,
@@ -624,5 +637,347 @@ async fn a_skipped_suffix_op_stays_in_the_signed_history(pool: PgPool) {
         layer2_snapshot(&pool).await,
         seeded_layer2,
         "the rebuild reproduces the rows the seeding wrote"
+    );
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_skipped_rename_does_not_poison_the_rebuild_allowance(pool: PgPool) {
+    // Finding 3a on #131 round 3. `Layer2Allowance::from_ops` used to be built
+    // from *every stored op*, skipped ones included, and `assert_justified` then
+    // demanded the rebuilt topic carry the skipped `Rename`'s slug. So a Hub
+    // whose own stream held one skipped upload could not rebuild: `B` comes back
+    // with its original slug while the allowance insisted on `claimed`, and the
+    // stored stream failed with `InvalidPlan`.
+    //
+    // The allowance must describe the rows the write is entitled to produce —
+    // i.e. the ops that actually applied.
+    let store = store(&pool).await;
+    let (_a, b_id, _c_id) = seeded_space_at(&store, T0).await;
+
+    // `b` is carved into its own topic so it has a slug to be renamed.
+    let carve = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(4),
+            tops: vec![b_id],
+            slug: "a-own".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 2_000,
+        &key(),
+    );
+    live_apply(&store, &carve).await;
+
+    // A second topic holding the slug the skipped rename will want.
+    let claimant = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(5),
+            tops: vec![_c_id],
+            slug: "claimed".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 3_000,
+        &key(),
+    );
+    live_apply(&store, &claimant).await;
+
+    // Renames `b`'s topic to a slug another topic already holds: skipped on the
+    // slug, recorded at its `seq` all the same.
+    let skipped = sign_op_at(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(4),
+            slug: "claimed".into(),
+        },
+        T0 + 4_000,
+        &key(),
+    );
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&skipped, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .expect("a skipped rename is still seedable");
+    assert!(
+        seeded.appended.contains(&skipped.op_id.into()),
+        "the skipped rename is signed history: {:?}",
+        seeded.appended
+    );
+    assert!(
+        seeded.skipped.contains(&skipped.op_id.into()),
+        "and it is reported skipped: {:?}",
+        seeded.skipped
+    );
+
+    // The rebuild must not fail, and must land on the slug the rename did NOT
+    // win — `a-own`, because `claimed` belongs to the other topic.
+    wipe_layer2(&pool).await;
+    let rebuilt = rebuild_from_stored_stream(&store).await;
+    let after = replayed(&pool, SPACE).await;
+    assert_eq!(
+        after.topics.get(&topic(4)).map(|row| row.slug.as_str()),
+        Some("a-own"),
+        "the skipped rename changed nothing, so the rebuild keeps the old slug"
+    );
+    assert!(
+        rebuilt.skipped.contains(&skipped.op_id.into()),
+        "and it is still reported as skipped after the rebuild: {:?}",
+        rebuilt.skipped
+    );
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_split_push_converges_when_the_root_arrives_later(pool: PgPool) {
+    // Finding 3b on #131 round 3: a retryable skip used to become permanent.
+    //
+    // `HealPush` delivers a `CreateTopic(root)` before `root` has reached this
+    // Hub: the op is stored at its `seq` and skipped. When `root` finally arrives
+    // it lands at a *higher* `seq`, so a purely positional replay always meets
+    // the op before its subject — the op is skipped forever and the topic never
+    // appears. RFC 003 §1.4 requires a merge from partial caches to converge, so
+    // the recorded-but-skipped op has to get one more chance once its nodes are
+    // in, without losing its place in the byte-exact stream.
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    let root = message(SPACE, 0, vec![], "root");
+    let root_id = node_id(&root.envelope);
+    let create = sign_op_at(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(1),
+            root: root_id,
+            slug: "general".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 1_000,
+        &key(),
+    );
+
+    // Split push, part one: the op without its root.
+    let first = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&create, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .expect("an op whose root is absent is still seedable");
+    assert!(
+        first.skipped.contains(&create.op_id.into()),
+        "the op cannot apply yet: {:?}",
+        first.skipped
+    );
+    let before = replayed(&pool, SPACE).await;
+    assert!(
+        !before.topics.contains_key(&topic(1)),
+        "the topic does not exist while its root is missing"
+    );
+    let seq_before = store.space_cursor(SPACE).await.unwrap().seq;
+
+    // Split push, part two: the **node** arrives on its own. It is a Layer 1
+    // write — deliberately not `post_root_at`, which would mint a second
+    // `CreateTopic` and collide with the one already in the stream.
+    submit(&store, SPACE, &root)
+        .await
+        .expect("the root node reaches the Hub");
+    let second = store.seed_naming(SPACE, &[]).await.expect("replay");
+
+    let after = replayed(&pool, SPACE).await;
+    assert!(
+        after.topics.contains_key(&topic(1)),
+        "the recorded CreateTopic must take effect once its root is in — \
+         otherwise a partial upload can never converge (RFC 003 §1.4)"
+    );
+    assert_eq!(
+        after.topics.get(&topic(1)).map(|row| row.slug.as_str()),
+        Some("general"),
+        "and with the slug it asked for"
+    );
+    assert!(
+        !second.skipped.contains(&create.op_id.into()),
+        "the retried op is no longer skipped: {:?}",
+        second.skipped
+    );
+    // The op kept its original position: the stream is one event per op and
+    // gains no second copy of the same bytes.
+    let stored: Vec<[u8; 32]> = store
+        .naming_log(SPACE)
+        .await
+        .unwrap()
+        .iter()
+        .map(|op| op.op_id.into())
+        .collect();
+    assert_eq!(
+        stored.iter().filter(|id| **id == Into::<[u8; 32]>::into(create.op_id)).count(),
+        1,
+        "exactly one copy of the signed op in the stream, got {}",
+        stored.len()
+    );
+    let _ = seq_before;
+
+    // And the converged stream rebuilds to the same partition.
+    let live_layer2 = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    let rebuilt = rebuild_from_stored_stream(&store).await;
+    assert!(
+        rebuilt.skipped.is_empty(),
+        "a converged stream rebuilds without skips: {:?}",
+        rebuilt.skipped
+    );
+    assert_eq!(
+        layer2_snapshot(&pool).await,
+        live_layer2,
+        "and reproduces the rows"
+    );
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_rebuild_uses_the_anchor_at_the_nodes_own_seq_not_the_final_table(pool: PgPool) {
+    // Finding 4 on #131 round 3. `load_stream` read the **current** `merge_homes`
+    // table, but that table is Layer 2: `prune_merge_homes` deletes an anchor as
+    // soon as the node's parents are back in one topic. So a later carve can
+    // remove an anchor that `q`'s own earlier `seq` still needed — the rebuild
+    // then cannot place `q`, defers it, and the dependent carve after it is
+    // skipped.
+    //
+    // Sequence, all in `seq` order: `general` = a with x, m. `Name([m])` opens
+    // `c`. `q = merge(m, x)` continues through `x`, landing in `general`. Then
+    // `Name([q])` carves `q` into `d`. At that point `q`'s parents are no longer
+    // split *within a single topic read*, so the live `merge_homes[q]` row is
+    // pruned — but the rebuild still needs it at `q`'s seq.
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    let a = node_id(&root.envelope);
+    post_root(&store, SPACE, &root, topic(1), "general").await;
+
+    let x = message(SPACE, 1, vec![a], "x");
+    let x_id = node_id(&x.envelope);
+    submit_post(&store, SPACE, &x).await.unwrap();
+    let m = message(SPACE, 2, vec![a], "m");
+    let m_id = node_id(&m.envelope);
+    submit_post(&store, SPACE, &m).await.unwrap();
+
+    let carve_c = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(4),
+            tops: vec![m_id],
+            slug: "c".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 2_000,
+        &key(),
+    );
+    live_apply(&store, &carve_c).await;
+
+    let q = message(SPACE, 3, vec![m_id, x_id], "q");
+    let q_id = node_id(&q.envelope);
+    let state = store.space_state(SPACE).await.unwrap();
+    let refs = merge_refs(&state, &q, topic(1));
+    store
+        .append_post(
+            SPACE,
+            &VerifiedNode::verify(&canonical_cbor(&q), &FixtureVerifier).unwrap(),
+            passband_hub::store::PostPlan {
+                base: store.space_cursor(SPACE).await.unwrap(),
+                refs: &refs,
+                create_topic: None,
+            },
+        )
+        .await
+        .expect("the Hub seats the merge");
+
+    // Rewrite the fixture so the dependent carve happens **while the parents are
+    // still split**, and only then does a later op reunite them.
+    //
+    // Ordering: carve `c`, post `q` (merge, continues `x`), carve `d` from `[q]`
+    // — at this point a replay that has no anchor for `q` cannot place it, defers
+    // it, and so has nothing to carve: the op is skipped. Finally `Unname(c)`
+    // reunites `m` with `x`, which is what prunes `q`'s anchor from the live
+    // projection. So the final rows are reachable, but the anchor was needed in
+    // the middle and the projection no longer has it.
+    let carve_d = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(5),
+            tops: vec![q_id],
+            slug: "d".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 3_000,
+        &key(),
+    );
+    live_apply(&store, &carve_d).await;
+
+    let unname_c = sign_op_at(
+        SPACE,
+        NamingOpKind::Unname { topic_id: topic(4) },
+        T0 + 4_000,
+        &key(),
+    );
+    live_apply(&store, &unname_c).await;
+
+    let live = replayed(&pool, SPACE).await;
+    let home = passband_dag::ownership::resolve(&live);
+    assert_eq!(
+        home.home_of(&q_id),
+        Some(topic(5)),
+        "live: q was carved into d while its parents were still split"
+    );
+
+    let live_projection: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT node_id FROM merge_homes WHERE space_id = $1",
+    )
+    .bind(SPACE.0.as_slice())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !live_projection.contains(&q_id.0.to_vec()),
+        "precondition: the final merge_homes table no longer holds q's anchor"
+    );
+
+    let live_layer2 = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    let rebuilt = rebuild_from_stored_stream(&store).await;
+    let after = replayed(&pool, SPACE).await;
+    let home = passband_dag::ownership::resolve(&after);
+
+    // The invariant the fix exists for: the rebuild was handed the anchor that
+    // was live *at q's own stream position*, not the pruned final projection.
+    //
+    // `seed_naming` rebalances after the stream pass, so a *deferred* q would be
+    // rescued there and the home alone cannot tell the two paths apart — the
+    // pure-`passband-dag` probe is what showed the difference (deferred plus a
+    // skipped carve). What this asserts is the contract at the Hub boundary:
+    // `seed_naming` reports no skip and reproduces the partition, for a Space
+    // whose final `merge_homes` table has legitimately lost the anchor.
+    assert!(
+        rebuilt.skipped.is_empty(),
+        "the rebuild must place q again, not defer it and skip the carve after \
+         it: {:?}",
+        rebuilt.skipped
+    );
+    assert_eq!(
+        home.home_of(&q_id),
+        Some(topic(5)),
+        "the rebuild reproduces q's home"
+    );
+    assert_eq!(
+        layer2_snapshot(&pool).await,
+        live_layer2,
+        "a resurrected Hub is byte-identical to the Hub that died"
     );
 }
