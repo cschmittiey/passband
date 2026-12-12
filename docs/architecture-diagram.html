@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Passband System Topology</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #020617;
+      color: #e2e8f0;
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      padding: 20px;
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .title-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .pulse {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      background: #22d3ee;
+      box-shadow: 0 0 12px #22d3ee;
+      animation: pulse 2.2s infinite ease-in-out;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    h1 {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: #f8fafc;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid #334155;
+      color: #cbd5e1;
+      background: #0f172a;
+    }
+    .diagram-card {
+      background: #020617;
+      border: 1px solid #1e293b;
+      border-radius: 12px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 820px) {
+      .cards { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .card-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      flex: 0 0 auto;
+    }
+    .card-dot.cyan { background: #22d3ee; }
+    .card-dot.emerald { background: #34d399; }
+    .card-dot.rose { background: #fb7185; }
+    .card h3 {
+      font-size: 13px;
+      font-weight: 700;
+      color: #f1f5f9;
+    }
+    .card ul {
+      list-style: none;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .footer {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: #64748b;
+      padding: 2px 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="title-group">
+        <div class="pulse"></div>
+        <div>
+          <h1>PASSBAND — SYSTEM TOPOLOGY</h1>
+          <div class="subtitle">Principals · Native Clients · Active Hubs · Mirror Hubs · LiveKit SFU · Open Ecosystem</div>
+        </div>
+      </div>
+      <div class="badge">RFC 000–006 · Hybrid PQC + Signed DAG</div>
+    </div>
+
+    <div class="diagram-card">
+      <svg viewBox="0 0 1160 1045" xmlns="http://www.w3.org/2000/svg" font-family="'JetBrains Mono', ui-monospace, monospace">
+        <defs>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.6" />
+          </pattern>
+          <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+          </marker>
+          <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee" />
+          </marker>
+          <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+          </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+          </marker>
+          <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185" />
+          </marker>
+          <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c" />
+          </marker>
+        </defs>
+
+        <!-- Background -->
+        <rect x="0" y="0" width="1160" height="1045" fill="#020617" />
+        <rect x="0" y="0" width="1160" height="1045" fill="url(#grid)" />
+
+        <!-- ============================================================= -->
+        <!-- BOUNDARIES (drawn early, behind arrows and boxes)             -->
+        <!-- ============================================================= -->
+        <!-- Band 1: Principals -->
+        <rect x="20" y="20" width="1120" height="172" rx="12" fill="rgba(136, 19, 55, 0.08)" stroke="#fb7185" stroke-width="1.5" stroke-dasharray="6,4" />
+        <text x="38" y="44" fill="#fda4af" font-size="15" font-weight="700">1. PRINCIPALS — PORTABLE IDENTITIES (OWNED BY KEYS, NEVER A SERVER)</text>
+
+        <!-- Band 2: Native Clients -->
+        <rect x="20" y="236" width="1120" height="176" rx="12" fill="rgba(8, 51, 68, 0.12)" stroke="#22d3ee" stroke-width="1.5" stroke-dasharray="8,4" />
+        <text x="38" y="260" fill="#67e8f9" font-size="15" font-weight="700">2. USER DEVICES &amp; CLIENTS — NATIVE UI + SHARED RUST CORE (OFFLINE-FIRST)</text>
+
+        <!-- Band 3 Left: Hubs & Mirrors -->
+        <rect x="20" y="528" width="772" height="270" rx="12" fill="rgba(6, 78, 59, 0.10)" stroke="#34d399" stroke-width="1.5" stroke-dasharray="8,4" />
+        <text x="38" y="552" fill="#6ee7b7" font-size="15" font-weight="700">3. SERVER LAYER — ACTIVE HUB + MIRROR HUBS (REALTIME USENET)</text>
+
+        <!-- Band 3 Right: LiveKit SFU -->
+        <rect x="814" y="528" width="326" height="270" rx="12" fill="rgba(120, 53, 15, 0.12)" stroke="#fbbf24" stroke-width="1.5" stroke-dasharray="8,4" />
+        <text x="832" y="552" fill="#fcd34d" font-size="15" font-weight="700">4. REALTIME MEDIA (SFU)</text>
+
+        <!-- Band 4: Open Pluggable Ecosystem -->
+        <rect x="20" y="846" width="1120" height="134" rx="12" fill="rgba(30, 41, 59, 0.25)" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6,4" />
+        <text x="38" y="870" fill="#cbd5e1" font-size="15" font-weight="700">5. OPEN ECOSYSTEM — PUBLIC SIGNED EVENTS ONLY (ZERO E2EE ACCESS)</text>
+
+        <!-- ============================================================= -->
+        <!-- ARROWS (drawn behind component boxes)                         -->
+        <!-- ============================================================= -->
+        <!-- Band 1 internal: Human <-> Agent (delegation) & Agent -> Stewards -->
+        <line x1="378" y1="118" x2="404" y2="118" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="4,3" marker-start="url(#arrow-rose)" marker-end="url(#arrow-rose)" />
+        <line x1="748" y1="118" x2="774" y2="118" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-rose)" />
+
+        <!-- Band 1 -> Band 2 vertical connectors -->
+        <line x1="208" y1="176" x2="208" y2="274" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#arrow-cyan)" />
+        <text x="220" y="218" fill="#67e8f9" font-size="15">DeviceCert + device_seq</text>
+
+        <line x1="576" y1="176" x2="576" y2="274" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arrow-orange)" />
+        <text x="588" y="218" fill="#fdba74" font-size="15">Same client protocol</text>
+
+        <line x1="948" y1="176" x2="948" y2="274" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-rose)" />
+        <text x="960" y="218" fill="#fda4af" font-size="15">M-of-N governance</text>
+
+        <!-- Band 2 internal connectors -->
+        <line x1="378" y1="334" x2="404" y2="334" stroke="#22d3ee" stroke-width="1.8" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)" />
+        <line x1="762" y1="334" x2="788" y2="334" stroke="#34d399" stroke-width="1.8" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+
+        <!-- Band 2 -> Transport Bus -->
+        <line x1="208" y1="394" x2="208" y2="434" stroke="#fb923c" stroke-width="2" marker-start="url(#arrow-orange)" marker-end="url(#arrow-orange)" />
+        <line x1="583" y1="394" x2="583" y2="434" stroke="#fb923c" stroke-width="2" marker-start="url(#arrow-orange)" marker-end="url(#arrow-orange)" />
+        <line x1="955" y1="394" x2="955" y2="434" stroke="#fbbf24" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+
+        <!-- Transport Bus -> Band 3 -->
+        <line x1="214" y1="494" x2="214" y2="566" stroke="#34d399" stroke-width="2" marker-start="url(#arrow-emerald)" marker-end="url(#arrow-emerald)" />
+        <text x="226" y="516" fill="#6ee7b7" font-size="15">1-hop writes &amp; deltas</text>
+
+        <line x1="600" y1="494" x2="600" y2="566" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,3" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+        <text x="612" y="516" fill="#fcd34d" font-size="15">Failover / reads</text>
+
+        <line x1="977" y1="494" x2="977" y2="566" stroke="#fbbf24" stroke-width="2" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)" />
+        <text x="989" y="516" fill="#fcd34d" font-size="15">WebRTC + SFrame</text>
+
+        <!-- Band 3 internal connectors -->
+        <!-- Active Hub -> Postgres -->
+        <line x1="214" y1="686" x2="214" y2="704" stroke="#a78bfa" stroke-width="1.8" marker-start="url(#arrow-slate)" marker-end="url(#arrow-slate)" />
+        <!-- Active Hub -> Mirror Hubs -->
+        <line x1="390" y1="626" x2="432" y2="626" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrow-amber)" />
+        <!-- Failover -> Mirror Hubs -->
+        <line x1="600" y1="704" x2="600" y2="686" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-rose)" />
+        <!-- Server Layer -> LiveKit Control -->
+        <line x1="792" y1="744" x2="834" y2="744" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)" />
+        <!-- LiveKit Control -> LiveKit SFU -->
+        <line x1="977" y1="704" x2="977" y2="686" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arrow-amber)" />
+
+        <!-- Band 3 -> Band 4 (Public Firehose + Agent connection) -->
+        <line x1="214" y1="798" x2="214" y2="884" stroke="#94a3b8" stroke-width="1.8" marker-end="url(#arrow-slate)" />
+        <text x="226" y="828" fill="#cbd5e1" font-size="15">Public signed firehose ONLY (never E2EE)</text>
+
+        <line x1="955" y1="884" x2="955" y2="824" stroke="#fb923c" stroke-width="1.8" stroke-dasharray="4,3" />
+        <line x1="955" y1="824" x2="600" y2="824" stroke="#fb923c" stroke-width="1.8" stroke-dasharray="4,3" />
+        <line x1="600" y1="824" x2="600" y2="798" stroke="#fb923c" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrow-orange)" />
+        <text x="614" y="818" fill="#fdba74" font-size="15">Agents connect as clients (MCP / core)</text>
+
+        <!-- ============================================================= -->
+        <!-- BAND 1 BOXES: PRINCIPALS                                      -->
+        <!-- ============================================================= -->
+        <!-- 1A: Human Principal -->
+        <rect x="38" y="60" width="340" height="116" rx="6" fill="#0f172a" />
+        <rect x="38" y="60" width="340" height="116" rx="6" fill="rgba(8, 51, 68, 0.42)" stroke="#22d3ee" stroke-width="1.5" />
+        <text x="208" y="86" text-anchor="middle" fill="#67e8f9" font-size="16.5" font-weight="700">Human Principal</text>
+        <text x="208" y="110" text-anchor="middle" fill="#e2e8f0" font-size="15">PrincipalId (3-op Key Log)</text>
+        <text x="208" y="132" text-anchor="middle" fill="#cbd5e1" font-size="15">Ed25519 + ML-DSA-65 root keys</text>
+        <text x="208" y="154" text-anchor="middle" fill="#94a3b8" font-size="15">Passkey vault · 3-of-5 recovery</text>
+
+        <!-- 1B: Agent Principal -->
+        <rect x="404" y="60" width="344" height="116" rx="6" fill="#0f172a" />
+        <rect x="404" y="60" width="344" height="116" rx="6" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.5" />
+        <text x="576" y="86" text-anchor="middle" fill="#fdba74" font-size="16.5" font-weight="700">Agent Principal</text>
+        <text x="576" y="110" text-anchor="middle" fill="#e2e8f0" font-size="15">Equal citizen + Agent badge</text>
+        <text x="576" y="132" text-anchor="middle" fill="#cbd5e1" font-size="15">Signed OperatorAttestation</text>
+        <text x="576" y="154" text-anchor="middle" fill="#94a3b8" font-size="15">Closed Capability grants</text>
+
+        <!-- 1C: Delegation & Stewards -->
+        <rect x="774" y="60" width="348" height="116" rx="6" fill="#0f172a" />
+        <rect x="774" y="60" width="348" height="116" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="948" y="86" text-anchor="middle" fill="#fda4af" font-size="16.5" font-weight="700">Delegation &amp; Stewards</text>
+        <text x="948" y="110" text-anchor="middle" fill="#e2e8f0" font-size="15">DelegationCert (on behalf of)</text>
+        <text x="948" y="132" text-anchor="middle" fill="#cbd5e1" font-size="15">M-of-N Stewards own SpaceId</text>
+        <text x="948" y="154" text-anchor="middle" fill="#94a3b8" font-size="15">Space = crypto root, not host</text>
+
+        <!-- ============================================================= -->
+        <!-- BAND 2 BOXES: CLIENTS                                         -->
+        <!-- ============================================================= -->
+        <!-- 2A: Native UI Shells -->
+        <rect x="38" y="274" width="340" height="120" rx="6" fill="#0f172a" />
+        <rect x="38" y="274" width="340" height="120" rx="6" fill="rgba(8, 51, 68, 0.42)" stroke="#22d3ee" stroke-width="1.5" />
+        <text x="208" y="300" text-anchor="middle" fill="#67e8f9" font-size="16.5" font-weight="700">Native UI Shells (AGPL)</text>
+        <text x="208" y="324" text-anchor="middle" fill="#e2e8f0" font-size="15">macOS/iOS: SwiftUI + AppKit</text>
+        <text x="208" y="346" text-anchor="middle" fill="#cbd5e1" font-size="15">Android: Kotlin + Compose</text>
+        <text x="208" y="368" text-anchor="middle" fill="#94a3b8" font-size="15">Web: Thin WASM public reader</text>
+
+        <!-- 2B: passband-core -->
+        <rect x="404" y="274" width="358" height="120" rx="6" fill="#0f172a" />
+        <rect x="404" y="274" width="358" height="120" rx="6" fill="rgba(6, 78, 59, 0.42)" stroke="#34d399" stroke-width="1.5" />
+        <text x="583" y="300" text-anchor="middle" fill="#6ee7b7" font-size="16.5" font-weight="700">passband-core (Rust)</text>
+        <text x="583" y="324" text-anchor="middle" fill="#e2e8f0" font-size="15">SQLite+FTS5 · Outbox sync</text>
+        <text x="583" y="346" text-anchor="middle" fill="#cbd5e1" font-size="15">OpenMLS X-Wing · DAG Engine</text>
+        <text x="583" y="368" text-anchor="middle" fill="#94a3b8" font-size="15">DeepFilterNet3 · Local Reranker</text>
+
+        <!-- 2C: Native Lenses & E2EE Vault -->
+        <rect x="788" y="274" width="334" height="120" rx="6" fill="#0f172a" />
+        <rect x="788" y="274" width="334" height="120" rx="6" fill="rgba(76, 29, 149, 0.42)" stroke="#a78bfa" stroke-width="1.5" />
+        <text x="955" y="300" text-anchor="middle" fill="#c4b5fd" font-size="16.5" font-weight="700">Lenses, Labels &amp; Vault</text>
+        <text x="955" y="324" text-anchor="middle" fill="#e2e8f0" font-size="15">WASM Lenses -> Native UI tree</text>
+        <text x="955" y="346" text-anchor="middle" fill="#cbd5e1" font-size="15">Host-enforced Hide / Blur</text>
+        <text x="955" y="368" text-anchor="middle" fill="#94a3b8" font-size="15">E2EE Saved Vault + unfurling</text>
+
+        <!-- ============================================================= -->
+        <!-- TRANSPORT BUS (IN THE GAP BETWEEN BAND 2 AND BAND 3)          -->
+        <!-- ============================================================= -->
+        <rect x="38" y="434" width="1084" height="60" rx="8" fill="#0f172a" />
+        <rect x="38" y="434" width="1084" height="60" rx="8" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.8" />
+        <text x="580" y="458" text-anchor="middle" fill="#fed7aa" font-size="16.5" font-weight="700">TRANSPORT: QUIC / WebTransport (X25519MLKEM768) · TCP WS Fallback</text>
+        <text x="580" y="480" text-anchor="middle" fill="#e2e8f0" font-size="15">Integer-key CBOR delta sync (1 Mbps) · WebRTC + per-sender SFrame E2EE</text>
+
+        <!-- ============================================================= -->
+        <!-- BAND 3 BOXES: ACTIVE HUB, POSTGRES, MIRRORS, LIVEKIT          -->
+        <!-- ============================================================= -->
+        <!-- 3A: Active Hub -->
+        <rect x="38" y="566" width="352" height="120" rx="6" fill="#0f172a" />
+        <rect x="38" y="566" width="352" height="120" rx="6" fill="rgba(6, 78, 59, 0.45)" stroke="#34d399" stroke-width="1.5" />
+        <text x="214" y="592" text-anchor="middle" fill="#6ee7b7" font-size="16.5" font-weight="700">Active Hub (passband-hub)</text>
+        <text x="214" y="616" text-anchor="middle" fill="#e2e8f0" font-size="15">Write authority per Space</text>
+        <text x="214" y="638" text-anchor="middle" fill="#cbd5e1" font-size="15">Public DAG+L2 · Opaque MLS DS</text>
+        <text x="214" y="660" text-anchor="middle" fill="#94a3b8" font-size="15">Link Handlers · /source.git</text>
+
+        <!-- 3B: PostgreSQL 19 + Blobs -->
+        <rect x="38" y="704" width="352" height="80" rx="6" fill="#0f172a" />
+        <rect x="38" y="704" width="352" height="80" rx="6" fill="rgba(76, 29, 149, 0.45)" stroke="#a78bfa" stroke-width="1.5" />
+        <text x="214" y="728" text-anchor="middle" fill="#c4b5fd" font-size="16.5" font-weight="700">PostgreSQL 19 (CNPG) + Blobs</text>
+        <text x="214" y="750" text-anchor="middle" fill="#e2e8f0" font-size="15">dag_nodes (public) · mls_messages</text>
+        <text x="214" y="772" text-anchor="middle" fill="#94a3b8" font-size="15">Gapless seq · Purgeable payloads</text>
+
+        <!-- 3C: Mirror Hubs -->
+        <rect x="432" y="566" width="340" height="120" rx="6" fill="#0f172a" />
+        <rect x="432" y="566" width="340" height="120" rx="6" fill="rgba(120, 53, 15, 0.35)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="602" y="592" text-anchor="middle" fill="#fcd34d" font-size="16.5" font-weight="700">Mirror Hubs (N Replicas)</text>
+        <text x="602" y="616" text-anchor="middle" fill="#e2e8f0" font-size="15">Pulls signed DAG Packs async</text>
+        <text x="602" y="638" text-anchor="middle" fill="#cbd5e1" font-size="15">Verifies every sig (ZIP 215)</text>
+        <text x="602" y="660" text-anchor="middle" fill="#94a3b8" font-size="15">Read offload &amp; standby failover</text>
+
+        <!-- 3D: Failover & Fork -->
+        <rect x="432" y="704" width="340" height="80" rx="6" fill="#0f172a" />
+        <rect x="432" y="704" width="340" height="80" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="602" y="728" text-anchor="middle" fill="#fda4af" font-size="16.5" font-weight="700">HubFailover &amp; Clean Fork</text>
+        <text x="602" y="750" text-anchor="middle" fill="#e2e8f0" font-size="15">M-of-N Stewards promote Mirror</text>
+        <text x="602" y="772" text-anchor="middle" fill="#94a3b8" font-size="15">Deposed Hub fenced · Fork DAG</text>
+
+        <!-- 3E: LiveKit SFU -->
+        <rect x="834" y="566" width="286" height="120" rx="6" fill="#0f172a" />
+        <rect x="834" y="566" width="286" height="120" rx="6" fill="rgba(120, 53, 15, 0.35)" stroke="#fbbf24" stroke-width="1.5" />
+        <text x="977" y="592" text-anchor="middle" fill="#fcd34d" font-size="16.5" font-weight="700">LiveKit SFU Node(s)</text>
+        <text x="977" y="616" text-anchor="middle" fill="#e2e8f0" font-size="15">Voice + Screen Share</text>
+        <text x="977" y="638" text-anchor="middle" fill="#cbd5e1" font-size="15">Simulcast for 1 Mbps links</text>
+        <text x="977" y="660" text-anchor="middle" fill="#94a3b8" font-size="15">No E2EE media keys held</text>
+
+        <!-- 3F: LiveKit Control -->
+        <rect x="834" y="704" width="286" height="80" rx="6" fill="#0f172a" />
+        <rect x="834" y="704" width="286" height="80" rx="6" fill="rgba(30, 41, 59, 0.55)" stroke="#94a3b8" stroke-width="1.5" />
+        <text x="977" y="728" text-anchor="middle" fill="#e2e8f0" font-size="16.5" font-weight="700">Hub -> SFU Control</text>
+        <text x="977" y="750" text-anchor="middle" fill="#cbd5e1" font-size="15">Scoped canPublishSources</text>
+        <text x="977" y="772" text-anchor="middle" fill="#94a3b8" font-size="15">Instant Server API revoke</text>
+
+        <!-- ============================================================= -->
+        <!-- BAND 4 BOXES: OPEN ECOSYSTEM                                  -->
+        <!-- ============================================================= -->
+        <!-- 4A: Discovery Recommenders -->
+        <rect x="38" y="884" width="340" height="82" rx="6" fill="#0f172a" />
+        <rect x="38" y="884" width="340" height="82" rx="6" fill="rgba(76, 29, 149, 0.42)" stroke="#a78bfa" stroke-width="1.5" />
+        <text x="208" y="908" text-anchor="middle" fill="#c4b5fd" font-size="16.5" font-weight="700">Discovery Recommenders</text>
+        <text x="208" y="930" text-anchor="middle" fill="#e2e8f0" font-size="15">Embeddings + graph candidates</text>
+        <text x="208" y="952" text-anchor="middle" fill="#94a3b8" font-size="15">Client reranks privately local</text>
+
+        <!-- 4B: Composable Labelers -->
+        <rect x="404" y="884" width="344" height="82" rx="6" fill="#0f172a" />
+        <rect x="404" y="884" width="344" height="82" rx="6" fill="rgba(136, 19, 55, 0.40)" stroke="#fb7185" stroke-width="1.5" />
+        <text x="576" y="908" text-anchor="middle" fill="#fda4af" font-size="16.5" font-weight="700">Composable Labelers</text>
+        <text x="576" y="930" text-anchor="middle" fill="#e2e8f0" font-size="15">SignedLabel (anti-slop/vouch)</text>
+        <text x="576" y="952" text-anchor="middle" fill="#94a3b8" font-size="15">Community + user subscribes</text>
+
+        <!-- 4C: External Agent Runtimes -->
+        <rect x="774" y="884" width="348" height="82" rx="6" fill="#0f172a" />
+        <rect x="774" y="884" width="348" height="82" rx="6" fill="rgba(251, 146, 60, 0.25)" stroke="#fb923c" stroke-width="1.5" />
+        <text x="948" y="908" text-anchor="middle" fill="#fdba74" font-size="16.5" font-weight="700">External Agent Runtimes</text>
+        <text x="948" y="930" text-anchor="middle" fill="#e2e8f0" font-size="15">Hermes · Claude · Codex · Local</text>
+        <text x="948" y="952" text-anchor="middle" fill="#94a3b8" font-size="15">MCP adapter / Quick-Prompt</text>
+
+        <!-- ============================================================= -->
+        <!-- LEGEND (strictly below Y=980, outside all boundary boxes)     -->
+        <!-- ============================================================= -->
+        <rect x="20" y="998" width="1120" height="36" rx="6" fill="#0f172a" stroke="#1e293b" stroke-width="1" />
+        <circle cx="44" cy="1016" r="5" fill="#22d3ee" />
+        <text x="56" y="1021" fill="#cbd5e1" font-size="15">Clients</text>
+
+        <circle cx="152" cy="1016" r="5" fill="#34d399" />
+        <text x="164" y="1021" fill="#cbd5e1" font-size="15">Hub / Core</text>
+
+        <circle cx="286" cy="1016" r="5" fill="#a78bfa" />
+        <text x="298" y="1021" fill="#cbd5e1" font-size="15">Storage / Lenses</text>
+
+        <circle cx="468" cy="1016" r="5" fill="#fbbf24" />
+        <text x="480" y="1021" fill="#cbd5e1" font-size="15">Mirrors / SFU</text>
+
+        <circle cx="630" cy="1016" r="5" fill="#fb7185" />
+        <text x="642" y="1021" fill="#cbd5e1" font-size="15">Crypto / Trust</text>
+
+        <circle cx="794" cy="1016" r="5" fill="#fb923c" />
+        <text x="806" y="1021" fill="#cbd5e1" font-size="15">Transport / Agents</text>
+
+        <circle cx="992" cy="1016" r="5" fill="#94a3b8" />
+        <text x="1004" y="1021" fill="#cbd5e1" font-size="15">Control / Open</text>
+      </svg>
+    </div>
+
+    <div class="cards">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot cyan"></div>
+          <h3>Users &amp; Agents vs. Servers</h3>
+        </div>
+        <ul>
+          <li>• Users &amp; Agents own portable PrincipalIds (never locked to a Hub).</li>
+          <li>• Communities are SpaceIds controlled by M-of-N Stewards, not hostnames.</li>
+          <li>• Clients connect 1-hop to a Space's Active Hub for Telegram speed.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot emerald"></div>
+          <h3>Active Hub vs. Mirror Hubs</h3>
+        </div>
+        <ul>
+          <li>• Active Hub sequences gapless deltas, public DAG ops &amp; MLS commits.</li>
+          <li>• Mirror Hubs pull signed DAG Packs asynchronously &amp; verify all sigs.</li>
+          <li>• On outage, Stewards sign HubFailover (deposed Hub is fenced) or users fork.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div class="card-dot rose"></div>
+          <h3>E2EE vs. Public Boundary</h3>
+        </div>
+        <ul>
+          <li>• DMs, private groups &amp; Vault use OpenMLS X-Wing + per-sender SFrame.</li>
+          <li>• Hubs store only opaque mls_messages &amp; encrypted blobs for E2EE spaces.</li>
+          <li>• Recommenders, Labelers &amp; Hub unfurlers see signed public spaces only.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Passband Architecture · RFC 000–006</span>
+      <span>Dual-licensed: Apache-2.0/MIT (protocol/core/SDKs) · AGPL-3.0-only (hub/apps)</span>
+    </div>
+  </div>
+</body>
+</html>
