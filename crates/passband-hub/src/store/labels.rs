@@ -25,7 +25,10 @@
 //! unverifiable one would put a record in the feed that no reader could accept
 //! (`REQ-RDR-06`). It reads the device table and runs
 //! [`crate::labels::admit_label`], so the Hub's own admission rule and the reader's
-//! verification rule are the same function. [`crate::labels::admit_label`] stays
+//! verification rule are the same function. The store makes that unskippable: the
+//! insert takes an [`AdmittedLabel`] witness that only the admission function can
+//! build, so every write path — including one added later — verifies by
+//! construction rather than by remembering to. [`crate::labels::admit_label`] stays
 //! public because a seed import and a reader each need to call it on records they
 //! already hold.
 
@@ -36,6 +39,16 @@ use passband_proto::{
 };
 
 use super::{EventKind, HubStore, LockedSpace, SpaceWrite, StoreError, id_from_row, read_seq};
+
+/// A label that has passed admission, and the only thing a write path will store.
+///
+/// Constructing one is impossible outside [`SpaceWrite::admit_label`], which runs
+/// [`crate::labels::admit_label`] first, so the "verify before storing" rule is a
+/// type invariant rather than something each new caller has to remember
+/// (`REQ-RDR-06`). It borrows the record it attests to, so it cannot outlive it or
+/// be replayed for a different one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AdmittedLabel<'a>(&'a SignedLabel);
 
 /// One label as stored: the signed record and the Space `seq` it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,14 +168,13 @@ impl HubStore {
         label: &SignedLabel,
     ) -> Result<u64, StoreError> {
         let devices = self.device_table().await?;
-        crate::labels::admit_label(label, &devices, &passband_crypto::NoAdmissionEvidence)
-            .map_err(StoreError::LabelRejected)?;
+        let admitted = SpaceWrite::admit_label(label, &devices)?;
         let mut write = self.write_space(space).await?;
         // r[impl req-cry-06]
         write.require_visibility(false)?;
         // r[impl req-syn-09]
         write.require_active().await?;
-        let seq = write.label_event(label).await?;
+        let seq = write.label_event(&admitted).await?;
         write.tx.commit().await?;
         read_seq(seq)
     }
@@ -181,24 +193,23 @@ impl HubStore {
         base: crate::StreamCursor,
     ) -> Result<u64, StoreError> {
         let devices = self.device_table().await?;
-        crate::labels::admit_label(label, &devices, &passband_crypto::NoAdmissionEvidence)
-            .map_err(StoreError::LabelRejected)?;
+        let admitted = SpaceWrite::admit_label(label, &devices)?;
         let mut write = self.write_space(space).await?;
         write.require_visibility(false)?;
         write.require_active().await?;
-        let seq = Self::commit_label(&mut write, label, base).await?;
+        let seq = Self::commit_label(&mut write, &admitted, base).await?;
         write.tx.commit().await?;
         Ok(seq)
     }
 
-    /// Commits one label inside an already-locked Space write.
+    /// Commits one admitted label inside an already-locked Space write.
     ///
     /// # Errors
     /// [`StoreError::StalePlan`] when the Space moved since `base` was read, plus
     /// every error [`Self::append_label`] returns.
     pub(crate) async fn commit_label(
         write: &mut SpaceWrite,
-        label: &SignedLabel,
+        label: &AdmittedLabel<'_>,
         base: crate::StreamCursor,
     ) -> Result<u64, StoreError> {
         write.require_cursor(base)?;
@@ -297,27 +308,67 @@ impl HubStore {
 }
 
 impl LockedSpace {
-    /// Appends one label inside this lock, without a cursor check.
+    /// Appends one label inside this lock, **after verifying it**.
     ///
     /// The multi-Space governance paths already hold the lock and have their own
     /// base check; a label is not part of their verdict, so they only need the
-    /// append.
+    /// append. Holding the lock is *not* a reason to skip admission, though: a
+    /// stored label is a record every reader will check against the labeler's key
+    /// log (`REQ-RDR-06`), so a label that does not verify would be a `Hide` no
+    /// guest could ever apply. Both doors into `label_event` therefore run the
+    /// same [`crate::labels::admit_label`], which is what makes forged-label
+    /// protection a property of the store rather than of one call site.
+    ///
+    /// `devices` is the table the caller already holds from
+    /// [`HubStore::device_table`]; passing it in keeps this method from opening a
+    /// second connection while a write transaction is open.
     ///
     /// # Errors
-    /// As [`HubStore::append_label`].
-    pub async fn append_label(&mut self, label: &SignedLabel) -> Result<u64, StoreError> {
-        let seq = self.write.label_event(label).await?;
+    /// [`StoreError::LabelRejected`] when the label does not verify, or a
+    /// database failure.
+    pub async fn append_label(
+        &mut self,
+        devices: &dyn passband_crypto::DeviceResolver,
+        label: &SignedLabel,
+    ) -> Result<u64, StoreError> {
+        let admitted = SpaceWrite::admit_label(label, devices)?;
+        let seq = self.write.label_event(&admitted).await?;
         read_seq(seq)
     }
 }
 
 impl SpaceWrite {
-    /// Appends `label` unless its signing digest is already in this Space's
-    /// stream.
+    /// Verifies `label` against `devices`, returning the only value
+    /// [`Self::label_event`] will accept.
+    ///
+    /// This is the single admission gate for a stored label, and it is expressed
+    /// in the type rather than in a comment: `label_event` takes an
+    /// [`AdmittedLabel`], which only this function can construct, so a new write
+    /// path cannot append an unverified record by forgetting to check. That is
+    /// what makes forged-label protection a property of the store instead of a
+    /// property of every caller (`REQ-RDR-06`).
+    ///
+    /// # Errors
+    /// [`StoreError::LabelRejected`] naming the rule that failed.
+    pub(crate) fn admit_label<'a>(
+        label: &'a SignedLabel,
+        devices: &dyn passband_crypto::DeviceResolver,
+    ) -> Result<AdmittedLabel<'a>, StoreError> {
+        crate::labels::admit_label(label, devices, &passband_crypto::NoAdmissionEvidence)
+            .map_err(StoreError::LabelRejected)?;
+        Ok(AdmittedLabel(label))
+    }
+
+    /// Appends an admitted `label` unless its signing digest is already in this
+    /// Space's stream.
     ///
     /// Runs inside the caller's Space lock, so the "is it already here" check and
     /// the append cannot interleave with a second writer.
-    pub(super) async fn label_event(&mut self, label: &SignedLabel) -> Result<i64, StoreError> {
+    pub(super) async fn label_event(
+        &mut self,
+        label: &AdmittedLabel<'_>,
+    ) -> Result<i64, StoreError> {
+        let label = label.0;
         let digest = label.label_digest();
         if let Some(seq) = self.label_seq(&digest).await? {
             return Ok(seq);

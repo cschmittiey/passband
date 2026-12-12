@@ -1793,6 +1793,29 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         ),
         "the Hub's own append boundary refuses a label that does not verify"
     );
+    // The *locked* write path is the other door into the same insert, so it must
+    // refuse too: otherwise a governance frame holding the lock could store a
+    // label no reader would ever apply. This is the door round 1's finding 7 was
+    // about — protection that exists only on one call site is not protection.
+    let devices = store.device_table().await.expect("the device table loads");
+    let mut held = store
+        .lock_one(fixture::PUBLIC_SPACE, fixture::T0 + 60)
+        .await
+        .expect("the lock opens");
+    assert!(
+        matches!(
+            held.append_label(&devices, &forged).await,
+            Err(passband_hub::store::StoreError::LabelRejected(_))
+        ),
+        "a locked write refuses a forged label at the same boundary"
+    );
+    assert!(
+        held.append_label(&devices, &fixture.labels[0].label)
+            .await
+            .is_ok(),
+        "and still appends a genuine one under the lock"
+    );
+    held.commit().await.expect("the held write commits");
     // ...and still accepts a real one, so the check is a gate and not a wall.
     let extra = fixture.authors[3].label(
         fixture::DEVICE_SEQ,
