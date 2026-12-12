@@ -21,8 +21,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    FixtureVerifier, T0, key, layer2_snapshot, message, post_root, replayed, sign_op_at, store,
-    submit_post, topic,
+    FixtureVerifier, T0, key, layer2_snapshot, message, post_root, post_root_at, replayed,
+    sign_op_at, store, submit_post, topic,
 };
 use passband_dag::PostTarget;
 use passband_hub::store::{
@@ -115,13 +115,24 @@ fn topics_of(state: &passband_dag::SpaceState) -> BTreeSet<(TopicId, String)> {
 
 /// `general` with root `a` and replies `b`, `c`; returns `(a, b, c)`.
 async fn seeded_space(store: &HubStore) -> (NodeId, NodeId, NodeId) {
+    seeded_space_at(store, T0).await
+}
+
+/// The same, with an explicit client clock on the `CreateTopic` that opens
+/// `general`.
+///
+/// The dependent-op case needs the `CreateTopic` stamped *later* than the `Name`
+/// that depends on it: with the default `T0` the recovery order already sorts the
+/// `CreateTopic` first, so a timestamp order and a seq order agree and the test
+/// would pass on `main`.
+async fn seeded_space_at(store: &HubStore, created_at_ms: i64) -> (NodeId, NodeId, NodeId) {
     store
         .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
         .await
         .unwrap();
     let root = message(SPACE, 0, vec![], "root");
     let a = node_id(&root.envelope);
-    post_root(store, SPACE, &root, topic(1), "general").await;
+    post_root_at(store, SPACE, &root, topic(1), "general", created_at_ms).await;
     let b = message(SPACE, 1, vec![a], "b");
     let b_id = node_id(&b.envelope);
     submit_post(store, SPACE, &b).await.unwrap();
@@ -141,10 +152,12 @@ async fn a_rebuild_follows_the_space_seq_order_for_a_dependent_name(pool: PgPool
     //
     // The dependent `Name` carves `b` out of `general` into `tangent`, stamped at
     // t=1000, while the `CreateTopic` that opened `general` — and the replies it
-    // depends on — are all later. A timestamp sort runs it before anything it
-    // names exists.
+    // depends on — are stamped *later* (t=5000). A timestamp sort therefore runs
+    // the `Name` before anything it names exists. With the default `T0` on the
+    // `CreateTopic` the sort would still put the `CreateTopic` first and this test
+    // would pass on `main`, which is why the clock is stated here.
     let store = store(&pool).await;
-    let (_a, b_id, _c_id) = seeded_space(&store).await;
+    let (_a, b_id, _c_id) = seeded_space_at(&store, T0 + 5_000).await;
 
     let carve = sign_op_at(
         SPACE,
@@ -402,4 +415,91 @@ fn merge_refs(
     )
     .expect("the engine admits the merge");
     RefChanges::diff(before, &after)
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_seeded_suffix_is_committed_in_the_order_it_was_applied(pool: PgPool) {
+    // The reviewer's second finding on #131 round 1: fresh seed ops were *applied*
+    // in recovery order but assigned new `seq`s in *upload* order, so the next
+    // rebuild of the stored prefix replayed an order that never produced these
+    // rows. The fix commits each accepted op at the next `seq` in the order it was
+    // applied.
+    //
+    // Uploaded deliberately out of recovery order: the caller lists the later
+    // `Name` first. `seed_naming` must still commit them in one consistent order,
+    // and a wipe-and-rebuild of what it committed must land on the same partition.
+    let store = store(&pool).await;
+    let (_a, b_id, c_id) = seeded_space_at(&store, T0).await;
+
+    // `Name(b)` needs `general` to exist; `seed_naming` replays the suffix on top
+    // of the stored stream, so both ops apply. Clocks are reversed relative to the
+    // upload order on purpose.
+    let later = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(6),
+            tops: vec![c_id],
+            slug: "later-uploaded".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 6_000,
+        &key(),
+    );
+    let earlier = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(7),
+            tops: vec![b_id],
+            slug: "earlier-uploaded".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 3_000,
+        &key(),
+    );
+
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[
+                VerifiedNamingOp::verified(&later, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&earlier, &FixtureVerifier).unwrap(),
+            ],
+        )
+        .await
+        .expect("a suffix whose names both apply is seedable");
+    assert_eq!(
+        seeded.appended.len(),
+        2,
+        "both uploaded names were accepted and committed"
+    );
+    let committed_order: Vec<[u8; 32]> = seeded.appended.clone();
+    let seeded_layer2 = layer2_snapshot(&pool).await;
+
+    // A Hub that lost its derived rows, and whose only input is its own stream.
+    wipe_layer2(&pool).await;
+    let rebuilt = rebuild_from_stored_stream(&store).await;
+    assert!(
+        rebuilt.skipped.is_empty(),
+        "the committed order re-admits every op it committed: {:?}",
+        rebuilt.skipped
+    );
+    assert_eq!(
+        layer2_snapshot(&pool).await,
+        seeded_layer2,
+        "the rebuild reproduces the rows the seeding wrote"
+    );
+
+    // And the committed `seq` order is the applied order, read back from the
+    // stream itself: `naming_log` is ordered by `seq`.
+    let stored = store.naming_log(SPACE).await.unwrap();
+    let stored_suffix: Vec<[u8; 32]> = stored
+        .iter()
+        .filter(|op| committed_order.contains(&op.op_id))
+        .map(|op| op.op_id.into())
+        .collect::<Vec<[u8; 32]>>();
+    assert_eq!(
+        stored_suffix, committed_order,
+        "the stored stream carries the suffix in the order it was applied, not uploaded"
+    );
 }
