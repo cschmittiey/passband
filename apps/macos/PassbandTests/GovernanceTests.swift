@@ -92,7 +92,7 @@ final class GovernanceTests: XCTestCase {
         ProposalCard(
             id: Data(repeating: 0xAB, count: 32),
             author: author ?? ProposalAuthorship(
-                signer: Data.demoID("person:Ada"), signerName: "Ada"
+                signer: Data.demoID("person:Ada"), signerName: "Ada", delegation: .none
             ),
             authored: Date(timeIntervalSince1970: 1_700_000_000),
             content: content ?? .action(action),
@@ -232,7 +232,7 @@ final class GovernanceTests: XCTestCase {
     func testTheAuthorCannotApproveAndIsToldWhy() {
         let author = Data.demoID("person:Ada")
         let card = self.card(
-            author: ProposalAuthorship(signer: author, signerName: "Ada")
+            author: ProposalAuthorship(signer: author, signerName: "Ada", delegation: .none)
         )
         let result = gate(card, review: reviewed(card, nodes: [Data(repeating: 1, count: 32)]), viewer: author)
         XCTAssertFalse(result.isOpen)
@@ -252,7 +252,7 @@ final class GovernanceTests: XCTestCase {
         let card = self.card(
             author: ProposalAuthorship(
                 signer: signer, signerName: "Curator",
-                onBehalfOf: .init(principal: delegator, name: "Ellie")
+                delegation: .verified(.init(principal: delegator, name: "Ellie"))
             )
         )
         let nodes = [Data(repeating: 1, count: 32)]
@@ -273,11 +273,73 @@ final class GovernanceTests: XCTestCase {
     func testADelegationLineNamesBothPrincipals() {
         let authorship = ProposalAuthorship(
             signer: Data.demoID("agent:Curator"), signerName: "Curator",
-            onBehalfOf: .init(principal: Data.demoID("person:Ellie"), name: "Ellie")
+            delegation: .verified(.init(principal: Data.demoID("person:Ellie"), name: "Ellie"))
         )
         XCTAssertEqual(authorship.line, "Curator (on behalf of Ellie)")
         XCTAssertEqual(authorship.selfApprovalPrincipals().count, 2)
-        XCTAssertEqual(ProposalAuthorship(signer: Data(), signerName: "Ada").line, "Ada")
+        XCTAssertEqual(ProposalAuthorship(signer: Data(), signerName: "Ada", delegation: .none).line, "Ada")
+    }
+
+    // MARK: - Delegation provenance (RFC 005 §4.2)
+
+    /// Only a proposal *known* not to delegate may say "no delegation".
+    ///
+    /// This is the copy-selection boundary, not a restatement of the optional:
+    /// an unreadable payload is a distinct state that a real delegated proposal
+    /// also reaches in this build, so printing "no delegation" there hides the
+    /// represented principal on exactly the cards provenance exists for. A test
+    /// that only asserted `onBehalfOf == nil` could not see it.
+    func testOnlyAKnownPlainProposalSaysNoDelegation() {
+        let signer = Data.demoID("agent:Curator")
+        let ellie = ProposalAuthorship.Delegator(principal: Data.demoID("person:Ellie"), name: "Ellie")
+
+        XCTAssertEqual(
+            ProposalAuthorship(signer: signer, signerName: "Curator", delegation: .none).delegationFact,
+            "no delegation"
+        )
+        XCTAssertEqual(
+            ProposalAuthorship(signer: signer, signerName: "Curator", delegation: .verified(ellie)).delegationFact,
+            "delegation verified"
+        )
+        XCTAssertEqual(
+            ProposalAuthorship(signer: signer, signerName: "Curator", delegation: .unverified(ellie)).delegationFact,
+            "delegation unverified"
+        )
+        let unreadable = ProposalAuthorship(
+            signer: signer, signerName: "Curator", delegation: .unreadable
+        ).delegationFact
+        XCTAssertEqual(unreadable, "delegation not readable on this device")
+        XCTAssertFalse(
+            unreadable.contains("no delegation"),
+            "an unread delegation is not a known absence: \(unreadable)"
+        )
+        // The state only names a delegator when one was actually read.
+        XCTAssertNil(ProposalAuthorship(signer: signer, signerName: "C", delegation: .unreadable).onBehalfOf)
+        XCTAssertNil(ProposalAuthorship(signer: signer, signerName: "C", delegation: .unreadable).unverifiedClaim)
+        XCTAssertNil(ProposalAuthorship(signer: signer, signerName: "C", delegation: .none).unverifiedClaim)
+    }
+
+    /// A projected proposal — the shape every real proposal takes in this build —
+    /// reports its delegation as unreadable, and the card's own line says so
+    /// (the default `card()` helper's plain authorship is the control).
+    func testAProjectedProposalDoesNotClaimItHasNoDelegation() throws {
+        let ada = try DemoSigner(name: "Ada")
+        let directory = try people()
+        let row = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 0x55, count: 32), author: ada.principal,
+                authoredAtMs: 1_700_000_000_000, kind: 5, parents: [], text: nil,
+                payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: directory, sending: false
+        )
+        let card = try XCTUnwrap(ProposalProjection.card(row: row, people: directory, now: Date()))
+        XCTAssertEqual(card.author.delegation, .unreadable)
+        XCTAssertEqual(card.author.delegationFact, "delegation not readable on this device")
+        XCTAssertFalse(
+            card.author.delegationFact.contains("no delegation"),
+            "a proposal whose payload was never decoded cannot be known not to delegate"
+        )
     }
 
     // MARK: - Paired authority (REQ-AGT-08)
@@ -1186,6 +1248,7 @@ final class GovernanceTests: XCTestCase {
         // The card agrees, and its gate says so rather than "can't be reviewed".
         let card = try XCTUnwrap(ProposalProjection.card(row: purged, people: directory, now: Date()))
         XCTAssertEqual(card.content, .purged)
+        XCTAssertEqual(card.author.delegationFact, "delegation not readable on this device")
         XCTAssertEqual(card.cardTitle, "A proposal whose content was purged")
         XCTAssertEqual(
             card.defaultGate(viewer: me, now: Date(), decision: .approve).primary,
@@ -1220,7 +1283,11 @@ final class GovernanceTests: XCTestCase {
         let card = try XCTUnwrap(ProposalProjection.card(row: row, people: directory, now: Date()))
         XCTAssertEqual(card.id, row.id)
         XCTAssertEqual(card.author.signerName, "Ada")
-        XCTAssertNil(card.author.onBehalfOf, "no delegation reaches this device, so none is claimed")
+        // Not "no delegation": the payload holding `on_behalf_of` was never
+        // decoded, so this device cannot tell a plain proposal from a delegated
+        // one. Saying "none" hid the represented principal on real delegated
+        // proposals, which reach this projection with the same empty value.
+        XCTAssertEqual(card.author.delegation, .unreadable)
         if case .unreadable = card.content {} else {
             XCTFail("a proposal's contents cannot be read here, so the card must say so")
         }

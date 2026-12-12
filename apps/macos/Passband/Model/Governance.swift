@@ -100,28 +100,64 @@ struct ProposalAuthorship: Equatable {
     /// The 32-byte `Node.author`.
     let signer: Data
     let signerName: String
-    /// A delegation backed by a verified, unrevoked certificate.
-    let onBehalfOf: Delegator?
-    /// A claimed delegation this device could not verify. Rendered as a claim,
-    /// never as provenance, and it grants nothing.
-    let unverifiedClaim: Delegator?
+    /// Whether this proposal delegates, and on what evidence.
+    ///
+    /// `on_behalf_of` is payload data (RFC 005 §4.2). A proposal whose
+    /// payload could not be read must not be treated as plain.
+    let delegation: Delegation
+
+    enum Delegation: Equatable {
+        /// Known not to delegate: the payload was read and named no delegator.
+        case none
+        /// A delegation backed by a verified, unrevoked certificate.
+        case verified(Delegator)
+        /// A claimed delegation this device could not verify. Rendered as a
+        /// claim, never as provenance, and it grants nothing.
+        case unverified(Delegator)
+        /// The payload is missing or could not be decoded.
+        case unreadable
+    }
 
     struct Delegator: Equatable {
         let principal: Data
         let name: String
     }
 
-    init(
-        signer: Data, signerName: String,
-        onBehalfOf: Delegator? = nil, unverifiedClaim: Delegator? = nil
-    ) {
+    init(signer: Data, signerName: String, delegation: Delegation) {
         self.signer = signer
         self.signerName = signerName
-        self.onBehalfOf = onBehalfOf
-        self.unverifiedClaim = unverifiedClaim
+        self.delegation = delegation
     }
 
-    /// `nil` for a plain proposal; `"jade (on behalf of Ellie)"` otherwise.
+    /// A delegation backed by a verified, unrevoked certificate.
+    var onBehalfOf: Delegator? {
+        if case let .verified(delegator) = delegation { return delegator }
+        return nil
+    }
+
+    /// A claimed delegation this device could not verify.
+    var unverifiedClaim: Delegator? {
+        if case let .unverified(delegator) = delegation { return delegator }
+        return nil
+    }
+
+    /// The delegation clause on a card, as one fact.
+    ///
+    /// Lives here rather than in the view so the rule is testable where it
+    /// matters — a test can ask what a card *says* about a projection, instead of
+    /// only asserting that the model's optional is nil and hoping the view agrees.
+    /// Only `.none` may say "no delegation", and only a verified certificate may
+    /// say the delegation verified.
+    var delegationFact: String {
+        switch delegation {
+        case .none: return "no delegation"
+        case .verified: return "delegation verified"
+        case .unverified: return "delegation unverified"
+        case .unreadable: return "delegation not readable on this device"
+        }
+    }
+
+    /// Name the signer, and the represented principal only if verified.
     ///
     /// RFC 005 §4.2 requires both principals be rendered transparently, and
     /// never the delegate hidden behind the delegator.

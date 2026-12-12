@@ -2,7 +2,7 @@
 # Sabotage sweep for M1-13d: every mutation must make at least one test fail.
 #
 # Run from anywhere; paths resolve from this file's own location, and it reuses a
-# single build directory (a run is ~26 x 20s, not 26 full builds).
+# single build directory. Pass mutation numbers to run only those steps.
 #
 # Three rules, each learned the hard way on this repo:
 #
@@ -42,10 +42,12 @@ restore() { for file in "${FILES[@]}"; do cp "$work/backup/$file" "$file"; done;
 trap 'restore; rm -rf "$work"' EXIT
 
 caught=0; missed=0; broken=0; notapplied=0
+selected=" $* "
 
 # run <number> <name> <path-var>   (mutation is $work/<number>.py)
 run() {
   local step="$1" name="$2" path="$3"
+  [[ "$selected" == "  " || "$selected" == *" $step "* ]] || return 0
   local before after out
   before=$(shasum "$path" | cut -d' ' -f1)
   if ! python3 "$work/$step.py" "$path"; then
@@ -881,6 +883,32 @@ p.write_text(s)
 PYEOF
 run 53 "an unpreviewable action says why instead of Preview first" "$GOV"
 
+# 54. A projected proposal's unread payload is not proof of no delegation.
+cat > "$work/54.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = "delegation: .unreadable"
+assert old in s
+p.write_text(s.replace(old, "delegation: .none", 1))
+PYEOF
+run 54 "an unavailable payload projects unknown delegation" "$CARD"
+
+# 55. The copy itself must not turn unknown into known absence.
+cat > "$work/55.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = 'case .unreadable: return "delegation not readable on this device"'
+assert old in s
+p.write_text(s.replace(old, 'case .unreadable: return "no delegation"', 1))
+PYEOF
+run 55 "unreadable delegation never says no delegation" "$GOV"
+
+if [ "$((caught + missed + broken + notapplied))" -eq 0 ]; then
+  echo "No mutations selected" >&2
+  exit 1
+fi
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"
 if [ "$broken" -ne 0 ] || [ "$missed" -ne 0 ] || [ "$notapplied" -ne 0 ]; then

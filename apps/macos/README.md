@@ -136,7 +136,8 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 - **Proposal cards** (`Views/ProposalCardView.swift`, `Model/Governance.swift`).
   A card leads with what the proposal asks for, then who signed it — including
   "on behalf of" when a delegation verified, and a claim rendered as a claim when
-  one did not — then the expiry, then a Preview, and only then the decisions.
+  one did not. Unreadable or purged contents leave delegation unknown, not
+  absent. Then come the expiry, Preview, and decisions.
   Approve is drawn disabled whenever the gate blocks it, with the gate's own
   sentence beside it: never a bright button that fails on press, and never a
   disabled button with no reason.
@@ -182,7 +183,8 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   **Only `Name` is previewable**, and that is deliberate: a `Move` Preview has to
   answer where the messages land *and* whether the source topic would be consumed
   (the Hub folds both into its move dry run), and this build has no read-only move
-  solver — only `apply_naming_op`, which mutates. So a Move card draws no Preview
+  solver ([#151](https://github.com/cschmittiey/passband/issues/151)) — only
+  `apply_naming_op`, which mutates. So a Move card draws no Preview
   control, says why, and keeps Approve shut rather than approving half a plan.
 - **Advisory and Poll** are drawn as what they are. An advisory has nothing to
   approve — a steward or an assignee closes it, and approving says so
@@ -234,7 +236,7 @@ Three separate facts, each shown in the UI and named here:
 
 | Not available | Why |
 | --- | --- |
-| Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says the rest does not reach this device. That is also why there is no proposal *authoring*: a `Proposal` enqueue does not exist on the FFI. |
+| Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says what cannot be read, including delegation and decision state. Typed proposal decoding is tracked in [#152](https://github.com/cschmittiey/passband/issues/152). Separately, a `Proposal` enqueue does not exist on the FFI. |
 | An approval that means anything | RFC 005 §4 has an approval carry the `plan_digest` the approver was shown, and how that digest is encoded is still being settled for every client. A fingerprint computed here could not be checked elsewhere, so the card says exactly that rather than signing one. |
 | Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically. The Hub side now takes proposals, decisions and grants through its live write path (#78, merged), but this app has no live Hub session client yet, so nothing it signs here would reach one. A ballot is a `Vote` whose target is payload data, which cannot be read here either. Execution of approved proposals is #79; the digest encoding is #80. |
 

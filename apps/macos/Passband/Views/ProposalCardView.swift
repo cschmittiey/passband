@@ -118,14 +118,16 @@ struct ProposalCardView: View {
     }
 
     /// The `Node.author` behind the name, and the delegation state, said exactly.
+    ///
+    /// The delegation clause comes from `ProposalAuthorship.delegationFact`, not
+    /// from testing an optional here: an empty optional is three different facts
+    /// (no delegation, an unverifiable claim, and a payload this device never
+    /// read) and only the first may be printed as "no delegation". On a projected
+    /// proposal — every proposal in this build — the payload holding
+    /// `on_behalf_of` is unreadable, so this line said "no delegation" on cards
+    /// that could be delegated.
     private var signerFacts: String {
-        var parts = ["Signed by \(card.author.signer.shortHex)"]
-        if card.author.onBehalfOf != nil {
-            parts.append("delegation verified")
-        } else {
-            parts.append("no delegation")
-        }
-        return parts.joined(separator: " · ")
+        "Signed by \(card.author.signer.shortHex) · \(card.author.delegationFact)"
     }
 
     /// The verified operator, when this device holds an attestation for it.

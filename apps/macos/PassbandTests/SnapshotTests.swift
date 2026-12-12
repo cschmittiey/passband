@@ -381,7 +381,7 @@ extension SnapshotTests {
         ProposalCard(
             id: Data(repeating: 0x7A, count: 32),
             author: author ?? ProposalAuthorship(
-                signer: Data.demoID("person:Ines"), signerName: "Ines"
+                signer: Data.demoID("person:Ines"), signerName: "Ines", delegation: .none
             ),
             authored: Date(timeIntervalSince1970: 1_700_000_000),
             content: content,
@@ -412,7 +412,7 @@ extension SnapshotTests {
             .action(.nameTopic(slug: "release-notes", tops: [model.rows[1].id, model.rows[2].id])),
             author: ProposalAuthorship(
                 signer: Data.demoID("agent:curator"), signerName: "Curator",
-                onBehalfOf: .init(principal: Data.demoID("person:Ines"), name: "Ines")
+                delegation: .verified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
             ),
             agent: agentIdentity(),
             expires: Date(timeIntervalSince1970: 1_800_000_000)
@@ -436,7 +436,7 @@ extension SnapshotTests {
             .action(.nameTopic(slug: "release-notes", tops: [previewable.rows[1].id])),
             author: ProposalAuthorship(
                 signer: Data.demoID("agent:curator"), signerName: "Curator",
-                onBehalfOf: .init(principal: Data.demoID("person:Ines"), name: "Ines")
+                delegation: .verified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
             ),
             agent: agentIdentity(),
             expires: Date(timeIntervalSince1970: 1_800_000_000)
@@ -551,7 +551,32 @@ extension SnapshotTests {
         try renderView(
             ProposalCardSnapshot(cards: [(projected, projectedModel)]),
             named: "2e-projection-decision-unreadable",
-            size: NSSize(width: 620, height: 700), into: dir
+            size: NSSize(width: 620, height: 760), into: dir
+        )
+
+        // 2f. The two delegation states a person can tell apart from a verified
+        //     certificate: a proposal known not to delegate, and one whose claim
+        //     this device could not verify. Frame 2e above is the third state —
+        //     no delegation readable at all — and it must not read "no
+        //     delegation", because nothing was read.
+        let plain = governanceCard(
+            .advisory(.init(
+                title: "Agree on the wording", details: "Nothing to do but agree.", assignees: []
+            )),
+            author: ProposalAuthorship(signer: Data.demoID("person:Ines"), signerName: "Ines", delegation: .none)
+        )
+        let claimed = governanceCard(
+            .advisory(.init(
+                title: "Agree on the wording", details: "Nothing to do but agree.", assignees: []
+            )),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                delegation: .unverified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
+            )
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(plain, model), (claimed, model)]),
+            named: "2f-delegation-states", size: NSSize(width: 620, height: 820), into: dir
         )
 
         // 3. The agent identity card, with and without a verified operator.

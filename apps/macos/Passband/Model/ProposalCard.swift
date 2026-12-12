@@ -161,8 +161,14 @@ enum ProposalProjection {
         )
     }
 
-    /// Who signed it. A delegation is payload data (`on_behalf_of`), so this
-    /// build never has one to verify and says so by having none.
+    /// Who signed it.
+    ///
+    /// A delegation is payload data (`on_behalf_of`, RFC 005 §4.2) and this build
+    /// cannot decode a proposal's payload, so it never *knows* a proposal does not
+    /// delegate. It says `.unreadable` rather than passing an empty optional to a
+    /// view that would print "no delegation" — a categorical claim about data
+    /// nothing here read, which hid the represented principal on exactly the
+    /// delegated proposals provenance is for.
     ///
     /// A principal this device cannot name is reported as such here rather than as
     /// `people.name(of:)`'s fallback: the card is about provenance, and
@@ -172,8 +178,7 @@ enum ProposalProjection {
         ProposalAuthorship(
             signer: signer,
             signerName: people.hasName(for: signer) ? people.name(of: signer) : "Someone not in this device's people",
-            onBehalfOf: nil,
-            unverifiedClaim: nil
+            delegation: .unreadable
         )
     }
 }
