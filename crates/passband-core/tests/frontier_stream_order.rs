@@ -24,7 +24,7 @@ use passband_core::transport::{
     FrontierFrame, FrontierReply, FrontierRequest, HubTransport, SignedPost, SubmitOutcome,
     SyncReply, TransportError, frontier_frames,
 };
-use passband_core::{Core, Environment, NodeSigner, SpaceConfig, SyncPath};
+use passband_core::{Core, Environment, Ingest, NamingOrder, NodeSigner, SpaceConfig, SyncPath};
 use passband_proto::{
     Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
     PROTOCOL_VERSION, PrincipalId, Signature, SignedNamingOp, SpaceId, SpaceVisibility,
@@ -219,10 +219,15 @@ impl HubTransport for StreamHub {
 }
 
 fn core() -> Core {
+    core_at(1_700_000_000_000)
+}
+
+/// A client whose clock reads `now`, for ops authored on a skewed device.
+fn core_at(now: i64) -> Core {
     let core = Core::open_in_memory(
         Arc::new(TestSigner(ME)),
         Arc::new(TestEnv {
-            now: AtomicI64::new(1_700_000_000_000),
+            now: AtomicI64::new(now),
         }),
     )
     .expect("core");
@@ -246,6 +251,11 @@ fn topics(core: &Core) -> Vec<(TopicId, String)> {
 /// The Hub writes in exactly this order, so its state *is* the reference for
 /// what a rebuild has to reproduce.
 fn owner_counterexample() -> (Core, NodeId, NodeId, NodeId, NodeId) {
+    owner_counterexample_at(1_700_000_000_000)
+}
+
+/// [`owner_counterexample`] synced into a client whose clock reads `now`.
+fn owner_counterexample_at(now: i64) -> (Core, NodeId, NodeId, NodeId, NodeId) {
     let hub = StreamHub::new();
     let general = topic(0x71);
     let carved = topic(0x72);
@@ -279,7 +289,7 @@ fn owner_counterexample() -> (Core, NodeId, NodeId, NodeId, NodeId) {
     // topic, which is `x`.
     let q = hub.post_merge(wire(vec![m, x], 4, "q"), x);
 
-    let mut client = core();
+    let mut client = core_at(now);
     client.sync(&hub).expect("frontier sync");
     (client, a, m, x, q)
 }
@@ -309,6 +319,35 @@ fn the_frontier_path_reproduces_the_live_interleaving_not_nodes_first() {
         Some(&x),
         "and it keeps the anchor the Hub recorded, not one a nodes-first replay \
          would have invented ({m:?} is the parent the carve took away)"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_same_topic_merge_needs_no_explicit_anchor() {
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let x = hub.post(wire(vec![a], 2, "x"));
+    let m = hub.post(wire(vec![a], 3, "m"));
+    let q = hub.post(wire(vec![m, x], 4, "in-topic reply"));
+    let mut client = core();
+    client.sync(&hub).expect("frontier sync");
+    assert!(client.cache().can_replay_as_stream(SPACE).expect("stream"));
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(general)
     );
 }
 
@@ -383,26 +422,15 @@ fn a_later_op_does_not_replay_an_earlier_carve_over_a_cached_merge() {
     // **final** node set on every new op, so once `q` was cached a later valid op
     // reapplied the earlier `Name([m])` and the carve's descendant closure could
     // move `q`. The frontier test above cannot see that, because `apply_log`
-    // upserts the final anchors after the frames.
+    // installs the admission anchors after the frames.
     //
     // What this test establishes, precisely: syncing `q` and then applying another
     // valid op leaves `q` home in `general` with anchor `x`. That is the required
     // behaviour, and the interleaved replayer is what the cache now uses.
     //
-    // What it does **not** establish: that the flattened path would fail. It would
-    // not, on this fixture, and the reason is worth recording rather than hiding.
-    // `topology_only_state` restores the stored `merge_homes` rows, so a flattened
-    // replay still has `q`'s anchor and places it correctly. The client-side
-    // divergence needs a merge whose anchor is known only at its own stream
-    // position — i.e. the `dag_node_merge_anchors` history that finding 4 added on
-    // the Hub side, which the client does not yet receive (#69). Sabotaging the
-    // stream path here leaves this test green, so it is a behaviour pin, not proof
-    // of the interleaving. The proof for the interleaving itself is
-    // `passband-dag::tests::replay_order::a_stream_replay_needs_the_anchor_at_the_nodes_own_position`
-    // plus the Hub-side `naming_seq_order` fixtures.
-    let (mut client, a, m, x, q) = owner_counterexample();
+    // Use an accepted rename so that a skipped op cannot mask stale rows.
+    let (mut client, _, _, x, q) = owner_counterexample();
     let general = topic(0x71);
-    let carved = topic(0x72);
 
     let state = client.cache().space_state(SPACE).expect("state");
     assert_eq!(
@@ -411,23 +439,18 @@ fn a_later_op_does_not_replay_an_earlier_carve_over_a_cached_merge() {
         "precondition: the first sync placed q correctly"
     );
 
-    // A later valid naming op, on a topic of its own. It changes nothing about
-    // `q`'s room, so any move of `q` is the flattened replay, not this op.
-    let extra = topic(0x73);
     let mut later = passband_core::sync::FrameLog::new(SPACE);
     later.push(Frame::NamingOp(common::naming_op(
         None,
         5_000,
-        NamingOpKind::Name {
-            topic_id: extra,
-            tops: vec![a],
-            slug: "later".to_owned(),
-            default_lens: LensKind::Stream,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "lobby".to_owned(),
         },
     )));
-    // The position a delta batch would carry: past everything already cached.
     later.frame_seqs = vec![99];
-    passband_core::sync::apply_log(client.cache_mut(), &later).expect("apply the later op");
+    let outcome = passband_core::sync::apply_log(client.cache_mut(), &later).expect("rename");
+    assert_eq!(outcome.naming_ops, 1);
 
     let state = client.cache().space_state(SPACE).expect("state");
     let home = passband_dag::ownership::resolve(&state);
@@ -442,7 +465,7 @@ fn a_later_op_does_not_replay_an_earlier_carve_over_a_cached_merge() {
         Some(&x),
         "and q's anchor is still x, not the parent the carve took away"
     );
-    let _ = (carved, m);
+    assert!(topics(&client).contains(&(general, "lobby".to_owned())));
 }
 
 // r[verify req-dag-13]
@@ -512,6 +535,12 @@ fn a_later_op_still_places_a_merge_whose_anchor_the_partition_pruned() {
         "precondition: the sync reproduced the Hub, with q carved into d"
     );
 
+    let snapshot = client.cache().stored_state(SPACE).expect("fresh snapshot");
+    assert!(
+        !snapshot.merge_homes.contains_key(&q),
+        "stale anchor after sync"
+    );
+
     // A later op that touches nothing about `q`: the next replay must still
     // find the anchor `q` was admitted with.
     let mut later = passband_core::sync::FrameLog::new(SPACE);
@@ -525,9 +554,7 @@ fn a_later_op_still_places_a_merge_whose_anchor_the_partition_pruned() {
     )));
     later.frame_seqs = vec![99];
     passband_core::sync::apply_log(client.cache_mut(), &later).expect("apply the later op");
-    // ...and a second one. The first replay writes Layer 2, which is where the
-    // projection prunes `q`'s row; the second replay is the one that has to find
-    // the anchor somewhere the partition does not prune.
+    // A second rewrite must still find the anchor outside the pruned projection.
     let mut later = passband_core::sync::FrameLog::new(SPACE);
     later.push(Frame::NamingOp(common::naming_op(
         None,
@@ -543,18 +570,21 @@ fn a_later_op_still_places_a_merge_whose_anchor_the_partition_pruned() {
     // The Layer 2 projection has legitimately dropped `q`'s row by now: both its
     // parents are back in `general`.
     assert_eq!(
-        client.cache().stored_state(SPACE).expect("rows").merge_homes.get(&q),
+        client
+            .cache()
+            .stored_state(SPACE)
+            .expect("rows")
+            .merge_homes
+            .get(&q),
         None,
         "precondition: the partition pruned q's anchor (REQ-DAG-04)"
     );
-    // The final partition of this fixture happens to agree under the recovery
-    // rule too, so what has to be pinned is the path: every node and op has a
-    // Hub position, so the cache must still be able to replay the interleaved
-    // stream. Reading anchors from the pruned projection makes `q` a merge with
-    // no continuing side, and the cache silently falls back to the op-log rule
-    // for the rest of its life.
+    // Reading only the pruned projection would defer q at its post position.
     assert!(
-        client.cache().can_replay_as_stream(SPACE).expect("stream check"),
+        client
+            .cache()
+            .can_replay_as_stream(SPACE)
+            .expect("stream check"),
         "a pruned Layer 2 anchor must not cost the cache its stream order"
     );
 
@@ -570,4 +600,475 @@ fn a_later_op_still_places_a_merge_whose_anchor_the_partition_pruned() {
         "q stays carved into d: its admitted anchor x is history, not projection"
     );
     let _ = (m, x);
+}
+
+// r[verify req-syn-10]
+#[test]
+fn a_healed_frontier_applies_a_waiting_create_before_the_next_carve() {
+    let hub = StreamHub::new();
+    let root = wire(vec![], 1, "a");
+    let a = node_id(&root.envelope);
+    hub.name(common::create_topic_op(topic(1), a, 2_000));
+    hub.post(root);
+    let b = hub.post(wire(vec![a], 2, "b"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::Name {
+            topic_id: topic(2),
+            tops: vec![b],
+            slug: "branch".into(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let mut client = core();
+    client.sync(&hub).unwrap();
+    let state = client.cache().stored_state(SPACE).unwrap();
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&b),
+        Some(topic(2))
+    );
+    assert!(client.cache().can_replay_as_stream(SPACE).unwrap());
+}
+
+#[test]
+fn a_partial_native_frontier_keeps_sparse_positions() {
+    let hub = StreamHub::new();
+    let root = hub.post(wire(vec![], 1, "root"));
+    hub.name(common::create_topic_op(topic(1), root, 1_000));
+    let mut reply = hub.frontier(SPACE, &FrontierRequest::default()).unwrap();
+    reply.stream[0].seq = 17;
+    reply.stream[1].seq = 81;
+    reply.current.seq = 93;
+    let (_, ordered, positions) = passband_core::transport::frontier_frames_with_seqs(&reply);
+    assert!(ordered);
+    assert_eq!(positions, vec![17, 81]);
+}
+
+fn positioned_branch() -> (Core, NodeId) {
+    let mut client = core();
+    let root = wire(vec![], 1, "root");
+    let a = node_id(&root.envelope);
+    let reply = wire(vec![a], 2, "branch");
+    let b = node_id(&reply.envelope);
+    let mut log = passband_core::FrameLog::new(SPACE);
+    log.start_seq = Some(1);
+    log.frames = vec![
+        Frame::Node(root),
+        Frame::NamingOp(common::create_topic_op(topic(1), a, 1_000)),
+        Frame::Node(reply),
+    ];
+    passband_core::sync::apply_log(client.cache_mut(), &log).unwrap();
+    (client, b)
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_final_node_position_alone_reprojects_the_partition_atomically() {
+    let (mut client, b) = positioned_branch();
+    let cache = client.cache_mut();
+    let reply = wire(vec![b], 3, "leaf");
+    let c = node_id(&reply.envelope);
+    cache.ingest_node(&reply).unwrap();
+    // Recovery moves c while it is still home, then carves b and c together.
+    // Hub order carves first, then moves c back out.
+    let carve = common::name_op(topic(2), vec![b], 3_000);
+    let back = naming_op(
+        None,
+        2_000,
+        NamingOpKind::Move {
+            tops: vec![c],
+            dest_topic: topic(1),
+        },
+    );
+    cache
+        .ingest_naming_op_at(&carve, NamingOrder::Recovery, Some(5))
+        .unwrap();
+    cache
+        .ingest_naming_op_at(&back, NamingOrder::Stream, Some(6))
+        .unwrap();
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 0);
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&c), Some(topic(2)));
+    let aborted = cache.atomically(|cache| {
+        assert_eq!(
+            cache.ingest_node_at(&reply, Some(4))?,
+            Ingest::AlreadyPresent
+        );
+        assert_eq!(cache.ownership(SPACE)?.home_of(&c), Some(topic(1)));
+        Err::<(), _>(passband_core::CoreError::Corrupt("abort batch".into()))
+    });
+    assert!(aborted.is_err());
+    assert!(!cache.can_replay_as_stream(SPACE).unwrap());
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&c), Some(topic(2)));
+    for _ in 0..2 {
+        assert_eq!(
+            cache.ingest_node_at(&reply, Some(4)).unwrap(),
+            Ingest::AlreadyPresent
+        );
+        assert!(cache.can_replay_as_stream(SPACE).unwrap());
+        assert_eq!(cache.ownership(SPACE).unwrap().home_of(&c), Some(topic(1)));
+        assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(2)));
+    }
+}
+
+// r[verify req-dag-13]
+#[test]
+fn authoritative_positions_reverse_both_name_flags_and_the_winner() {
+    let (mut client, b) = positioned_branch();
+    let cache = client.cache_mut();
+    let early = common::name_op(topic(2), vec![b], 2_000);
+    let first = common::name_op(topic(3), vec![b], 3_000);
+    cache
+        .ingest_naming_op(&early, NamingOrder::Recovery)
+        .unwrap();
+    assert_eq!(
+        cache
+            .ingest_naming_op_at(&first, NamingOrder::Stream, Some(4))
+            .unwrap(),
+        Ingest::Skipped
+    );
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(2)));
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 1);
+    cache
+        .ingest_naming_op_at(&early, NamingOrder::Stream, Some(5))
+        .unwrap();
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(3)));
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 1);
+    assert_eq!(
+        cache.ingest_naming_op(&first, NamingOrder::Stream).unwrap(),
+        Ingest::AlreadyPresent
+    );
+    assert_eq!(
+        cache.ingest_naming_op(&early, NamingOrder::Stream).unwrap(),
+        Ingest::Skipped
+    );
+    assert_eq!(cache.retry_unapplied_ops(SPACE).unwrap(), 0);
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_fresh_earlier_name_displaces_the_previous_winner() {
+    let (mut client, b) = positioned_branch();
+    let cache = client.cache_mut();
+    let late = common::name_op(topic(2), vec![b], 2_000);
+    let first = common::name_op(topic(3), vec![b], 3_000);
+    cache
+        .ingest_naming_op_at(&late, NamingOrder::Stream, Some(5))
+        .unwrap();
+    cache
+        .ingest_naming_op_at(&first, NamingOrder::Stream, Some(4))
+        .unwrap();
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(3)));
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 1);
+    assert_eq!(
+        cache.ingest_naming_op(&late, NamingOrder::Stream).unwrap(),
+        Ingest::Skipped
+    );
+    // Even a refused fresh recovery op changes which order is available.
+    let refused = common::name_op(topic(4), vec![b], 4_000);
+    assert_eq!(
+        cache
+            .ingest_naming_op(&refused, NamingOrder::Recovery)
+            .unwrap(),
+        Ingest::Skipped
+    );
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(2)));
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 2);
+}
+
+// r[verify req-syn-10]
+#[test]
+fn a_healed_unname_counts_as_applied_in_the_same_batch() {
+    let (mut client, b) = positioned_branch();
+    let cache = client.cache_mut();
+    let mut log = passband_core::FrameLog::new(SPACE);
+    log.start_seq = Some(4);
+    log.frames = vec![
+        Frame::NamingOp(naming_op(
+            None,
+            3_000,
+            NamingOpKind::Unname { topic_id: topic(2) },
+        )),
+        Frame::NamingOp(common::name_op(topic(2), vec![b], 2_000)),
+    ];
+    let outcome = passband_core::sync::apply_log(cache, &log).unwrap();
+    assert_eq!(cache.ownership(SPACE).unwrap().home_of(&b), Some(topic(1)));
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 0);
+    assert_eq!((outcome.naming_ops, outcome.skipped_ops), (2, 0));
+    let mut retry = passband_core::FrameLog::new(SPACE);
+    retry.push(log.frames[0].clone());
+    let unname = passband_core::sync::apply_log(cache, &retry).unwrap();
+    assert_eq!(
+        (unname.naming_ops, unname.skipped_ops, unname.duplicates),
+        (0, 0, 1)
+    );
+    let again = passband_core::sync::apply_log(cache, &log).unwrap();
+    assert_eq!(
+        (again.naming_ops, again.skipped_ops, again.duplicates),
+        (0, 0, 2)
+    );
+}
+
+#[test]
+fn a_satisfied_rename_is_not_an_unapplied_conflict() {
+    let (mut client, _) = positioned_branch();
+    let cache = client.cache_mut();
+    let same = naming_op(
+        None,
+        2_000,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "general".into(),
+        },
+    );
+    cache
+        .ingest_naming_op(&same, NamingOrder::Recovery)
+        .unwrap();
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 0);
+    assert_eq!(
+        cache
+            .ingest_naming_op_at(&same, NamingOrder::Stream, Some(4))
+            .unwrap(),
+        Ingest::AlreadyPresent
+    );
+    assert_eq!(cache.unapplied_op_count(SPACE).unwrap(), 0);
+}
+
+fn positioned_prefix() -> (Core, Frame) {
+    let mut client = core();
+    let root = wire(vec![], 1, "a");
+    let create = common::create_topic_op(topic(1), node_id(&root.envelope), 1_000);
+    let rename = |time, slug: &str| {
+        Frame::NamingOp(naming_op(
+            None,
+            time,
+            NamingOpKind::Rename {
+                topic_id: topic(1),
+                slug: slug.into(),
+            },
+        ))
+    };
+    let mut log = passband_core::FrameLog::new(SPACE);
+    log.frames = vec![
+        Frame::Node(root),
+        Frame::NamingOp(create),
+        rename(3_000, "newer"),
+    ];
+    log.frame_seqs = vec![17, 23, 41];
+    passband_core::sync::apply_log(client.cache_mut(), &log).unwrap();
+    (client, rename(2_000, "older"))
+}
+
+#[test]
+fn first_unpositioned_op_uses_recovery_even_after_a_positioned_prefix() {
+    let (mut client, frame) = positioned_prefix();
+    let mut diff = passband_core::FrameLog::new(SPACE).unordered();
+    diff.push(frame);
+    passband_core::sync::apply_log(client.cache_mut(), &diff).unwrap();
+    assert_eq!(topics(&client), vec![(topic(1), "newer".into())]);
+    assert!(!client.cache().can_replay_as_stream(SPACE).unwrap());
+}
+
+#[test]
+fn a_real_position_upgrades_an_already_cached_recovery_op() {
+    let (mut client, frame) = positioned_prefix();
+    let mut diff = passband_core::FrameLog::new(SPACE).unordered();
+    diff.push(frame.clone());
+    passband_core::sync::apply_log(client.cache_mut(), &diff).unwrap();
+    let mut positioned = passband_core::FrameLog::new(SPACE);
+    positioned.push(frame);
+    positioned.frame_seqs = vec![81];
+    passband_core::sync::apply_log(client.cache_mut(), &positioned).unwrap();
+    assert!(client.cache().can_replay_as_stream(SPACE).unwrap());
+    assert_eq!(topics(&client), vec![(topic(1), "older".into())]);
+}
+
+// ---------------------------------------------------------------------------
+// One replay model (#131 round 5): a local op runs on top of the replayed
+// stream, and admission anchors are replay input, never live Layer 2.
+// ---------------------------------------------------------------------------
+
+fn rows(client: &Core) -> passband_core::CacheSnapshot {
+    client.cache().snapshot(SPACE).expect("snapshot")
+}
+
+/// Applies a local op and requires it to succeed. A failure must also leave
+/// every stored row as it was, so that is checked before the result.
+fn apply_local(client: &mut Core, op: NamingOpKind) {
+    let before = rows(client);
+    let result = client.apply_naming_op(SPACE, op);
+    if let Err(error) = &result {
+        assert_eq!(
+            rows(client),
+            before,
+            "a local op that failed ({error}) must not commit any row"
+        );
+    }
+    result.expect("the local op applies on top of the state the user saw");
+    assert_eq!(client.cache().unapplied_op_count(SPACE).unwrap(), 0);
+    // The apply may fold the op onto the stored rows. A replay from scratch of
+    // the same inputs (Hub order, then the local tail) must agree with it.
+    let folded = rows(client);
+    client
+        .cache_mut()
+        .retry_unapplied_ops(SPACE)
+        .expect("full replay");
+    assert_eq!(
+        rows(client),
+        folded,
+        "a full replay disagrees with the fold"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_skewed_local_rename_runs_after_the_name_it_follows() {
+    // The device clock reads 1_500, earlier than the Hub-sequenced Name at
+    // 2_000. The user renamed `c` after seeing it, so the op follows the
+    // stream. Sorting it by timestamp would run it before `c` exists.
+    let (mut client, ..) = owner_counterexample_at(1_500);
+    let carved = topic(0x72);
+    apply_local(
+        &mut client,
+        NamingOpKind::Rename {
+            topic_id: carved,
+            slug: "renamed".to_owned(),
+        },
+    );
+    assert!(topics(&client).contains(&(carved, "renamed".to_owned())));
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_local_op_keeps_the_merge_the_positioned_stream_placed() {
+    let (mut client, _, _, x, q) = owner_counterexample();
+    let general = topic(0x71);
+    apply_local(
+        &mut client,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "lobby".to_owned(),
+        },
+    );
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(general)
+    );
+    assert_eq!(state.merge_homes.get(&q), Some(&x));
+}
+
+// r[verify req-dag-04]
+#[test]
+fn an_admission_anchor_never_becomes_a_stale_live_row() {
+    // An unpositioned archive: `q` was admitted through `x` while `m` sat in
+    // `c`, and `Unname(c)` later reunited the parents. The anchor is history:
+    // the live projection must not keep a split record for joined parents.
+    let mut client = core();
+    let general = topic(0x71);
+    let carved = topic(0x72);
+    let root = wire(vec![], 1, "a");
+    let a = node_id(&root.envelope);
+    let xw = wire(vec![a], 2, "x");
+    let x = node_id(&xw.envelope);
+    let mw = wire(vec![a], 3, "m");
+    let m = node_id(&mw.envelope);
+    let qw = wire(vec![m, x], 4, "q");
+    let q = node_id(&qw.envelope);
+    let mut log = passband_core::FrameLog::new(SPACE).unordered();
+    log.frames = vec![
+        Frame::Node(root),
+        Frame::NamingOp(common::create_topic_op(general, a, 1_000)),
+        Frame::Node(xw),
+        Frame::Node(mw),
+        Frame::NamingOp(common::name_op(carved, vec![m], 2_000)),
+        Frame::Node(qw),
+        Frame::NamingOp(naming_op(
+            None,
+            3_000,
+            NamingOpKind::Unname { topic_id: carved },
+        )),
+    ];
+    log.merge_anchors = vec![(q, x)];
+    client.replay(&log).expect("archive");
+    let stored = client.cache().stored_state(SPACE).expect("rows");
+    assert_eq!(
+        stored.merge_homes.get(&q),
+        None,
+        "q's parents share general again; its admission anchor is not a live split"
+    );
+    assert!(client.ownership_defects(SPACE).unwrap().is_empty());
+    assert_eq!(
+        client.cache().ownership(SPACE).unwrap().home_of(&q),
+        Some(general)
+    );
+}
+
+#[test]
+fn a_second_unname_folded_later_agrees_with_a_full_replay() {
+    // Two actors unname the same topic. The second arrives in a later delta,
+    // so the cache folds it onto a projection where the topic is already gone.
+    // A replay from the start knows the topic existed and treats the second
+    // Unname as already satisfied; the fold has to reach the same answer
+    // instead of parking it as an op still waiting for its Name.
+    let (mut client, b) = positioned_branch();
+    let dissolved = topic(2);
+    let unname = |time| {
+        Frame::NamingOp(naming_op(
+            None,
+            time,
+            NamingOpKind::Unname {
+                topic_id: dissolved,
+            },
+        ))
+    };
+    let mut first = passband_core::FrameLog::new(SPACE);
+    first.start_seq = Some(4);
+    first.frames = vec![
+        Frame::NamingOp(common::name_op(dissolved, vec![b], 2_000)),
+        unname(3_000),
+    ];
+    passband_core::sync::apply_log(client.cache_mut(), &first).unwrap();
+
+    let mut second = passband_core::FrameLog::new(SPACE);
+    second.start_seq = Some(6);
+    second.frames = vec![unname(4_000)];
+    let outcome = passband_core::sync::apply_log(client.cache_mut(), &second).unwrap();
+    assert_eq!(
+        outcome.skipped_ops, 0,
+        "the repeat is satisfied, not waiting"
+    );
+    assert_eq!(client.cache().unapplied_op_count(SPACE).unwrap(), 0);
+
+    let folded = rows(&client);
+    client
+        .cache_mut()
+        .retry_unapplied_ops(SPACE)
+        .expect("full replay");
+    assert_eq!(
+        rows(&client),
+        folded,
+        "a full replay disagrees with the fold"
+    );
+}
+
+#[test]
+fn a_skipped_op_repeated_in_one_log_counts_the_copy_as_a_duplicate() {
+    let (mut client, b) = positioned_branch();
+    let cache = client.cache_mut();
+    let wins = common::name_op(topic(2), vec![b], 2_000);
+    let loses = common::name_op(topic(3), vec![b], 3_000);
+    let mut log = passband_core::FrameLog::new(SPACE);
+    log.start_seq = Some(4);
+    log.frames = vec![
+        Frame::NamingOp(wins),
+        Frame::NamingOp(loses.clone()),
+        Frame::NamingOp(loses),
+    ];
+    let outcome = passband_core::sync::apply_log(cache, &log).unwrap();
+    assert_eq!(
+        (outcome.naming_ops, outcome.skipped_ops, outcome.duplicates),
+        (1, 1, 1),
+        "every frame is accounted for exactly once"
+    );
 }

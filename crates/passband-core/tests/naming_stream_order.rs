@@ -282,6 +282,10 @@ fn replay_applies_a_stream_as_given_and_keeps_the_interleaving() {
 
     let mut log = FrameLog::new(SPACE);
     log.cursor = Some(StreamCursor { epoch: 1, seq: 6 });
+    // A Hub log states where it sits: frame `i` is `seq` `1 + i`. Without
+    // positions the cache cannot claim the interleaving and uses the op-log
+    // rule (`FrameLog::start_seq`), which is not what this test is about.
+    log.start_seq = Some(1);
     // A log built from a Hub carries the merge anchors it recorded: `q`'s
     // continuing side is `x`, the parent still in the topic it was posted into
     // (RFC 001 §3.4). No `Frame` holds this (#69).

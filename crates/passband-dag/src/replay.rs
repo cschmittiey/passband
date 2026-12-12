@@ -226,7 +226,8 @@ fn apply(space: &mut SpaceState, op: &SignedNamingOp, ctx: OpContext) -> Result<
 
 /// Deterministic order: `prev_op_id` edges first, then `authored_at_ms`, then
 /// `op_id` (RFC 001 §3.6).
-fn deterministic_order(ops_log: &[SignedNamingOp]) -> Vec<usize> {
+#[must_use]
+pub fn deterministic_order(ops_log: &[SignedNamingOp]) -> Vec<usize> {
     let mut positions: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     for (index, op) in ops_log.iter().enumerate() {
         positions.entry(*op.op_id).or_insert(index);

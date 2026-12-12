@@ -237,14 +237,14 @@ impl HubStore {
             .bind(space.0.as_slice())
             .fetch_all(&mut *tx)
             .await?;
-        // The continuing side of every merge. `Frame` carries no field for it
-        // (issue #69), so this table is the only record and has to travel with
-        // the nodes or the client cannot place them (RFC 001 §3.4).
-        let anchors: Vec<(Vec<u8>, Vec<u8>)> =
-            sqlx::query_as("SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1")
-                .bind(space.0.as_slice())
-                .fetch_all(&mut *tx)
-                .await?;
+        // Replay needs the parent chosen at admission, even if later naming
+        // operations reunited the parents and pruned the live merge_homes row.
+        let anchors: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT node_id, continued_parent FROM dag_node_merge_anchors WHERE space_id = $1",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(FrontierSnapshot {
             cursor: cursor_from_row(epoch, seq)?,

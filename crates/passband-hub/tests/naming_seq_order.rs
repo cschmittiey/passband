@@ -73,22 +73,16 @@ async fn try_live_apply(
         })
 }
 
-/// Destroys the Layer 2 rows a replay re-derives from the ops, but keeps the
-/// Hub's own `space_events` / `dag_nodes` and `merge_homes`.
-///
-/// That is a Hub restarting against its own Postgres — the resurrection #131 is
-/// about — so the stored stream still carries its real `seq`s and must replay in
-/// that order.
-///
-/// `merge_homes` is deliberately **kept**, and that is a limit worth stating in
-/// the test rather than papering over: a multi-parent merge's *continuing side*
-/// is a client choice no signature carries (RFC 001 §3.4; the reason `Frame` has
-/// no field for it, #69), so a replay cannot invent it from the signed stream.
-/// Losing that table loses the choice. What the interleaving fixes is everything
-/// else — including that a merge admitted at `seq` n is not retroactively carved
-/// by an op at `seq` n-1.
+/// Drop the derived partition, keeping the signed stream and the separate
+/// admission history. A rebuild must recreate even the live split records.
 async fn wipe_layer2(pool: &PgPool) {
-    for table in ["topic_origins", "topic_leaves", "move_ledger", "topics"] {
+    for table in [
+        "topic_origins",
+        "topic_leaves",
+        "move_ledger",
+        "merge_homes",
+        "topics",
+    ] {
         sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
             .execute(pool)
             .await
@@ -172,6 +166,23 @@ async fn a_rebuild_follows_the_space_seq_order_for_a_dependent_name(pool: PgPool
         &key(),
     );
     live_apply(&store, &carve).await;
+
+    let cursor = store.space_cursor(SPACE).await.unwrap();
+    let repeat = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&carve, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat.cursor, cursor);
+    assert!(repeat.appended.is_empty());
+    assert!(
+        repeat.applied_retry.is_empty(),
+        "already applied, not retried"
+    );
+    assert!(repeat.skipped.is_empty(), "already applied, not skipped");
+    assert!(!repeat.refs_written);
 
     let live = replayed(&pool, SPACE).await;
     let live_topics = topics_of(&live);
@@ -781,6 +792,17 @@ async fn a_split_push_converges_when_the_root_arrives_later(pool: PgPool) {
     );
     let seq_before = store.space_cursor(SPACE).await.unwrap().seq;
 
+    let repeat = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&create, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeat.cursor.seq, seq_before);
+    assert_eq!(repeat.skipped, first.skipped, "one skip per signed op");
+    assert!(repeat.applied_retry.is_empty());
+
     // Split push, part two: the **node** arrives on its own. It is a Layer 1
     // write — deliberately not `post_root_at`, which would mint a second
     // `CreateTopic` and collide with the one already in the stream.
@@ -823,7 +845,7 @@ async fn a_split_push_converges_when_the_root_arrives_later(pool: PgPool) {
         "exactly one copy of the signed op in the stream, got {}",
         stored.len()
     );
-    let _ = seq_before;
+    assert_eq!(second.applied_retry, vec![*create.op_id]);
 
     // And the converged stream rebuilds to the same partition.
     let live_layer2 = layer2_snapshot(&pool).await;
@@ -951,6 +973,14 @@ async fn a_rebuild_uses_the_anchor_at_the_nodes_own_seq_not_the_final_table(pool
         "precondition: the final merge_homes table no longer holds q's anchor"
     );
 
+    // A fresh client missed the split entirely. It must get the admission
+    // anchor to replay the intervening carve, just like a recovering Hub.
+    let snapshot = store.frontier_snapshot(SPACE, &[]).await.unwrap();
+    assert!(
+        snapshot.merge_anchors.contains(&(q_id, x_id)),
+        "frontier sync lost the original parent of the pruned merge"
+    );
+
     let live_layer2 = layer2_snapshot(&pool).await;
     wipe_layer2(&pool).await;
     let rebuilt = rebuild_from_stored_stream(&store).await;
@@ -982,4 +1012,266 @@ async fn a_rebuild_uses_the_anchor_at_the_nodes_own_seq_not_the_final_table(pool
         live_layer2,
         "a resurrected Hub is byte-identical to the Hub that died"
     );
+
+    // Split again with q outside the run as d's origin. RFC 001 3.4
+    // requires signed parent zero (m), not the old admission anchor x.
+    live_apply(&store, &signed_name(topic(6), m_id, "split")).await;
+    assert_eq!(
+        replayed(&pool, SPACE).await.merge_homes.get(&q_id),
+        Some(&m_id)
+    );
+    let rows = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    assert!(rebuild_from_stored_stream(&store).await.skipped.is_empty());
+    assert_eq!(
+        replayed(&pool, SPACE).await.merge_homes.get(&q_id),
+        Some(&m_id)
+    );
+    assert_eq!(layer2_snapshot(&pool).await, rows);
+    assert!(
+        store
+            .frontier_snapshot(SPACE, &[])
+            .await
+            .unwrap()
+            .merge_anchors
+            .contains(&(q_id, x_id))
+    );
+}
+
+fn signed_name(topic_id: TopicId, top: NodeId, slug: &str) -> SignedNamingOp {
+    sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id,
+            tops: vec![top],
+            slug: slug.into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 5_000,
+        &key(),
+    )
+}
+
+// r[verify req-dag-10]
+#[sqlx::test(migrations = false)]
+async fn a_later_split_cannot_invent_a_post_anchor(pool: PgPool) {
+    let store = store(&pool).await;
+    let (a, _, m) = seeded_space(&store).await;
+    let x = message(SPACE, 3, vec![a], "x");
+    submit_post(&store, SPACE, &x).await.unwrap();
+    let q = message(SPACE, 4, vec![m, node_id(&x.envelope)], "in-topic");
+    let id = node_id(&q.envelope);
+    submit_post(&store, SPACE, &q).await.unwrap();
+    assert!(!replayed(&pool, SPACE).await.merge_homes.contains_key(&id));
+    live_apply(&store, &signed_name(topic(5), id, "d")).await;
+    live_apply(&store, &signed_name(topic(6), m, "split")).await;
+    assert_eq!(replayed(&pool, SPACE).await.merge_homes.get(&id), Some(&m));
+    assert!(
+        store
+            .frontier_snapshot(SPACE, &[])
+            .await
+            .unwrap()
+            .merge_anchors
+            .is_empty(),
+        "a later carve invented a post anchor"
+    );
+    let rows = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    assert!(rebuild_from_stored_stream(&store).await.skipped.is_empty());
+    assert_eq!(layer2_snapshot(&pool).await, rows);
+    assert!(
+        store
+            .frontier_snapshot(SPACE, &[])
+            .await
+            .unwrap()
+            .merge_anchors
+            .is_empty()
+    );
+}
+
+async fn seed_one(store: &HubStore, op: &SignedNamingOp) -> passband_hub::store::SeededNaming {
+    store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(op, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .unwrap()
+}
+
+fn create_op(root: NodeId, topic_id: TopicId, slug: &str) -> SignedNamingOp {
+    sign_op_at(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id,
+            root,
+            slug: slug.into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 1_000,
+        &key(),
+    )
+}
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn late_root_unlocks_the_dependent_suffix_in_one_call(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    let a = node_id(&root.envelope);
+    let create = create_op(a, topic(1), "general");
+    assert_eq!(seed_one(&store, &create).await.skipped, vec![*create.op_id]);
+    submit(&store, SPACE, &root).await.unwrap();
+    let child = message(SPACE, 1, vec![a], "reply");
+    submit(&store, SPACE, &child).await.unwrap();
+    let carve = signed_name(topic(2), node_id(&child.envelope), "branch");
+    let result = seed_one(&store, &carve).await;
+    assert!(
+        result.skipped.is_empty(),
+        "dependent Name skipped: {result:?}"
+    );
+    assert_eq!(result.applied_retry, vec![*create.op_id]);
+    assert_eq!(result.appended, vec![*carve.op_id]);
+    assert_eq!(store.naming_log(SPACE).await.unwrap(), vec![create, carve]);
+    let state = replayed(&pool, SPACE).await;
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&node_id(&child.envelope)),
+        Some(topic(2))
+    );
+    let rows = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    assert!(rebuild_from_stored_stream(&store).await.skipped.is_empty());
+    assert_eq!(layer2_snapshot(&pool).await, rows);
+}
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn unrelated_writes_do_not_report_a_converged_retry_again(pool: PgPool) {
+    let store = store(&pool).await;
+    seeded_space(&store).await;
+    let other = message(SPACE, 3, vec![], "other");
+    let create = create_op(node_id(&other.envelope), topic(2), "other");
+    assert_eq!(seed_one(&store, &create).await.skipped, vec![*create.op_id]);
+    submit(&store, SPACE, &other).await.unwrap();
+    assert_eq!(
+        rebuild_from_stored_stream(&store).await.applied_retry,
+        vec![*create.op_id]
+    );
+    let rename = sign_op_at(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "lobby".into(),
+        },
+        T0 + 7_000,
+        &key(),
+    );
+    let result = seed_one(&store, &rename).await;
+    assert!(result.refs_written);
+    assert!(
+        result.applied_retry.is_empty(),
+        "old retry reported again: {result:?}"
+    );
+}
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn a_retried_move_can_consume_its_carved_source(pool: PgPool) {
+    let store = store(&pool).await;
+    let (_, b, _) = seeded_space(&store).await;
+    live_apply(&store, &signed_name(topic(2), b, "branch")).await;
+    let relocate = sign_op_at(
+        SPACE,
+        NamingOpKind::Move {
+            tops: vec![b],
+            dest_topic: topic(3),
+        },
+        T0 + 6_000,
+        &key(),
+    );
+    assert_eq!(
+        seed_one(&store, &relocate).await.skipped,
+        vec![*relocate.op_id]
+    );
+    let other = message(SPACE, 3, vec![], "other");
+    submit(&store, SPACE, &other).await.unwrap();
+    let dest = create_op(node_id(&other.envelope), topic(3), "dest");
+    let result = seed_one(&store, &dest).await;
+    assert_eq!(result.applied_retry, vec![*relocate.op_id]);
+    assert!(result.skipped.is_empty());
+    let state = replayed(&pool, SPACE).await;
+    assert!(!state.topics.contains_key(&topic(2)));
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&b),
+        Some(topic(3))
+    );
+    let rows = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    assert!(rebuild_from_stored_stream(&store).await.skipped.is_empty());
+    assert_eq!(layer2_snapshot(&pool).await, rows);
+}
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn an_unname_uploaded_before_its_name_survives_a_rebuild(pool: PgPool) {
+    let store = store(&pool).await;
+    let (_, b, _) = seeded_space(&store).await;
+    let unname = |time| {
+        sign_op_at(
+            SPACE,
+            NamingOpKind::Unname { topic_id: topic(2) },
+            T0 + time,
+            &key(),
+        )
+    };
+    let early = unname(6_000);
+    let first = seed_one(&store, &early).await;
+    let carve = signed_name(topic(2), b, "branch");
+    let second = seed_one(&store, &carve).await;
+    let state = replayed(&pool, SPACE).await;
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&b),
+        Some(topic(1))
+    );
+    assert!(!state.topics.contains_key(&topic(2)));
+    assert_eq!(first.skipped, vec![*early.op_id]);
+    assert!(second.skipped.is_empty());
+    let rows = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    assert!(rebuild_from_stored_stream(&store).await.skipped.is_empty());
+    assert_eq!(layer2_snapshot(&pool).await, rows);
+    // A distinct Unname after dissolution has nothing left to wait for.
+    assert!(seed_one(&store, &unname(7_000)).await.skipped.is_empty());
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn freeing_a_slug_does_not_resurrect_a_refused_claim(pool: PgPool) {
+    let store = store(&pool).await;
+    let (_, b, _) = seeded_space(&store).await;
+    let claim = signed_name(topic(2), b, "general");
+    assert_eq!(seed_one(&store, &claim).await.skipped, vec![*claim.op_id]);
+    let release = sign_op_at(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "lobby".into(),
+        },
+        T0 + 7_000,
+        &key(),
+    );
+    let result = seed_one(&store, &release).await;
+    assert_eq!(result.skipped, vec![*claim.op_id]);
+    assert!(result.applied_retry.is_empty());
+    assert!(!replayed(&pool, SPACE).await.topics.contains_key(&topic(2)));
+    wipe_layer2(&pool).await;
+    assert_eq!(
+        rebuild_from_stored_stream(&store).await.skipped,
+        vec![*claim.op_id]
+    );
+    assert!(!replayed(&pool, SPACE).await.topics.contains_key(&topic(2)));
 }

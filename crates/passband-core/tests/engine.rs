@@ -835,6 +835,110 @@ fn a_short_frontier_reply_never_advances_the_cursor_past_what_it_delivered() {
 }
 
 #[test]
+fn a_short_frontier_reply_reprojects_a_node_sequenced_before_a_carve() {
+    // `q` merges `m` and `x` while both sit in `general`, then `Name([m])`
+    // splits them. A trimmed first reply carries the carve but not `q`; the
+    // second reply delivers `q` at its earlier `seq`. The carve must see `q`,
+    // exactly as it did on the Hub, or `q` is left split with no home.
+    let general = topic(0x6e);
+    let carved = topic(0x6f);
+    let hub = FakeHub::new(5_000);
+    let root = hub.publish(&foreign(vec![], 70_000, "root"));
+    hub.publish_op(create_topic(general, root, "general", 1_700_005_000_000));
+    let x = hub.publish(&foreign(vec![root], 70_001, "x"));
+    let m = hub.publish(&foreign(vec![root], 70_002, "m"));
+    let mut parents = vec![m, x];
+    parents.sort();
+    let q = hub.publish(&foreign(parents, 70_003, "q"));
+    hub.publish_op(naming_op(
+        None,
+        1_700_005_000_001,
+        NamingOpKind::Name {
+            topic_id: carved,
+            tops: vec![m],
+            slug: "c".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+
+    let mut continuous = core_with(31);
+    continuous.sync(&hub).expect("continuous");
+    assert!(
+        continuous
+            .ownership_defects(SPACE)
+            .expect("defects")
+            .is_empty(),
+        "precondition: one full reply places q"
+    );
+
+    let mut client = core_with(32);
+    hub.state.borrow_mut().trim_frontier = Some(3);
+    let result = client.sync(&hub).expect("trimmed");
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    assert_eq!(result.spaces[0].path, SyncPath::FrontierDiff);
+    let defects = client.ownership_defects(SPACE).expect("defects");
+    assert!(
+        defects.is_empty(),
+        "q arrived late and was never seated: {defects:?}"
+    );
+    assert_same_state(&continuous, &client, &[general, carved], "trimmed frontier");
+    let _ = q;
+}
+
+/// Release-mode cost of the client replay (#131 round 5). Reported, not
+/// gated; the `REQ-SYN-03` tests above are the gate.
+#[test]
+#[ignore = "timing report: cargo test --release -p passband-core --test engine -- --ignored --nocapture"]
+fn timing_replay_over_a_1000_message_space() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x67);
+    let tip = seed_room(&hub, 1_000, general);
+    let mut client = core_with(41);
+    let started = Instant::now();
+    client.sync(&hub).expect("cold");
+    println!(
+        "cold sync, 1,000 messages + CreateTopic: {:?}",
+        started.elapsed()
+    );
+
+    // A late carve of an early reply: its closure is almost the whole room.
+    let early = client.cache().linear_stream(SPACE).expect("stream")[10];
+    hub.publish_op(naming_op(
+        None,
+        1_800_000_000_000,
+        NamingOpKind::Name {
+            topic_id: topic(0x68),
+            tops: vec![early],
+            slug: "late".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let started = Instant::now();
+    client.sync(&hub).expect("late op delta");
+    println!(
+        "one-frame delta, late Name over 1,000 messages: {:?}",
+        started.elapsed()
+    );
+
+    hub.publish(&foreign(vec![tip], 90_000, "one more"));
+    let started = Instant::now();
+    client.sync(&hub).expect("message delta");
+    println!("one-frame delta, one new message: {:?}", started.elapsed());
+
+    let started = Instant::now();
+    client
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: general,
+                slug: "lobby".to_owned(),
+            },
+        )
+        .expect("local rename");
+    println!("local Rename over 1,000 messages: {:?}", started.elapsed());
+}
+
+#[test]
 fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
     let hub = FakeHub::new(5_000);
     let general = topic(0x6d);
@@ -1955,6 +2059,22 @@ fn a_crash_mid_flush_posts_every_draft_exactly_once_after_reopen() {
         ids[1..].to_vec()
     );
     assert_eq!(core.cache().outbox_len().expect("len"), 0);
+
+    // The retry ack has no position, but the next fresh ack does. Inspect
+    // the durable mirror before any later delta could repair a missing seq.
+    let db = rusqlite::Connection::open(&path).expect("mirror");
+    assert!(report.acked[0].seq.is_none());
+    assert!(report.acked[1].seq.is_some());
+    for ack in &report.acked {
+        let stored: Option<u64> = db
+            .query_row(
+                "SELECT stream_seq FROM nodes WHERE node_id = ?1",
+                [ack.node_id.0.as_slice()],
+                |row| row.get(0),
+            )
+            .expect("mirrored node");
+        assert_eq!(stored, ack.seq, "the mirror lost the Hub ack position");
+    }
 
     // Exactly once on the Hub, and the retry carried byte-identical bytes.
     let frames = hub.frames();

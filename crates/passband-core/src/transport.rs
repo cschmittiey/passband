@@ -71,10 +71,9 @@ pub struct FrontierReply {
     ///
     /// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
     /// (RFC 001 §3.6), so a reply that hands over the two lists separately has
-    /// thrown away the only thing that says whether a node was posted before or
-    /// after a carve. This vector puts it back: `frames[i]` is the frame at
-    /// position `i` in the Space's stream, merging `missing_from_client` and
-    /// `naming_ops` into the order they actually had.
+    /// lost the interleaving. Each entry here pairs a frame with its actual
+    /// position, which can differ from its batch index because the diff
+    /// omits nodes the client holds.
     ///
     /// Empty means the transport could not supply positions — the reply then
     /// takes the seq-less recovery shape, which is honest but can place a node
@@ -87,9 +86,8 @@ pub struct FrontierReply {
     /// A multi-parent merge's continuing side is a client choice that no
     /// signature carries, so `Frame` has no field for it (issue #69) and no
     /// replay can invent it: without these rows a merge has parents in two
-    /// topics and `ownership::resolve` answers `SplitWithoutMergeHome`. They are
-    /// Layer 2 the Hub must deliver with the log (RFC 003 §2.3), not an
-    /// optimisation.
+    /// topics and `ownership::resolve` answers `SplitWithoutMergeHome`. These
+    /// are the choices at admission, not the live Layer 2 split records.
     pub merge_anchors: Vec<(NodeId, NodeId)>,
 }
 

@@ -25,8 +25,8 @@ use crate::PendingWrite;
 use crate::engine::{Core, Draft, EntryStatus, NodeSigner, SystemEnvironment, TimelineEntry};
 use crate::search::payload_text;
 use crate::transport::{
-    FrontierFrame, FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost,
-    SubmitOutcome, SyncReply, TransportError,
+    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError,
 };
 use crate::{CoreError, SpaceConfig, wire};
 
@@ -244,13 +244,9 @@ pub struct FfiLeaf {
 /// The Hub's frontier reply.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiFrontierReply {
-    /// One frame batch holding the Hub's reply **in its own stream order**.
-    ///
-    /// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
-    /// (RFC 001 §3.6), so the order of the frames in this batch is the order
-    /// the Hub sequenced them — nodes and naming ops interleaved, not nodes
-    /// followed by the log. A shell must forward the batch bytes as given and
-    /// must not re-split them into two lists (#131).
+    /// Forward the Hub's frame batch unchanged. Its relative order does not
+    /// supply absolute positions for a sparse diff, so the adapter uses
+    /// recovery rather than recording batch offsets as Hub sequence numbers.
     pub batch: Vec<u8>,
     /// 32-byte ids of client leaves the Hub never stored.
     pub missing_from_hub: Vec<Vec<u8>>,
@@ -444,19 +440,9 @@ impl HubTransport for TransportAdapter<'_> {
             .map_err(unavailable)?;
         let mut missing_from_client = Vec::new();
         let mut naming_ops = Vec::new();
-        let mut stream = Vec::new();
-        for (index, frame) in wire::decode_batch(&reply.batch)
-            .map_err(malformed)?
-            .into_iter()
-            .enumerate()
-        {
-            // The batch is in the Hub's stream order, so its index is the order.
-            // The engine only needs *a* consistent order here: it applies the
-            // frames as given whenever the reply carries positions.
-            stream.push(FrontierFrame {
-                seq: index as u64 + 1,
-                frame: frame.clone(),
-            });
+        // A diff omits already-held nodes. Neither batch offsets nor the end
+        // cursor tell us the positions of the remaining frames.
+        for frame in wire::decode_batch(&reply.batch).map_err(malformed)? {
             match frame {
                 Frame::Node(node) => missing_from_client.push(node),
                 Frame::NamingOp(op) => naming_ops.push(op),
@@ -473,12 +459,9 @@ impl HubTransport for TransportAdapter<'_> {
             missing_from_hub,
             naming_ops,
             current: reply.current.into(),
-            stream,
-            // The FFI frontier record carries no anchors today: the Hub's
-            // `merge_homes` rows are not in the frame batch, so a shell that
-            // needs them has to pass them through the record (tracked with the
-            // same wire gap as the frontier exchange itself, #69). An empty
-            // list is the honest answer here, not a fabricated one.
+            // This record carries neither individual positions nor admission
+            // anchors (#69). Keep the cursor, but use seq-less recovery.
+            stream: Vec::new(),
             merge_anchors: Vec::new(),
         })
     }
@@ -1573,5 +1556,54 @@ impl PassbandCore {
                 .map(|s| s.outcome.naming_ops as u64)
                 .sum(),
         })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod fixtures;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::frontier_frames_with_seqs;
+
+    struct Shell(FfiFrontierReply);
+
+    impl FfiTransport for Shell {
+        fn frontier(&self, _: Vec<u8>, _: Vec<FfiLeaf>) -> Result<FfiFrontierReply, FfiError> {
+            Ok(self.0.clone())
+        }
+        fn plan_sync(&self, _: Vec<u8>, _: Option<FfiCursor>) -> Result<FfiSyncReply, FfiError> {
+            unreachable!()
+        }
+        fn submit(
+            &self,
+            _: Vec<u8>,
+            _: Option<FfiPostTarget>,
+        ) -> Result<FfiSubmitOutcome, FfiError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn partial_frontier_batch_offsets_are_not_space_positions() {
+        let root = fixtures::node(vec![], NodeKind::Message, 1, "root", 100);
+        let create = fixtures::create_topic_op(fixtures::topic(1), fixtures::id(&root), 200);
+        let frames = vec![Frame::Node(root), Frame::NamingOp(create)];
+        let shell = Shell(FfiFrontierReply {
+            batch: wire::encode_batch(&frames),
+            missing_from_hub: vec![vec![3; 32]],
+            current: FfiCursor { epoch: 4, seq: 93 },
+        });
+        let reply = TransportAdapter(&shell)
+            .frontier(fixtures::SPACE, &FrontierRequest::default())
+            .unwrap();
+        assert_eq!(reply.current.seq, 93);
+        assert_eq!(reply.missing_from_hub, vec![NodeId([3; 32])]);
+        let (decoded, ordered, positions) = frontier_frames_with_seqs(&reply);
+        assert_eq!(decoded, frames);
+        assert!(positions.is_empty(), "invented positions: {positions:?}");
+        assert!(!ordered);
     }
 }

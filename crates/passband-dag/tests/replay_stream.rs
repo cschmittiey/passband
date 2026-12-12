@@ -202,3 +202,87 @@ fn replaying_a_stream_twice_changes_nothing() {
         "the op log replays to the same applied set: {second:?}"
     );
 }
+
+/// Applies `steps` one at a time the way live admission does: every reply goes
+/// through `post` at its own position. This is the oracle for the replay's
+/// shortcut for plain replies, which skips `post`'s per-node `resolve`.
+fn admit_one_by_one(steps: &[StreamStep]) -> (SpaceState, Vec<passband_proto::NodeId>) {
+    let mut live = SpaceState::new();
+    let mut deferred = Vec::new();
+    for step in steps {
+        match step {
+            StreamStep::Node {
+                header,
+                merge_anchor,
+            } => {
+                if header.parents.is_empty() {
+                    live.nodes.insert(header.node_id, header.clone());
+                    continue;
+                }
+                let target = match merge_anchor {
+                    Some(anchor) => passband_dag::ownership::resolve(&live).home_of(anchor),
+                    None => passband_dag::placement_of(&live, &header.parents).ok(),
+                };
+                match target {
+                    Some(topic) => {
+                        post(&mut live, header.clone(), PostTarget::Topic(topic))
+                            .expect("a live reply is admitted");
+                    },
+                    None => {
+                        live.nodes.insert(header.node_id, header.clone());
+                        deferred.push(header.node_id);
+                    },
+                }
+            },
+            StreamStep::Naming(op) => {
+                let report = replay_seq(&mut live, std::slice::from_ref(op.as_ref()))
+                    .expect("the op replays");
+                assert!(report.skipped.is_empty(), "{report:?}");
+            },
+        }
+    }
+    (live, deferred)
+}
+
+// r[verify req-dag-13]
+#[test]
+fn the_plain_reply_shortcut_matches_post_by_post_admission() {
+    // Single-parent replies, a same-topic merge, a carve, an anchored
+    // cross-topic merge after it, replies into the carved topic, and a run
+    // deferred until the `CreateTopic` that seats its root.
+    let steps = vec![
+        reply_step(1, &[], 1_000),
+        StreamStep::naming(create_topic(tid(1), 1, "general")),
+        reply_step(2, &[1], 1_100),
+        reply_step(3, &[1], 1_200),
+        reply_step(5, &[2], 1_210),
+        reply_step(6, &[2, 5], 1_220),
+        reply_step(7, &[3], 1_230),
+        StreamStep::naming(carve()),
+        StreamStep::merge(
+            NodeHeader::topology(nid(4), vec![nid(3), nid(2)], NodeKind::Message, 1_400),
+            nid(2),
+        ),
+        reply_step(8, &[4], 1_500),
+        reply_step(9, &[7], 1_510),
+        reply_step(10, &[6, 8], 1_520),
+        reply_step(20, &[], 1_600),
+        reply_step(21, &[20], 1_610),
+        reply_step(22, &[21], 1_620),
+        StreamStep::naming(create_topic(tid(2), 20, "side")),
+        reply_step(23, &[22], 1_700),
+    ];
+    let (expected, deferred) = admit_one_by_one(&steps);
+    let mut replayed = SpaceState::new();
+    let (report, _) = passband_dag::stream::replay_healed_stream(&mut replayed, &steps, |_, _| {});
+    assert!(report.refused.is_empty(), "{report:?}");
+    assert_eq!(
+        report.deferred, deferred,
+        "the same replies wait for a home"
+    );
+    assert_eq!(
+        replayed, expected,
+        "the shortcut must leave exactly the state post-by-post admission does, leaves included"
+    );
+    assert!(!expected.topics[&tid(1)].leaves.is_empty());
+}

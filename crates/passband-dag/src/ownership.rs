@@ -140,16 +140,27 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
         .filter(|id| !home.contains_key(id))
         .copied()
         .collect();
-    let mut ready: BTreeSet<NodeId> = pending
-        .iter()
-        .filter(|id| {
-            topology[*id]
-                .parents
-                .iter()
-                .all(|parent| home.contains_key(parent) || !topology.contains_key(parent))
-        })
-        .copied()
-        .collect();
+    // A node is ready once every topology parent has a home. Count the parents
+    // still owed and index them by parent, so homing a node only revisits its
+    // own children. Rescanning every pending node after each pop made this pass
+    // quadratic, and stream replay runs it several times per post (#131).
+    let mut owed: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut ready: BTreeSet<NodeId> = BTreeSet::new();
+    for id in &pending {
+        let mut missing = 0;
+        for parent in &topology[id].parents {
+            if !home.contains_key(parent) && topology.contains_key(parent) {
+                missing += 1;
+                children.entry(*parent).or_default().push(*id);
+            }
+        }
+        if missing == 0 {
+            ready.insert(*id);
+        } else {
+            owed.insert(*id, missing);
+        }
+    }
 
     while let Some(node_id) = ready.pop_first() {
         pending.remove(&node_id);
@@ -157,18 +168,19 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
         match choose_home(space, node_id, &header.parents, &home) {
             Ok(topic) => {
                 home.insert(node_id, topic);
+                // Only a homed parent releases a child; a defective one never
+                // does, so its descendants stay unreachable.
+                for child in children.get(&node_id).into_iter().flatten() {
+                    if let Some(count) = owed.get_mut(child) {
+                        *count -= 1;
+                        if *count == 0 {
+                            owed.remove(child);
+                            ready.insert(*child);
+                        }
+                    }
+                }
             },
             Err(defect) => defects.push(defect),
-        }
-        // Children that are now fully resolvable.
-        for candidate in pending.iter().copied().collect::<Vec<_>>() {
-            if topology[&candidate]
-                .parents
-                .iter()
-                .all(|parent| home.contains_key(parent) || !topology.contains_key(parent))
-            {
-                ready.insert(candidate);
-            }
         }
     }
 
@@ -192,6 +204,32 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
 
     let ownership = Ownership { home, annotations };
     Resolution { ownership, defects }
+}
+
+/// Extends an already-resolved partition with one node just appended to
+/// `space`, returning its home.
+///
+/// Only for a node that is not an origin and has no children yet: appending
+/// such a node moves no other node's home, so `resolve(space)` would return
+/// `ownership` plus exactly this entry. The rules are [`resolve`]'s own (the
+/// node waits for every topology parent, then `choose_home`), so there is still
+/// one definition of the partition (AGENTS.md rule 2).
+pub(crate) fn extend(
+    ownership: &mut Ownership,
+    space: &SpaceState,
+    node: NodeId,
+) -> Option<TopicId> {
+    let header = space.nodes.get(&node)?;
+    let waiting = header.parents.iter().any(|parent| {
+        !ownership.home.contains_key(parent)
+            && space.nodes.get(parent).is_some_and(|p| !p.is_annotation())
+    });
+    if waiting {
+        return None;
+    }
+    let topic = choose_home(space, node, &header.parents, &ownership.home).ok()?;
+    ownership.home.insert(node, topic);
+    Some(topic)
 }
 
 /// Applies rules 2 and 3 to one non-origin node.

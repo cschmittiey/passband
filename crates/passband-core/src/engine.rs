@@ -619,29 +619,35 @@ impl Core {
             .sign(&record.signing_message())
             .map_err(CoreError::Signer)?;
         // Stored, verified-by-construction, and applied through the cache's
-        // replay. `AlreadyPresent`/`Skipped` both mean the partition already
-        // reflects it, which is still the success the probe predicted.
-        // Applied here before the Hub sequenced it, so its storage position is
-        // not a stream position (RFC 001 §3.6, #131).
-        let _ = self
-            .cache
-            .ingest_naming_op(&record, crate::NamingOrder::Recovery)?;
-        // `ingest_naming_op` only says the op was stored: an op the replay
-        // skipped reports `Skipped`, and replying `Applied` to one would be the
-        // silent divergence this path exists to prevent. So the resulting
-        // partition is compared with the one the check predicted, exactly
-        // (REQ-DAG-13). A legitimately effect-free op — renaming a topic to the
-        // slug it already has — predicts no change and stays a success.
-        let after = self.cache.space_state(space)?;
-        if after.topics != predicted.topics
-            || after.move_ledger != predicted.move_ledger
-            || after.merge_homes != predicted.merge_homes
-        {
-            return Err(CoreError::Corrupt(
-                "the signed naming op does not reproduce the partition it was checked against"
-                    .to_owned(),
-            ));
-        }
+        // replay. The Hub has not sequenced it, so it is a local op: the cache
+        // runs it after everything it holds from the Hub, which is the state
+        // `predicted` was computed on, whatever this device's clock says
+        // (RFC 001 §3.6, #131). `AlreadyPresent`/`Skipped` both mean the
+        // partition already reflects it, which is still the success the probe
+        // predicted.
+        //
+        // One savepoint: a mismatch below must leave no row behind.
+        self.cache.atomically(|cache| {
+            let _ = cache.ingest_naming_op(&record, crate::NamingOrder::Local)?;
+            // `ingest_naming_op` only says the op was stored: an op the replay
+            // skipped reports `Skipped`, and replying `Applied` to one would be
+            // the silent divergence this path exists to prevent. So the
+            // resulting partition is compared with the one the check
+            // predicted, exactly (REQ-DAG-13). A legitimately effect-free op —
+            // renaming a topic to the slug it already has — predicts no change
+            // and stays a success.
+            let after = cache.space_state(space)?;
+            if after.topics != predicted.topics
+                || after.move_ledger != predicted.move_ledger
+                || after.merge_homes != predicted.merge_homes
+            {
+                return Err(CoreError::Corrupt(
+                    "the signed naming op does not reproduce the partition it was checked against"
+                        .to_owned(),
+                ));
+            }
+            Ok(())
+        })?;
         Ok(touched)
     }
 
@@ -894,7 +900,7 @@ impl Core {
                     // leaves a row whose node is already mirrored: the
                     // timeline hides it, and the next flush resubmits the same
                     // bytes, which the Hub dedupes.
-                    if let Err(error) = self.cache.ingest_node(wire) {
+                    if let Err(error) = self.cache.ingest_node_at(wire, seq) {
                         // The Hub holds it but the mirror cannot store it
                         // yet: leave the row (the next flush retries the same
                         // bytes), but count the failure so the shell shows
@@ -994,8 +1000,6 @@ impl Core {
                 if u64::try_from(frames.len()).ok() != Some(current.seq - from.seq) {
                     return Err(protocol("delta batch does not cover the gap exactly"));
                 }
-                // A delta batch is exactly the missed sequence numbers in
-                // order, so these positions are the Space's `seq` order.
                 // A delta batch is exactly the missed sequence numbers in order,
                 // so frame `i` sits at `from.seq + 1 + i`.
                 let start_seq = Some(from.seq.saturating_add(1));

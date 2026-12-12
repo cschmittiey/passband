@@ -48,13 +48,9 @@ pub struct FrameLog {
     pub cursor: Option<StreamCursor>,
     /// Whether `frames` is the Space's `seq` order (RFC 001 §3.6).
     ///
-    /// A delta batch is (`REQ-SYN-02`: exactly the missed sequence numbers, in
-    /// order). A `FrontierReply` is **not**: it hands over nodes and the naming
-    /// log as two lists with no interleaving, and `causal_order` re-sorts the
-    /// nodes topologically. Nor is an archive whose frame order is whatever the
-    /// exporter wrote. So the log says which it is instead of the cache assuming,
-    /// and a `false` log replays its ops under the seq-less recovery rule
-    /// (RFC 003 §1.4).
+    /// True for exact deltas and frontier replies carrying Hub positions.
+    /// Unpositioned diffs and unordered archives use causal node ordering
+    /// and deterministic naming recovery (RFC 003 1.4).
     pub stream_ordered: bool,
     /// The Hub `seq` of `frames[0]`, when the log is stream-ordered and the
     /// transport knows where the batch started.
@@ -101,7 +97,7 @@ impl FrameLog {
 
     /// The same log, declared **not** to be in the Hub's `seq` order.
     ///
-    /// Use for a `FrontierReply` (two lists, re-sorted by `causal_order`) or an
+    /// Use for an unpositioned `FrontierReply` or an unordered
     /// archive: the ops must take the recovery order, because the position they
     /// happen to sit at is not the Space's total order.
     #[must_use]
@@ -140,6 +136,18 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
     };
+    // Replays can heal or displace earlier ops. Count from the final rows.
+    let waiting = match log.space {
+        Some(space) => cache.unapplied_ops(space)?,
+        None => BTreeSet::new(),
+    };
+    // Stage every frame, then replay once. A per-frame replay costs a full
+    // pass per frame, and it lets a frame be judged before a node the Hub
+    // sequenced ahead of it has been staged (#131).
+    // `space -> (inputs before the batch, what the batch changed)`.
+    let mut changed: BTreeMap<SpaceId, (crate::Before, crate::Change)> = BTreeMap::new();
+    // `op -> (space, applied before this batch)`.
+    let mut ingested: BTreeMap<[u8; 32], (SpaceId, Option<bool>)> = BTreeMap::new();
     for (index, frame) in log.frames.iter().enumerate() {
         match frame {
             Frame::Node(wire) => {
@@ -153,7 +161,11 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "node belongs to another Space".to_owned(),
                     ));
                 }
-                count(cache.ingest_node_at(wire, order_for(index))?, &mut outcome);
+                let space = wire.envelope.space_id;
+                let before = batch(cache, &mut changed, space)?;
+                let (ingest, change) = cache.stage_node(wire, order_for(index))?;
+                before.1 = before.1.and(change);
+                count(ingest, &mut outcome);
             },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
@@ -168,10 +180,16 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                 } else {
                     crate::NamingOrder::Recovery
                 };
-                match cache.ingest_naming_op_at(op, order, order_for(index))? {
-                    Ingest::Inserted => outcome.naming_ops += 1,
-                    Ingest::AlreadyPresent => outcome.duplicates += 1,
-                    Ingest::Skipped => outcome.skipped_ops += 1,
+                let before = batch(cache, &mut changed, op.space_id)?;
+                let (previous, change) = cache.stage_naming_op(op, order, order_for(index))?;
+                before.1 = before.1.and(change);
+                // A second copy in one log is a duplicate whatever the first
+                // copy's outcome; an unchanged applied op is one too.
+                let unchanged = change == crate::Change::None;
+                if ingested.contains_key(&*op.op_id) || (previous == Some(true) && unchanged) {
+                    outcome.duplicates += 1;
+                } else {
+                    ingested.insert(*op.op_id, (op.space_id, previous));
                 }
             },
             // Stream-control frames carry no state the cache stores. They are
@@ -192,22 +210,10 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             },
         }
     }
-    // An op that arrived ahead of the node it names was stored but not
-    // applied. The batch is fully in now, so give those ops their second
-    // chance rather than leaving a topic missing until the next op shows up.
-    if let Some(space) = log.space
-        && cache.unapplied_op_count(space)? > 0
-    {
-        let applied = usize::try_from(cache.retry_unapplied_ops(space)?).unwrap_or(usize::MAX);
-        outcome.naming_ops = outcome.naming_ops.saturating_add(applied);
-        outcome.skipped_ops = outcome.skipped_ops.saturating_sub(applied);
-    }
-    // The log's merge anchors, written **after** the frames: an anchor names a
-    // node, so it can only be recorded once that node is in the cache. A merge's
+    // The log's merge anchors, staged with the frames: an anchor names a node,
+    // so it can only be recorded once that node is in the cache. A merge's
     // home is not a function of the op order — no signature carries its
-    // continuing side (#69) — so this is the only way to restore it, and because
-    // the row changes the partition the naming log is replayed once more so the
-    // Layer 2 rows agree with the anchors that now exist.
+    // continuing side (#69) — so this admission history is replay input.
     if !log.merge_anchors.is_empty() {
         let space = log
             .space
@@ -215,11 +221,47 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             .ok_or(CoreError::Corrupt(
                 "a log with merge anchors must name its Space".to_owned(),
             ))?;
-        if cache.record_merge_anchors(space, &log.merge_anchors)? > 0 {
-            cache.replay_naming_log(space)?;
+        let before = batch(cache, &mut changed, space)?;
+        if cache.stage_merge_anchors(space, &log.merge_anchors)? > 0 {
+            before.1 = crate::Change::Rewrite;
         }
     }
+    // One replay per Space, after everything is staged. Nothing changed means
+    // the stored projection already is the replay of these inputs.
+    for (space, (before, change)) in &changed {
+        cache.finish_batch(*space, before, *change)?;
+    }
+    for (id, (space, previous)) in &ingested {
+        match cache.naming_op_applied(*space, *id)? {
+            Some(true) if *previous == Some(true) => outcome.duplicates += 1,
+            Some(true) => outcome.naming_ops += 1,
+            _ => outcome.skipped_ops += 1,
+        }
+    }
+    if let Some(space) = log.space {
+        let still = cache.unapplied_ops(space)?;
+        let healed = waiting
+            .iter()
+            .filter(|id| !still.contains(*id) && !ingested.contains_key(*id))
+            .count();
+        outcome.naming_ops = outcome.naming_ops.saturating_add(healed);
+    }
     Ok(outcome)
+}
+
+/// The batch entry for `space`, reading its stored inputs before the first
+/// frame for it is staged.
+fn batch<'a>(
+    cache: &SpaceCache,
+    changed: &'a mut BTreeMap<SpaceId, (crate::Before, crate::Change)>,
+    space: SpaceId,
+) -> Result<&'a mut (crate::Before, crate::Change), CoreError> {
+    match changed.entry(space) {
+        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            Ok(entry.insert((cache.before_batch(space)?, crate::Change::None)))
+        },
+    }
 }
 
 /// The Space a frame belongs to, when it names one.
@@ -241,15 +283,9 @@ fn count(ingest: Ingest, outcome: &mut SyncOutcome) {
     }
 }
 
-/// Node ids in `frames` in causal order, parents first.
-///
-/// A transport can deliver delta frames `seq`-ordered and still see a child
-/// before its parent when two authors' frames interleave; sorting here by the
-/// graph, not by `seq`, is what makes `apply_log` safe on real streams.
-///
-/// Naming ops are emitted last, because they may name nodes in the same batch;
-/// stream-control frames keep their relative order and are emitted after the
-/// nodes, which is safe because none of them mutate the cache.
+/// Orders unpositioned recovery frames, parents before children, then naming
+/// ops and control frames. Never use this on a positioned Hub stream: putting
+/// all posts before all carves would destroy their interleaving.
 ///
 /// # Errors
 /// Returns [`CoreError::Corrupt`] when the frames contain a parent cycle, or a

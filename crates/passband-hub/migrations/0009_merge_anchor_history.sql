@@ -32,10 +32,13 @@ CREATE TABLE dag_node_merge_anchors (
     PRIMARY KEY (space_id, node_id)
 );
 
--- Backfill from the projection: for a Space that has never pruned an anchor the
--- two agree exactly, so this restores history up to the migration without
--- inventing anything. Anchors already pruned are not recoverable from this
--- database and are not guessed at — see the note in `load_stream`.
+-- Only backfill when no later naming event could have created or changed
+-- the split. A current projection alone is not evidence of admission; older
+-- ambiguous or pruned placements cannot be recovered from signed nodes (#69).
 INSERT INTO dag_node_merge_anchors (space_id, node_id, continued_parent)
-SELECT space_id, node_id, continued_parent FROM merge_homes
-ON CONFLICT DO NOTHING;
+SELECT m.space_id, m.node_id, m.continued_parent
+FROM merge_homes m JOIN dag_nodes n USING (space_id, node_id)
+WHERE NOT EXISTS (
+    SELECT 1 FROM space_events e
+    WHERE e.space_id = m.space_id AND e.event_kind = 1 AND e.seq > n.seq
+);
