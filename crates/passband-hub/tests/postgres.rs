@@ -1318,8 +1318,12 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     // is what makes authority reconstructible from the log), 0006 the exact Hub
     // clock each governance verdict ran on (so a rebuild re-judges a row at the
     // same millisecond the live verdict did, not at PostgreSQL's later
-    // transaction-start `created_at`).
-    assert_eq!(first.len(), 6);
+    // transaction-start `created_at`), 0009 the append-only merge-anchor history
+    // a rebuild reads instead of the pruned `merge_homes` projection (#131).
+    //
+    // 0007/0008 belong to PR #144's public-reader work; `sqlx` keys migrations by
+    // the integer prefix, so this one takes 0009 and lands after them.
+    assert_eq!(first.len(), 7);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 
@@ -1336,6 +1340,7 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
             "blob_refs",
             "blobs",
             "dag_edges",
+            "dag_node_merge_anchors",
             "dag_nodes",
             "merge_homes",
             "mls_commits",

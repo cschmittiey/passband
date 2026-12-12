@@ -40,7 +40,7 @@ use crate::search::SearchHit;
 use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{
     FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
-    TransportError, frontier_frames,
+    TransportError, frontier_frames_with_seqs,
 };
 use crate::{SpaceCache, SpaceConfig};
 
@@ -996,11 +996,16 @@ impl Core {
                 }
                 // A delta batch is exactly the missed sequence numbers in
                 // order, so these positions are the Space's `seq` order.
+                // A delta batch is exactly the missed sequence numbers in order,
+                // so frame `i` sits at `from.seq + 1 + i`.
+                let start_seq = Some(from.seq.saturating_add(1));
                 let log = FrameLog {
                     space: Some(space),
                     frames,
                     cursor: Some(current.clone()),
                     stream_ordered: true,
+                    start_seq,
+                    frame_seqs: Vec::new(),
                     // A delta batch is the Hub's own frames; a merge anchor is
                     // not in any of them (#69), so the cache keeps the rows it
                     // already has and none are claimed here.
@@ -1047,7 +1052,7 @@ impl Core {
                     // writes (RFC 001 §3.6). A reply that carries no positions
                     // is the legacy two-list shape, and re-sorting it is the only
                     // honest thing left (RFC 003 §1.4).
-                    let (frames, stream_ordered) = frontier_frames(&reply);
+                    let (frames, stream_ordered, frame_seqs) = frontier_frames_with_seqs(&reply);
                     cursor = reply.current;
                     if frames.is_empty() {
                         break;
@@ -1059,6 +1064,8 @@ impl Core {
                             frames,
                             cursor: None,
                             stream_ordered: true,
+                            start_seq: frame_seqs.first().copied(),
+                            frame_seqs: frame_seqs.clone(),
                             merge_anchors: anchors.clone(),
                         }
                     } else {
@@ -1067,6 +1074,8 @@ impl Core {
                             frames: causal_order(&self.cache, &frames)?,
                             cursor: None,
                             stream_ordered: false,
+                            start_seq: None,
+                            frame_seqs: Vec::new(),
                             merge_anchors: anchors.clone(),
                         }
                     };

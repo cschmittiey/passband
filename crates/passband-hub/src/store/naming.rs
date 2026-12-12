@@ -743,7 +743,7 @@ impl HubStore {
         {
             if let Some(op) = stored_ops
                 .iter()
-                .map(|op| *op)
+                .copied()
                 .chain(fresh_ops.iter())
                 .find(|op| op.op_id.as_slice() == op_id.as_slice())
             {
@@ -1134,8 +1134,10 @@ fn usable_as_new(op: &SignedNamingOp, before: &passband_dag::SpaceState) -> bool
     match &op.op {
         NamingOpKind::CreateTopic { topic_id, .. } | NamingOpKind::Name { topic_id, .. } => {
             !before.topics.contains_key(topic_id)
-        }
-        NamingOpKind::Rename { .. } | NamingOpKind::Unname { .. } | NamingOpKind::Move { .. } => true,
+        },
+        NamingOpKind::Rename { .. } | NamingOpKind::Unname { .. } | NamingOpKind::Move { .. } => {
+            true
+        },
     }
 }
 

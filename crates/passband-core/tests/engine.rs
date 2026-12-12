@@ -719,6 +719,8 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     };
     let replayed = fresh.replay(&log).expect("replay");
@@ -846,6 +848,8 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::NamingOp(op.clone())],
         cursor: None,
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     };
     let outcome = core.replay(&first).expect("op first");
@@ -855,6 +859,8 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
         cursor: None,
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     };
     core.replay(&second).expect("node second");
@@ -881,6 +887,8 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: hub.frames(),
         cursor: None,
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     };
     core.replay(&seeded).expect("seed");
@@ -897,6 +905,8 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: vec![Frame::Node(header.clone())],
         cursor: None,
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     })
     .expect("header");
@@ -905,6 +915,8 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: vec![Frame::Node(full.clone())],
         cursor: None,
         stream_ordered: true,
+        start_seq: None,
+        frame_seqs: Vec::new(),
         merge_anchors: Vec::new(),
     })
     .expect("body");
@@ -915,6 +927,8 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             frames: vec![Frame::Node(full), Frame::Node(header)],
             cursor: None,
             stream_ordered: true,
+            start_seq: None,
+            frame_seqs: Vec::new(),
             merge_anchors: Vec::new(),
         })
         .expect("body first");

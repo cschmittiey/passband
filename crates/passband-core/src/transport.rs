@@ -106,15 +106,28 @@ pub struct FrontierFrame {
     pub frame: Frame,
 }
 
-/// The ordered frames a frontier exchange delivered, from either shape.
+/// The ordered frames a frontier exchange delivered, from either shape, plus each
+/// frame's Hub `seq` when the reply carried one.
 ///
 /// A reply with [`FrontierReply::stream`] is already one interleaved order and
-/// is returned as given. A reply without it is the legacy two-list shape: nodes
-/// first, then the naming log, which is the *recovery* order (RFC 003 §1.4).
+/// is returned as given, with its positions. A reply without it is the legacy
+/// two-list shape: nodes first, then the naming log, which is the *recovery*
+/// order (RFC 003 §1.4) and carries no positions.
 ///
 /// The returned flag says which one the caller got, so a caller cannot mistake
 /// a recovery-shaped reply for a stream.
 pub fn frontier_frames(reply: &FrontierReply) -> (Vec<Frame>, bool) {
+    let (frames, ordered, _) = frontier_frames_with_seqs(reply);
+    (frames, ordered)
+}
+
+/// [`frontier_frames`], also returning one Hub `seq` per frame.
+///
+/// Empty `seqs` means the frames carry no positions. A frontier reply is not a
+/// contiguous run — it holds only what the client is missing — so per-frame
+/// positions are the only way a client can record where each one sits, which is
+/// what makes its catch-up replay interleaved instead of nodes-first (#131).
+pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Vec<u64>) {
     if reply.stream.is_empty()
         && (!reply.missing_from_client.is_empty() || !reply.naming_ops.is_empty())
     {
@@ -125,11 +138,16 @@ pub fn frontier_frames(reply: &FrontierReply) -> (Vec<Frame>, bool) {
             .map(Frame::Node)
             .collect();
         frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
-        return (frames, false);
+        return (frames, false, Vec::new());
     }
     let mut ordered = reply.stream.clone();
     ordered.sort_by_key(|entry| entry.seq);
-    (ordered.into_iter().map(|entry| entry.frame).collect(), true)
+    let seqs = ordered.iter().map(|entry| entry.seq).collect();
+    (
+        ordered.into_iter().map(|entry| entry.frame).collect(),
+        true,
+        seqs,
+    )
 }
 
 /// The Hub's verdict on one submitted node.

@@ -815,7 +815,10 @@ async fn a_split_push_converges_when_the_root_arrives_later(pool: PgPool) {
         .map(|op| op.op_id.into())
         .collect();
     assert_eq!(
-        stored.iter().filter(|id| **id == Into::<[u8; 32]>::into(create.op_id)).count(),
+        stored
+            .iter()
+            .filter(|id| **id == Into::<[u8; 32]>::into(create.op_id))
+            .count(),
         1,
         "exactly one copy of the signed op in the stream, got {}",
         stored.len()
@@ -937,13 +940,12 @@ async fn a_rebuild_uses_the_anchor_at_the_nodes_own_seq_not_the_final_table(pool
         "live: q was carved into d while its parents were still split"
     );
 
-    let live_projection: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT node_id FROM merge_homes WHERE space_id = $1",
-    )
-    .bind(SPACE.0.as_slice())
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let live_projection: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT node_id FROM merge_homes WHERE space_id = $1")
+            .bind(SPACE.0.as_slice())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     assert!(
         !live_projection.contains(&q_id.0.to_vec()),
         "precondition: the final merge_homes table no longer holds q's anchor"

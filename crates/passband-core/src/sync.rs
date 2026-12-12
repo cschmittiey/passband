@@ -56,6 +56,19 @@ pub struct FrameLog {
     /// and a `false` log replays its ops under the seq-less recovery rule
     /// (RFC 003 §1.4).
     pub stream_ordered: bool,
+    /// The Hub `seq` of `frames[0]`, when the log is stream-ordered and the
+    /// transport knows where the batch started.
+    ///
+    /// A delta batch is exactly the missed sequence numbers in order, so frame `i`
+    /// sits at `start_seq + i` — one number per frame. A frontier reply is *not* a
+    /// contiguous run (it carries only what the client is missing), so it supplies
+    /// `frame_seqs` instead. Without either, the cache cannot record positions and
+    /// falls back to the op-log rule.
+    pub start_seq: Option<u64>,
+    /// One Hub `seq` per frame, for a stream-ordered log that is not contiguous.
+    ///
+    /// Must be the same length as `frames`. Takes precedence over `start_seq`.
+    pub frame_seqs: Vec<u64>,
     /// `node -> the parent it continues`, for every merge the log's source had
     /// recorded (RFC 001 §3.4).
     ///
@@ -80,6 +93,8 @@ impl FrameLog {
             frames: Vec::new(),
             cursor: None,
             stream_ordered: true,
+            start_seq: None,
+            frame_seqs: Vec::new(),
             merge_anchors: Vec::new(),
         }
     }
@@ -113,16 +128,19 @@ impl FrameLog {
 /// Returns [`CoreError::UnknownSpace`], [`CoreError::ParentMissing`], or
 /// [`CoreError::Corrupt`] when the log cannot be applied as given.
 pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
-    let order = if log.stream_ordered {
-        crate::NamingOrder::Stream
-    } else {
-        crate::NamingOrder::Recovery
+    // A stream-ordered log states each frame's Hub position: `frame_seqs` for a
+    // non-contiguous reply, or `start_seq` for a delta batch (one number per
+    // frame).
+    let order_for = |index: usize| match (log.stream_ordered, log.start_seq) {
+        (true, _) if !log.frame_seqs.is_empty() => log.frame_seqs.get(index).copied(),
+        (true, Some(start)) => Some(start.saturating_add(index as u64)),
+        _ => None,
     };
     let mut outcome = SyncOutcome {
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
     };
-    for frame in &log.frames {
+    for (index, frame) in log.frames.iter().enumerate() {
         match frame {
             Frame::Node(wire) => {
                 // Same rule as for naming ops below: `ingest_node` writes into
@@ -135,7 +153,7 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "node belongs to another Space".to_owned(),
                     ));
                 }
-                count(cache.ingest_node(wire)?, &mut outcome);
+                count(cache.ingest_node_at(wire, order_for(index))?, &mut outcome);
             },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
@@ -145,7 +163,12 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                match cache.ingest_naming_op(op, order)? {
+                let order = if log.stream_ordered {
+                    crate::NamingOrder::Stream
+                } else {
+                    crate::NamingOrder::Recovery
+                };
+                match cache.ingest_naming_op_at(op, order, order_for(index))? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,
                     Ingest::Skipped => outcome.skipped_ops += 1,

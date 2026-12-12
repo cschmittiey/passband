@@ -1,6 +1,11 @@
 -- The continuing side a multi-parent merge was **admitted** with, kept as
 -- history rather than as a projection.
 --
+-- (Version 0009: `0007`/`0008` belong to PR #144's public-reader work. `sqlx`
+-- keys migrations by the integer prefix, so claiming a version another open PR
+-- also ships is a version/checksum conflict on any database that applied it,
+-- not a merge warning. This change is independent and lands after them.)
+--
 -- `merge_homes` is Layer 2: it holds exactly the split records the *current*
 -- partition needs, and `prune_merge_homes` deletes a row the moment the node's
 -- parents are back in one topic (RFC 001 §3.4, `REQ-DAG-04`). That is right for

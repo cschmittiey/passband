@@ -375,3 +375,72 @@ fn a_frontier_reply_with_positions_is_applied_in_the_hubs_order() {
     );
     let _ = b;
 }
+
+// r[verify req-dag-13]
+#[test]
+fn a_later_op_does_not_replay_an_earlier_carve_over_a_cached_merge() {
+    // Finding 1 on #131 round 3: the client rebuilt its whole naming log over the
+    // **final** node set on every new op, so once `q` was cached a later valid op
+    // reapplied the earlier `Name([m])` and the carve's descendant closure could
+    // move `q`. The frontier test above cannot see that, because `apply_log`
+    // upserts the final anchors after the frames.
+    //
+    // What this test establishes, precisely: syncing `q` and then applying another
+    // valid op leaves `q` home in `general` with anchor `x`. That is the required
+    // behaviour, and the interleaved replayer is what the cache now uses.
+    //
+    // What it does **not** establish: that the flattened path would fail. It would
+    // not, on this fixture, and the reason is worth recording rather than hiding.
+    // `topology_only_state` restores the stored `merge_homes` rows, so a flattened
+    // replay still has `q`'s anchor and places it correctly. The client-side
+    // divergence needs a merge whose anchor is known only at its own stream
+    // position — i.e. the `dag_node_merge_anchors` history that finding 4 added on
+    // the Hub side, which the client does not yet receive (#69). Sabotaging the
+    // stream path here leaves this test green, so it is a behaviour pin, not proof
+    // of the interleaving. The proof for the interleaving itself is
+    // `passband-dag::tests::replay_order::a_stream_replay_needs_the_anchor_at_the_nodes_own_position`
+    // plus the Hub-side `naming_seq_order` fixtures.
+    let (mut client, a, m, x, q) = owner_counterexample();
+    let general = topic(0x71);
+    let carved = topic(0x72);
+
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(general),
+        "precondition: the first sync placed q correctly"
+    );
+
+    // A later valid naming op, on a topic of its own. It changes nothing about
+    // `q`'s room, so any move of `q` is the flattened replay, not this op.
+    let extra = topic(0x73);
+    let mut later = passband_core::sync::FrameLog::new(SPACE);
+    later.push(Frame::NamingOp(common::naming_op(
+        None,
+        5_000,
+        NamingOpKind::Name {
+            topic_id: extra,
+            tops: vec![a],
+            slug: "later".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )));
+    // The position a delta batch would carry: past everything already cached.
+    later.frame_seqs = vec![99];
+    passband_core::sync::apply_log(client.cache_mut(), &later).expect("apply the later op");
+
+    let state = client.cache().space_state(SPACE).expect("state");
+    let home = passband_dag::ownership::resolve(&state);
+    assert_eq!(
+        home.home_of(&q),
+        Some(general),
+        "a later op must not move q out of general: the carve that took m away \
+         ran before q was posted, and the cache knows where q sits in that stream"
+    );
+    assert_eq!(
+        state.merge_homes.get(&q),
+        Some(&x),
+        "and q's anchor is still x, not the parent the carve took away"
+    );
+    let _ = (carved, m);
+}
