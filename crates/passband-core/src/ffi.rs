@@ -474,6 +474,12 @@ impl HubTransport for TransportAdapter<'_> {
             naming_ops,
             current: reply.current.into(),
             stream,
+            // The FFI frontier record carries no anchors today: the Hub's
+            // `merge_homes` rows are not in the frame batch, so a shell that
+            // needs them has to pass them through the record (tracked with the
+            // same wire gap as the frontier exchange itself, #69). An empty
+            // list is the honest answer here, not a fabricated one.
+            merge_anchors: Vec::new(),
         })
     }
 
