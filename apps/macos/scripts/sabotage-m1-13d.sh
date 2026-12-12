@@ -321,19 +321,25 @@ PYEOF
 run 19 "the card header does not repeat the action line" "$GOV"
 
 # 20. a missing action capability is not phrased as an impossibility
+#
+# Index slicing, not a string replace: the anchor is Swift copy containing
+# curly quotes and a \( interpolation, and an ordinary Python literal mangles
+# both (it warned, and a future Python would have written different bytes).
+# The replacement is a plain Python string so the "impossibility" bug is
+# literal: the proposal lacks a permission rather than lacking the approval's
+# other half.
 cat > "$work/20.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-old = """            \"Approving carries the change out, so it needs the right to “\\(capability.title)” as \"
-                + \"well as the right to decide proposals — and this device has not been granted \"
-                + \"the first.\""""
-assert old in s
-# The bug the review caught: the sentence read like a second, different
-# permission the proposal lacked, instead of the approval's other half. The
-# capability stays in the string so this is a copy mutation, not a dead binding.
-s = s.replace(old, """            \"Approving needs “\\(capability.title)”, which only someone who may approve can \"
-                + \"hold.\"""", 1)
+start = s.index("        case let .missingActionCapability(capability):")
+end = s.index("        case let .advisoryNeedsStewardOrAssignee(assignees):", start)
+bug = (
+    "        case let .missingActionCapability(capability):\n"
+    "            return \"This proposal needs something this device cannot grant: \"\n"
+    "                + capability.title + \".\"\n"
+)
+s = s[:start] + bug + s[end:]
 p.write_text(s)
 PYEOF
 run 20 "a missing action capability is not phrased as an impossibility" "$GOV"
@@ -723,7 +729,12 @@ p = pathlib.Path(sys.argv[1])
 s = p.read_text()
 start = s.index("    static func reasonPanels(")
 end = s.index("\n/// The single place a proposal becomes", start)
-s = s[:start] + """    static func reasonPanels(_ offered: [OfferedDecision]) -> [ReasonPanel] {
+# A raw string: the replacement is Swift source, and Swift's interpolation
+# marker is \( — in an ordinary Python literal that is an invalid escape. It
+# emits a SyntaxWarning today and stops being a backslash in a future Python,
+# which would quietly write broken Swift. `(.*?)` would also have collapsed
+# the two controls' panels back into one, so the mutation has to keep them.
+replacement = r"""    static func reasonPanels(_ offered: [OfferedDecision]) -> [ReasonPanel] {
         offered
             .filter { !$0.gate.isOpen }
             .map {
@@ -734,7 +745,8 @@ s = s[:start] + """    static func reasonPanels(_ offered: [OfferedDecision]) ->
             }
     }
 }
-""" + s[end:]
+"""
+s = s[:start] + replacement + s[end:]
 p.write_text(s)
 PYEOF
 run 47 "an advisory's panel explains the controls on screen" "$GOV"

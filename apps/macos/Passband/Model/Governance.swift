@@ -688,19 +688,26 @@ enum ApprovalBlock: Equatable {
                 + "where it counts. Nothing recorded here would change anything, and it would "
                 + "look like it had."
         case let .missingActionCapability(capability):
+            // "the first"/"the second" pointed at an order the sentence had
+            // already left behind: a reader saw "...as well as the right to decide
+            // proposals — and this device has not been granted the first", which
+            // names a position in a list of two rather than the missing right.
+            // Read back off frame 1c, where it sent you looking for which one
+            // "first" was. Each branch now names the half it means.
             guard let decision else {
-                return "Recording a decision here is checked against the same two rights as an "
-                    + "approval — the right to decide proposals, and the right to “"
-                    + "\(capability.title)” — and this device has not been granted the second."
+                return "Marking it enacted and dismissing it are checked against the same two "
+                    + "rights: the right to decide proposals, and the right to “"
+                    + "\(capability.title)”. This device has not been granted "
+                    + "“\(capability.title)”."
             }
             guard decision != .approve else {
-                return "Approving carries the change out, so it needs the right to " +
-                    "“\(capability.title)” as well as the right to decide proposals — and this " +
-                    "device has not been granted the first."
+                return "Approving carries the change out, so it needs the right to “"
+                    + "\(capability.title)” as well as the right to decide proposals — and this "
+                    + "device has not been granted “\(capability.title)”."
             }
-            return "Recording this is checked against the same two rights as an approval — the "
-                + "right to decide proposals, and the right to “\(capability.title)” — and this "
-                + "device has not been granted the second."
+            return "Recording this is checked against the same two rights as an approval: the "
+                + "right to decide proposals, and the right to “\(capability.title)”. This "
+                + "device has not been granted “\(capability.title)”."
         case let .advisoryNeedsStewardOrAssignee(assignees):
             let who = assignees.isEmpty
                 ? "Nobody is assigned to it, so only a steward can close it."
@@ -757,7 +764,7 @@ enum ApprovalBlock: Equatable {
         case let .missingActionCapability(capability):
             "Approving carries the change out, so it needs the right to “\(capability.title)” as "
                 + "well as the right to decide proposals — and this device has not been granted "
-                + "the first."
+                + "“\(capability.title)”."
         case .advisoryHasNothingToApprove:
             "An advisory changes nothing on the hub, so there is nothing to approve. A steward or "
                 + "an assignee closes it by marking it enacted or dismissed."

@@ -305,6 +305,22 @@ final class GovernanceTests: XCTestCase {
             result.primary?.detail.contains("only someone who may") ?? true,
             "it must not read as \"nobody may approve this proposal\""
         )
+        // **The sentence names the right, not a position in a list.** It used to
+        // end "...this device has not been granted the first", which points at an
+        // order the sentence had already left behind: read back off frame 1c, it
+        // sent you looking for which one "first" was. The capability's own words
+        // have to appear on both halves, and no ordinal may stand in for them.
+        let affordance = try? XCTUnwrap(result.primary?.detail)
+        for ordinal in ["the first", "the second"] {
+            XCTAssertFalse(
+                affordance?.contains(ordinal) ?? false,
+                "an ordinal is not a right: “\(ordinal)” in \(affordance ?? "")"
+            )
+        }
+        XCTAssertTrue(
+            affordance?.contains("Start a topic") ?? false,
+            "the missing right is named where it is missing: \(affordance ?? "")"
+        )
 
         // With the action capability but no decide right, the other half is named.
         let noDecide = self.card(authority: ProposalAuthority(canDecide: false, holdsAction: true))
