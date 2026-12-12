@@ -215,10 +215,46 @@ enum ProposalAction: Equatable {
     }
 
     /// The rows a preview must run over, for the actions this build can preview.
+    ///
+    /// `moveRun` is deliberately absent. `preview_carve` answers "what would this
+    /// carve take", which is the whole question for `Name` — but it is not the
+    /// whole question for `Move`: the Hub's dry run calls `move_run` with the
+    /// destination and folds *whether the source topic survives* into the digest
+    /// (`crates/passband-hub/src/proposals/mod.rs:856-864`). This build's FFI has
+    /// no read-only move solver (only `apply_naming_op`, which mutates), so a
+    /// preview here could only answer half the question. Recording that half as a
+    /// plan is how a card ends up approving a Move into a topic that no longer
+    /// exists — so `Move` offers no Preview at all and says why.
     var previewableTops: [Data]? {
         switch self {
-        case let .nameTopic(_, tops), let .moveRun(tops, _): tops
+        case let .nameTopic(_, tops): tops
         default: nil
+        }
+    }
+
+    /// Why this action has no plan to preview, or `nil` when it has one.
+    ///
+    /// Per action, because "no preview" is four different facts: `Move` needs a
+    /// solver this build does not have, `Rename` structurally cannot change what
+    /// a topic holds, and the rest are actions whose plan this app has no surface
+    /// for at all. One sentence for all of them would be true for none.
+    var planOmissionReason: String? {
+        switch self {
+        case .nameTopic:
+            return nil
+        case .moveRun:
+            return "Checking a move needs a dry run that says where the messages would land and "
+                + "whether the topic they leave would be left empty, and this build has no way to "
+                + "ask that. Previewing only the messages would leave the move itself unchecked, "
+                + "so there is no plan here to approve."
+        case .renameTopic:
+            return "A rename cannot change what a topic holds, so there is no plan to preview: "
+                + "only the name changes."
+        case .unnameTopic:
+            return "Dissolving a topic needs the same ownership answer a carve does, and this "
+                + "build has no plan to show for it here yet."
+        case .crystallize, .applyLabel, .moderate, .updatePrompt, .knockToJoin:
+            return "This build has no plan to show for this kind of change yet."
         }
     }
 
@@ -314,6 +350,21 @@ struct ProposalCard: Identifiable, Equatable {
         case enacted(by: String?, at: Date?, note: String?)
         /// Closed by the clock: `expiresAt` has passed.
         case expired
+        /// A poll whose own closing time has passed. The result stands; nothing
+        /// is decided, so this is not an approval or a dismissal.
+        ///
+        /// Separate from `.expired` on purpose: the two are closed by the same
+        /// clock but mean different things, and a poll must not be offered a
+        /// dismissal its kind never has.
+        case pollClosed
+        /// This device holds the proposal's envelope but not the decision it
+        /// carries, so it cannot say whether the proposal is open.
+        ///
+        /// Not `.proposed`: a proposal whose decision could not be decoded may
+        /// well have been approved already, and drawing it as open is the
+        /// fabrication the acceptance rule about unavailable governance data
+        /// forbids. The card says it cannot tell.
+        case decisionUnreadable
     }
 
     /// 32-byte `NodeId` of the proposal (RFC 005 §4: `ProposalId := NodeId`).
@@ -322,6 +373,10 @@ struct ProposalCard: Identifiable, Equatable {
     let authored: Date
     let content: Content
     let expiresAt: Date?
+    /// The state stored on the card: what the device read, never what a clock
+    /// has since made true. Display and gating both go through
+    /// `effectivePhase(now:)` instead, so a header and a gate cannot disagree
+    /// about an expiry they read at the same instant.
     let phase: Phase
     let authority: ProposalAuthority
     /// The agent identity behind the signer, when this device has one (see
@@ -329,8 +384,41 @@ struct ProposalCard: Identifiable, Equatable {
     /// on the wire to a shell yet.
     let agent: AgentIdentity?
 
-    /// Closed to new decisions: everything but `.proposed`.
-    var isOpen: Bool { phase == .proposed }
+    /// The state on the clock, which is not always the state stored here.
+    ///
+    /// Two lifecycle facts are derived rather than stored, and both come from
+    /// the same injected clock so a card's header and its gate agree:
+    ///
+    /// - An ordinary proposal whose `expiresAt` has passed is closed. The stored
+    ///   phase is still `.proposed` — nothing wrote a `.expired` node — so a
+    ///   header reading `phase` directly said "Open for discussion" above a gate
+    ///   that said Expired.
+    /// - A poll whose `closesAt` has passed is closed, by the Hub's own boundary
+    ///   (`now_ms > closes_at_ms`, so exactly-at-close is still open). `PollTally`
+    ///   already used that boundary; nothing else did.
+    func effectivePhase(now: Date) -> Phase {
+        switch phase {
+        case .proposed:
+            // An ordinary proposal's expiry is `closes` in the Hub's terms, and
+            // its check is `now_ms >= expires_at_ms` — so exactly-at-expiry is
+            // already closed, one ms earlier than a poll's boundary. The two
+            // really are different comparisons and both are copied, not guessed.
+            if let expiresAt, now >= expiresAt { return .expired }
+            if case let .poll(poll) = content, now > poll.closesAt { return .pollClosed }
+            return .proposed
+        default:
+            return phase
+        }
+    }
+
+    /// Whether the proposal is still open at `now`.
+    ///
+    /// The clock-aware answer is the only one there is: a clock-blind `isOpen`
+    /// existed beside this and let a header call an expired card open. Read by
+    /// the gate and by the card, so the two cannot come apart.
+    func isOpen(at now: Date) -> Bool {
+        effectivePhase(now: now) == .proposed
+    }
 
     /// The label the card puts at its top: the kind of change asked for, or the
     /// advisory's own title or the poll's question. Never the action's sentence,
@@ -595,6 +683,10 @@ enum ApprovalBlock: Equatable {
     case notOpen(ProposalCard.Phase)
     /// No preview has rendered for this proposal.
     case previewRequired
+    /// This action has no plan this build can compute at all, so "Preview first"
+    /// would point at a control that can never answer. The reason is the action's
+    /// own (`ProposalAction.planOmissionReason`).
+    case actionPlanUnavailable(reason: String)
     /// The preview described something else.
     case planStale(reviewed: PlanBasis, now: PlanBasis)
     /// Re-checking the recorded preview no longer produces a plan at all: the
@@ -645,8 +737,11 @@ enum ApprovalBlock: Equatable {
             case .dismissed: "Already dismissed"
             case .enacted: "Already enacted"
             case .expired: "Expired"
+            case .pollClosed: "Voting closed"
+            case .decisionUnreadable: "Decision state unreadable"
             }
         case .previewRequired: "Preview first"
+        case .actionPlanUnavailable: "This change can't be previewed here"
         case .planStale: "The preview is out of date"
         case .planNoLongerApplies: "The preview no longer applies"
         case .planUnchecked: "The preview needs checking"
@@ -738,12 +833,26 @@ enum ApprovalBlock: Equatable {
             case .dismissed: "It was dismissed, and a dismissal is final for this proposal."
             case .enacted: "It was recorded as enacted, which closed it."
             case .expired:
-                "Its expiry passed, so it can no longer be approved or marked enacted. It can "
-                    + "still be dismissed, which changes nothing on the Hub either way."
+                // Only about the clock. It used to promise "a dismissal is still
+                // possible", which was false whenever authority or an endpoint
+                // blocked the Dismiss button right below it — the same defect as
+                // a bright control that fails, in prose.
+                "Its expiry passed, so it can no longer be approved or marked enacted. Expiry "
+                    + "closes those two decisions; whether a dismissal is recorded depends on the "
+                    + "reasons below it."
+            case .pollClosed:
+                "Its closing time has passed, so the result is whatever the ballots said. A poll "
+                    + "is not approved, dismissed or marked enacted."
+            case .decisionUnreadable:
+                "This device holds the proposal's signer and time, but not the decision it "
+                    + "carries, so it cannot tell whether anything was decided. Treating it as "
+                    + "open would be a guess."
             }
         case .previewRequired:
             "Preview shows exactly what approving would change, and an approval refers to the "
                 + "plan you saw. Run it before deciding."
+        case let .actionPlanUnavailable(reason):
+            reason
         case let .planStale(reviewed, now):
             "The preview covered \(reviewed.summary); the room now holds \(now.summary). "
                 + "Preview again so the approval refers to what would really happen."
@@ -967,37 +1076,14 @@ enum ProposalGate {
         case .action, .advisory, .poll:
             break
         }
-        // 2. Closed proposals stay closed: already decided, or the clock ran out.
-        if !card.isOpen {
-            blocks.append(.notOpen(card.phase))
-            return ApprovalGate(blocks: blocks)
-        }
-        if let expires = card.expiresAt, now >= expires, decision != .dismiss {
-            // The Hub's expiry check is `closes`, which a dismissal is not
-            // (`proposals/mod.rs:427-435`): dismissing something whose clock ran
-            // out is legal and changes nothing, so it is the one decision still
-            // open here.
-            blocks.append(.notOpen(.expired))
-            return ApprovalGate(blocks: blocks)
-        }
-        // 3. An advisory has no action to approve; only enactment or dismissal.
-        if card.isAdvisory, decision == .approve {
-            blocks.append(.advisoryHasNothingToApprove)
-        }
-        // 3a. And only an advisory may be marked enacted. The Hub refuses
-        //     `Decision::Enacted` on anything else (`DecisionNotApplicable`,
-        //     `proposals/mod.rs:404-410`), so the control says so here rather
-        //     than failing on a press.
-        if !card.isAdvisory, decision != .approve, case .enacted = decision {
-            blocks.append(.enactmentNeedsAnAdvisory)
-        }
-        // 3b. A poll has no decision at all: ballots and its closing time decide
-        //     it, so all three of Approve, Dismiss and Mark enacted are refused —
-        //     and "Preview first" would be advice about a plan a poll cannot have.
+        // 2. A poll has no decisions at all — not before its close and not after.
+        //    Its kind is the leading fact, so it is answered before the clock:
+        //    otherwise a closed poll led with "Voting closed" for Approve and
+        //    "Nothing to approve" for Dismiss, which is one card giving two
+        //    answers. Its close is a *display* fact (the phase chip and the
+        //    closing line), not a gate reason.
         if card.isPoll {
             blocks.append(.pollHasNothingToApprove)
-            // The poll's own walls follow, in the order a reader can act on them:
-            // whether a ballot may be cast at all comes before this build's two.
             if case let .poll(poll) = card.content,
                case let .unpinned(reason) = poll.ballotPermission
             {
@@ -1008,7 +1094,50 @@ enum ProposalGate {
             }
             return ApprovalGate(blocks: blocks)
         }
-        // 4. Preview before Approve, and a preview that still describes the room.
+        // 3. Closed proposals stay closed: already decided, or the clock ran out.
+        //
+        //    The clock is read here, not taken from the stored phase: a card's
+        //    stored phase is what the device read, and nothing writes an
+        //    `.expired` node. Reading `phase` directly let a proposal whose
+        //    expiry had passed report `.proposed` and fall through to the rest of
+        //    the gate — while the header, reading `effectivePhase`, said Expired.
+        //
+        //    One decision survives a clock closure: Dismiss. The Hub's expiry
+        //    check is `closes`, which a dismissal is not
+        //    (`proposals/mod.rs:425,448-455`), so dismissing something whose clock
+        //    ran out is legal and changes nothing. That exemption is applied once,
+        //    here, for *both* representations of expiry (a stored `.expired`
+        //    phase and a `.proposed` card whose `expiresAt` has passed) — those
+        //    used to disagree, and a reader who saw "it can still be dismissed"
+        //    beside a disabled Dismiss was looking at the disagreement.
+        let phase = card.effectivePhase(now: now)
+        switch phase {
+        case .proposed:
+            break
+        case .expired:
+            if decision != .dismiss {
+                blocks.append(.notOpen(phase))
+                return ApprovalGate(blocks: blocks)
+            }
+        case .pollClosed:
+            // Unreachable: polls were answered above, before the clock.
+            break
+        case .approved, .dismissed, .enacted, .decisionUnreadable:
+            blocks.append(.notOpen(phase))
+            return ApprovalGate(blocks: blocks)
+        }
+        // 4. An advisory has no action to approve; only enactment or dismissal.
+        if card.isAdvisory, decision == .approve {
+            blocks.append(.advisoryHasNothingToApprove)
+        }
+        // 4a. And only an advisory may be marked enacted. The Hub refuses
+        //     `Decision::Enacted` on anything else (`DecisionNotApplicable`,
+        //     `proposals/mod.rs:404-410`), so the control says so here rather
+        //     than failing on a press.
+        if !card.isAdvisory, decision != .approve, case .enacted = decision {
+            blocks.append(.enactmentNeedsAnAdvisory)
+        }
+        // 5. Preview before Approve, and a preview that still describes the room.
         //    An advisory is exempt on purpose: RFC 005 §4.3 closes it by
         //    enactment or dismissal, so there is no plan for it to refer to.
         let reviewForCard = review.flatMap { $0.proposal == card.id ? $0 : nil }
@@ -1017,11 +1146,18 @@ enum ProposalGate {
                 if let block = reviewForCard.stalenessBlock(for: card.id) {
                     blocks.append(block)
                 }
+            } else if case let .action(action) = card.content,
+                      let omission = action.planOmissionReason
+            {
+                // "Preview first" would point at a control that cannot answer.
+                // The action says why it has no plan, and Approve stays shut
+                // because an approval refers to a plan.
+                blocks.append(.actionPlanUnavailable(reason: omission))
             } else {
                 blocks.append(.previewRequired)
             }
         }
-        // 5. No self-approval, and no approval by the represented delegator.
+        // 6. No self-approval, and no approval by the represented delegator.
         let selfApproval = card.author.selfApprovalPrincipals().contains(viewer)
         if selfApproval, decision == .approve {
             blocks.append(
@@ -1031,7 +1167,7 @@ enum ProposalGate {
                 )
             )
         }
-        // 6. Authority, read the way the Hub reads it (`require_authority`,
+        // 7. Authority, read the way the Hub reads it (`require_authority`,
         //    `proposals/mod.rs:526-558`).
         //
         //    - An advisory: a steward or an assignee, and nothing else. The Hub
@@ -1057,7 +1193,7 @@ enum ProposalGate {
                 blocks.append(.missingActionCapability(capability))
             }
         }
-        // 7. A poll's ballots need a permission the protocol has not fixed.
+        // 7a. A poll's ballots need a permission the protocol has not fixed.
         if case let .poll(poll) = card.content, case let .unpinned(reason) = poll.ballotPermission {
             blocks.append(.ballotPermissionUnpinned(reason: reason))
         }
@@ -1242,6 +1378,13 @@ enum TallyReveal: Equatable {
     static let privacyNote =
         "Ballots are signed, so anyone can check a tally. Hiding it until you vote is a courtesy, "
         + "not a secret ballot."
+
+    /// The caption once the poll takes no more ballots: the masking rule ("until
+    /// you vote") has no time left to run, so saying it would describe a promise
+    /// that expired with the poll. The signature fact stays true either way.
+    static let closedPrivacyNote =
+        "Ballots are signed, so anyone can check a tally. This poll takes no more ballots, so "
+        + "nothing is being withheld from you."
 }
 
 /// What a poll card draws for its results.
@@ -1283,10 +1426,16 @@ enum TallyDisplay: Equatable {
     /// must not promise "results after you vote": voting is impossible here, so
     /// the tallies would never appear and the mask would be a promise the app
     /// cannot keep.
-    func maskLine(canVote: Bool = true) -> String? {
+    ///
+    /// `pollClosed` says the poll's own clock has passed. That is a third fact
+    /// again: the mask's "until you vote" is not a promise the app can keep once
+    /// there is no "until" left, and the privacy note beside it ("hiding it until
+    /// you vote") would misdescribe a poll that takes no more ballots.
+    func maskLine(canVote: Bool = true, pollClosed: Bool = false) -> String? {
         switch self {
         case let .masked(count):
             let who = count == 1 ? "1 person has voted" : "\(count) people have voted"
+            if pollClosed { return "\(who)." }
             return canVote ? "\(who). Results appear after you vote." : "\(who)."
         case let .unavailable(reason):
             return reason

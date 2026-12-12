@@ -148,10 +148,14 @@ enum ProposalProjection {
             // A proposal's expiry is part of its payload (RFC 005 §4), which is
             // not readable here. `nil` means "not known", never "never expires".
             expiresAt: nil,
-            // No decision is attributable from the rows this device holds, and
-            // the clock cannot close a proposal whose expiry is unreadable, so
-            // every proposal this build can build is open.
-            phase: .proposed,
+            // A decision on a proposal is a separate `ProposalDecision` node whose
+            // `proposal` field is payload data — unreadable here — so this device
+            // cannot attribute any decision to any proposal. "Open for
+            // discussion" would therefore be a guess on a card that may already
+            // have been closed; the phase says the state is unreadable instead.
+            // The gate refuses every decision for the same reason, so the card
+            // and the gate agree.
+            phase: .decisionUnreadable,
             authority: .none,
             agent: agents[row.author]
         )
@@ -195,9 +199,11 @@ extension ProposalCard {
     /// not payload trivia — it *is* the poll — and `PollPanel` prints it, so the
     /// card used to print "Expiry not readable on this device" directly above a
     /// concrete closing date. One place decides, so the two cannot contradict.
-    var closingLine: (text: String, isWarning: Bool)? {
+    /// Takes the clock rather than reading it, so this and the header chip are
+    /// answering at the same instant.
+    func closingLine(now: Date) -> (text: String, isWarning: Bool)? {
         if let expiresAt {
-            let expired = expiresAt <= Date()
+            let expired = now >= expiresAt
             let stamp = expiresAt.formatted(date: .abbreviated, time: .shortened)
             return (expired ? "Expired \(stamp)" : "Closes \(stamp)", expired)
         }
@@ -207,6 +213,10 @@ extension ProposalCard {
         // cannot read, and the two are different promises.
         return ("Expiry not readable on this device", false)
     }
+
+    /// The same answer at the current instant, for a caller without a clock in
+    /// hand. One implementation, so the two forms cannot disagree.
+    var closingLine: (text: String, isWarning: Bool)? { closingLine(now: Date()) }
 
     /// Why this card has no Preview section at all, or `nil` when it has one.
     ///
@@ -218,8 +228,13 @@ extension ProposalCard {
     /// separation removes.
     var previewOmittedReason: String? {
         switch content {
-        case .action:
-            return nil
+        case let .action(action):
+            // An action with no plan this build can compute draws no Preview
+            // section at all, for the same reason an advisory does: a disabled
+            // button plus a paragraph about it is worse than the reasons panel,
+            // which already explains why Approve is shut. Its reason is the
+            // action's own, so a Move and a Rename say different things.
+            return action.planOmissionReason
         case .advisory:
             return Self.advisoryNoPlanReason
         case .poll:
@@ -257,11 +272,7 @@ extension ProposalCard {
     /// is a question about this device's store, so the caller asks the model.
     var previewUnavailableReason: String? {
         guard case let .action(action) = content else { return nil }
-        guard action.previewableTops != nil else {
-            return "This build previews carves and moves. A different kind of action has nothing "
-                + "to show here yet."
-        }
-        return nil
+        return action.planOmissionReason
     }
 
     /// The gate for this card, in this build's honest state.

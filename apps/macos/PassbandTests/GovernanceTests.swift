@@ -889,7 +889,96 @@ final class GovernanceTests: XCTestCase {
         XCTAssertEqual(proposal.closingLine?.isWarning, false)
         // And a known expiry is printed once, as a clock fact.
         let dated = self.card(expiresAt: Date(timeIntervalSince1970: 1_800_000_000))
-        XCTAssertTrue(dated.closingLine?.text.hasPrefix("Closes ") ?? false)
+        XCTAssertTrue(dated.closingLine(now: Date(timeIntervalSince1970: 1_700_000_000))?.text.hasPrefix("Closes ") ?? false)
+        // Once the clock passes it, the same line says Expired — the header above
+        // it must not still say the card is open.
+        let past = dated.closingLine(now: Date(timeIntervalSince1970: 1_800_000_001))
+        XCTAssertTrue(past?.text.hasPrefix("Expired ") ?? false, past?.text ?? "nil")
+        XCTAssertEqual(past?.isWarning, true)
+    }
+
+    /// **The header and the gate read the same clock.** A proposal whose expiry
+    /// has passed reported `.proposed` to anything reading the stored phase, so
+    /// the header said "Open for discussion" while the gate said Expired.
+    func testAnExpiredCardDoesNotDisplayAsOpen() {
+        let expiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let card = self.card(expiresAt: expiry)
+        XCTAssertEqual(card.effectivePhase(now: expiry.addingTimeInterval(-1)), .proposed)
+        // The Hub's expiry check is `now_ms >= expires_at_ms`, so exactly at the
+        // expiry is already closed — one boundary, copied.
+        XCTAssertEqual(card.effectivePhase(now: expiry), .expired)
+        XCTAssertEqual(card.effectivePhase(now: expiry.addingTimeInterval(1)), .expired)
+        XCTAssertFalse(card.isOpen(at: expiry))
+        XCTAssertEqual(PhaseChip(phase: card.effectivePhase(now: expiry)).labelForTest, "Expired")
+    }
+
+    /// **A poll's close is a display fact too.** `PollTally.closed` had the right
+    /// boundary, but nothing on the card used it: a closed poll still said "Open
+    /// for discussion" and printed "Closes <a past time>" in the future tense.
+    func testAClosedPollDoesNotDisplayAsOpen() {
+        let closes = Date(timeIntervalSince1970: 1_800_000_000)
+        let card = self.card(authority: .none, content: .poll(poll(allowChange: true, closesAt: closes)))
+        // Exactly at close the poll is still open, because the Hub compares
+        // `now_ms > closes_at_ms`. That is one millisecond later than a proposal
+        // expiry's `>=`, and both are the Hub's, not a guess.
+        XCTAssertEqual(card.effectivePhase(now: closes), .proposed)
+        XCTAssertEqual(card.effectivePhase(now: closes.addingTimeInterval(0.001)), .pollClosed)
+        XCTAssertEqual(
+            PhaseChip(phase: card.effectivePhase(now: closes.addingTimeInterval(1))).labelForTest,
+            "Voting closed"
+        )
+        // The gate leads with the kind, before and after the close: a poll has no
+        // decisions at all, so its own rule is the reason either way — the close
+        // is a display fact, not a gate reason. That also keeps one card from
+        // giving Approve and Dismiss two different answers.
+        let after = gate(card, now: closes.addingTimeInterval(1), decision: .dismiss)
+        XCTAssertEqual(after.primary, .pollHasNothingToApprove)
+        let before = gate(card, now: closes.addingTimeInterval(-1), decision: .dismiss)
+        XCTAssertEqual(before.primary, .pollHasNothingToApprove)
+        XCTAssertEqual(
+            gate(card, now: closes.addingTimeInterval(1), decision: .approve).primary,
+            .pollHasNothingToApprove
+        )
+    }
+
+    /// **Dismiss behaves the same for both representations of expiry.** The Hub
+    /// exempts Dismiss from its expiry check, and `.notOpen(.expired)` told the
+    /// reader "it can still be dismissed" — but a card whose phase was already
+    /// `.expired` refused every decision, so the promise and the button
+    /// disagreed. A stored `.expired` and a `.proposed` card whose expiry passed
+    /// are one fact and must gate identically.
+    func testDismissIsOpenOnBothRepresentationsOfExpiry() {
+        let expiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let after = expiry.addingTimeInterval(1)
+
+        let stored = self.card(phase: .expired)
+        let derived = self.card(expiresAt: expiry)
+
+        for (name, card) in [("stored .expired", stored), ("derived from the clock", derived)] {
+            XCTAssertTrue(
+                gate(card, now: after, decision: .dismiss).isOpen,
+                "\(name): a dismissal applies nothing, so the clock does not close it"
+            )
+            XCTAssertEqual(
+                gate(card, now: after, decision: .approve).primary, .notOpen(.expired),
+                "\(name): approval is closed by the clock"
+            )
+            XCTAssertEqual(
+                gate(card, now: after, decision: .enacted(note: "")).primary,
+                .notOpen(.expired), "\(name): so is enactment"
+            )
+        }
+        // An already-decided proposal is a different fact: nothing reopens it.
+        for phase: ProposalCard.Phase in [
+            .approved(by: "Ada", at: nil), .dismissed(by: "Ada", at: nil),
+            .enacted(by: "Ada", at: nil, note: nil), .decisionUnreadable,
+        ] {
+            let card = self.card(phase: phase)
+            XCTAssertFalse(
+                gate(card, now: after, decision: .dismiss).isOpen,
+                "\(phase): a decided proposal does not take a second decision"
+            )
+        }
     }
 
     /// A poll has no decision pair at all: ballots and its own clock decide it.
@@ -1140,6 +1229,25 @@ final class GovernanceTests: XCTestCase {
         XCTAssertEqual(
             card.defaultGate(viewer: me, now: Date(), decision: .approve).primary,
             .contentsUnavailable
+        )
+
+        // **The projection must not invent an open lifecycle.** A decision on a
+        // proposal is a separate node whose `proposal` field is payload data, so
+        // this device cannot tell whether the card was already approved. It used
+        // to be projected as `.proposed`, which `PhaseChip` rendered as "Open for
+        // discussion" — a fabricated state on a card that may already be closed.
+        XCTAssertEqual(card.phase, .decisionUnreadable)
+        XCTAssertNotEqual(
+            card.effectivePhase(now: Date()), .proposed,
+            "an unreadable decision state must never project as open"
+        )
+        XCTAssertEqual(
+            PhaseChip(phase: card.effectivePhase(now: Date())).labelForTest,
+            "Decision state unreadable"
+        )
+        XCTAssertFalse(
+            card.isOpen(at: Date()),
+            "nothing about a card whose decision is unreadable is open for discussion"
         )
     }
 
@@ -1664,6 +1772,59 @@ final class GovernanceTests: XCTestCase {
         // And an unreadable card is the only one that says contents are missing.
         let unreadable = self.card(authority: .none, content: .unreadable)
         XCTAssertEqual(unreadable.previewOmittedReason, GovernanceAvailability.contentsReason)
+    }
+
+    /// **A Move is not previewable here, and says so instead of half-previewing.**
+    ///
+    /// The Hub's Move dry run calls `move_run` with the destination and folds
+    /// whether the source topic survives into the digest
+    /// (`crates/passband-hub/src/proposals/mod.rs:856-864`). `preview_carve` only
+    /// answers which messages the run holds, so a Move preview built on it would
+    /// record a plan while leaving the destination unchecked — and an approval
+    /// refers to that plan. This build has no read-only move solver, so the card
+    /// offers no Preview and names the wall.
+    func testAMoveOffersNoPreviewBecauseItsDestinationCannotBeChecked() async throws {
+        let (model, _) = try await seededModel()
+        let rows = model.rows
+
+        // A Move card over a real run, with a destination that is not a topic in
+        // this store — the exact case a carve-only preview would have called fine.
+        let move = self.card(
+            action: .moveRun(tops: [rows[1].id], destination: "a-topic-that-does-not-exist"),
+            authority: ProposalAuthority(canDecide: true, holdsAction: true)
+        )
+        guard case let .action(action) = move.content else { return XCTFail("expected an action card") }
+        XCTAssertNil(action.previewableTops, "Move must not offer a carve-only preview")
+
+        // The control is not offered, and the reason is per action — not the
+        // generic "a different kind of action" sentence that said nothing.
+        let reason = try XCTUnwrap(move.previewUnavailableReason)
+        XCTAssertTrue(reason.contains("where the messages would land"), reason)
+        XCTAssertFalse(
+            reason.contains("This build previews carves and moves"),
+            "the old sentence promised Move previews, which is the defect"
+        )
+        XCTAssertNotEqual(
+            reason, (self.card(action: .renameTopic(topic: "t"))).previewUnavailableReason,
+            "a rename and a move are refused for different reasons"
+        )
+        // A rename's reason is structural, a move's is a missing solver.
+        XCTAssertTrue(
+            self.card(action: .renameTopic(topic: "t")).previewUnavailableReason?
+                .contains("cannot change what a topic holds") ?? false
+        )
+
+        // Pressing it anyway records nothing at all.
+        let previewed = await model.previewProposal(move)
+        XCTAssertFalse(previewed)
+        XCTAssertNil(model.review(for: move), "no plan was recorded for a half-checked move")
+        // And Approve is therefore still blocked, on an honest reason rather than
+        // "Preview first" — which would point at a control the card does not
+        // draw. The card can never approve a move nobody verified.
+        guard case let .actionPlanUnavailable(reason)? = model.gate(for: move).primary else {
+            return XCTFail("expected the missing-plan reason, got \(String(describing: model.gate(for: move).primary))")
+        }
+        XCTAssertTrue(reason.contains("where the messages would land"), reason)
     }
 
     /// **The fail-open edge.** A refreshed proposal must not count as current when

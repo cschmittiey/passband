@@ -78,7 +78,10 @@ struct ProposalCardView: View {
                 .foregroundStyle(Roles.ink)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            PhaseChip(phase: card.phase)
+            // From the clock, not from the stored phase: a card whose expiry has
+            // passed must not say "Open for discussion" above a gate saying it is
+            // closed. One instant, one answer.
+            PhaseChip(phase: card.effectivePhase(now: Date()))
         }
     }
 
@@ -202,14 +205,20 @@ struct ProposalCardView: View {
             // is a carve and those rows are held here. What it records is bound
             // to the plan it computed (`PlanBasis`), which is what makes the
             // approval refer to the plan the person saw.
-            HStack(spacing: Theme.Spacing.sm) {
-                Button(previewTitle) {
-                    Task { await model.previewProposal(card) }
+            //
+            // An action this build has no plan for at all draws no button, only
+            // its reason: offering a Preview that cannot answer is the dead
+            // control ui-direction §3 forbids.
+            if offersPreviewControl {
+                HStack(spacing: Theme.Spacing.sm) {
+                    Button(previewTitle) {
+                        Task { await model.previewProposal(card) }
+                    }
+                    .disabled(!canPreview)
+                    Spacer(minLength: 0)
                 }
-                .disabled(!canPreview)
-                Spacer(minLength: 0)
+                .themeFont(Theme.TypeScale.bodySm)
             }
-            .themeFont(Theme.TypeScale.bodySm)
             if let plan = model.review(for: card)?.plan {
                 // "would move" is the plan's own claim, and it is the thing an
                 // approval refers to. It can be more messages than "Would do"
@@ -246,6 +255,15 @@ struct ProposalCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    /// Whether this card draws a Preview control at all. A Move has no plan this
+    /// build can compute, so it shows the reason and no button.
+    private var offersPreviewControl: Bool {
+        if case let .action(action) = card.content {
+            return action.planOmissionReason == nil
+        }
+        return false
     }
 
     /// "Preview" before a plan exists, "Preview again" once it has: the second
@@ -306,14 +324,19 @@ struct ProposalCardView: View {
         if card.isPoll {
             // A poll has no Approve or Dismiss: ballots are its decisions, and its
             // own closing time ends it. Offering a decision pair here would be two
-            // controls that could never mean anything, and `PollPanel` already
-            // says how the count is going and why a ballot cannot be cast yet.
-            // The closing time itself is in `PollPanel`, a few lines up: repeating
-            // the date here made the card print it twice.
-            Text("A poll closes on its own; the result is whatever the ballots say then.")
-            .themeFont(Theme.TypeScale.caption)
-            .foregroundStyle(Roles.inkTertiary)
-            .fixedSize(horizontal: false, vertical: true)
+            // controls that could never mean anything.
+            //
+            // Once its clock has passed, the chip, the closing line and the panel
+            // have already said the poll is closed, so this rule sentence has
+            // nothing left to add — printing it again was a fourth "closed" on one
+            // card, and its "the result is whatever the ballots said" claimed a
+            // result the panel above says this device cannot read.
+            if card.effectivePhase(now: Date()) != .pollClosed {
+                Text("A poll closes on its own; the result is whatever the ballots say then.")
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } else {
             decisionButtons
             approvalReasons
@@ -407,10 +430,20 @@ struct PhaseChip: View {
         case .dismissed: "Dismissed"
         case .enacted: "Enacted"
         case .expired: "Expired"
+        case .pollClosed: "Voting closed"
+        // Not "Open": a proposal whose decision this device cannot read may have
+        // been closed already, and saying it is open for discussion would invite
+        // a decision that could only fail on the Hub.
+        case .decisionUnreadable: "Decision state unreadable"
         }
     }
 
     private var isOpen: Bool { phase == .proposed }
+
+    /// The chip's words, for a test that has to hold the header to the gate.
+    /// Internal rather than private so the label is asserted directly instead of
+    /// by rendering a view and reading pixels.
+    var labelForTest: String { label }
 }
 
 /// An advisory's assignees, and the two ways it can close (RFC 005 §4.3).
@@ -464,7 +497,7 @@ private struct PollPanel: View {
                     }
                 }
             }
-            if let line = display.maskLine(canVote: canVote) {
+            if let line = display.maskLine(canVote: canVote, pollClosed: pollClosed) {
                 Text(line)
                     .themeFont(Theme.TypeScale.caption)
                     .foregroundStyle(Roles.inkTertiary)
@@ -476,16 +509,23 @@ private struct PollPanel: View {
                     .foregroundStyle(Roles.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Closes \(poll.closesAt.formatted(date: .abbreviated, time: .shortened))")
+            Text(pollClosingLine)
                 .themeFont(Theme.TypeScale.caption)
-                .foregroundStyle(Roles.inkTertiary)
-            // Voting itself is closed in this build, and the reason is the one
-            // in `GovernanceAvailability`, not a fresh promise.
-            Text(GovernanceAvailability.ballotReason)
-                .themeFont(Theme.TypeScale.caption)
-                .foregroundStyle(Roles.inkTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(TallyReveal.privacyNote)
+                .foregroundStyle(pollClosed ? Roles.warning : Roles.inkTertiary)
+            // Voting itself is closed in this build, and the reason is the one in
+            // `GovernanceAvailability`, not a fresh promise. Once the poll's own
+            // clock has passed that sentence would blame this build for a window
+            // that no longer exists, so it is only drawn while a window exists.
+            if !pollClosed {
+                Text(GovernanceAvailability.ballotReason)
+                    .themeFont(Theme.TypeScale.caption)
+                    .foregroundStyle(Roles.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // "Hiding it until you vote" is a rule about a poll still taking
+            // ballots; once its clock has passed there is no "until" left, so
+            // the note says what is actually true of a closed poll instead.
+            Text(pollClosed ? TallyReveal.closedPrivacyNote : TallyReveal.privacyNote)
                 .themeFont(Theme.TypeScale.caption)
                 .foregroundStyle(Roles.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -495,6 +535,19 @@ private struct PollPanel: View {
     /// Whether a ballot can be cast here at all. False means the mask must not
     /// promise a reveal.
     private var canVote: Bool { GovernanceAvailability.ballotEndpoint.isLive }
+
+    /// Whether the poll's own clock has closed it. The same boundary the Hub
+    /// uses (`now_ms > closes_at_ms`), read through the card so the chip, this
+    /// line and the gate cannot disagree.
+    private var pollClosed: Bool { card.effectivePhase(now: Date()) == .pollClosed }
+
+    /// The closing time, said as the fact it currently is. Printing "Closes
+    /// <a past time>" was true when the card was built and false on screen: a
+    /// person read a future tense above a poll that had already stopped counting.
+    private var pollClosingLine: String {
+        let stamp = poll.closesAt.formatted(date: .abbreviated, time: .shortened)
+        return pollClosed ? "Closed \(stamp)" : "Closes \(stamp)"
+    }
 
     /// What can honestly be drawn of this poll's results — the model's answer, so
     /// the view cannot substitute an empty ballot list (which would read as "0

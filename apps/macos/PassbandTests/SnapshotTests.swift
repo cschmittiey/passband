@@ -375,7 +375,8 @@ extension SnapshotTests {
         authority: ProposalAuthority = ProposalAuthority(canDecide: true, holdsAction: false),
         author: ProposalAuthorship? = nil,
         agent: AgentIdentity? = nil,
-        expires: Date? = nil
+        expires: Date? = nil,
+        phase: ProposalCard.Phase = .proposed
     ) -> ProposalCard {
         ProposalCard(
             id: Data(repeating: 0x7A, count: 32),
@@ -385,7 +386,7 @@ extension SnapshotTests {
             authored: Date(timeIntervalSince1970: 1_700_000_000),
             content: content,
             expiresAt: expires,
-            phase: .proposed,
+            phase: phase,
             authority: authority,
             agent: agent
         )
@@ -483,6 +484,74 @@ extension SnapshotTests {
         try renderView(
             ProposalCardSnapshot(cards: [(advisory, model), (poll, model)]),
             named: "2-advisory-and-poll", size: NSSize(width: 620, height: 900), into: dir
+        )
+
+        // 2b. A poll whose own clock has passed: the chip says Voting closed, the
+        //     closing line is past tense, and no decision is offered — the state
+        //     nothing on the card used to show.
+        let closedPoll = governanceCard(
+            .poll(
+                PollContent(
+                    question: "Move design review to Thursdays?",
+                    options: ["Thursday", "Keep Tuesday"],
+                    multiSelect: false,
+                    allowChangeUntilClose: true,
+                    closesAt: Date(timeIntervalSince1970: 1_700_100_000),
+                    ballotPermission: GovernanceAvailability.ballotPermission
+                )
+            ),
+            authority: .none
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(closedPoll, model)]),
+            named: "2b-poll-closed", size: NSSize(width: 620, height: 620), into: dir
+        )
+
+        // 2c. An ordinary proposal whose expiry has passed: the chip and the
+        //     closing line both say Expired, and Dismiss is still the one open
+        //     decision. This used to say "Open for discussion" under a gate that
+        //     said Expired.
+        let expired = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [model.rows[1].id])),
+            expires: Date(timeIntervalSince1970: 1_700_100_000)
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(expired, model)]),
+            named: "2c-proposal-expired", size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 2d. A Move: no Preview control at all, its own reason for that, and
+        //     Approve shut on the missing plan rather than on "Preview first".
+        let move = governanceCard(
+            .action(.moveRun(tops: [model.rows[1].id], destination: "design-notes"))
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(move, model)]),
+            named: "2d-move-no-preview", size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 2e. A proposal projected from a real row: the envelope is readable, the
+        //     decision is not, and the card says so instead of calling it open.
+        let projectedModel = try await seededModel()
+        let directory = projectedModel.people
+        let signer = try DemoSigner(name: "Ines")
+        let projectedRow = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 0x61, count: 32), author: signer.principal,
+                authoredAtMs: 1_700_000_000_000, kind: GovernanceNodeKind.proposal.rawValue,
+                parents: [], text: nil, payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: directory, sending: false
+        )
+        let projected = try XCTUnwrap(
+            ProposalProjection.card(
+                row: projectedRow, people: directory, now: Date(timeIntervalSince1970: 1_800_000_000)
+            )
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(projected, projectedModel)]),
+            named: "2e-projection-decision-unreadable",
+            size: NSSize(width: 620, height: 700), into: dir
         )
 
         // 3. The agent identity card, with and without a verified operator.

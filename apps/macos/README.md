@@ -141,14 +141,30 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   sentence beside it: never a bright button that fails on press, and never a
   disabled button with no reason.
 - **The gate is a rule of the model, not view order.** `ProposalGate.gate` is the
-  only definition of "may approve": no preview → `previewRequired`; a preview
-  whose plan no longer matches the room → `planStale` with both counts; a
+  only definition of "may approve": no preview → `previewRequired`; an action this
+  build has no plan for at all → `actionPlanUnavailable` in the action's own words;
+  a preview whose plan no longer matches the room → `planStale` with both counts; a
   re-check that now *refuses* the same question → `planNoLongerApplies` in the
-  solver's words; a re-check that could not answer → `planUnchecked`; the
-  author or the represented delegator → `selfApproval` (`REQ-AGT-05`); half of
-  the paired authority → `missingDecideProposals` or `missingActionCapability`
-  (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control
-  the model would refuse.
+  solver's words; a re-check that could not answer → `planUnchecked`; the author or
+  the represented delegator → `selfApproval` (`REQ-AGT-05`); half of the paired
+  authority → `missingDecideProposals` or `missingActionCapability`
+  (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control the
+  model would refuse.
+- **The lifecycle is read from the clock, once.** `ProposalCard.effectivePhase(now:)`
+  is the single answer for "is this open", and the header chip, the closing line and
+  the gate all read it. A stored `.proposed` card whose `expiresAt` has passed is
+  `.expired`; a poll whose `closesAt` has passed is `.pollClosed`; both use the
+  Hub's own boundaries (a proposal expiry closes at `now >= expiresAt`, a poll at
+  `now > closesAt`). Before this the header said "Open for discussion" above a gate
+  that said Expired, and a closed poll printed its closing time in the future tense.
+  Dismiss is the one decision a clock closure leaves open, because the Hub's expiry
+  check is `closes` and a dismissal is not — and that exemption now applies to both
+  representations of expiry, which used to disagree.
+- **A proposal the device cannot attribute a decision to is not called open.** A
+  `ProposalDecision` names its proposal in payload data, which a shell cannot read,
+  so the projection cannot tell whether a proposal was already approved. It used to
+  project `.proposed` and render "Open for discussion"; it now projects
+  `.decisionUnreadable`, which says so and closes every decision in the gate.
 - **Preview is a real solver call, and its result is bound to the card.**
   `AppModel.previewProposal` drives the same `carveClosure` + `preview_carve`
   path the Structure pane runs, then records the plan on that proposal's
@@ -163,6 +179,11 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
   when the re-check could not answer. All three close Approve; comparing closure
   members alone would have missed the middle case, because a run that has since
   become its whole carved topic keeps the same members while `Name` refuses it.
+  **Only `Name` is previewable**, and that is deliberate: a `Move` Preview has to
+  answer where the messages land *and* whether the source topic would be consumed
+  (the Hub folds both into its move dry run), and this build has no read-only move
+  solver — only `apply_naming_op`, which mutates. So a Move card draws no Preview
+  control, says why, and keeps Approve shut rather than approving half a plan.
 - **Advisory and Poll** are drawn as what they are. An advisory has nothing to
   approve — a steward or an assignee closes it, and approving says so
   (`REQ-AGT-09`). Being able to decide other proposals does not stand in for

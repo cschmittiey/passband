@@ -1296,6 +1296,12 @@ final class AppModel {
     ///
     /// It does not open the Structure pane: the card is where the person is, and
     /// the result (`Previewed`, the plan digest) is drawn there.
+    ///
+    /// Only actions this build can really check are previewable (see
+    /// `ProposalAction.previewableTops`). `Move` is not one of them: asking
+    /// `preview_carve` about a move answers where the messages would go but not
+    /// whether the destination exists or the source would be consumed, which is
+    /// half a plan — and half a plan is what an approval must never refer to.
     @discardableResult
     func previewProposal(_ card: ProposalCard) async -> Bool {
         guard case let .action(action) = card.content,

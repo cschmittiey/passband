@@ -168,7 +168,10 @@ cat > "$work/7.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""        if let expires = card.expiresAt, now >= expires, decision != .dismiss {""", """        if false, let expires = card.expiresAt, now >= expires, decision != .dismiss {""")
+# The round-5 gate derives the phase from the clock instead of reading the
+# stored one, so this mutates the derivation that replaced the old guard.
+s = s.replace("""            if let expiresAt, now >= expiresAt { return .expired }""",
+              """            if let expiresAt, now < expiresAt { return .expired }""", 1)
 p.write_text(s)
 PYEOF
 run 7 "an expired proposal is closed by the clock" "$GOV"
@@ -286,10 +289,13 @@ cat > "$work/17.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""        if !card.isOpen {
-            blocks.append(.notOpen(card.phase))
-            return ApprovalGate(blocks: blocks)
-        }""", """        if false { blocks.append(.notOpen(card.phase)) }""")
+# A decided proposal is shut for every decision, including the dismissal a
+# clock closure leaves open. Removing that arm is the bug this pins.
+s = s.replace("""        case .approved, .dismissed, .enacted, .decisionUnreadable:
+            blocks.append(.notOpen(phase))
+            return ApprovalGate(blocks: blocks)""",
+              """        case .approved, .dismissed, .enacted, .decisionUnreadable:
+            break""", 1)
 p.write_text(s)
 PYEOF
 run 17 "a closed proposal cannot be decided" "$GOV"
@@ -770,6 +776,110 @@ s = s[:start] + replacement + s[end:]
 p.write_text(s)
 PYEOF
 run 47 "an advisory's panel explains the controls on screen" "$GOV"
+
+# 48. the lifecycle is read from the clock, so a header cannot call an expired
+#     card open while its gate says Expired
+cat > "$work/48.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case .proposed:
+            // An ordinary proposal's expiry is `closes` in the Hub's terms, and
+            // its check is `now_ms >= expires_at_ms` — so exactly-at-expiry is
+            // already closed, one ms earlier than a poll's boundary. The two
+            // really are different comparisons and both are copied, not guessed.
+            if let expiresAt, now >= expiresAt { return .expired }"""
+assert old in s
+# Inverted, not deleted: `if false, ...` leaves unreachable code, which this
+# build's warnings-as-errors treats as a BROKEN mutation rather than a caught one.
+s = s.replace(old, """        case .proposed:
+            if let expiresAt, now < expiresAt { return .expired }""", 1)
+p.write_text(s)
+PYEOF
+run 48 "an expired card is not displayed as open" "$GOV"
+
+# 49. a poll's close is derived from its own clock, at the Hub's boundary
+cat > "$work/49.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            if case let .poll(poll) = content, now > poll.closesAt { return .pollClosed }"""
+assert old in s
+s = s.replace(old, """            if case let .poll(poll) = content, now >= poll.closesAt { return .pollClosed }""", 1)
+p.write_text(s)
+PYEOF
+run 49 "a poll closes on the Hub's boundary, not one ms early" "$GOV"
+
+# 50. the projection does not invent an open lifecycle when decisions are unreadable
+cat > "$work/50.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            phase: .decisionUnreadable,"""
+assert old in s
+s = s.replace(old, """            phase: .proposed,""", 1)
+p.write_text(s)
+PYEOF
+run 50 "a proposal with an unreadable decision is not projected as open" "$CARD"
+
+# 51. Dismiss is the one decision an expiry leaves open, for BOTH representations
+cat > "$work/51.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case .expired:
+            if decision != .dismiss {
+                blocks.append(.notOpen(phase))
+                return ApprovalGate(blocks: blocks)
+            }"""
+assert old in s
+s = s.replace(old, """        case .expired:
+            blocks.append(.notOpen(phase))
+            return ApprovalGate(blocks: blocks)""", 1)
+p.write_text(s)
+PYEOF
+run 51 "a dismissal survives an expiry, both ways it is represented" "$GOV"
+
+# 52. a Move offers no Preview, because its destination cannot be checked
+cat > "$work/52.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """        case let .nameTopic(_, tops): tops
+        default: nil"""
+assert old in s
+s = s.replace(old, """        case let .nameTopic(_, tops), let .moveRun(tops, _): tops
+        default: nil""", 1)
+p.write_text(s)
+PYEOF
+run 52 "a Move does not offer a carve-only Preview" "$GOV"
+
+# 53. no plan means an honest reason, never "Preview first" at a control that
+#     is not drawn
+cat > "$work/53.py" <<'PYEOF'
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            } else if case let .action(action) = card.content,
+                      let omission = action.planOmissionReason
+            {
+                // "Preview first" would point at a control that cannot answer.
+                // The action says why it has no plan, and Approve stays shut
+                // because an approval refers to a plan.
+                blocks.append(.actionPlanUnavailable(reason: omission))
+            } else {"""
+assert old in s
+# The condition has to stay reachable-and-wrong rather than become dead code:
+# `action` is a `ProposalCard.Content`, and an empty-string test never matches.
+s = s.replace(old, """            } else if case let .action(action) = card.content,
+                      let omission = action.planOmissionReason,
+                      omission.isEmpty
+            {
+                blocks.append(.actionPlanUnavailable(reason: omission))
+            } else {""", 1)
+p.write_text(s)
+PYEOF
+run 53 "an unpreviewable action says why instead of Preview first" "$GOV"
 
 echo
 echo "CAUGHT $caught / $((caught + missed + broken + notapplied))   (broken: $broken, missed: $missed, not applied: $notapplied)"
