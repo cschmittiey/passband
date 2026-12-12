@@ -14,3 +14,4 @@
 
 pub mod fixture;
 pub mod generator;
+pub mod hub;

@@ -22,13 +22,13 @@
 //!   one input moves the board by ~485 KiB (RFC 008 §4.1.1).
 //! * A signed policy: a governance node plus the approval that reaches its quorum.
 //!
-//! # Why it is built in code rather than checked in as bytes
+//! # Regeneration
 //!
 //! Every node, key-log entry, label and approval here is signed by the same crypto
 //! crate the Hub runs, so the fixture cannot drift from the protocol by being
 //! hand-edited. Building it is deterministic (`build()` is a pure function of the
 //! seed constants), so two runs produce the same bytes and the same `NodeId`s.
-//! `sealed_bytes()` renders the whole thing as canonical CBOR for a byte archive.
+//! The example writes the committed canonical CBOR files.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,10 +45,6 @@ use passband_proto::{
     PostPayload, PrincipalId, Signature, SignedLabel, SignedNamingOp, SignedRecord, SpaceId,
     SpaceVisibility, TopicId, WireNode, encode_hex, node_id, wire_node,
 };
-
-/// The tree's format marker, so an archive from an older composition is refused
-/// rather than silently misread.
-pub const ARTIFACT_MAGIC: &[u8] = b"passband:tier1-fixture:v3";
 
 /// The fixture's epoch: one fixed millisecond so every authored time and every
 /// label's `issued_at_ms` is reproducible.
@@ -533,16 +529,8 @@ pub struct Tier1Fixture {
     pub merge_parents: (NodeId, NodeId),
     /// The post whose payload is purged.
     pub purged: NodeId,
-    /// The newest post on the board, signed by the rotating principal's **old**
-    /// head's device: the board is whole and verifiable before the rotation.
+    /// A published post by the rotating principal, signed before rotation.
     pub pre_rotation: NodeId,
-    /// A post signed by the device issued **after** the stored head, sealed apart
-    /// from the board and appended by a test only once it has advanced the head.
-    ///
-    /// Kept out of [`Self::posts`] on purpose: RFC 008 §4.1.1 pins the board at
-    /// exactly 500 entries, and `REQ-RDR-01`'s `ceil(500/50) + 2 + d` arithmetic
-    /// depends on that. A rotation is a later event, not a bigger fixture.
-    pub rotation_post: WireNode,
     /// One byte-identical node body that appears in the unlisted Space as well.
     pub shared_body: String,
     /// The unlisted Space's matching nodes, for the fail-closed test.
@@ -603,109 +591,6 @@ impl Tier1Fixture {
     #[must_use]
     pub fn rotating(&self) -> Option<&Author> {
         self.authors.iter().find(|author| author.rotates)
-    }
-
-    /// A canonical-CBOR rendering of the **whole composition**, for a byte-level
-    /// archive.
-    ///
-    /// RFC 008 §4.1.1 calls this "the sealed fixture, imported by the test
-    /// harness", and `REQ-RDR-10` says the same bytes must be what a timing gate
-    /// measures. Sealing only the posts would miss the two inputs that actually
-    /// move the board: the 150 labels (23 KiB Ed25519 / 508 KiB hybrid) and the 38
-    /// key logs (335 KiB). So every section is framed in, in a fixed order, with a
-    /// length prefix per item and per section.
-    ///
-    /// Deterministic: `build()` is a pure function of the constants above, so two
-    /// calls produce identical bytes. This is the *generator's* own view; the
-    /// artifact a test reads is [`Self::write_artifact`]'s tree, and its layout is
-    /// the one RFC 008 §4.1.1 names, not this framing.
-    #[must_use]
-    pub fn sealed_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(ARTIFACT_MAGIC);
-        // The spaces, so the archive says which Space each section belongs to.
-        for space in [PUBLIC_SPACE, UNLISTED_SPACE, E2EE_SPACE] {
-            for byte in space.0 {
-                out.push(byte);
-            }
-        }
-        let mut section = |tag: u8, items: &[Vec<u8>]| {
-            out.push(tag);
-            out.extend_from_slice(&(items.len() as u32).to_be_bytes());
-            for cbor in items {
-                out.extend_from_slice(&(cbor.len() as u32).to_be_bytes());
-                out.extend_from_slice(cbor);
-            }
-        };
-        // 1: posts. 2: unlisted nodes. 3: ciphertext rows.
-        let posts: Vec<Vec<u8>> = self
-            .posts
-            .iter()
-            .map(passband_proto::canonical_cbor)
-            .collect();
-        let unlisted: Vec<Vec<u8>> = self
-            .unlisted
-            .iter()
-            .map(passband_proto::canonical_cbor)
-            .collect();
-        let ciphertext = self.ciphertext.clone();
-        section(1, &posts);
-        section(2, &unlisted);
-        section(3, &ciphertext);
-        // 4: authors' key logs, which is where the 335 KiB of evidence comes from.
-        // The *stored* log is sealed, not the post-rotation one: the artifact is
-        // the board as a guest first meets it, and the rotation is a later event a
-        // test performs.
-        let logs: Vec<Vec<u8>> = self
-            .authors
-            .iter()
-            .map(|author| passband_proto::canonical_cbor(&author.log))
-            .collect();
-        section(4, &logs);
-        // 5: every label with its recorded scheme, so the archive records the one
-        // input that moves the board by 485 KiB.
-        let labels: Vec<Vec<u8>> = self
-            .labels
-            .iter()
-            .map(|entry| {
-                let mut framed = vec![match entry.scheme {
-                    LabelScheme::Ed25519 => 0u8,
-                    LabelScheme::Hybrid => 1u8,
-                }];
-                framed.extend_from_slice(&passband_proto::canonical_cbor(&entry.label));
-                framed
-            })
-            .collect();
-        section(5, &labels);
-        // 6: both governance policies — signed (approvals reach quorum) and
-        // unsigned (authority [0]), so a reader's fail-closed path has bytes.
-        let policies: Vec<Vec<u8>> = [
-            {
-                let mut framed = passband_proto::canonical_cbor(&self.policy_signed.0);
-                for record in &self.policy_signed.1 {
-                    framed.extend_from_slice(&passband_proto::canonical_cbor(record));
-                }
-                framed
-            },
-            {
-                let mut framed = passband_proto::canonical_cbor(&self.policy_unsigned.0);
-                for record in &self.policy_unsigned.1 {
-                    framed.extend_from_slice(&passband_proto::canonical_cbor(record));
-                }
-                framed
-            },
-        ]
-        .into_iter()
-        .collect();
-        section(6, &policies);
-        // 7: the naming ops that open the topics.
-        let naming: Vec<Vec<u8>> = self
-            .naming
-            .iter()
-            .map(passband_proto::canonical_cbor)
-            .collect();
-        section(7, &naming);
-        out
     }
 
     /// Writes the sealed fixture to `dir` as the file tree RFC 008 §4.1.1 names.
@@ -861,10 +746,6 @@ impl Tier1Fixture {
             "points/pre_rotation".to_owned(),
             self.pre_rotation.to_hex().into_bytes(),
         );
-        put(
-            "rotation/after-rotation.cbor".to_owned(),
-            passband_proto::canonical_cbor(&self.rotation_post),
-        );
         // The layering pair, on one target from two labelers, plus one spare genuine
         // label. Sealed so a test resolves records it never signed.
         put(
@@ -931,7 +812,6 @@ impl Tier1Fixture {
 ///
 /// Pure: same constants in, same bytes and same `NodeId`s out, so a test and a
 /// throttled harness exercise identical data (`REQ-RDR-10`).
-// r[impl req-rdr-10]
 #[must_use]
 pub fn build() -> Tier1Fixture {
     let authors: Vec<Author> = (0..AUTHORS)
@@ -1033,53 +913,28 @@ pub fn build() -> Tier1Fixture {
     };
     let purged = node_id(&posts[PURGED_INDEX].envelope);
 
-    // The rotation, concretely, and why it is the *last* post rather than two.
-    //
-    // RFC 008 §4.1.1 pins the fixture at exactly 500 posts, so the rotation cannot
-    // buy itself two extra entries. Instead the newest post on the board is the
-    // one the rotating principal signed with the device its **old** head certified,
-    // and the head itself advances afterwards: `rotating.log` does not yet contain
-    // the third `DeviceCertIssue`, and `rotating.rotated_log` does. A test
-    // therefore loads the board, reads the old head, appends the rotation through
-    // `store_key_log`, and then serves this post — whose signature only the new
-    // head can resolve — and verifies it on that first read.
-    //
-    // * `pre_rotation` is signed by `DEVICE_SEQ`, i.e. the old head's device, so
-    //   the board is fully servable and verifiable before the rotation happens.
+    // Publish the final post only after importing the third device certificate.
+    // The older post is already in the stream; neither requires an extra entry.
     let rotating = &authors[11];
-    let pre_rotation = rotating.post(
-        PUBLIC_SPACE,
-        20_001,
-        vec![last_in_topic[2].expect("topic 2 has a post by now")],
-        DEVICE_SEQ,
-        T0 + 20_001,
-        "Before the rotation",
-        "Signed by the device the old head certified.",
+    let pre_rotation_id = node_id(
+        &posts
+            .iter()
+            .rev()
+            .find(|post| post.envelope.author == rotating.id)
+            .expect("an old-device post")
+            .envelope,
     );
-    let pre_rotation_id = node_id(&pre_rotation.envelope);
-    last_in_topic[2] = Some(pre_rotation_id);
-    posts.push(pre_rotation);
-    assert_eq!(
-        posts.len(),
-        POSTS,
-        "the board is exactly the RFC's 500 posts"
-    );
-
-    // The rotation post, sealed separately. It chains onto the same parent the
-    // pre-rotation post does — it is what the rotating principal publishes after its
-    // new device is certified — and it is signed with `THIRD_DEVICE_SEQ`, which the
-    // *stored* head does not yet certify. A test must advance the head before the
-    // Hub will admit it, which is exactly the ordering `REQ-RDR-09` describes.
     let rotation_post = rotating.post(
         PUBLIC_SPACE,
         20_002,
-        vec![posts[POSTS - 2].envelope.parents[0]],
+        vec![last_in_topic[(POSTS - 1) % 3].expect("topic has a leaf")],
         THIRD_DEVICE_SEQ,
         T0 + 20_002,
         "After the rotation",
-        "Signed by the device issued after the old head, so it is only verifiable \
-         once the reader fetches the new head.",
+        "Signed by the newly issued device.",
     );
+    posts.push(rotation_post);
+    assert_eq!(posts.len(), POSTS);
 
     // The unlisted Space reuses the same slugs and one byte-identical body. The
     // node bytes differ because the Space id is part of the envelope, which is
@@ -1190,7 +1045,6 @@ pub fn build() -> Tier1Fixture {
         merge_parents,
         purged,
         pre_rotation: pre_rotation_id,
-        rotation_post,
         shared_body,
         unlisted,
         ciphertext,

@@ -15,9 +15,8 @@
 //! So the composition lives on disk under [`ARTIFACT_DIR`], exactly as RFC 008
 //! §4.1.1 lays it out, and this module decodes it. There is one producer
 //! (`tier1::generator::build` + `write_artifact`, run by hand) and two consumers:
-//! this suite and anything else that needs the board (the later throttled timing
-//! harness `REQ-RDR-10` exists for). Nothing here re-signs, re-encodes or
-//! re-derives an item; every byte a test serves is a byte a file held.
+//! the acceptance suite and the loopback timing harness. The importer never
+//! signs or rewrites a sealed record.
 //!
 //! Regenerate with:
 //!
@@ -39,7 +38,7 @@
 //! * `labels/` — 150 records: `Inform`, `Warn`, `Blur`, `Collapse`, `Hide`, one
 //!   retracted, one expired, one hybrid-signed, with each record's scheme
 //!   recorded, because that one input moves the board by ~485 KiB.
-//! * `policy_signed/` — the governance genesis, the in-Space head, and the
+//! * `policy_signed/` — the in-Space head and the
 //!   approval reaching quorum.
 //! * `policy_unsigned/` — the same head, no approvals (`authority: [0]`).
 
@@ -194,13 +193,8 @@ pub struct Tier1Fixture {
     pub merge_parents: (NodeId, NodeId),
     /// The post whose payload is purged.
     pub purged: NodeId,
-    /// The newest post on the board, signed by the rotating principal's old
-    /// head's device.
+    /// A post already published by the rotating principal at the old head.
     pub pre_rotation: NodeId,
-    /// A post signed by the device issued **after** the stored head, sealed apart
-    /// from the board: a test appends it only after advancing the head, because that
-    /// is what makes the rotation observable on a first read (`REQ-RDR-09`).
-    pub rotation_post: WireNode,
     /// One byte-identical node body that appears in the unlisted Space as well.
     pub shared_body: String,
     /// The unlisted Space's matching nodes, in stream order.
@@ -226,6 +220,21 @@ pub struct Tier1Fixture {
 }
 
 impl Tier1Fixture {
+    pub fn node_bytes(&self, section: &str, node: &WireNode) -> Vec<u8> {
+        read(
+            &self.dir,
+            &format!(
+                "{section}/{}.cbor",
+                passband_proto::node_id(&node.envelope).to_hex()
+            ),
+        )
+        .expect("sealed node bytes")
+    }
+
+    pub fn governance_bytes(&self) -> Vec<u8> {
+        read(&self.dir, "policy_signed/governance.cbor").expect("sealed governance bytes")
+    }
+
     /// The label scheme inputs, as `REQ-RDR-10` requires them to be recorded.
     #[must_use]
     pub fn label_schemes(&self) -> BTreeMap<LabelScheme, usize> {
@@ -375,7 +384,6 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
     let merge = read_node_id(dir, "points/merge")?;
     let purged = read_node_id(dir, "points/purged")?;
     let pre_rotation = read_node_id(dir, "points/pre_rotation")?;
-    let rotation_post: WireNode = read_cbor(dir, "rotation/after-rotation.cbor")?;
     let merge_post = posts
         .iter()
         .find(|post| passband_proto::node_id(&post.envelope) == merge)
@@ -415,7 +423,6 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
         merge_parents,
         purged,
         pre_rotation,
-        rotation_post,
         shared_body,
         unlisted,
         ciphertext: read_ciphertext(dir)?,
@@ -752,12 +759,9 @@ fn sorted_entries(dir: &Path) -> Loaded<Vec<String>> {
 ///
 /// # Errors
 /// A filesystem failure while copying or corrupting.
-pub fn drift_probe(fixture: &Tier1Fixture) -> std::io::Result<PathBuf> {
-    let target = std::env::temp_dir().join(format!("passband-tier1-drift-{}", std::process::id()));
-    if target.exists() {
-        std::fs::remove_dir_all(&target)?;
-    }
-    copy_tree(&fixture.dir, &target)?;
+pub fn drift_probe(fixture: &Tier1Fixture) -> std::io::Result<tempfile::TempDir> {
+    let target = tempfile::tempdir()?;
+    copy_tree(&fixture.dir, target.path())?;
     // Flip a bit in one post's payload *file*. The file name still names the old
     // content address, so the loader must notice the mismatch.
     let first = fixture
@@ -765,7 +769,10 @@ pub fn drift_probe(fixture: &Tier1Fixture) -> std::io::Result<PathBuf> {
         .first()
         .map(|post| passband_proto::node_id(&post.envelope).to_hex())
         .ok_or_else(|| std::io::Error::other("the fixture has no posts"))?;
-    let path = target.join("space_public").join(format!("{first}.cbor"));
+    let path = target
+        .path()
+        .join("space_public")
+        .join(format!("{first}.cbor"));
     let mut bytes = std::fs::read(&path)?;
     // Flip a bit in the *last* byte: that is the CBOR payload region, so the
     // envelope still decodes and only the address disagrees — which is precisely the
