@@ -43,31 +43,22 @@ use tower::ServiceExt;
 /// One refusal response, reduced to the parts `REQ-RDR-07` says must match.
 type Observed = (u16, Vec<u8>, Vec<(String, String)>);
 
-/// The fixture's certified device keys, as the `SignatureVerifier` the store's
-/// write paths take.
+/// A verifier over the Hub's **own** certified-device table.
 ///
-/// Deliberately built from the fixture's own `SigningKey`s rather than from the
-/// store's device table: the table proves *which key log* certified a device, and
-/// this proves the *bytes* verify, which is what a seed's signature check is. The
-/// label-admission tests separately use `store.device_table()`, so both halves are
-/// covered.
-struct FixtureKeys(
-    std::collections::BTreeMap<(passband_proto::PrincipalId, u32), ed25519_consensus::SigningKey>,
-);
+/// This is the production rule: resolve `(principal, device_seq)` from the key logs
+/// the store holds, then check the signature against that device's key. It is built
+/// from `store.device_table()`, not from the fixture generator's private keys, so a
+/// node only verifies if the artifact's *public* evidence really certifies its
+/// signer. The artifact does not ship private keys at all, which is the point.
+struct StoreVerifier(passband_hub::store::KeyLogDevices);
 
-impl From<&Tier1Fixture> for FixtureKeys {
-    fn from(fixture: &Tier1Fixture) -> Self {
-        let mut keys = std::collections::BTreeMap::new();
-        for author in &fixture.authors {
-            for (seq, key) in &author.devices {
-                keys.insert((author.id, *seq), key.clone());
-            }
-        }
-        Self(keys)
+impl StoreVerifier {
+    async fn load(store: &HubStore) -> Self {
+        Self(store.device_table().await.expect("the device table loads"))
     }
 }
 
-impl passband_hub::store::SignatureVerifier for FixtureKeys {
+impl passband_hub::store::SignatureVerifier for StoreVerifier {
     fn verify(
         &self,
         principal: passband_proto::PrincipalId,
@@ -76,17 +67,24 @@ impl passband_hub::store::SignatureVerifier for FixtureKeys {
         digest: &[u8; 32],
         signature: &passband_proto::Signature,
     ) -> bool {
-        let Some(key) = self.0.get(&(principal, device_seq)) else {
+        let Some(device) = passband_crypto::DeviceResolver::device(&self.0, &principal, device_seq)
+        else {
             return false;
         };
-        let passband_proto::Signature::Ed25519(bytes) = signature else {
-            // The fixture's nodes are Ed25519-only; a hybrid node is a shape this
-            // table cannot check.
+        let Some(context) = std::str::from_utf8(context)
+            .ok()
+            .and_then(passband_proto::SignatureContext::from_wire)
+        else {
             return false;
         };
-        ed25519_consensus::VerificationKey::from(key)
-            .verify(&(*bytes).into(), &[context, digest].concat())
-            .is_ok()
+        passband_crypto::verify_signature(
+            context,
+            digest,
+            &device.signer.ed25519,
+            device.signer.ml_dsa_65.as_deref(),
+            signature,
+        )
+        .is_ok()
     }
 }
 
@@ -96,10 +94,18 @@ impl passband_hub::store::SignatureVerifier for FixtureKeys {
 /// fixture a test reads is the fixture a Hub would actually serve: signatures
 /// verified, `seq` allocated under the Space lock, Layer 2 committed with each
 /// node.
+///
+/// The signatures are verified by the Hub's **own** device table
+/// (`store.device_table()`, built from the key logs this function just stored),
+/// not by a table of private keys handed to the test. That distinction is
+/// `REQ-RDR-10`'s point: the artifact holds signed bytes and public evidence, and
+/// nothing here can produce a signature the artifact did not already contain.
 async fn loaded(pool: &PgPool) -> (HubStore, Tier1Fixture) {
     let store = HubStore::new(pool.clone());
     store.migrate().await.unwrap();
-    let fixture = fixture::build();
+    // The sealed artifact, read from `testdata/tier1/`. A failure here is a
+    // missing fixture, not a reader defect — see `fixture::load`.
+    let fixture = fixture::load().expect("the sealed Tier 1 fixture loads");
 
     for (space, visibility) in [
         (fixture::PUBLIC_SPACE, SpaceVisibility::PublicSigned),
@@ -110,14 +116,16 @@ async fn loaded(pool: &PgPool) -> (HubStore, Tier1Fixture) {
     }
 
     // Identity first: a node is admitted against the device table its key log
-    // builds, which is the same order a real seed uses.
+    // builds, which is the same order a real seed uses. Only the *stored* head is
+    // written here, so the rotating principal really has not issued its third
+    // device yet.
     for author in &fixture.authors {
         store
             .store_key_log(&author.state, &author.log)
             .await
             .unwrap();
     }
-    let devices = FixtureKeys::from(&fixture);
+    let devices = StoreVerifier::load(&store).await;
     let device_table = store.device_table().await.unwrap();
 
     // Layer 1 + Layer 2: every post through the live Post path, so the partition
@@ -134,12 +142,13 @@ async fn loaded(pool: &PgPool) -> (HubStore, Tier1Fixture) {
             let signed =
                 passband_hub::store::VerifiedNamingOp::verify(&op_bytes, &devices).unwrap();
             let id = passband_proto::node_id(&post.envelope);
+            let topic_id = fixture.topic(index);
             let mut refs = passband_hub::store::RefChanges::default();
             refs.topics.insert(
-                fixture::topic(index),
+                topic_id,
                 Some(passband_proto::Topic {
-                    topic_id: fixture::topic(index),
-                    slug: fixture::slug(index).to_owned(),
+                    topic_id,
+                    slug: fixture.slug(index).to_owned(),
                     default_lens: passband_proto::LensKind::Board,
                     original_origin: id,
                     origins: [id].into(),
@@ -192,16 +201,13 @@ async fn loaded(pool: &PgPool) -> (HubStore, Tier1Fixture) {
             .unwrap_or_else(|error| panic!("post {index} did not load: {error:?}"));
     }
 
-    // A governance node in the Space, recorded as its head, so `/policy` has a
-    // head to name. The envelope's Space id moves, so the fixture re-signs over
-    // the new preimage rather than presenting bytes that do not verify.
-    let (governance, _approvals) = &fixture.policy_signed;
-    let mut in_space = governance.clone();
-    in_space.envelope.space_id = fixture::PUBLIC_SPACE;
-    in_space.envelope.authored_at_ms = fixture::T0 + 200;
-    let author = &fixture.authors[0];
-    in_space.envelope.signature = author.sign_node(&in_space.envelope, fixture::DEVICE_SEQ);
-    let governance_bytes = canonical_cbor(&in_space);
+    // The governance head, recorded so `/policy` has one to name. These are the
+    // artifact's own bytes: the head was signed for the public Space when the
+    // fixture was sealed, so nothing here moves a `space_id` or re-signs anything.
+    // That is the difference round 2's finding 5 was about — a loader that
+    // re-signs proves the *generator* can sign, not that the *artifact* verifies.
+    let in_space = &fixture.policy_signed.0;
+    let governance_bytes = canonical_cbor(in_space);
     let verified = passband_hub::store::VerifiedNode::verify(&governance_bytes, &devices).unwrap();
     let head = verified.node_id();
     store
@@ -508,9 +514,11 @@ async fn page_entries(reader: &Reader, space: SpaceId) -> Vec<BoardEntry> {
 #[sqlx::test(migrations = false)]
 async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
-    // RFC 008 §4.1.1's composition is 500 posts; the rotation needs two more (one
-    // from each side of the head advance), so the served board is 502.
-    assert_eq!(fixture.posts.len(), 502);
+    // RFC 008 §4.1.1's composition is exactly 500 posts. The rotation is not an
+    // extra entry: it is a head advance a later test performs, so the board stays
+    // the size the request arithmetic and the byte table describe.
+    assert_eq!(fixture.posts.len(), 500);
+    assert_eq!(fixture.posts.len(), fixture::POSTS);
     let ids: BTreeSet<NodeId> = fixture
         .posts
         .iter()
@@ -518,17 +526,65 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         .collect();
     assert_eq!(
         ids.len(),
-        502,
-        "content addressing gives 502 distinct nodes"
+        500,
+        "content addressing gives 500 distinct nodes"
     );
     let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM dag_nodes WHERE space_id = $1")
         .bind(fixture::PUBLIC_SPACE.0.as_slice())
         .fetch_one(&pool)
         .await
         .unwrap();
-    // The 502 posts plus the governance head the policy test records. The head is
-    // not a board entry: it has no home and never joins a topic (RFC 001 §3.2).
-    assert_eq!(count, 503);
+    // The 500 posts plus the governance head recorded for `/policy`. The head is not
+    // a board entry: it has no home and never joins a topic (RFC 001 §3.2).
+    assert_eq!(count, 501);
+
+    // ---- The artifact is *imported*, and the import is drift-sensitive ----
+    //
+    // `REQ-RDR-10` says the implementation MUST ship one sealed fixture that the
+    // tests and the timing harness both read. Two assertions make that a fact
+    // rather than a hope:
+    //
+    // 1. The bytes came from `testdata/tier1/`, not from a generator call, so the
+    //    tree has to exist for this suite to run at all.
+    // 2. A second, independent consumer (`fixture::load_from`) decodes the same
+    //    files and gets the same content addresses. A loader that quietly
+    //    regenerated would agree with itself; two readers of one archive cannot
+    //    both be the generator.
+    assert_eq!(
+        fixture.dir,
+        fixture::artifact_dir(),
+        "the fixture was read from the RFC-named directory"
+    );
+    assert!(
+        fixture::artifact_dir().is_dir(),
+        "crates/passband-hub/testdata/tier1/ exists on disk"
+    );
+    let again = fixture::load_from(&fixture.dir).expect("a second consumer reads the same tree");
+    assert_eq!(
+        again
+            .posts
+            .iter()
+            .map(|post| passband_proto::node_id(&post.envelope))
+            .collect::<Vec<_>>(),
+        fixture
+            .posts
+            .iter()
+            .map(|post| passband_proto::node_id(&post.envelope))
+            .collect::<Vec<_>>(),
+        "two consumers of one archive agree on every content address"
+    );
+    assert_eq!(again.merge, fixture.merge);
+    assert_eq!(again.purged, fixture.purged);
+    assert_eq!(again.labels.len(), fixture.labels.len());
+    // Drift sensitivity: the per-item files are named by content address, so a
+    // single flipped bit in one post is a *missing* file, not a silently different
+    // board. Copy the tree, corrupt one post, and require the load to fail.
+    let tampered = fixture::drift_probe(&fixture).expect("the drift probe built a copy");
+    assert!(
+        fixture::load_from(&tampered).is_err(),
+        "a tampered artifact must not load: the import is byte-sensitive, not \\
+         merely shape-sensitive"
+    );
 
     // Every derived home equals `passband_dag::ownership::resolve` output: the
     // fixture test's whole point is that there is no second resolver.
@@ -536,7 +592,7 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     let ownership = passband_dag::ownership::resolve(&state);
     let reader = Reader::new(store.clone());
     let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
-    assert_eq!(entries.len(), 502, "every post is reachable through pages");
+    assert_eq!(entries.len(), 500, "every post is reachable through pages");
     for entry in &entries {
         assert_eq!(
             Some(entry.home_topic),
@@ -548,11 +604,12 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     // 38 distinct authors, one with two devices, one revoked, one rotating, one
     // whose device carries an ML-DSA-65 key for the hybrid label.
     assert_eq!(fixture.authors.len(), 38);
+    assert_eq!(fixture.authors.len(), fixture::AUTHORS);
     assert!(
         fixture
             .authors
             .iter()
-            .any(|author| author.devices.len() == 2 && author.revoked.is_none()),
+            .any(|author| author.device_seqs.len() == 2 && author.revoked.is_none()),
         "one principal has two live devices"
     );
     assert_eq!(
@@ -564,26 +621,43 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         1,
         "one principal has a revoked device"
     );
+    // The rotating principal's *stored* head is short of the device the rotation
+    // adds — that is what makes the advance a real event rather than a truncation
+    // of a log that already contained it.
     let rotating = fixture.rotating().expect("one principal rotates");
     assert_eq!(
         rotating.head(),
-        3,
-        "the rotating principal's head advanced to the device issued mid-fixture"
-    );
-    // The device the old head certified, and the one the rotation added.
-    assert!(
-        rotating.devices.contains_key(&fixture::DEVICE_SEQ)
-            && rotating.devices.contains_key(&fixture::THIRD_DEVICE_SEQ),
-        "both sides of the rotation have a device"
+        2,
+        "the stored log ends before the mid-fixture DeviceCertIssue"
     );
     assert_eq!(
+        rotating.rotated_head(),
+        Some(3),
+        "the artifact also ships the longer log the rotation appends"
+    );
+    assert!(
+        rotating.device_seqs.contains(&fixture::DEVICE_SEQ)
+            && rotating.device_seqs.contains(&fixture::THIRD_DEVICE_SEQ),
+        "both sides of the rotation are certified devices by the end"
+    );
+    assert!(
+        !fixture::certifies(&rotating.log, fixture::THIRD_DEVICE_SEQ)
+            && fixture::certifies(
+                rotating.rotated_log.as_ref().expect("the longer log"),
+                fixture::THIRD_DEVICE_SEQ
+            ),
+        "the third device appears only in the post-rotation log"
+    );
+    // One principal's device carries an ML-DSA-65 key, which is what makes the
+    // hybrid label admissible at all (RFC 004 §3.3).
+    assert_eq!(
         fixture
-            .authors
-            .iter()
-            .filter(|author| author.device_ml_dsa.is_some())
-            .count(),
+            .label_schemes()
+            .get(&fixture::LabelScheme::Hybrid)
+            .copied()
+            .unwrap_or(0),
         1,
-        "one principal's device carries ML-DSA-65"
+        "the sealed set carries exactly one hybrid-signed label"
     );
 
     // The label mix: the RFC's pinned 150, carrying every severity, a retraction,
@@ -618,15 +692,6 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         fixture.labels.iter().any(|entry| entry.expired),
         "one label is expired"
     );
-    assert!(
-        fixture
-            .label_schemes()
-            .get(&fixture::LabelScheme::Hybrid)
-            .copied()
-            .unwrap_or(0)
-            > 0,
-        "at least one label is hybrid-signed"
-    );
     // A hybrid label is 3,309 bytes of ML-DSA-65 over an Ed25519 one, so it
     // measures ~22x an Ed25519 label — the assumption RFC 008 §4.1.1 tabulates
     // rather than absorbs.
@@ -647,26 +712,31 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         "a hybrid label carries the 3,309-byte signature ({hybrid_bytes} vs {ed25519_bytes})"
     );
 
-    // The fixture renders deterministically: two builds are the same bytes.
+    // The policy: the genesis (the Space's identity anchor), the in-Space head, and
+    // the approval that reaches quorum. The head is signed **for the public Space**,
+    // so no loader had to move a `space_id` or re-sign it — the defect finding 5 was
+    // about.
+    let (head, approvals) = &fixture.policy_signed;
+    assert_eq!(head.envelope.kind, passband_proto::NodeKind::Governance);
     assert_eq!(
-        fixture::build().sealed_bytes(),
-        fixture::build().sealed_bytes()
-    );
-
-    // The policy: a governance node plus the approval that reaches it.
-    let (governance, approvals) = &fixture.policy_signed;
-    assert_eq!(
-        governance.envelope.kind,
-        passband_proto::NodeKind::Governance
+        head.envelope.space_id,
+        fixture::PUBLIC_SPACE,
+        "the head is already signed for the Space it is the policy of"
     );
     assert_eq!(approvals.len(), 1);
+    let approval = fixture::approvals(approvals)[0];
+    assert_eq!(
+        approval.governance_node,
+        passband_proto::node_id(&head.envelope),
+        "the approval consents to the head's exact NodeId"
+    );
 
     // ...and the unsigned counterpart: the same signed head, no approvals. That is
     // what `authority: [0]` looks like on the wire, and it is what the fixture
     // hands a test proving a reader applies no community defaults.
     let (unsigned_head, unsigned_approvals) = &fixture.policy_unsigned;
     assert_eq!(
-        unsigned_head.envelope, governance.envelope,
+        unsigned_head.envelope, head.envelope,
         "the unsigned policy names the same governance head"
     );
     assert!(
@@ -674,20 +744,42 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         "and carries no approvals, which is what makes its authority [0]"
     );
 
-    // The seal covers the whole composition, not just the posts: the section count
-    // is framed into the header, so a fixture that lost its labels or key logs
-    // would still hash differently from one that kept them.
-    let sealed = fixture.sealed_bytes();
+    // The archive on disk *is* the seal, so its size is what RFC 008 §4.1.1's byte
+    // table is measured against: the 38 key logs alone are ~335 KiB of it.
+    let logs: usize = fixture
+        .authors
+        .iter()
+        .map(|author| canonical_cbor(&author.log).len())
+        .sum();
     assert!(
-        sealed.len() > 335 * 1024,
-        "the seal carries the authors' key logs ({} bytes)",
-        sealed.len()
+        logs > 300 * 1024,
+        "the archive carries the authors' key logs ({logs} bytes)"
     );
+    // The whole tree, counted recursively: the archive is thousands of
+    // content-addressed files, so a top-level `read_dir` would see only directories.
+    fn tree_bytes(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| match entry.file_type() {
+                        Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
+                        _ => std::fs::metadata(entry.path())
+                            .map(|meta| usize::try_from(meta.len()).unwrap_or(0))
+                            .unwrap_or(0),
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+    let total = tree_bytes(&fixture::artifact_dir());
+    // RFC 008 §4.1.1's byte table puts a full cold board at ~617 KiB of payload
+    // (258 KiB of pages + 335 KiB of evidence + labels + policy). The archive also
+    // carries the unlisted and E2EE Spaces, so it must clear that figure
+    // comfortably for the table to describe it.
     assert!(
-        sealed
-            .windows(b"passband:tier1-fixture:v2".len())
-            .any(|window| window == b"passband:tier1-fixture:v2"),
-        "the seal is self-describing so an archive can be identified"
+        total > 600 * 1024,
+        "the sealed composition matches the RFC's ~617 KiB cold board ({total} bytes)"
     );
 }
 
@@ -787,9 +879,15 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
             None => break,
         }
     }
-    // 502 posts (500 + the two the rotation needs) at 50 a page.
+    // 500 posts at 50 a page is `ceil(500 / 50) = 10` pages, which is the term
+    // `REQ-RDR-01` pins. The board is exactly the RFC's composition; the rotation
+    // is a *later* event a test performs (see `every_entry_authorship_…`), not two
+    // extra entries that would move this arithmetic.
+    assert_eq!(fixture.posts.len(), fixture::POSTS);
+    assert_eq!(fixture::POSTS, 500);
     let expected_pages = expected.len().div_ceil(MAX_PAGE_POSTS as usize);
     assert_eq!(pages, expected_pages);
+    assert_eq!(pages, 10, "500 posts at 50 a page is ten pages");
     assert_eq!(served.len(), expected.len());
     let distinct: BTreeSet<NodeId> = served.iter().copied().collect();
     assert_eq!(
@@ -823,9 +921,22 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
         "the board has 38 distinct authors"
     );
 
-    // Cold: every page, one policy read, and exactly one key-log fetch per distinct
-    // author — the `d` term, and the only term that depends on *who* wrote.
+    // Cold: one index read, every page, one policy read, and exactly one key-log
+    // fetch per distinct author — the `d` term, and the only term that depends on
+    // *who* wrote. `REQ-RDR-01` writes that budget as
+    // `ceil(n/limit) + 2 + d` and spells out the two: one board index and one
+    // policy. So the test takes the index as its own request, not as page one.
     let cold = Counting::new(&app);
+    // RFC 008 §4.1.1's `/board` row is "index + first page of posts per topic", and
+    // `REQ-RDR-01` counts the index separately from the pages, so it is read once
+    // here and its topic index is asserted to be present (`REQ-RDR-08`).
+    let index: BoardPage = cold.body(&board).await;
+    assert_eq!(
+        cold.count(),
+        1,
+        "the index is one request, not the first page plus a header"
+    );
+    assert!(!index.topics.is_empty(), "the index carries the topic list");
     let (cold_pages, authors) = cold.walk_board(&board).await;
     // The policy read `REQ-RDR-01` counts as one of the `+ 2`, taken once.
     let _: BoardPolicy = cold
@@ -847,15 +958,25 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
         authors.len(),
         "one key-log fetch per author, never one per post"
     );
+    // The concrete total the RFC states for this fixture: 10 pages + 1 index +
+    // 1 policy + 38 evidence = 50 cold.
     assert_eq!(
         cold.count(),
-        expected_pages + 1 + authors.len(),
-        "cold: {expected_pages} pages + 1 policy + d key logs"
+        1 + expected_pages + 1 + authors.len(),
+        "cold: 1 index + {expected_pages} pages + 1 policy + {} key logs",
+        authors.len()
+    );
+    assert_eq!(cold.count(), 50, "RFC 008 §4.1.1's cold figure is 50");
+    assert_eq!(
+        fixture::request_budget(fixture.posts.len(), authors.len()),
+        cold.count(),
+        "the counted total is the budget the contract states"
     );
 
-    // Warm: the same board with evidence already held. The pages and the policy are
-    // the only requests; nothing is re-fetched per author.
+    // Warm: the same board with evidence already held. The index, the pages and the
+    // policy are the only requests; nothing is re-fetched per author.
     let warm = Counting::new(&app);
+    let _: BoardPage = warm.body(&board).await;
     let (warm_pages, warm_authors) = warm.walk_board(&board).await;
     let _: BoardPolicy = warm
         .body(&format!(
@@ -867,8 +988,13 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     assert_eq!(warm_authors.len(), 38);
     assert_eq!(
         warm.count(),
-        expected_pages + 1,
-        "warm: the pages plus a policy read, with no key-log fetch"
+        1 + expected_pages + 1,
+        "warm: 1 index + {expected_pages} pages + 1 policy, with no key-log fetch"
+    );
+    assert_eq!(warm.count(), 12, "RFC 008 §4.1.1's warm figure is 12");
+    assert_eq!(
+        fixture::warm_request_budget(fixture.posts.len()),
+        warm.count()
     );
     assert!(
         warm.count() < cold.count(),
@@ -976,7 +1102,11 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
             None => break,
         }
     }
-    assert_eq!(verified, 502, "every served post verifies from evidence");
+    assert_eq!(
+        verified,
+        fixture::POSTS,
+        "every served post verifies from evidence"
+    );
 
     // A tampered `device_seq` is rejected. `NodeId` covers the envelope *without*
     // its signature, so tampering moves the id: the stored entry can no longer be
@@ -1049,38 +1179,28 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
             .is_none(),
         "a Genesis-only log cannot resolve the signing device"
     );
-    // ---- Rotation: read at the old head, then verify a post by the new device ----
+    // ---- Rotation: read at the old head, *then* advance the stored log, then
+    // verify a post by the newly issued device on its first read ----
     //
     // RFC 008 §4.1.1's `Cache-Control` table makes a key log immutable *per head*,
     // so the hazard is a reader that fetched the old head and then met an entry
     // signed by a device issued after it. The path carries `head_log_seq` precisely
-    // so that second fetch is a different URL. This exercises that: the old head's
-    // URL cannot resolve the new device, and the board's evidence names the new head
-    // so the first read after the rotation succeeds.
+    // so that second fetch is a different URL.
+    //
+    // The order matters and is the point: the board was loaded with the rotating
+    // principal's log stopping *before* the third `DeviceCertIssue`, so this is a
+    // real advance of stored state. Round 2's version preloaded the complete log and
+    // then truncated it, which proved only that slicing a vector works.
     let rotating = fixture.rotating().expect("a rotating principal");
-    let new_head = rotating.head();
-    let old_head = new_head - 1;
-    assert_eq!(
-        new_head, 3,
-        "the rotating principal's log ended at its second issued device, then gained a third"
-    );
+    let old_head = rotating.head();
+    assert_eq!(old_head, 2, "the stored log ends at the second device");
+    let new_head = rotating
+        .rotated_head()
+        .expect("the artifact ships the longer log");
+    assert_eq!(new_head, 3, "the rotation adds one DeviceCertIssue");
 
-    // The post the new device signed is served, and it is signed by that device.
-    let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
-    let rotated = entries
-        .iter()
-        .find(|entry| entry.node == fixture.rotation_post)
-        .expect("the post signed by the newly issued device is on the board");
-    let wire: passband_proto::WireNode = canonical_decode(&rotated.wire_node).unwrap();
-    assert_eq!(wire.envelope.author, rotating.id);
-    assert_eq!(
-        wire.envelope.device_seq,
-        fixture::THIRD_DEVICE_SEQ,
-        "the rotated post really comes from the device issued after the old head"
-    );
-
-    // Reading at the OLD head cannot resolve that device — this is the stale-cache
-    // failure mode, made explicit.
+    // 1. Read the old head while it is the head. This is the bytes a CDN would
+    //    cache under `/v1/keylogs/{principal}/2`.
     let stale: AuthorEvidence = body(
         get(
             &app,
@@ -1090,7 +1210,9 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
         .await,
     )
     .await;
-    let stale_log = passband_proto::PrincipalKeyLog::new(stale.entries).expect("well formed log");
+    assert_eq!(stale.head_log_seq, old_head);
+    let stale_log =
+        passband_proto::PrincipalKeyLog::new(stale.entries.clone()).expect("well formed log");
     let stale_state = passband_crypto::replay_key_log(&stale_log).expect("replays");
     assert!(
         passband_crypto::DeviceResolver::device(
@@ -1099,11 +1221,31 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
             fixture::THIRD_DEVICE_SEQ
         )
         .is_none(),
-        "the old head's log cannot resolve the newly issued device"
+        "the old head's log cannot resolve a device it never issued"
     );
 
-    // The board names the NEW head for that author, so a reader fetches the URL that
-    // has the longer log...
+    // 2. Advance the stored head for real: append the longer log through the store's
+    //    own key-log write path, which is what a live Hub does when the principal
+    //    pushes its `DeviceCertIssue`.
+    let rotated_log = rotating.rotated_log.as_ref().expect("the longer log");
+    let rotated_state = rotating.rotated_state.as_ref().expect("its replay");
+    let added = store
+        .store_key_log(rotated_state, rotated_log)
+        .await
+        .expect("the rotation appends");
+    assert_eq!(added, 1, "exactly the one new entry was stored");
+    assert_eq!(
+        store
+            .key_log_head(rotating.id)
+            .await
+            .expect("the head reads")
+            .expect("a head exists"),
+        new_head,
+        "the stored head moved from {old_head} to {new_head}"
+    );
+
+    // 3. The board now names the new head for that author, so a reader fetches a URL
+    //    no cache holds yet.
     let page = reader
         .board_page(
             fixture::PUBLIC_SPACE,
@@ -1125,11 +1267,43 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
         "the served evidence names the head after the rotation"
     );
 
-    // ...and that first read verifies the new device's signature.
+    // 4. That first read of the new head verifies a *new-device post*. The post is the
+    //    one the artifact seals under `rotation/`, signed by the device only the new
+    //    head certifies, and it is appended now — after the advance — exactly as a
+    //    client that had just received its certificate would post. It is deliberately
+    //    not one of the 500: the board's size is REQ-RDR-01's arithmetic, and a
+    //    rotation is a later event, not a bigger fixture.
+    let rotation_node = &fixture.rotation_post;
+    let rotation_bytes = canonical_cbor(rotation_node);
+    let verifier = StoreVerifier::load(&store).await;
+    let verified = passband_hub::store::VerifiedNode::verify(&rotation_bytes, &verifier).unwrap();
+    let rotation_id = verified.node_id();
+    assert_eq!(
+        rotation_node.envelope.device_seq,
+        fixture::THIRD_DEVICE_SEQ,
+        "the rotation post is signed by the device issued after the old head"
+    );
+    assert_eq!(
+        rotation_node.envelope.author, rotating.id,
+        "and by the rotating principal"
+    );
+    // The old head could not have admitted this signature — that is the whole hazard.
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &stale_state,
+            &rotating.id,
+            fixture::THIRD_DEVICE_SEQ
+        )
+        .is_none(),
+        "pre-advance state rejects the new device, so the append below is a real change"
+    );
+    // A reader that only held the old head cannot verify it; one that read the new
+    // head can. Both codes run over the same bytes, and the new head's evidence is
+    // what the board just named.
     let fresh: AuthorEvidence = body(
         get(
             &app,
-            &format!("/v1/keylogs/{}/{new_head}", reference.principal.to_hex()),
+            &format!("/v1/keylogs/{}/{new_head}", rotating.id.to_hex()),
             None,
         )
         .await,
@@ -1137,20 +1311,93 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
     .await;
     let fresh_log = passband_proto::PrincipalKeyLog::new(fresh.entries).expect("well formed");
     let fresh_state = passband_crypto::replay_key_log(&fresh_log).expect("replays");
-    let device = passband_crypto::DeviceResolver::device(
-        &fresh_state,
-        &rotating.id,
-        fixture::THIRD_DEVICE_SEQ,
+    let fresh_sig_ok = {
+        let device = passband_crypto::DeviceResolver::device(
+            &fresh_state,
+            &rotating.id,
+            fixture::THIRD_DEVICE_SEQ,
+        )
+        .expect("the new head certifies the new device");
+        passband_crypto::verify_signature(
+            passband_proto::SignatureContext::Node,
+            &rotation_id.0,
+            &device.signer.ed25519,
+            device.signer.ml_dsa_65.as_deref(),
+            &rotation_node.envelope.signature,
+        )
+        .is_ok()
+    };
+    assert!(
+        fresh_sig_ok,
+        "the new head's evidence verifies the new device's signature on its first read"
+    );
+
+    // Append it, so the served board really names the new head for a served entry.
+    let state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+    let base = store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap();
+    let envelope = &rotation_node.envelope;
+    let refs = passband_hub::layer2::admit(
+        &state,
+        rotation_id,
+        envelope.parents.clone(),
+        envelope.kind,
+        envelope.target,
+        envelope.authored_at_ms,
     )
-    .expect("the new head certifies the new device");
-    passband_crypto::verify_signature(
-        passband_proto::SignatureContext::Node,
-        &rotated.node.0,
-        &device.signer.ed25519,
-        device.signer.ml_dsa_65.as_deref(),
-        &wire.envelope.signature,
+    .unwrap_or_else(|denial| panic!("the rotation post was refused: {denial:?}"))
+    .refs;
+    store
+        .append_post(
+            fixture::PUBLIC_SPACE,
+            &verified,
+            passband_hub::store::PostPlan {
+                base,
+                refs: &refs,
+                create_topic: None,
+            },
+        )
+        .await
+        .expect("the new device's post is admitted");
+    let after_rotation = reader
+        .board_page(
+            fixture::PUBLIC_SPACE,
+            &PageQuery {
+                topic: None,
+                after: None,
+                limit: MAX_PAGE_POSTS,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_rotation.entries[0].node, rotation_id,
+        "the new-device post is the newest entry"
+    );
+    let reference = after_rotation
+        .evidence
+        .iter()
+        .find(|reference| reference.principal == rotating.id)
+        .expect("the page names the rotating principal");
+    assert_eq!(
+        reference.head_log_seq, new_head,
+        "and the board names the head that certifies it"
+    );
+
+    // And the old URL is still served, unchanged: a key log is immutable per head,
+    // so the pre-rotation bytes stay available under their own cache key.
+    let still_old: AuthorEvidence = body(
+        get(
+            &app,
+            &format!("/v1/keylogs/{}/{old_head}", rotating.id.to_hex()),
+            None,
+        )
+        .await,
     )
-    .expect("the new-device signature verifies on its first read");
+    .await;
+    assert_eq!(
+        still_old.entries, stale.entries,
+        "the old head's URL still returns the old bytes after the advance"
+    );
 }
 // r[verify req-rdr-03]
 #[sqlx::test(migrations = false)]
@@ -1702,7 +1949,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
 
     // Two labelers on one target: the strongest surviving verified severity wins.
-    let layered = fixture::layered_labels(&fixture.authors, &fixture.posts);
+    let layered = fixture::layered_labels(&fixture);
     let outcome = passband_hub::moderation::resolve(&layered, &devices, now);
     assert_eq!(
         outcome.applied.len(),
@@ -1817,17 +2064,9 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
     held.commit().await.expect("the held write commits");
     // ...and still accepts a real one, so the check is a gate and not a wall.
-    let extra = fixture.authors[3].label(
-        fixture::DEVICE_SEQ,
-        LabelTarget::Node {
-            id: passband_proto::node_id(&fixture.posts[300].envelope),
-        },
-        "extra",
-        passband_proto::LabelSeverity::Inform,
-        fixture::T0 + 50,
-        None,
-        false,
-    );
+    // Sealed, not signed here: the point is that the boundary accepts a *record*,
+    // and a signature this test just produced would only prove the test can sign.
+    let extra = fixture.extra_label.label.clone();
     assert!(
         store
             .append_label(fixture::PUBLIC_SPACE, &extra)
@@ -2292,10 +2531,50 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     );
 
     // A key log is served at `/v1/keylogs/{principal}/{head_log_seq}` and is
-    // immutable only there.
+    // immutable only there. The head is read **first**, then advanced through the
+    // store, then read again — the URL-keyed cache argument only means something if
+    // the second head is a new representation rather than bytes that were already
+    // there.
     let rotating = fixture.rotating().expect("a rotating principal");
-    let head = rotating.head();
+    let old_head = rotating.head();
+    assert_eq!(old_head, 2, "the stored log ends at the second device");
+    let old_uri = format!("/v1/keylogs/{}/{old_head}", rotating.id.to_hex());
+    let old_response = get(&app, &old_uri, None).await;
+    assert_eq!(old_response.status(), StatusCode::OK);
+    assert_eq!(
+        old_response.headers()[header::CACHE_CONTROL],
+        IMMUTABLE_CACHE_CONTROL,
+        "immutability is per head, and the old head is its own URL"
+    );
+    let old_etag = header_of(&old_response, header::ETAG);
+    let old: AuthorEvidence = body(old_response).await;
+    let old_length = old.entries.len();
+    assert_eq!(
+        old_length,
+        usize::try_from(old_head).unwrap() + 1,
+        "a log at head n holds n + 1 entries"
+    );
+    // Revalidating the old head is a 304 — the short-TTL rule applies to every path
+    // (`REQ-RDR-09`), even the ones a cache may keep forever.
+    assert_eq!(
+        get(&app, &old_uri, Some(&old_etag)).await.status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    // Advance the stored head for real, then read the new head's URL.
+    let rotated_log = rotating.rotated_log.as_ref().expect("the longer log");
+    let rotated_state = rotating.rotated_state.as_ref().expect("its replay");
+    store
+        .store_key_log(rotated_state, rotated_log)
+        .await
+        .expect("the rotation appends");
+    let head = store
+        .key_log_head(rotating.id)
+        .await
+        .expect("the head reads")
+        .expect("a head exists");
     assert_eq!(head, 3, "genesis, two device issues, then the rotation");
+    assert_eq!(head, old_head + 1, "the advance added exactly one entry");
     let keylog_uri = format!("/v1/keylogs/{}/{head}", rotating.id.to_hex());
     let keylog = get(&app, &keylog_uri, None).await;
     assert_eq!(keylog.status(), StatusCode::OK);
@@ -2311,48 +2590,9 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     let served: AuthorEvidence = body(keylog).await;
     assert_eq!(served.head_log_seq, head);
     let new_length = served.entries.len();
-
-    // The old head's URL still returns the old bytes, and the new head's returns
-    // the longer log: after a `DeviceCertIssue` the new head is observable on the
-    // first read, because it is a different URL no cache holds yet. This is what
-    // makes `immutable` honest — the URL names the revision it attests.
-    let old_head = head - 1;
-    let old_uri = format!("/v1/keylogs/{}/{old_head}", rotating.id.to_hex());
-    let old_response = get(&app, &old_uri, None).await;
-    assert_eq!(
-        old_response.headers()[header::CACHE_CONTROL],
-        IMMUTABLE_CACHE_CONTROL,
-        "immutability is per head, and the old head is its own URL"
-    );
-    let old: AuthorEvidence = body(old_response).await;
     assert!(
-        old.entries.len() < new_length,
-        "the old head's URL holds the shorter log"
-    );
-    assert_eq!(
-        old.entries.len(),
-        usize::try_from(old_head).unwrap() + 1,
-        "a log at head n holds n + 1 entries"
-    );
-    // The two URLs are different cache keys with different bodies, so an edge that
-    // holds the old one cannot answer for the new one.
-    assert_ne!(
-        header_of(&get(&app, &old_uri, None).await, header::ETAG),
-        keylog_etag,
-        "the two heads are distinct representations"
-    );
-    // The old head's log really does not carry the new device, so a reader that
-    // replayed only that URL could not resolve a post the new device signed.
-    let old_log = passband_proto::PrincipalKeyLog::new(old.entries).expect("well formed");
-    let old_state = passband_crypto::replay_key_log(&old_log).expect("replays");
-    assert!(
-        passband_crypto::DeviceResolver::device(
-            &old_state,
-            &rotating.id,
-            fixture::THIRD_DEVICE_SEQ
-        )
-        .is_none(),
-        "the previous head cannot resolve the newly issued device"
+        new_length > old_length,
+        "the new head's URL holds the longer log ({new_length} vs {old_length})"
     );
 
     // A principal-only key-log URL is not a path this Hub serves at all, so it
