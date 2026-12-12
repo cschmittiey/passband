@@ -149,6 +149,14 @@ final class HardeningTests: XCTestCase {
             ("encrypted on its chip", Roles.encrypted, Roles.encryptedSoft),
             ("warning on its chip", Roles.warningOnChip, Roles.warningSoft),
             ("danger on warning chip", Roles.danger, Roles.warningSoft),
+            // Copy inside a warning/refusal note. The cream fill is the *same*
+            // token in both appearances, so ink that switches with appearance
+            // fails here: `inkSecondary` is the light separator gray in dark mode,
+            // which is 1.31:1 on this fill. Both a refusal note (13c) and a
+            // proposal card's reasons (13d) draw this pair.
+            ("ink on warning chip", Roles.inkOnWarning, Roles.warningSoft),
+            // The warning chip's *heading* stays on the warning ink pair above;
+            // the chip's body copy is what `inkOnWarning` is for.
         ]
         for dark in [false, true] {
             for (name, foreground, background) in pairs {

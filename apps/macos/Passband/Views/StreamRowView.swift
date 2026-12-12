@@ -131,6 +131,12 @@ private struct MessageBody: View {
                     Text(row.authorName)
                         .themeFont(Theme.TypeScale.titleBar)
                         .foregroundStyle(Roles.ink)
+                    // Opt-in and off by default (ui-direction §1.4). The profile
+                    // badge is unconditional; this one is not.
+                    if model.showsInlineAgentBadge(for: row),
+                       let identity = model.agentIdentity(for: row.author) {
+                        AgentBadge(identity: identity)
+                    }
                     Text(row.authoredAt, format: .dateTime.hour().minute())
                         .themeFont(Theme.TypeScale.bodySm)
                         .monospacedDigit()
@@ -156,10 +162,27 @@ private struct MessageBody: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 case let .bodyUnavailable(reason):
-                    Text(reason == .purged ? "Payload purged · the envelope and signatures are intact" : "Body unavailable on this device")
+                    // A governance node is not a broken message: it has a
+                    // payload this build cannot decode, and saying which kind it
+                    // is matters more than calling it unavailable. The *reason*
+                    // still decides the sentence — a purged proposal is not a
+                    // compatibility gap — so a governance row says it in its own
+                    // words rather than borrowing the generic line.
+                    if let line = row.governanceLine(for: reason) {
+                        Text(line)
+                            .themeFont(Theme.TypeScale.bodySm)
+                            .foregroundStyle(Roles.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(
+                            reason == .purged
+                                ? "Payload purged · the envelope and signatures are intact"
+                                : "Body unavailable on this device"
+                        )
                         .themeFont(Theme.TypeScale.bodySm)
                         .italic()
                         .foregroundStyle(Roles.inkTertiary)
+                    }
                 case .systemEvent:
                     EmptyView()
                 }
@@ -176,7 +199,7 @@ private struct MessageBody: View {
 ///
 /// Never a toast: the sentence and the recovery sit under the node they are
 /// about, so scrolling away from a refusal is the only way to lose it.
-private struct RefusalNote: View {
+struct RefusalNote: View {
     let explanation: RefusalExplanation
 
     var body: some View {
@@ -186,7 +209,9 @@ private struct RefusalNote: View {
                 .foregroundStyle(Roles.warningOnChip)
             Text(explanation.detail)
                 .themeFont(Theme.TypeScale.caption)
-                .foregroundStyle(Roles.inkSecondary)
+                // On the warning panel's cream fill the ink must not switch
+                // with appearance (HardeningTests pins it).
+                .foregroundStyle(Roles.inkOnWarning)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(Theme.Spacing.sm)

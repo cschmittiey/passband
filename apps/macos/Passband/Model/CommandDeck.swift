@@ -39,19 +39,21 @@ enum DeckVerb: String, CaseIterable, Identifiable {
     /// the Structure inspector runs the flow, so the verbs point at it instead of
     /// naming a gap that is closed.
     ///
-    /// The two that remain are this app's own missing surfaces (M1-13d), and each
-    /// reason says so in a person's words — the call names and issue numbers live in
-    /// `apps/macos/README.md` (ui-review-checklist rule 6).
+    /// `crystallize` is available as of M1-13d: it opens the Duplex split from the
+    /// selected run. The pane is the draft; publishing a board post is still not
+    /// possible, and the pane says so rather than this verb pretending otherwise —
+    /// a verb's availability is about whether choosing it does something real.
+    ///
+    /// `propose` stays unavailable: authoring a proposal needs a `Proposal`
+    /// enqueue the app does not have, so choosing it could not do anything.
+    /// Every remaining reason is written for a person — the call names and issue
+    /// numbers live in `apps/macos/README.md` (ui-review-checklist rule 6).
     var missing: String? {
         switch self {
-        case .carve, .move:
+        case .carve, .move, .crystallize:
             nil
-        case .crystallize:
-            "Crystallizing a run into a board post is not built yet: the app can only send "
-                + "messages and annotations so far, and it will not pretend to crystallize."
         case .propose:
-            "Proposals are not built yet: the app cannot send one or tell whether you are "
-                + "allowed to, so this does nothing rather than guessing."
+            GovernanceGap.authoringUnavailable.message
         }
     }
 

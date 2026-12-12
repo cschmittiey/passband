@@ -252,6 +252,8 @@ final class SnapshotTests: XCTestCase {
             RefusalNoteSnapshot(), named: "14-refusals-inline",
             size: NSSize(width: 560, height: 620), into: dir
         )
+
+        try await renderGovernanceFrames(into: dir)
     }
 }
 
@@ -356,5 +358,334 @@ private struct UnreadModesSnapshot: View {
         .padding(Theme.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Roles.canvas)
+    }
+}
+
+// MARK: - M1-13d frames
+
+/// The proposal, badge and Duplex frames.
+///
+/// A real store cannot hold a proposal (nothing can enqueue one), so the proposal
+/// frames are rendered from hand-built cards at the sizes a person reads them —
+/// the same view the pane draws, with the same gate. The Duplex frames are a real
+/// session over a real seeded room.
+extension SnapshotTests {
+    private func governanceCard(
+        _ content: ProposalCard.Content,
+        authority: ProposalAuthority = ProposalAuthority(canDecide: true, holdsAction: false),
+        author: ProposalAuthorship? = nil,
+        agent: AgentIdentity? = nil,
+        expires: Date? = nil,
+        phase: ProposalCard.Phase = .proposed
+    ) -> ProposalCard {
+        ProposalCard(
+            id: Data(repeating: 0x7A, count: 32),
+            author: author ?? ProposalAuthorship(
+                signer: Data.demoID("person:Ines"), signerName: "Ines", delegation: .none
+            ),
+            authored: Date(timeIntervalSince1970: 1_700_000_000),
+            content: content,
+            expiresAt: expires,
+            phase: phase,
+            authority: authority,
+            agent: agent
+        )
+    }
+
+    private func agentIdentity() -> AgentIdentity {
+        AgentIdentity(
+            principal: Data.demoID("agent:curator"),
+            badge: AgentIdentity.Badge(label: "Agent", modelHint: "local"),
+            runtime: .mcpBridge,
+            requested: [.propose],
+            operatorDisclosure: OperatorDisclosure.operatorDisclosure(
+                principal: Data.demoID("person:Ellie"), name: "Ellie", verified: true
+            )
+        )
+    }
+
+    func renderGovernanceFrames(into dir: URL) async throws {
+        // 1. A delegated carve proposal: signer, "on behalf of", the action's
+        //    capability, and the gate's reasons in reading order.
+        let model = try await seededModel()
+        let delegated = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [model.rows[1].id, model.rows[2].id])),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                delegation: .verified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
+            ),
+            agent: agentIdentity(),
+            expires: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(delegated, model)]),
+            named: "1-proposal-card-delegated", size: NSSize(width: 620, height: 700), into: dir
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(delegated, model)]),
+            named: "1b-proposal-card-delegated-dark", dark: true,
+            size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 1c/1d. The same card after a real Preview, and after the room moved
+        //    under that preview. These are the plan_digest states — a preview is
+        //    a property of the model, so this frame is rendered from a model that
+        //    really ran one, not from a hand-built `ProposalReview`.
+        let previewable = try await seededModel()
+        let carved = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [previewable.rows[1].id])),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                delegation: .verified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
+            ),
+            agent: agentIdentity(),
+            expires: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        _ = await previewable.previewProposal(carved)
+        try renderView(
+            ProposalCardSnapshot(cards: [(carved, previewable)]),
+            named: "1c-proposal-card-previewed", size: NSSize(width: 620, height: 760), into: dir
+        )
+        // The room moves, then the open preview is re-checked: the card must say
+        // what the preview covered and what the room holds now.
+        previewable.draft = "One more message, after the preview."
+        await previewable.send()
+        await previewable.refreshProposalBasis(carved)
+        try renderView(
+            ProposalCardSnapshot(cards: [(carved, previewable)]),
+            named: "1d-proposal-card-stale", size: NSSize(width: 620, height: 820), into: dir
+        )
+
+        // 2. An advisory, which can never be approved, and a poll with a masked
+        //    tally until you vote — including the note that it is not secret.
+        let advisory = governanceCard(
+            .advisory(
+                AdvisoryContent(
+                    title: "Second mirror in Frankfurt",
+                    details: "A mirror closer to the EU members would cut sync time to under a second.",
+                    assignees: [.init(principal: Data.demoID("person:Ada"), name: "Ada")]
+                )
+            ),
+            authority: .none
+        )
+        let poll = governanceCard(
+            .poll(
+                PollContent(
+                    question: "Move design review to Thursdays?",
+                    options: ["Thursday", "Keep Tuesday"],
+                    multiSelect: false,
+                    allowChangeUntilClose: true,
+                    closesAt: Date(timeIntervalSince1970: 1_800_000_000),
+                    ballotPermission: GovernanceAvailability.ballotPermission
+                )
+            ),
+            authority: .none
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(advisory, model), (poll, model)]),
+            named: "2-advisory-and-poll", size: NSSize(width: 620, height: 900), into: dir
+        )
+
+        // 2b. A poll whose own clock has passed: the chip says Voting closed, the
+        //     closing line is past tense, and no decision is offered — the state
+        //     nothing on the card used to show.
+        let closedPoll = governanceCard(
+            .poll(
+                PollContent(
+                    question: "Move design review to Thursdays?",
+                    options: ["Thursday", "Keep Tuesday"],
+                    multiSelect: false,
+                    allowChangeUntilClose: true,
+                    closesAt: Date(timeIntervalSince1970: 1_700_100_000),
+                    ballotPermission: GovernanceAvailability.ballotPermission
+                )
+            ),
+            authority: .none
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(closedPoll, model)]),
+            named: "2b-poll-closed", size: NSSize(width: 620, height: 620), into: dir
+        )
+
+        // 2c. An ordinary proposal whose expiry has passed: the chip and the
+        //     closing line both say Expired, and Dismiss is still the one open
+        //     decision. This used to say "Open for discussion" under a gate that
+        //     said Expired.
+        let expired = governanceCard(
+            .action(.nameTopic(slug: "release-notes", tops: [model.rows[1].id])),
+            expires: Date(timeIntervalSince1970: 1_700_100_000)
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(expired, model)]),
+            named: "2c-proposal-expired", size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 2d. A Move: no Preview control at all, its own reason for that, and
+        //     Approve shut on the missing plan rather than on "Preview first".
+        let move = governanceCard(
+            .action(.moveRun(tops: [model.rows[1].id], destination: "design-notes"))
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(move, model)]),
+            named: "2d-move-no-preview", size: NSSize(width: 620, height: 700), into: dir
+        )
+
+        // 2e. A proposal projected from a real row: the envelope is readable, the
+        //     decision is not, and the card says so instead of calling it open.
+        let projectedModel = try await seededModel()
+        let directory = projectedModel.people
+        let signer = try DemoSigner(name: "Ines")
+        let projectedRow = StreamRow(
+            entry: FfiEntry(
+                nodeId: Data(repeating: 0x61, count: 32), author: signer.principal,
+                authoredAtMs: 1_700_000_000_000, kind: GovernanceNodeKind.proposal.rawValue,
+                parents: [], text: nil, payloadPresent: true, quotes: [], status: .confirmed
+            ),
+            people: directory, sending: false
+        )
+        let projected = try XCTUnwrap(
+            ProposalProjection.card(
+                row: projectedRow, people: directory, now: Date(timeIntervalSince1970: 1_800_000_000)
+            )
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(projected, projectedModel)]),
+            named: "2e-projection-decision-unreadable",
+            size: NSSize(width: 620, height: 760), into: dir
+        )
+
+        // 2f. The two delegation states a person can tell apart from a verified
+        //     certificate: a proposal known not to delegate, and one whose claim
+        //     this device could not verify. Frame 2e above is the third state —
+        //     no delegation readable at all — and it must not read "no
+        //     delegation", because nothing was read.
+        let plain = governanceCard(
+            .advisory(.init(
+                title: "Agree on the wording", details: "Nothing to do but agree.", assignees: []
+            )),
+            author: ProposalAuthorship(signer: Data.demoID("person:Ines"), signerName: "Ines", delegation: .none)
+        )
+        let claimed = governanceCard(
+            .advisory(.init(
+                title: "Agree on the wording", details: "Nothing to do but agree.", assignees: []
+            )),
+            author: ProposalAuthorship(
+                signer: Data.demoID("agent:curator"), signerName: "Curator",
+                delegation: .unverified(.init(principal: Data.demoID("person:Ines"), name: "Ines"))
+            )
+        )
+        try renderView(
+            ProposalCardSnapshot(cards: [(plain, model), (claimed, model)]),
+            named: "2f-delegation-states", size: NSSize(width: 620, height: 820), into: dir
+        )
+
+        // 3. The agent identity card, with and without a verified operator.
+        let unverified = AgentIdentity(
+            principal: Data.demoID("agent:quiet"), badge: .init(label: "Agent", modelHint: nil),
+            runtime: .quickPrompt, requested: [.propose, .react],
+            operatorDisclosure: .withheld
+        )
+        try renderView(
+            AgentCardSnapshot(identities: [
+                ("with a verified operator", agentIdentity()),
+                ("no attestation this device can verify", unverified),
+            ]),
+            named: "3-agent-identity-card", size: NSSize(width: 420, height: 420), into: dir
+        )
+
+        // 4. The Duplex split over a real seeded room: sources, a draft, and a
+        //    citation pointing at an exact span.
+        let duplex = try await seededModel()
+        duplex.toggleSelectionMode()
+        _ = await duplex.select(duplex.rows[1])
+        _ = duplex.beginDuplex()
+        if let session = duplex.duplexSession, let source = duplex.rows.first(where: { session.sources.contains($0.id) }),
+           let text = source.text {
+            let words = text.split(separator: " ").prefix(4).joined(separator: " ")
+            if let range = text.utf8Range(of: words) {
+                _ = duplex.citeInDuplex(
+                    QuoteSpan(node: source.id, start: range.lowerBound, end: range.upperBound)
+                )
+            }
+            duplex.updateDuplex(
+                title: "Sessions reconnect on their own",
+                body: "After the hub upgrade, existing sessions came back without a restart. "
+                    + "Drafts survive too: they are signed when queued, so a retry sends the same node."
+            )
+        }
+        // The inspector is closed for this frame: the split is the subject.
+        duplex.inspectorPresented = false
+        try render(duplex, named: "4-duplex-split", into: dir)
+        if let session = duplex.duplexSession {
+            // The pane on its own, in a frame it cannot grow out of: this is how
+            // to tell a pane that overflows from a split that mis-sizes it.
+            try renderView(
+                FixedPane { DuplexPane(session: session, model: duplex) {} },
+                named: "4z-duplex-alone-560", size: NSSize(width: 560, height: 700), into: dir
+            )
+        }
+        try render(duplex, named: "4b-duplex-split-dark", dark: true, into: dir)
+        duplex.closeDuplex()
+        try render(duplex, named: "5-duplex-closed-stream-restored", into: dir)
+    }
+}
+
+/// One or more proposal cards, at the width the Structure pane gives them.
+private struct ProposalCardSnapshot: View {
+    let cards: [(ProposalCard, AppModel)]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+                ForEach(Array(cards.enumerated()), id: \.offset) { _, entry in
+                    ProposalCardView(card: entry.0, model: entry.1)
+                }
+            }
+            .padding(Theme.Spacing.lg)
+        }
+        .frame(width: 620, height: cards.count > 1 ? 900 : 700, alignment: .topLeading)
+        .background(Roles.canvas)
+    }
+}
+
+/// The identity card, for two agents with different attestation states.
+private struct AgentCardSnapshot: View {
+    let identities: [(String, AgentIdentity)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
+            ForEach(Array(identities.enumerated()), id: \.offset) { _, entry in
+                VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+                    Text(entry.0)
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkTertiary)
+                    AgentCard(identity: entry.1, name: entry.1.badge.label)
+                }
+                .padding(Theme.Spacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.md).fill(Roles.card))
+            }
+        }
+        .padding(Theme.Spacing.lg)
+        .frame(width: 420, height: 420, alignment: .topLeading)
+        .background(Roles.canvas)
+    }
+}
+
+
+/// A view pinned to a known size, so a snapshot of it cannot grow to its
+/// intrinsic height (which is how `maxHeight: .infinity` in an `NSHostingView`
+/// once produced a 1120x14212 frame).
+private struct FixedPane<Content: View>: View {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .frame(width: 560, height: 700, alignment: .topLeading)
+            .background(Roles.canvas)
     }
 }

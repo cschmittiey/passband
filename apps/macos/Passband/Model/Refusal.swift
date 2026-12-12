@@ -62,43 +62,42 @@ struct RefusalExplanation: Equatable {
         switch refusal {
         case let .wholeTopic(topic):
             summary = "That is the whole topic"
-            detail = "A carve cannot take every message a topic owns (RFC 001 §3.3), "
-                + "because the new topic would be the old one with a different name."
+            detail = "A new topic cannot take every message this one owns, because it would "
+                + "just be the old topic with a different name."
             recovery = .renameTopic(topic)
             offendingNode = nil
         case let .strandedReply(_, node):
             summary = "A reply would be left behind"
-            detail = "Carving these would strand a reply that still belongs to this topic "
-                + "(RFC 001 §3.4 descendant-closure), so nothing moves."
+            detail = "Carving these would leave a reply behind in this topic, so nothing moves. "
+                + "Include that reply and try again."
             recovery = .includeNode(node)
             offendingNode = node
         case .disconnectedRun:
             summary = "That is not one run"
-            detail = "These messages do not form a single run from one starting point "
-                + "(RFC 001 §3.5), so there is nothing with one top to carve."
+            detail = "These messages do not form one run from a single starting point, so there "
+                + "is nothing with one top to carve."
             recovery = nil
             offendingNode = nil
         case let .unattachedReply(suggested):
             summary = "Wrong topic for this reply"
-            detail = "A reply must name the topic its parents live in (RFC 001 §2.4)."
+            detail = "A reply has to name the topic its parents live in."
             recovery = .retargetTopic(suggested)
             offendingNode = nil
         case let .emptyParentsOnNonEmptyTopic(topic):
             summary = "Name the messages it continues"
-            detail = "This topic already has a frontier, so a message with no parents is "
-                + "refused (RFC 001 §2.5)."
+            detail = "This topic already has messages, so a new one has to name what it "
+                + "continues."
             recovery = .retargetTopic(topic)
             offendingNode = nil
         case let .topLevelTopic(topic):
             summary = "A top-level topic stays"
-            detail = "Unname dissolves a carved topic back into where its runs came from. A "
-                + "topic a root post opened has no such home, so it cannot be dissolved "
-                + "(RFC 001 §3.1, §3.3)."
+            detail = "A carved topic dissolves back into wherever its messages came from. A "
+                + "topic a root post opened has no such home, so it cannot be dissolved."
             recovery = .renameTopic(topic)
             offendingNode = nil
         case let .duplicateSlug(slug):
             summary = "That name is taken"
-            detail = "Another topic in this Space already uses “\(slug)” (RFC 001 §3.5)."
+            detail = "Another topic in this Space already uses “\(slug)”."
             recovery = .changeSlug(slug)
             offendingNode = nil
         case let .unknownNode(node):
@@ -113,8 +112,8 @@ struct RefusalExplanation: Equatable {
             offendingNode = nil
         case .topsSpanTopics:
             summary = "More than one topic"
-            detail = "A carve has to come from a single topic (RFC 001 §3.4), and these "
-                + "messages do not."
+            detail = "A new topic has to come from a single existing topic, and these messages "
+                + "do not."
             recovery = nil
             offendingNode = nil
         case .emptyTops:
@@ -124,31 +123,31 @@ struct RefusalExplanation: Equatable {
             offendingNode = nil
         case let .parentlessRoot(node):
             summary = "That start has no parent"
-            detail = "Naming a run whose start is a root message would create a topic that "
-                + "can never be dissolved (RFC 001 §3.3). Open a topic with a root post instead."
+            detail = "Starting a run at a root message would create a topic that can never be "
+                + "dissolved. Open a topic with a root post instead."
             recovery = nil
             offendingNode = node
         case let .clockSkew(hubNowMs):
             summary = "This device's clock is off"
-            detail = "The hub's clock is \(hubNowMs) ms, outside the window it accepts "
-                + "(RFC 001 §2.5 rule 5)."
+            detail = "The Hub's clock reads \(hubNowMs) ms, which is outside the window this "
+                + "client accepts. Check this device's clock."
             recovery = nil
             offendingNode = nil
         case let .nonceReuse(existing):
             summary = "Already sent"
             detail = "This message was already stored as a different one, so it was not "
-                + "stored again (RFC 003 §2.3)."
+                + "stored again."
             recovery = nil
             offendingNode = existing
         case let .permissionDenied(capability):
             summary = "Not allowed here"
-            detail = "This Space requires a capability you do not have (RFC 002 §2.5); "
-                + "capability \(capability) is the one that would allow it."
+            detail = "This Space requires a permission you do not have; "
+                + "permission \(capability) is the one that would allow it."
             recovery = nil
             offendingNode = nil
         case let .proposal(reason):
             summary = "Proposal refused"
-            detail = "A proposal-specific refusal (RFC 005 §6), reason \(reason)."
+            detail = "The Hub refused this proposal decision, reason \(reason)."
             recovery = nil
             offendingNode = nil
         }
