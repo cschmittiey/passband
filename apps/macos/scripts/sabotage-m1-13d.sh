@@ -320,29 +320,49 @@ p.write_text(s)
 PYEOF
 run 19 "the card header does not repeat the action line" "$GOV"
 
-# 20. a missing action capability is not phrased as an impossibility
+# 20. a missing action capability names the right, not an ordinal in a list
 #
-# Index slicing, not a string replace: the anchor is Swift copy containing
-# curly quotes and a \( interpolation, and an ordinary Python literal mangles
-# both (it warned, and a future Python would have written different bytes).
-# The replacement is a plain Python string so the "impossibility" bug is
-# literal: the proposal lacks a permission rather than lacking the approval's
-# other half.
+# The mutation replaces BOTH copy sites for this block — `detail` (which leads
+# the card) and its decision-aware `detail(for:)` — with an "impossibility"
+# sentence: "this device cannot grant" reads as though nobody may approve the
+# proposal, which is the bug the review caught. `decision` stays read because
+# this target builds with warnings-as-errors and an unused parameter would
+# report BROKEN rather than exercise the copy.
+#
+# Sliced by function, not by string: the copy contains curly quotes and a
+# \( interpolation, and an ordinary Python literal mangles both (it warned, and
+# a future Python would write different bytes, turning CAUGHT into NOT-APPLIED).
 cat > "$work/20.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-start = s.index("        case let .missingActionCapability(capability):")
-end = s.index("        case let .advisoryNeedsStewardOrAssignee(assignees):", start)
-bug = (
+
+def replace_region(source, begin, stop, body):
+    start = source.index(begin)
+    end = source.index(stop, start)
+    return source[:start] + body + source[end:]
+
+# The card's leading sentence (`var detail`), then the decision-aware one.
+s = replace_region(
+    s,
+    "        case let .missingActionCapability(capability):\n            \"Approving carries",
+    "        case .advisoryHasNothingToApprove:",
     "        case let .missingActionCapability(capability):\n"
-    "            return \"This proposal needs something this device cannot grant: \"\n"
-    "                + capability.title + \".\"\n"
+    "            \"This proposal needs something this device cannot grant: \"\n"
+    "                + capability.title + \".\"\n",
 )
-s = s[:start] + bug + s[end:]
+s = replace_region(
+    s,
+    "        case let .missingActionCapability(capability):\n            // ",
+    "        case let .advisoryNeedsStewardOrAssignee(assignees):",
+    "        case let .missingActionCapability(capability):\n"
+    "            _ = decision\n"
+    "            return \"This proposal needs something this device cannot grant: \"\n"
+    "                + capability.title + \".\"\n",
+)
 p.write_text(s)
 PYEOF
-run 20 "a missing action capability is not phrased as an impossibility" "$GOV"
+run 20 "a missing action capability names the right it needs" "$GOV"
 
 # 21. copy on a warning panel keeps AA in both appearances
 cat > "$work/21.py" <<'PYEOF'
