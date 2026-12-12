@@ -18,8 +18,8 @@ use common::{SPACE, naming_op, topic};
 use passband_conformance::link_budget::{CongestionController, LinkModel};
 use passband_core::sync::FrameLog;
 use passband_core::transport::{
-    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
-    TransportError,
+    FrontierFrame, FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost,
+    SubmitOutcome, SyncReply, TransportError, frontier_frames,
 };
 use passband_core::{
     Core, CoreError, Draft, EntryStatus, Environment, NodeSigner, PendingWrite, SpaceCache,
@@ -336,21 +336,44 @@ impl HubTransport for FakeHub {
         }
         let mut missing = Vec::new();
         let mut ops = Vec::new();
-        for frame in &state.log {
+        // The fake Hub's log is one `seq`-ordered stream (`index + 1`), so it
+        // answers with the interleaving the way a real Hub does.
+        let mut stream = Vec::new();
+        for (index, frame) in state.log.iter().enumerate() {
+            let seq = index as u64 + 1;
             match frame {
-                Frame::Node(wire) if !closure.contains(&node_id(&wire.envelope)) => {
-                    missing.push(wire.clone());
+                Frame::Node(wire) => {
+                    if !closure.contains(&node_id(&wire.envelope)) {
+                        stream.push(FrontierFrame {
+                            seq,
+                            frame: frame.clone(),
+                        });
+                        missing.push(wire.clone());
+                    }
                 },
-                Frame::NamingOp(op) => ops.push(op.clone()),
+                Frame::NamingOp(op) => {
+                    stream.push(FrontierFrame {
+                        seq,
+                        frame: frame.clone(),
+                    });
+                    ops.push(op.clone());
+                },
                 _ => {},
             }
         }
         // A short reply: the Hub sends only the first N nodes it owes, as a
         // buggy or half-flushed batch would. It happens once, so a client that
         // asks again converges; a client that trusts the first reply does not.
-        let trim = state.trim_frontier.take();
-        if let Some(n) = trim {
+        // A truncated *stream* is still a stream — the frames it kept are at
+        // their real positions, which is exactly what lets the client apply it
+        // and ask for the rest.
+        if let Some(n) = state.trim_frontier.take() {
             missing.truncate(n);
+            let kept: BTreeSet<NodeId> = missing.iter().map(|w| node_id(&w.envelope)).collect();
+            stream.retain(|entry| match &entry.frame {
+                Frame::Node(wire) => kept.contains(&node_id(&wire.envelope)),
+                _ => true,
+            });
         }
         Ok(FrontierReply {
             missing_from_client: missing,
@@ -363,6 +386,10 @@ impl HubTransport for FakeHub {
                 epoch: state.epoch,
                 seq: state.log.len() as u64,
             },
+            stream,
+            // The fake Hub records no merges: its `admit` places every node by
+            // parent closure, which is enough for the fixtures it serves.
+            merge_anchors: Vec::new(),
         })
     }
 
@@ -432,6 +459,8 @@ fn reply_without_bodies(missing_from_hub: Vec<NodeId>, current: StreamCursor) ->
         missing_from_hub,
         naming_ops: Vec::new(),
         current,
+        stream: Vec::new(),
+        merge_anchors: Vec::new(),
     }
 }
 
@@ -462,16 +491,23 @@ impl HubTransport for Throttled<'_> {
         request: &FrontierRequest,
     ) -> Result<FrontierReply, TransportError> {
         let reply = self.inner.frontier(space, request)?;
-        let mut frames: Vec<Frame> = reply
-            .missing_from_client
-            .into_iter()
-            .map(Frame::Node)
-            .collect();
-        frames.extend(reply.naming_ops.into_iter().map(Frame::NamingOp));
+        // Forward the Hub's own interleaving: a transport that ferries bytes must
+        // not throw away the positions it was given, or the client falls back to
+        // the recovery order (#131).
+        let (frames, stream_ordered) = frontier_frames(&reply);
         let up = CURSOR_BYTES + request.client_leaves.len() * (16 + 32 + 2);
         let mut missing = Vec::new();
         let mut ops = Vec::new();
-        for frame in self.ship(frames, up) {
+        let mut stream = Vec::new();
+        for (index, frame) in self.ship(frames, up).into_iter().enumerate() {
+            let seq = reply
+                .stream
+                .get(index)
+                .map_or(index as u64 + 1, |entry| entry.seq);
+            stream.push(FrontierFrame {
+                seq,
+                frame: frame.clone(),
+            });
             match frame {
                 Frame::Node(wire) => missing.push(wire),
                 Frame::NamingOp(op) => ops.push(op),
@@ -481,6 +517,7 @@ impl HubTransport for Throttled<'_> {
         Ok(FrontierReply {
             missing_from_client: missing,
             naming_ops: ops,
+            stream: if stream_ordered { stream } else { Vec::new() },
             ..reply_without_bodies(reply.missing_from_hub, reply.current)
         })
     }
@@ -682,6 +719,7 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     };
     let replayed = fresh.replay(&log).expect("replay");
     assert_eq!(replayed.nodes, hub.node_count());
@@ -808,6 +846,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::NamingOp(op.clone())],
         cursor: None,
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     };
     let outcome = core.replay(&first).expect("op first");
     assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
@@ -816,6 +855,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
         cursor: None,
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     };
     core.replay(&second).expect("node second");
 
@@ -841,6 +881,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: hub.frames(),
         cursor: None,
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     };
     core.replay(&seeded).expect("seed");
     other.replay(&seeded).expect("seed");
@@ -856,6 +897,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: vec![Frame::Node(header.clone())],
         cursor: None,
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     })
     .expect("header");
     core.replay(&FrameLog {
@@ -863,6 +905,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: vec![Frame::Node(full.clone())],
         cursor: None,
         stream_ordered: true,
+        merge_anchors: Vec::new(),
     })
     .expect("body");
 
@@ -872,6 +915,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             frames: vec![Frame::Node(full), Frame::Node(header)],
             cursor: None,
             stream_ordered: true,
+            merge_anchors: Vec::new(),
         })
         .expect("body first");
 

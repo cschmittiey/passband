@@ -90,6 +90,8 @@ impl HubTransport for StubHub {
             missing_from_hub: Vec::new(),
             naming_ops: Vec::new(),
             current: StreamCursor { epoch: 1, seq: 0 },
+            stream: Vec::new(),
+            merge_anchors: Vec::new(),
         })
     }
 

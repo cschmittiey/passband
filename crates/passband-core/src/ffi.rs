@@ -25,8 +25,8 @@ use crate::PendingWrite;
 use crate::engine::{Core, Draft, EntryStatus, NodeSigner, SystemEnvironment, TimelineEntry};
 use crate::search::payload_text;
 use crate::transport::{
-    FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
-    TransportError,
+    FrontierFrame, FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost,
+    SubmitOutcome, SyncReply, TransportError,
 };
 use crate::{CoreError, SpaceConfig, wire};
 
@@ -244,8 +244,13 @@ pub struct FfiLeaf {
 /// The Hub's frontier reply.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiFrontierReply {
-    /// One frame batch holding the missing `Node` frames (parents first)
-    /// followed by the `NamingOp` log.
+    /// One frame batch holding the Hub's reply **in its own stream order**.
+    ///
+    /// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
+    /// (RFC 001 §3.6), so the order of the frames in this batch is the order
+    /// the Hub sequenced them — nodes and naming ops interleaved, not nodes
+    /// followed by the log. A shell must forward the batch bytes as given and
+    /// must not re-split them into two lists (#131).
     pub batch: Vec<u8>,
     /// 32-byte ids of client leaves the Hub never stored.
     pub missing_from_hub: Vec<Vec<u8>>,
@@ -439,7 +444,19 @@ impl HubTransport for TransportAdapter<'_> {
             .map_err(unavailable)?;
         let mut missing_from_client = Vec::new();
         let mut naming_ops = Vec::new();
-        for frame in wire::decode_batch(&reply.batch).map_err(malformed)? {
+        let mut stream = Vec::new();
+        for (index, frame) in wire::decode_batch(&reply.batch)
+            .map_err(malformed)?
+            .into_iter()
+            .enumerate()
+        {
+            // The batch is in the Hub's stream order, so its index is the order.
+            // The engine only needs *a* consistent order here: it applies the
+            // frames as given whenever the reply carries positions.
+            stream.push(FrontierFrame {
+                seq: index as u64 + 1,
+                frame: frame.clone(),
+            });
             match frame {
                 Frame::Node(node) => missing_from_client.push(node),
                 Frame::NamingOp(op) => naming_ops.push(op),
@@ -456,6 +473,7 @@ impl HubTransport for TransportAdapter<'_> {
             missing_from_hub,
             naming_ops,
             current: reply.current.into(),
+            stream,
         })
     }
 

@@ -73,17 +73,22 @@ fn name_op(topic_id: TopicId, tops: Vec<passband_proto::NodeId>, slug: &str) -> 
 // r[verify req-dag-13]
 #[test]
 fn an_optimistic_local_op_does_not_outrank_an_earlier_sequenced_remote_op() {
-    // The reviewer's case. The client is offline and carves `tangent` itself,
-    // applying it optimistically — so its `rowid` is 1. Later it syncs and the
-    // Hub's stream arrives: a `Rename` of the same topic that the Hub sequenced
-    // *before* the local carve was ever uploaded. In `rowid` order the local carve
-    // is replayed first and the rename second, so the client ends on the rename
-    // and the local carve's slug is lost — an order the Hub never chose.
+    // The reviewer's case, made **order-sensitive**: the local and remote ops
+    // must not commute, or the assertion holds under either order and proves
+    // nothing.
     //
-    // The right answer is the recovery rule for an op with no known stream
-    // position: apply in `(prev_op_id, authored_at_ms, op_id)` order, which for
-    // these two sorts the rename (t=1000) before the carve (t=2000) and lets the
-    // carve take the topic. Nothing about `rowid` may decide it.
+    // The client carves `tangent` offline, so its `rowid` is 1. Later the Hub's
+    // stream arrives with a `Rename` of that same topic, sequenced *before* the
+    // local carve was ever uploaded.
+    //
+    // Under `rowid` order the carve applies first and the rename second, so the
+    // final slug is the Hub's `general-renamed`. Under the recovery order the
+    // rename (t=500) runs first and *fails* — the topic it names does not exist
+    // yet — then the carve opens the topic as `tangent`. Two different answers
+    // from the same two ops, which is the whole point: `rowid` is not `seq`.
+    //
+    // The assertion is the *recovery* answer, because that is the honest rule
+    // for an op with no known stream position (RFC 003 §1.4).
     let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
     let root_id = common::id(&root);
     let general = topic(0x51);
@@ -107,7 +112,7 @@ fn an_optimistic_local_op_does_not_outrank_an_earlier_sequenced_remote_op() {
     }
     apply_log(&mut client, &first).expect("seed the room");
 
-    // The optimistic local carve: stored before the Hub ever saw it.
+    // The optimistic local carve: stored before the Hub ever saw it, at rowid 1.
     let local = name_op(tangent, vec![branch_id], "tangent");
     client
         .ingest_naming_op(&local, passband_core::NamingOrder::Recovery)
@@ -121,15 +126,14 @@ fn an_optimistic_local_op_does_not_outrank_an_earlier_sequenced_remote_op() {
         "the local carve is visible immediately"
     );
 
-    // The Hub's stream now arrives: a rename the Hub sequenced first, plus the
-    // local op coming back with its real position (after the rename).
+    // The Hub's stream now arrives: a rename of the topic the local carve
+    // created, sequenced before the carve was uploaded.
     let mut from_hub = FrameLog::new(SPACE);
-    from_hub.push(Frame::NamingOp(rename_op(general, "general-renamed", 500)));
+    from_hub.push(Frame::NamingOp(rename_op(tangent, "hub-won", 500)));
     apply_log(&mut client, &from_hub).expect("apply the Hub's stream");
 
-    // The local op is not yet acknowledged by the Hub, so the client holds one
-    // op with a real stream position and one without. Recovery order decides,
-    // and `rowid` must not.
+    // One op with a real stream position, one without: not a stream (RFC 001
+    // §3.6), so the recovery rule decides and `rowid` must not.
     assert!(
         !client.naming_order_is_stream_order(SPACE).unwrap(),
         "an optimistic local op means the table is not a seq stream"
@@ -137,10 +141,12 @@ fn an_optimistic_local_op_does_not_outrank_an_earlier_sequenced_remote_op() {
     assert_eq!(
         topics(&client),
         vec![
-            (general, "general-renamed".to_owned()),
+            (general, "general".to_owned()),
             (tangent, "tangent".to_owned()),
         ],
-        "the rename landed and the local carve survived"
+        "the rename names a topic that does not exist yet at its own position, \
+         so the local carve keeps the slug it signed. A rowid replay would have \
+         applied the carve first and landed on `hub-won` instead."
     );
 }
 

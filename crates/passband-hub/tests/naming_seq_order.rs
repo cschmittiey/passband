@@ -213,58 +213,97 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
     // The card's second required case: the **first-sequenced** of two conflicting
     // ops wins, on both paths.
     //
-    // Two `Name` ops claim the same topic id for the same run. The Hub admits the
-    // first one and refuses the second (the run is already that topic's whole
-    // content, so the carve is `WholeTopic`), so the stored stream holds exactly
-    // one claim. Client clocks are reversed, so a timestamp sort would run the
-    // *second-sequenced* claim first and open the topic under the other slug —
-    // a different topic set and a different partition.
+    // "Both paths" only means something if the rebuild is handed *both* ops. A
+    // pair where the live Hub refuses the second one proves nothing: recovery
+    // order and seq order then agree trivially, because only one op is in the
+    // log. So this fixture stores two ops that both apply on their own but
+    // disagree as a pair, with client clocks reversed against the stream:
+    //
+    //   seq n   : Unname(tangent)        authored t=9000
+    //   seq n+1 : Rename(tangent, "keep") authored t=1000
+    //
+    // Under the stream order the topic is unnamed at the end, and the later
+    // `Rename` is skipped (`UnknownTopic`) — the live Hub's own outcome.
+    // Under recovery order the two swap: `Rename` runs first, `Unname` dissolves
+    // the topic afterwards, and the *slug* the rebuild reports is the renamed
+    // one. Different partition, different Layer 2, both from the same signed log
+    // — which is the divergence #131 is about.
     let store = store(&pool).await;
-    let (_a, _b_id, c_id) = seeded_space(&store).await;
+    let (_a, b_id, _c_id) = seeded_space(&store).await;
 
-    // Sequenced first, stamped with the *later* clock.
-    let first = sign_op_at(
+    // The topic both ops act on.
+    let carve = sign_op_at(
         SPACE,
         NamingOpKind::Name {
             topic_id: topic(5),
-            tops: vec![c_id],
-            slug: "first-sequenced".into(),
+            tops: vec![b_id],
+            slug: "tangent".into(),
             default_lens: LensKind::Stream,
         },
+        T0 + 5_000,
+        &key(),
+    );
+    live_apply(&store, &carve).await;
+
+    // Sequenced first, stamped with the *later* clock.
+    let unname = sign_op_at(
+        SPACE,
+        NamingOpKind::Unname { topic_id: topic(5) },
         T0 + 9_000,
         &key(),
     );
-    live_apply(&store, &first).await;
+    live_apply(&store, &unname).await;
 
-    // The same run claimed for the same topic id under a different slug, stamped
-    // earlier. The live Hub refuses it.
-    let second = sign_op_at(
+    // Recreates the topic so the second conflicting op has a subject, stamped
+    // *earlier* than the `Unname` above. Recovery order therefore runs it first.
+    let recreate = sign_op_at(
         SPACE,
         NamingOpKind::Name {
             topic_id: topic(5),
-            tops: vec![c_id],
-            slug: "second-sequenced".into(),
+            tops: vec![b_id],
+            slug: "tangent".into(),
             default_lens: LensKind::Stream,
         },
         T0 + 1_000,
         &key(),
     );
-    try_live_apply(&store, &second)
-        .await
-        .expect_err("the live Hub refuses the second claim on the same run");
-    assert_eq!(
-        store.naming_log(SPACE).await.unwrap().len(),
-        2,
-        "one CreateTopic and the first carve are stored; the refused one is not"
+    live_apply(&store, &recreate).await;
+
+    // The conflicting pair: both apply, in this order, to the same topic.
+    let rename = sign_op_at(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(5),
+            slug: "keep".into(),
+        },
+        T0 + 2_000,
+        &key(),
     );
+    live_apply(&store, &rename).await;
 
     let live = replayed(&pool, SPACE).await;
     assert_eq!(
         live.topics.get(&topic(5)).map(|row| row.slug.as_str()),
-        Some("first-sequenced"),
-        "the live Hub keeps the first-sequenced claim"
+        Some("keep"),
+        "live: the later-sequenced rename is the last write"
     );
     let live_layer2 = layer2_snapshot(&pool).await;
+
+    // Both ops the fixture is about are really in the stored log: without this
+    // the test would be the vacuous shape the last round shipped.
+    let stored: Vec<[u8; 32]> = store
+        .naming_log(SPACE)
+        .await
+        .unwrap()
+        .iter()
+        .map(|op| op.op_id.into())
+        .collect();
+    for op in [&unname, &recreate, &rename] {
+        assert!(
+            stored.contains(&op.op_id.into()),
+            "the signed op must be in the rebuilt history, not refused out of it"
+        );
+    }
 
     wipe_layer2(&pool).await;
     let rebuilt = rebuild_from_stored_stream(&store).await;
@@ -278,7 +317,7 @@ async fn the_first_sequenced_of_two_conflicting_ops_wins_on_both_paths(pool: PgP
     );
     assert_eq!(
         after.topics.get(&topic(5)).map(|row| row.slug.as_str()),
-        Some("first-sequenced"),
+        Some("keep"),
         "the rebuild keeps the same winner the live Hub did"
     );
     assert_eq!(
@@ -501,5 +540,89 @@ async fn a_seeded_suffix_is_committed_in_the_order_it_was_applied(pool: PgPool) 
     assert_eq!(
         stored_suffix, committed_order,
         "the stored stream carries the suffix in the order it was applied, not uploaded"
+    );
+}
+
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_skipped_suffix_op_stays_in_the_signed_history(pool: PgPool) {
+    // The reviewer's third finding on #131 round 2: the suffix append loop
+    // iterated only the ops the replay *applied*, so a skipped upload was
+    // neither appended nor reported. `origin/main` appended every fresh op, and
+    // a skip is an outcome of applying an op, not a reason to drop its bytes
+    // (RFC 001 §3.6, RFC 003 §2.3).
+    //
+    // The fixture is a `Name` whose subject never reached this Hub: the carve
+    // answers `UnknownNode` and cannot produce a row, so it is skipped — and it
+    // still has to be in `naming_log`, survive `skipped`, and replay the same
+    // way after a wipe and rebuild.
+    let store = store(&pool).await;
+    let (_a, _b_id, _c_id) = seeded_space_at(&store, T0).await;
+
+    // A node id nothing on this Hub holds.
+    let ghost = NodeId([0xA5; 32]);
+    let orphan = sign_op_at(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(9),
+            tops: vec![ghost],
+            slug: "orphaned".into(),
+            default_lens: LensKind::Stream,
+        },
+        T0 + 4_000,
+        &key(),
+    );
+
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&orphan, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .expect("an upload with no subject is still seedable");
+    assert!(
+        seeded.appended.contains(&orphan.op_id.into()),
+        "a skipped upload is still signed history and must be appended: {:?}",
+        seeded.appended
+    );
+    assert!(
+        seeded.skipped.contains(&orphan.op_id.into()),
+        "and the caller must be told the replay could not apply it: {:?}",
+        seeded.skipped
+    );
+    assert!(
+        store
+            .naming_log(SPACE)
+            .await
+            .unwrap()
+            .iter()
+            .any(|op| op.op_id == orphan.op_id),
+        "the op is in the Space's stream"
+    );
+
+    // A wipe and rebuild of what seeding committed still carries it.
+    let seeded_layer2 = layer2_snapshot(&pool).await;
+    wipe_layer2(&pool).await;
+    let rebuilt = rebuild_from_stored_stream(&store).await;
+    let stored: Vec<[u8; 32]> = store
+        .naming_log(SPACE)
+        .await
+        .unwrap()
+        .iter()
+        .map(|op| op.op_id.into())
+        .collect();
+    assert!(
+        stored.contains(&orphan.op_id.into()),
+        "the suffix op survives the wipe because it lives in the stream, not the rows"
+    );
+    assert!(
+        rebuilt.skipped.contains(&orphan.op_id.into()),
+        "the rebuild skips it for the same reason the seeding did: {:?}",
+        rebuilt.skipped
+    );
+    assert_eq!(
+        layer2_snapshot(&pool).await,
+        seeded_layer2,
+        "the rebuild reproduces the rows the seeding wrote"
     );
 }

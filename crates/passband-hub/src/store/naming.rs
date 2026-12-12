@@ -329,14 +329,20 @@ impl Layer2Allowance {
 pub struct SeededNaming {
     /// Op ids newly appended to the Space stream, in append order.
     pub appended: Vec<[u8; 32]>,
-    /// Op ids the replay of the **stored** stream could not apply, in the order it
-    /// met them.
+    /// Op ids the seeding pass could not apply, in the order it met them.
     ///
-    /// A stored stream is seq-ordered and every op in it was admitted by this Hub
-    /// in that order, so replaying it in the same order re-admits all of them. A
-    /// skip is therefore a real signal — a stored log that no longer replays in
-    /// its own order. Skips from the uploaded suffix are ordinary (a cache can
-    /// hold an op whose node never reached it) and are not reported here.
+    /// Two sources, both real signals:
+    ///
+    /// * a **stored** stream op that no longer replays in its own order — a stored
+    ///   stream is seq-ordered and every op in it was admitted by this Hub in that
+    ///   order, so a skip is a stored log that no longer replays;
+    /// * an **uploaded** suffix op the replay skipped, which is ordinary (a cache
+    ///   can hold an op whose nodes never reached it) but still reported, so a
+    ///   caller can tell "refused to apply" from "never arrived".
+    ///
+    /// Skipped suffix ops are still **appended** to the stream (they are signed
+    /// history, and `origin/main` appended every fresh op), so this vector is not
+    /// the complement of [`Self::appended`].
     pub skipped: Vec<[u8; 32]>,
     /// Whether the Layer 2 rows changed.
     pub refs_written: bool,
@@ -632,6 +638,12 @@ impl HubStore {
         let stream_state = after.clone();
         let fresh_applied = passband_dag::replay(&mut after, &fresh_ops)
             .map_err(|_| StoreError::InvalidPlan("seeded naming ops cannot be applied"))?;
+        // The uploaded order the suffix was **evaluated** in, applied and skipped
+        // alike. `SeededNaming::skipped` was documented as such from the start and
+        // a skipped upload is still part of the signed history: `origin/main`
+        // appended every fresh op, and dropping one would lose bytes a later
+        // rebuild has to see (RFC 001 §3.6, RFC 003 §2.3).
+        let fresh_evaluated: Vec<[u8; 32]> = fresh_applied.evaluated.clone();
         // Replaying an already-applied log is a no-op, which is what makes a
         // re-upload idempotent — but a healed node set arrives with no naming op
         // of its own, so the frontier would never learn about it. Recomputing the
@@ -711,11 +723,18 @@ impl HubStore {
             write.apply_refs(&refs, &allowance).await?;
             seeded.refs_written = true;
         }
-        // Append in the order the suffix was *applied*, not the order it was
-        // uploaded: the rows just written are the ones that order produced, so a
-        // later rebuild reading them back by `seq` has to replay them in it.
+        // Append every fresh op the suffix pass **evaluated**, applied or skipped,
+        // in that order. A skip is an outcome (RFC 001 §3.6 preconditions the state
+        // does not meet) and not a reason to drop the signed bytes: the op was
+        // uploaded as part of the history, `origin/main` appended it, and a later
+        // rebuild of this Hub's own stream has to meet it in the same position to
+        // reach the same partition. Both appends use one counter, so the seq order
+        // is the order the suffix pass produced the rows in.
+        //
+        // `skipped` reports the suffix skips too, so a caller can tell "the Hub
+        // refused to apply this uploaded op" from "it never arrived".
         let mut last_seq = None;
-        for op_id in &fresh_applied.applied {
+        for op_id in &fresh_evaluated {
             let Some(op) = fresh.iter().find(|op| op.op.op_id.as_slice() == op_id) else {
                 continue;
             };
@@ -723,6 +742,9 @@ impl HubStore {
             write.naming_event(seq, op).await?;
             last_seq = Some(read_seq(seq)?);
             seeded.appended.push(*op.op.op_id);
+            if fresh_applied.skipped.contains(op_id) {
+                seeded.skipped.push(*op.op.op_id);
+            }
         }
         seeded.cursor = StreamCursor::new(write.cursor.epoch, last_seq.unwrap_or(write.cursor.seq));
         write.tx.commit().await?;

@@ -56,6 +56,15 @@ pub struct FrameLog {
     /// and a `false` log replays its ops under the seq-less recovery rule
     /// (RFC 003 §1.4).
     pub stream_ordered: bool,
+    /// `node -> the parent it continues`, for every merge the log's source had
+    /// recorded (RFC 001 §3.4).
+    ///
+    /// A multi-parent merge's continuing side is a client choice no signature
+    /// carries, so no `Frame` holds it (issue #69). Without these rows a merge
+    /// whose parents sit in two topics cannot be placed at all: `resolve`
+    /// answers `SplitWithoutMergeHome` and the node has no home. A log built
+    /// from a Hub therefore has to carry them.
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
 }
 
 impl FrameLog {
@@ -71,6 +80,7 @@ impl FrameLog {
             frames: Vec::new(),
             cursor: None,
             stream_ordered: true,
+            merge_anchors: Vec::new(),
         }
     }
 
@@ -169,7 +179,33 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
         outcome.naming_ops = outcome.naming_ops.saturating_add(applied);
         outcome.skipped_ops = outcome.skipped_ops.saturating_sub(applied);
     }
+    // The log's merge anchors, written **after** the frames: an anchor names a
+    // node, so it can only be recorded once that node is in the cache. A merge's
+    // home is not a function of the op order — no signature carries its
+    // continuing side (#69) — so this is the only way to restore it, and because
+    // the row changes the partition the naming log is replayed once more so the
+    // Layer 2 rows agree with the anchors that now exist.
+    if !log.merge_anchors.is_empty() {
+        let space = log
+            .space
+            .or_else(|| log.frames.iter().find_map(frame_space))
+            .ok_or(CoreError::Corrupt(
+                "a log with merge anchors must name its Space".to_owned(),
+            ))?;
+        if cache.record_merge_anchors(space, &log.merge_anchors)? > 0 {
+            cache.replay_naming_log(space)?;
+        }
+    }
     Ok(outcome)
+}
+
+/// The Space a frame belongs to, when it names one.
+fn frame_space(frame: &Frame) -> Option<SpaceId> {
+    match frame {
+        Frame::Node(wire) => Some(wire.envelope.space_id),
+        Frame::NamingOp(op) => Some(op.space_id),
+        _ => None,
+    }
 }
 
 fn count(ingest: Ingest, outcome: &mut SyncOutcome) {

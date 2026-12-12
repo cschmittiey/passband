@@ -49,6 +49,15 @@ pub struct ReplayReport {
     /// Op ids skipped because the state no longer satisfies §3.4 for them (or
     /// because replaying them would duplicate work already present).
     pub skipped: Vec<[u8; 32]>,
+    /// Every op id the pass **considered**, in the order it considered them —
+    /// applied and skipped alike.
+    ///
+    /// Callers that must preserve the whole signed history need this: a skip is
+    /// an outcome of applying the op, not a reason to drop its bytes from the
+    /// log (RFC 001 §3.6 records admitted ops; RFC 003 §2.3 delivers them), and
+    /// `applied` ∪ `skipped` in their own vectors loses the interleaving between
+    /// the two.
+    pub evaluated: Vec<[u8; 32]>,
     /// `proposal_ref` carried by each applied op, so an executed `Proposal`'s
     /// naming effect stays attributable after recovery (RFC 005 §4).
     pub proposals: BTreeMap<[u8; 32], NodeId>,
@@ -127,6 +136,10 @@ fn replay_in_order(
         if report.applied.contains(&op_id) {
             continue;
         }
+        // Recorded before the outcome is known, so the report answers "in what
+        // order did this pass meet the log" rather than "which ops changed the
+        // state". A duplicate is not met twice.
+        report.evaluated.push(op_id);
         let ctx = OpContext::new(op.actor, op.authored_at_ms);
         match apply(space, op, ctx) {
             Ok(true) => {

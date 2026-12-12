@@ -302,6 +302,55 @@ impl SpaceCache {
         Ok(())
     }
 
+    /// Records `node -> the parent it continues` for merges a Hub told us about
+    /// (RFC 001 §3.4).
+    ///
+    /// A multi-parent merge's continuing side is a client choice no signature
+    /// carries (`Frame` has no field for it, issue #69), so a client that
+    /// receives such a node from a Hub cannot derive its home on its own. The
+    /// Hub's `merge_homes` rows are the record; this stores what it sent, so a
+    /// later rebuild lands on the same partition the Hub did.
+    ///
+    /// Idempotent: re-sending the same anchor is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write, and
+    /// [`CoreError::UnknownSpace`] for an unregistered Space.
+    pub fn record_merge_anchors(
+        &mut self,
+        space: SpaceId,
+        anchors: &[(NodeId, NodeId)],
+    ) -> Result<usize, CoreError> {
+        if self.visibility(space)?.is_none() {
+            return Err(CoreError::UnknownSpace(space));
+        }
+        if anchors.is_empty() {
+            return Ok(0);
+        }
+        // Which anchors name a node this cache actually holds. A Hub's row for a
+        // node outside this client's closure is not yet meaningful, and storing
+        // it would be a home for a node the partition does not contain.
+        let held: Vec<(NodeId, NodeId)> = anchors
+            .iter()
+            .filter(|(node, _)| self.has_node(space, *node).unwrap_or(false))
+            .copied()
+            .collect();
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        let mut written = 0;
+        for (node, parent) in &held {
+            written += tx.execute(
+                "INSERT INTO merge_homes (space_id, node_id, home_node_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(space_id, node_id) DO UPDATE SET home_node_id = excluded.home_node_id",
+                params![space.0.as_slice(), node.0.as_slice(), parent.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
     /// One cached node with its payload, or `None`.
     ///
     /// # Errors
@@ -591,7 +640,11 @@ impl SpaceCache {
             });
         }
         let mut log = self.naming_ops(op.space_id)?;
-        let mut state = self.space_state(op.space_id)?;
+        // Replay from the node topology, **not** from the stored Layer 2 rows: the
+        // rows are the output of this very pass, so replaying over them would let
+        // every op see what a later op produced and make the order irrelevant
+        // (`REQ-DAG-13`). The stored rows are rewritten from the result.
+        let mut state = self.topology_only_state(op.space_id)?;
         log.push(op.clone());
         // The order the whole table stands in, now that this op is in it: stream
         // order only while every stored op has a Hub position.
@@ -736,16 +789,51 @@ impl SpaceCache {
     /// This is the bridge that lets every derived read reuse `passband-dag`
     /// instead of reimplementing the partition.
     ///
+    /// # Why the nodes come back without the Layer 2 rows
+    ///
+    /// The returned state holds the cached node headers and **no** topics,
+    /// `merge_homes` or `move_ledger`. That is deliberate: `topics` is not data,
+    /// it is the *result* of replaying the naming log in an order, so a caller
+    /// that is about to replay a log has to start from a state where the
+    /// partition has not been decided yet. Handing it the stored rows would let
+    /// each op see rows a later op had produced, which both hides the order
+    /// (`REQ-DAG-13`) and makes a "replay" a no-op that merely re-asserts what
+    /// is on disk.
+    ///
+    /// Use [`Self::stored_state`] to read what the cache actually holds, and
+    /// [`Self::space_state`] to read the derived view (topics plus `leaves`).
+    ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
-    pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+    pub fn topology_only_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
         let mut state = SpaceState::new();
         for header in self.headers(space)? {
             state.nodes.insert(header.node_id, header);
         }
-        state.topics = read_topics(&self.conn, space)?;
+        // The anchors are not derived from the op order — a merge's continuing
+        // side is a client choice no signature carries (issue #69) — so they are
+        // restored, not recomputed.
         state.merge_homes = read_merge_homes(&self.conn, space)?;
+        Ok(state)
+    }
+
+    /// The Layer 2 rows exactly as stored, with no re-derivation.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn stored_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = self.topology_only_state(space)?;
+        state.topics = read_topics(&self.conn, space)?;
         state.move_ledger = read_move_ledger(&self.conn, space)?;
+        Ok(state)
+    }
+
+    /// The cache's own view of a Space: stored rows plus the derived `leaves`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = self.stored_state(space)?;
         // Stored topics carry no leaves (see `layer2`); derive them with the
         // same pure resolver a Hub uses.
         let ownership = resolve(&state);
@@ -991,10 +1079,13 @@ impl SpaceCache {
         u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
     }
 
-    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+    pub(crate) fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
         let log = self.naming_ops(space)?;
         let waiting = self.unapplied_ops(space)?;
-        let mut state = self.space_state(space)?;
+        // Same rule as `ingest_naming_op`: the log is the input and Layer 2 is
+        // its output, so the pass starts from the topology alone. Replaying over
+        // the stored rows would make the order unobservable (`REQ-DAG-13`).
+        let mut state = self.topology_only_state(space)?;
         // Storage order is the Hub's `seq` order only while every stored op has a
         // Hub position; once one was applied locally there is no order to claim,
         // and the recovery rule is the honest one (RFC 001 §3.6, RFC 003 §1.4).
