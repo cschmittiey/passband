@@ -1374,13 +1374,21 @@ struct PollTally: Equatable {
     /// single-select poll accepts exactly one. A temperature check (no options)
     /// accepts only an abstention — this app never draws one, but the rule is
     /// here so the two implementations cannot drift.
-    private static func wellFormed(_ ballot: PollBallot, poll: PollContent) -> Bool {
+    static func wellFormed(_ ballot: PollBallot, poll: PollContent) -> Bool {
         if ballot.abstain { return ballot.choices.isEmpty }
         guard !ballot.choices.isEmpty else { return false }
         let distinct = Set(ballot.choices)
         guard distinct.count == ballot.choices.count else { return false }
         guard poll.multiSelect || ballot.choices.count == 1 else { return false }
         return ballot.choices.allSatisfy { Int($0) < poll.options.count }
+    }
+
+    /// Whether `ballot` is eligible to count in `poll` (on or before close, and
+    /// well-formed under `wellFormed`). Shared by `TallyDisplay.display` so
+    /// tally revelation uses the exact same validity and close rules as counting
+    /// (#155).
+    static func counts(_ ballot: PollBallot, for poll: PollContent) -> Bool {
+        ballot.authored <= poll.closesAt && wellFormed(ballot, poll: poll)
     }
 
     /// The leading option, or `nil` on a tie or an empty poll — a poll is not an
@@ -1451,7 +1459,7 @@ enum TallyDisplay: Equatable {
         case .always:
             return .shown(tally)
         case .afterYouVote:
-            let voted = ballots.contains { $0.principal == viewer && $0.authored <= poll.closesAt }
+            let voted = ballots.contains { $0.principal == viewer && PollTally.counts($0, for: poll) }
             return voted ? .shown(tally) : .masked(count: tally.ballotsCounted)
         }
     }
