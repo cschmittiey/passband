@@ -103,7 +103,6 @@ Derived from `mux`'s invariant *"views propose; authoring records"*, Passband el
 
 ```rust
 pub struct ProposalPayload {
-    pub proposal_id: ProposalId,
     pub target_space: SpaceId,
     pub summary: String,                     // Human-readable explanation of why
     pub action: ProposedAction,              // Typed, dry-run-verifiable protocol op
@@ -147,7 +146,7 @@ pub enum ProposedAction {
 }
 ```
 
-- **Identity:** a Proposal is a Layer 1 node, so its `NodeId` already identifies it. `ProposalId := NodeId` of the Proposal node, and `target_space` MUST equal the node's `space_id` (or is dropped); otherwise the two can disagree.
+- **Identity:** a Proposal is a Layer 1 node, so its verified envelope `NodeId` is its sole identity (`ProposalId := NodeId` of the Proposal node). `ProposalPayload` deliberately carries **no** `proposal_id` field, because `payload_digest` is part of the `NodeId` preimage (RFC 001 §2.1) and embedding the ID inside its own hash input is circular. Producers construct, hash, and sign the payload normally, and both producers and Hub proposal admission derive `ProposalId` from the verified envelope `NodeId` (#60). `target_space` MUST equal the node's `space_id` (or is refused at admission); otherwise the two could disagree.
 - **Decisions are signed nodes:** approving, dismissing, or recording human enactment is itself a signed node, `ProposalDecision { proposal: NodeId, decision: Approve | Dismiss | Enacted { note: Option<String> }, plan_digest }`, by a principal holding the matching capability (or a designated Steward/assignee for `Advisory`). The Hub executes protocol-level actions atomically with recording the decision and logs `signer`, `on_behalf_of`, and `approver` (`REQ-AGT-04`).
 - **Staleness:** a proposal is *graph-stale* when re-running `Preview` (RFC 001 §3.3) at approval time yields a plan whose digest differs from the `plan_digest` the approver was shown.
 - **No self-approval:** neither the author (`Node.author`) nor the represented `delegator` (when `on_behalf_of` is set) of a Proposal may approve it (`REQ-AGT-05`). Otherwise, an agent holding both `Propose` and approval rights — or a principal delegating to an agent and then approving their own delegated proposal — would bypass two-party review.
@@ -706,6 +705,7 @@ The `admitted` column is illustrative, not verifiable by a reader of this RFC: a
 | temperature-check ballots (§8.7) | none for `choices` (it is a decode rule), one for `allow_change_until_close` if adopted | a client that sends `choices` on a non-poll starts being refused at admission instead of being silently ignored. That is the intended break. |
 | close rule (§8.8) | **two changes, both deferred**: deliver and store a per-record admission position, and add `ballot_grace_ms` to the signed governance record | a client that renders a tally as final at close: under this rule the answer keeps moving for up to the grace period. A client that does not know the field must **refuse to tally** rather than default the grace to zero. `VoteTally::closed` becoming a three-phase state is a Hub-type change, not a wire change. |
 | advisory lifecycle (§8.9) | none | a client that pre-checks staleness for `Enacted` locally would refuse a close the Hub now accepts; the local check is advisory anyway. |
+| `ProposalPayload` drops `proposal_id` (#60) | CBOR array arity 6 → 5; `node-proposal.hex` golden vector regenerated (pre-release wire fix under `Draft` RFCs, same precedent as `2c30798`) | any decoder holding old 6-element `ProposalPayload` bytes fails `expect_array(5)`. No released client stores or constructs proposals yet (`passband-core` has no proposal FFI), and the old 6-element shape was unconstructible because `ProposalId` was inside its own `payload_digest` preimage. `PROTOCOL_VERSION` stays `1`. |
 
 The previous draft of this table said the close rule had no wire impact. It has two: an admission position (durable on the Hub, but carried in no frame and stored in no client column) and `ballot_grace_ms` (which has no home — `SpacePolicy` is Hub-local and `GovernancePayload` carries no policy map). Both are additive and both are explicitly deferred, but a table that called them "none" would have let a second implementer build against a rule the wire cannot express.
 

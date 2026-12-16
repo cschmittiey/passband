@@ -57,7 +57,6 @@ async fn append(store: &passband_hub::store::HubStore, wire: &WireNode) -> NodeI
 
 fn proposal_payload(on_behalf_of: Option<DelegationRef>) -> NodePayload {
     NodePayload::Proposal(ProposalPayload {
-        proposal_id: NodeId([0; 32]),
         target_space: SPACE,
         summary: "carve the tangent".into(),
         action: ProposedAction::NameTopic {

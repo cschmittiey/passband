@@ -338,7 +338,6 @@ array_struct!(DelegationRef {
     delegator: PrincipalId
 });
 array_struct!(ProposalPayload {
-    proposal_id: NodeId,
     target_space: SpaceId,
     summary: String,
     action: ProposedAction,

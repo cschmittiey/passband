@@ -547,6 +547,78 @@ fn system_event_envelopes_validate_like_messages() {
 }
 
 #[test]
+fn legacy_six_element_proposal_payload_is_rejected() {
+    let payload = common::proposal();
+    // The pre-#60 shape embedded a leading `proposal_id` (NodeId) as element 0.
+    let legacy = raw_array(&[
+        &canonical_cbor(&common::node_id(0x30)),
+        &canonical_cbor(&payload.target_space),
+        &canonical_cbor(&payload.summary),
+        &canonical_cbor(&payload.action),
+        &canonical_cbor(&payload.on_behalf_of),
+        &canonical_cbor(&payload.expires_at_ms),
+    ]);
+    assert!(
+        canonical_decode::<ProposalPayload>(&legacy).is_err(),
+        "legacy 6-element ProposalPayload must not decode"
+    );
+    let legacy_node_payload = raw_array(&[&canonical_cbor(&5u8), &legacy]);
+    assert!(
+        canonical_decode::<NodePayload>(&legacy_node_payload).is_err(),
+        "legacy 6-element Proposal inside NodePayload must not decode"
+    );
+    // The current 5-element shape round-trips instead.
+    let current = canonical_cbor(&payload);
+    assert_eq!(
+        canonical_decode::<ProposalPayload>(&current).expect("current payload"),
+        payload
+    );
+}
+
+#[test]
+fn proposal_identity_is_derived_from_envelope_without_cycle() {
+    let payload = common::proposal();
+    // Producer path: payload -> canonical CBOR -> payload_digest -> Node.
+    let encoded = canonical_cbor(&NodePayload::Proposal(payload.clone()));
+    let digest = payload_digest(&encoded);
+    let mut envelope = common::envelope(NodeKind::Proposal, 9);
+    envelope.payload_digest = digest;
+    envelope.payload_len = u32::try_from(encoded.len()).expect("fits");
+    envelope.validate().expect("valid envelope");
+    let id = node_id(&envelope);
+
+    // Deterministic and signature-independent: the envelope identity never
+    // feeds back into the payload digest.
+    assert_eq!(node_id(&envelope), id);
+    let mut resigned = envelope.clone();
+    resigned.signature = common::signature(0x44);
+    assert_eq!(node_id(&resigned), id);
+
+    // The builder recomputes the same commitment from the payload alone, and
+    // the payload -> Node -> NodeId path is reproducible.
+    let wire1 =
+        wire_node(envelope.clone(), &NodePayload::Proposal(payload.clone())).expect("wire node");
+    let wire2 = wire_node(envelope, &NodePayload::Proposal(payload.clone())).expect("wire node");
+    assert_eq!(wire1, wire2);
+    assert_eq!(wire1.envelope.payload_digest, digest);
+    assert_eq!(node_id(&wire1.envelope), id);
+    wire1.verify_payload().expect("payload commitment");
+
+    // Decode the payload, rebuild the node, and confirm identity is unchanged.
+    let decoded_payload =
+        canonical_decode::<ProposalPayload>(&canonical_cbor(&payload)).expect("payload");
+    let rebuilt = wire_node(
+        common::envelope(NodeKind::Proposal, 9),
+        &NodePayload::Proposal(decoded_payload),
+    )
+    .expect("rebuilt wire node");
+    assert_eq!(rebuilt.envelope.payload_digest, digest);
+    assert_eq!(node_id(&rebuilt.envelope), id);
+    let roundtrip: WireNode = canonical_decode(&canonical_cbor(&wire1)).expect("wire roundtrip");
+    assert_eq!(roundtrip, wire1);
+}
+
+#[test]
 #[ignore = "run only to create or deliberately refreeze vectors"]
 fn generate_committed_vectors() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/wire");

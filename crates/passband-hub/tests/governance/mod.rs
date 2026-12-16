@@ -183,8 +183,7 @@ pub fn reference(cert: &DelegationCert) -> DelegationRef {
     }
 }
 
-/// A Proposal node. `proposal_id` is a placeholder: it cannot be filled
-/// honestly until #60 lands, and the Hub keys on the envelope `NodeId`.
+/// A Proposal node. Its identity is the envelope `NodeId` (RFC 005 §4).
 pub fn proposal(
     author: &Who,
     action: ProposedAction,
@@ -193,7 +192,6 @@ pub fn proposal(
     nonce: u128,
 ) -> (Node, ProposalPayload) {
     let payload = ProposalPayload {
-        proposal_id: NodeId([0; 32]),
         target_space: SPACE,
         summary: "tidy the tangent".into(),
         action,
