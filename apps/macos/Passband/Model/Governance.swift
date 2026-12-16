@@ -1325,12 +1325,12 @@ struct PollTally: Equatable {
         var kept: [Data: PollBallot] = [:]
         var superseded = 0
         for ballot in ordered {
-            guard ballot.authored <= poll.closesAt else {
-                afterClose += 1
-                continue
-            }
-            guard Self.wellFormed(ballot, poll: poll) else {
-                malformed += 1
+            // Eligibility is decided in one place: `counts`. Reporting still
+            // separates a late ballot from a malformed one, and only for
+            // rejected ballots — any future rule added to `counts` reaches
+            // counting and revelation together (#155).
+            guard Self.counts(ballot, for: poll) else {
+                if ballot.authored > poll.closesAt { afterClose += 1 } else { malformed += 1 }
                 continue
             }
             if kept[ballot.principal] != nil {
@@ -1374,7 +1374,7 @@ struct PollTally: Equatable {
     /// single-select poll accepts exactly one. A temperature check (no options)
     /// accepts only an abstention — this app never draws one, but the rule is
     /// here so the two implementations cannot drift.
-    static func wellFormed(_ ballot: PollBallot, poll: PollContent) -> Bool {
+    private static func wellFormed(_ ballot: PollBallot, poll: PollContent) -> Bool {
         if ballot.abstain { return ballot.choices.isEmpty }
         guard !ballot.choices.isEmpty else { return false }
         let distinct = Set(ballot.choices)
@@ -1384,9 +1384,9 @@ struct PollTally: Equatable {
     }
 
     /// Whether `ballot` is eligible to count in `poll` (on or before close, and
-    /// well-formed under `wellFormed`). Shared by `TallyDisplay.display` so
-    /// tally revelation uses the exact same validity and close rules as counting
-    /// (#155).
+    /// well-formed under `wellFormed`). The single eligibility gate for
+    /// `PollTally.tally` and `TallyDisplay.display`, so counting and revelation
+    /// cannot diverge when the rules change (#155).
     static func counts(_ ballot: PollBallot, for poll: PollContent) -> Bool {
         ballot.authored <= poll.closesAt && wellFormed(ballot, poll: poll)
     }
