@@ -99,6 +99,54 @@ fn open_core(
     (core, hub, space, dir)
 }
 
+/// The full persisted cache state of SPACE, read through a fresh SQLite
+/// connection on the same database file: raw timeline (nodes + payloads),
+/// naming-op log, Layer 2 rows, FTS rows and stored topic rows. Comparing this
+/// across a read-only preview proves the read really persisted nothing.
+fn persisted_snapshot(dir: &tempfile::TempDir, name: &str) -> passband_core::CacheSnapshot {
+    let db = dir.path().join(format!("{name}.sqlite"));
+    let cache = passband_core::SpaceCache::open(&db).expect("reopen for snapshot");
+    cache
+        .snapshot(passband_proto::SpaceId(common::SPACE.0))
+        .expect("snapshot")
+}
+
+/// The persisted naming-op chain as decoded `SignedNamingOp`s, oldest first by
+/// `prev_op_id` link start, so tests can assert op ids are distinct and chained.
+fn persisted_naming_chain(
+    dir: &tempfile::TempDir,
+    name: &str,
+) -> Vec<passband_proto::SignedNamingOp> {
+    let db = dir.path().join(format!("{name}.sqlite"));
+    let cache = passband_core::SpaceCache::open(&db).expect("reopen for chain");
+    let snapshot = cache
+        .snapshot(passband_proto::SpaceId(common::SPACE.0))
+        .expect("snapshot");
+    let mut ops: Vec<passband_proto::SignedNamingOp> = snapshot
+        .naming_ops
+        .iter()
+        .map(|(_, body)| passband_proto::canonical_decode(body).expect("decode naming op"))
+        .collect();
+    // Order by the `prev_op_id` causal chain: begin at the op with no
+    // predecessor and follow the link to its successor.
+    let mut ordered: Vec<passband_proto::SignedNamingOp> = Vec::with_capacity(ops.len());
+    let mut by_prev: std::collections::BTreeMap<Option<[u8; 32]>, passband_proto::SignedNamingOp> =
+        std::collections::BTreeMap::new();
+    for op in ops.drain(..) {
+        by_prev.insert(op.prev_op_id.map(|prev| *prev), op);
+    }
+    let mut cursor: Option<[u8; 32]> = None;
+    while let Some(op) = by_prev.remove(&cursor) {
+        cursor = Some(*op.op_id);
+        ordered.push(op);
+    }
+    assert!(
+        by_prev.is_empty(),
+        "naming ops must form one prev_op_id chain"
+    );
+    ordered
+}
+
 fn post(
     core: &PassbandCore,
     hub: &Arc<AcceptHub>,
@@ -118,7 +166,7 @@ fn post(
 
 #[test]
 fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mutating() {
-    let (core, hub, space, _dir) = open_core("preview_move");
+    let (core, hub, space, dir) = open_core("preview_move");
     let general = common::topic(0x10).as_bytes().to_vec();
     let other = common::topic(0x20).as_bytes().to_vec();
     let missing = common::topic(0x99).as_bytes().to_vec();
@@ -184,6 +232,7 @@ fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mut
 
     let topics_before = core.topics(space.clone()).expect("topics");
     let homes_before = core.node_homes(space.clone()).expect("homes");
+    let persisted_before = persisted_snapshot(&dir, "preview_move");
 
     // 1. Unknown destination is refused with UnknownTopic.
     assert_eq!(
@@ -237,9 +286,15 @@ fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mut
         }
     );
 
-    // Zero mutation check.
+    // Zero mutation check: in-memory reads AND the reopened persisted state
+    // (raw timeline, naming log, Layer 2 rows, FTS, stored topic rows).
     assert_eq!(core.topics(space.clone()).expect("topics"), topics_before);
     assert_eq!(core.node_homes(space.clone()).expect("homes"), homes_before);
+    assert_eq!(
+        persisted_snapshot(&dir, "preview_move"),
+        persisted_before,
+        "preview_move must not change any persisted byte"
+    );
 
     // 5. #134 finding 3 repro: move whole #general (including parentless root)
     // into an occupied topic whose existing content does NOT descend from root
@@ -284,6 +339,7 @@ fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mut
     ));
     let topics_after_move = core.topics(space.clone()).expect("topics");
     let homes_after_move = core.node_homes(space.clone()).expect("homes");
+    let persisted_after_move = persisted_snapshot(&dir, "preview_move");
 
     // Verify the exact precondition: `preview_carve` returns ParentlessRoot.
     assert_eq!(
@@ -309,17 +365,22 @@ fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mut
             source_consumed: false,
         }
     );
-    // Still zero mutation from previews.
+    // Still zero mutation from previews (in memory and persisted/reopened).
     assert_eq!(
         core.topics(space.clone()).expect("topics"),
         topics_after_move
     );
     assert_eq!(core.node_homes(space).expect("homes"), homes_after_move);
+    assert_eq!(
+        persisted_snapshot(&dir, "preview_move"),
+        persisted_after_move,
+        "preview_move must not change any persisted byte after the move"
+    );
 }
 
 #[test]
 fn preview_unname_refuses_top_level_and_previews_carved_destinations_without_mutating() {
-    let (core, hub, space, _dir) = open_core("preview_unname");
+    let (core, hub, space, dir) = open_core("preview_unname");
     let general = common::topic(0x30).as_bytes().to_vec();
     let carved = common::topic(0x40).as_bytes().to_vec();
     let missing = common::topic(0x98).as_bytes().to_vec();
@@ -372,6 +433,7 @@ fn preview_unname_refuses_top_level_and_previews_carved_destinations_without_mut
 
     let topics_before = core.topics(space.clone()).expect("topics");
     let homes_before = core.node_homes(space.clone()).expect("homes");
+    let persisted_before = persisted_snapshot(&dir, "preview_unname");
 
     // Top-level topic is refused with TopLevelTopic at preview time.
     assert_eq!(
@@ -402,14 +464,19 @@ fn preview_unname_refuses_top_level_and_previews_carved_destinations_without_mut
         }
     );
 
-    // Zero mutation check.
+    // Zero mutation check: in-memory reads AND the reopened persisted state.
     assert_eq!(core.topics(space.clone()).expect("topics"), topics_before);
-    assert_eq!(core.node_homes(space).expect("homes"), homes_before);
+    assert_eq!(core.node_homes(space.clone()).expect("homes"), homes_before);
+    assert_eq!(
+        persisted_snapshot(&dir, "preview_unname"),
+        persisted_before,
+        "preview_unname must not change any persisted byte"
+    );
 }
 
 #[test]
 fn local_naming_ops_chain_prev_op_id_for_rapid_undo() {
-    let (core, hub, space, _dir) = open_core("rapid_undo");
+    let (core, hub, space, dir) = open_core("rapid_undo");
     let general = common::topic(0x50).as_bytes().to_vec();
     let carved = common::topic(0x51).as_bytes().to_vec();
 
@@ -514,4 +581,32 @@ fn local_naming_ops_chain_prev_op_id_for_rapid_undo() {
             .iter()
             .any(|t| t.topic_id == carved && t.slug == "tangent")
     );
+
+    // The persisted log proves causal chaining deterministically, independent of
+    // wall-clock millisecond boundaries: every adjacent pair of ops is linked by
+    // `prev_op_id`, and every op id is distinct (the old `prev_op_id: nil`
+    // behaviour produced an unlinked, same-millisecond collision-prone log).
+    let chain = persisted_naming_chain(&dir, "rapid_undo");
+    assert_eq!(
+        chain.len(),
+        6,
+        "create + name + unname + name + move + name"
+    );
+    let ids: std::collections::BTreeSet<[u8; 32]> = chain.iter().map(|op| *op.op_id).collect();
+    assert_eq!(ids.len(), chain.len(), "every naming op id is distinct");
+    assert!(
+        chain[0].prev_op_id.is_none(),
+        "the first op has no predecessor: {:?}",
+        chain[0].prev_op_id
+    );
+    for pair in chain.windows(2) {
+        assert_eq!(
+            pair[1].prev_op_id.as_deref().copied(),
+            Some(*pair[0].op_id),
+            "each op chains its prev_op_id onto the applied head"
+        );
+    }
+    // Reopening the database reproduces the same distinct, chained chain.
+    let reopened = persisted_naming_chain(&dir, "rapid_undo");
+    assert_eq!(reopened, chain);
 }

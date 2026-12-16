@@ -52,8 +52,8 @@ pub mod wire;
 uniffi::setup_scaffolding!("passband_core");
 
 pub use engine::{
-    Ack, Core, Draft, EntryStatus, Environment, FlushReport, NodeSigner, SpaceSync, SyncPath,
-    SyncResult, SystemEnvironment, TimelineEntry,
+    Ack, Core, Draft, EntryStatus, Environment, FlushReport, NodeSigner, RestoreOutcome, SpaceSync,
+    SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
 };
 pub use error::CoreError;
 pub use outbox::PendingWrite;

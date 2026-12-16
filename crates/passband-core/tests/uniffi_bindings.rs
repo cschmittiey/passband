@@ -131,6 +131,14 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "enum FfiMovePreview",
         "func previewUnname(",
         "enum FfiDissolvePreview",
+        // #160 (#134-7/#134-10): verified, whole-topic-capable, atomic
+        // restoration for consumed/dissolved topics, and the topic anchor it
+        // verifies against.
+        "func restoreTopic(",
+        "struct FfiRestoreRequest",
+        "struct FfiRestoreRun",
+        "enum FfiRestoreOutcome",
+        "var originalOrigin: Data",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }

@@ -41,7 +41,23 @@ use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{
     FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply, TransportError,
 };
-use crate::{SpaceCache, SpaceConfig};
+use crate::{Ingest, SpaceCache, SpaceConfig};
+
+/// How a restored-topic request ended (`Core::restore_topic`).
+///
+/// Only `Restored` changed anything: every other variant means the store is
+/// byte-identical to what it was before the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The exact topic identity and ownership partition were restored.
+    Restored(TopicId),
+    /// One of the restoration steps was refused with a wire refusal code.
+    Refused(RefusalCode),
+    /// The live graph no longer matches the recorded runs/topic.
+    Changed,
+    /// No legal sequence of the existing naming ops rebuilds this exact state.
+    Unsupported,
+}
 
 /// How many frontier exchanges one sync may take before it gives up. A
 /// healthy Hub needs two (send what is missing, confirm nothing is), plus one
@@ -644,6 +660,121 @@ impl Core {
         Ok(touched)
     }
 
+    /// Restores a topic a whole-topic `Move` consumed or `Unname` dissolved:
+    /// exact `TopicId`, slug, `original_origin`, and every run's nodes
+    /// (#134-7, #134-10).
+    ///
+    /// Planning is pure (`passband_dag::plan_restore`) and searches legal
+    /// sequences of the existing ops — a whole-topic run may need parking or a
+    /// `CreateTopic` around the recorded original origin — and only a sequence
+    /// whose simulated end state is the exact requested partition is accepted.
+    /// The accepted sequence is then signed and applied in **one** savepoint:
+    /// if any step does not apply or the resulting partition is not exact, the
+    /// whole savepoint rolls back and nothing changed.
+    ///
+    /// # Errors
+    /// [`CoreError::UnknownSpace`] for an unregistered Space, plus the cache
+    /// and signer errors. A refusal, drift or unsupported state is an
+    /// [`RestoreOutcome`], not an error.
+    pub fn restore_topic(
+        &mut self,
+        space: SpaceId,
+        request: &passband_dag::RestoreRequest,
+    ) -> Result<RestoreOutcome, CoreError> {
+        if self.cache.visibility(space)?.is_none() {
+            return Err(CoreError::UnknownSpace(space));
+        }
+        let before = self.cache.space_state(space)?;
+        let plan = match passband_dag::plan_restore(&before, request) {
+            Ok(plan) => plan,
+            Err(passband_dag::RestorePlanError::Refused(code)) => {
+                return Ok(RestoreOutcome::Refused(code));
+            },
+            Err(passband_dag::RestorePlanError::Drift) => return Ok(RestoreOutcome::Changed),
+            Err(passband_dag::RestorePlanError::Unsupported) => {
+                return Ok(RestoreOutcome::Unsupported);
+            },
+        };
+        self.apply_restore_plan(space, request, &plan)?;
+        Ok(RestoreOutcome::Restored(request.topic_id))
+    }
+
+    /// Signs and applies a verified restoration plan inside one savepoint.
+    ///
+    /// Any step that does not apply, or a postcondition that does not hold,
+    /// returns an error out of the closure so the savepoint rolls back every
+    /// earlier step: a failed restoration never partially mutates the store.
+    fn apply_restore_plan(
+        &mut self,
+        space: SpaceId,
+        request: &passband_dag::RestoreRequest,
+        plan: &passband_dag::RestorePlan,
+    ) -> Result<(), CoreError> {
+        let at_ms = self.env.now_ms();
+        let author = self.signer.author();
+        let device_seq = self.signer.device_seq();
+        let mut prev_op_id = self
+            .cache
+            .last_applied_naming_op_id(space)?
+            .map(minicbor::bytes::ByteArray::from);
+        let mut records = Vec::with_capacity(plan.ops.len());
+        for op in &plan.ops {
+            let mut record = passband_proto::SignedNamingOp {
+                op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
+                space_id: space,
+                actor: author,
+                device_seq,
+                prev_op_id,
+                authored_at_ms: at_ms,
+                op: op.clone(),
+                proposal_ref: None,
+                signature: Signature::Ed25519([0; 64]),
+            };
+            record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
+            record.signature = self
+                .signer
+                .sign(&record.signing_message())
+                .map_err(CoreError::Signer)?;
+            prev_op_id = Some(record.op_id);
+            records.push(record);
+        }
+        let expected_homes = plan.expected_homes.clone();
+        let topic_id = request.topic_id;
+        let slug = request.slug.clone();
+        let original_origin = request.original_origin;
+        self.cache.atomically(|cache| {
+            for record in &records {
+                match cache.ingest_naming_op(record)? {
+                    Ingest::Inserted => {},
+                    other => {
+                        return Err(CoreError::Corrupt(format!(
+                            "restore step was not applied by replay: {other:?}"
+                        )));
+                    },
+                }
+            }
+            let after = cache.space_state(space)?;
+            if resolve(&after).home != expected_homes {
+                return Err(CoreError::Corrupt(
+                    "restored partition does not match the verified plan".to_owned(),
+                ));
+            }
+            let Some(topic) = after.topics.get(&topic_id) else {
+                return Err(CoreError::Corrupt(
+                    "restored topic is missing after its plan applied".to_owned(),
+                ));
+            };
+            if topic.slug != slug
+                || original_origin.is_some_and(|origin| topic.original_origin != origin)
+            {
+                return Err(CoreError::Corrupt(
+                    "restored topic identity does not match the request".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
     /// The frontier of one topic: its leaves, derived from the partition
     /// (`REQ-DAG-03`).
     ///
@@ -1231,5 +1362,236 @@ fn quotes_of(payload: &[u8]) -> Vec<passband_proto::PartialQuote> {
             post.quotes
         },
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use passband_dag::ownership::resolve;
+    use passband_proto::{LensKind, SpaceVisibility};
+    use std::sync::Arc;
+
+    struct FixedSigner;
+
+    impl NodeSigner for FixedSigner {
+        fn author(&self) -> PrincipalId {
+            PrincipalId([0x44; 32])
+        }
+        fn device_seq(&self) -> u32 {
+            1
+        }
+        fn sign(&self, _message: &[u8]) -> Result<Signature, String> {
+            Ok(Signature::Ed25519([0xAB; 64]))
+        }
+    }
+
+    struct FixedEnv;
+
+    impl Environment for FixedEnv {
+        fn now_ms(&self) -> i64 {
+            9_000
+        }
+        fn nonce(&self) -> [u8; 16] {
+            [0x11; 16]
+        }
+    }
+
+    const SPACE: SpaceId = SpaceId([0x11; 32]);
+
+    fn fresh_core(path: &Path) -> Core {
+        let core = Core::open(path, Arc::new(FixedSigner), Arc::new(FixedEnv)).expect("open");
+        core.register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+        core
+    }
+
+    fn node(parents: Vec<NodeId>, nonce: u8, at_ms: i64) -> WireNode {
+        let payload = canonical_cbor(&passband_proto::NodePayload::Message(
+            passband_proto::MessagePayload {
+                body: format!("node {nonce}"),
+                quotes: Vec::new(),
+                cross_posts: Vec::new(),
+                attachments: Vec::new(),
+                emote_refs: Vec::new(),
+            },
+        ));
+        WireNode {
+            envelope: Node {
+                version: PROTOCOL_VERSION,
+                space_id: SPACE,
+                parents,
+                author: PrincipalId([0x44; 32]),
+                device_seq: u32::from(nonce),
+                authored_at_ms: at_ms,
+                kind: NodeKind::Message,
+                target: None,
+                payload_digest: payload_digest(&payload),
+                payload_len: u32::try_from(payload.len()).expect("small"),
+                client_nonce: [nonce; 16],
+                signature: Signature::Ed25519([nonce; 64]),
+            },
+            payload: Some(payload),
+        }
+    }
+
+    fn topic(byte: u8) -> TopicId {
+        let mut bytes = [byte; 16];
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        TopicId::from_bytes(bytes)
+    }
+
+    /// Builds a state with a consumed carved topic moved into an empty
+    /// top-level destination, the #134-7 shape.
+    fn consumed_move_fixture(core: &mut Core) -> (TopicId, NodeId) {
+        let general = topic(0x10);
+        let dest = topic(0x20);
+        let a = topic(0x30);
+        let root = node(Vec::new(), 1, 1_000);
+        let root_id = node_id(&root.envelope);
+        let r1 = node(vec![root_id], 2, 1_100);
+        let r1_id = node_id(&r1.envelope);
+        let d_root = node(Vec::new(), 3, 1_200);
+        let d_root_id = node_id(&d_root.envelope);
+        core.cache_mut().ingest_node(&root).expect("root");
+        core.cache_mut().ingest_node(&r1).expect("r1");
+        core.cache_mut().ingest_node(&d_root).expect("d root");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: general,
+                root: root_id,
+                slug: "general".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("general");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: dest,
+                root: d_root_id,
+                slug: "dest".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("dest");
+        // Empty the top-level destination.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![d_root_id],
+                dest_topic: general,
+            },
+        )
+        .expect("empty dest");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: a,
+                tops: vec![r1_id],
+                slug: "a".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name a");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![r1_id],
+                dest_topic: dest,
+            },
+        )
+        .expect("move a into dest");
+        (a, r1_id)
+    }
+
+    // #134-10 atomicity: a restoration that fails its postcondition inside the
+    // savepoint must roll back every earlier step (the primary `CreateTopic`
+    // included), leaving the persisted store byte-identical to before.
+    #[test]
+    fn restore_topic_returns_changed_when_a_run_drifted_and_leaves_store_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let (a, r1) = consumed_move_fixture(&mut core);
+        // A reply joins the moved run after the move (intervening edit).
+        let late = node(vec![r1], 9, 5_000);
+        core.cache_mut().ingest_node(&late).expect("late reply");
+        let before = core.cache().snapshot(SPACE).expect("snapshot");
+        let state = core.cache().space_state(SPACE).expect("state");
+        let dest = resolve(&state).home.get(&r1).copied().expect("home");
+        let request = passband_dag::RestoreRequest {
+            topic_id: a,
+            slug: "a".to_owned(),
+            lens: LensKind::Stream,
+            original_origin: Some(r1),
+            runs: vec![passband_dag::RestoreRun {
+                tops: vec![r1],
+                destination: dest,
+                expected_nodes: [r1].into_iter().collect(),
+            }],
+            expected_nodes: [r1].into_iter().collect(),
+        };
+        let outcome = core.restore_topic(SPACE, &request).expect("restore");
+        assert_eq!(
+            outcome,
+            RestoreOutcome::Changed,
+            "drift is Changed, not an error"
+        );
+        assert_eq!(
+            core.cache().snapshot(SPACE).expect("snapshot"),
+            before,
+            "a drifted restoration must not touch the persisted store"
+        );
+    }
+
+    #[test]
+    fn restore_plan_rolls_back_all_steps_when_the_postcondition_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let (a, r1) = consumed_move_fixture(&mut core);
+        let before = core.cache().snapshot(SPACE).expect("snapshot");
+        let state = core.cache().space_state(SPACE).expect("state");
+        let dest = resolve(&state).home.get(&r1).copied().expect("home");
+        let request = passband_dag::RestoreRequest {
+            topic_id: a,
+            slug: "a".to_owned(),
+            lens: LensKind::Stream,
+            original_origin: Some(r1),
+            runs: vec![passband_dag::RestoreRun {
+                tops: vec![r1],
+                destination: dest,
+                expected_nodes: [r1].into_iter().collect(),
+            }],
+            expected_nodes: [r1].into_iter().collect(),
+        };
+        let mut plan = passband_dag::plan_restore(&state, &request).expect("plan");
+        // Corrupt the expected partition so the in-savepoint postcondition fails
+        // after every planned step has already applied.
+        plan.expected_homes.insert(r1, dest);
+
+        let err = core
+            .apply_restore_plan(SPACE, &request, &plan)
+            .expect_err("postcondition must fail");
+        assert!(matches!(err, CoreError::Corrupt(_)), "{err:?}");
+        let after = core.cache().snapshot(SPACE).expect("snapshot");
+        assert_eq!(
+            after, before,
+            "a failed restoration must roll back the primary step too"
+        );
+        assert!(
+            !core
+                .topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(t, _)| *t == a),
+            "no partially restored topic survives the rollback"
+        );
     }
 }

@@ -296,7 +296,7 @@ private struct CarveFacts: View {
                 Button("Preview") {
                     Task { await model.previewCarve() }
                 }
-                .disabled(!canPreview)
+                .disabled(!canPreview || model.isCarveInFlight)
                 Button("Approve") {
                     Task {
                         await model.apply(
@@ -305,7 +305,7 @@ private struct CarveFacts: View {
                         )
                     }
                 }
-                .disabled(!model.canCommitCarve)
+                .disabled(!model.canCommitCarve || model.isCarveInFlight)
             }
             .themeFont(Theme.TypeScale.bodySm)
 
@@ -494,11 +494,11 @@ private struct DissolveFields: View {
             Button("Preview") {
                 Task { await model.previewCarve() }
             }
-            .disabled(model.carveFlow.topic == nil)
+            .disabled(model.carveFlow.topic == nil || model.isCarveInFlight)
             Button("Dissolve") {
                 Task { await model.apply(.unname) }
             }
-            .disabled(!model.canCommitCarve)
+            .disabled(!model.canCommitCarve || model.isCarveInFlight)
         }
         .themeFont(Theme.TypeScale.bodySm)
         .task(id: model.carveFlow.topic) {

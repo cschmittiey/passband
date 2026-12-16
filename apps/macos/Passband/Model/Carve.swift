@@ -305,6 +305,21 @@ struct DissolvePreview: Equatable {
     }
 }
 
+/// The exact inputs a Preview was requested for (#134-4/#134-5).
+///
+/// Captured before the first `await`, compared after every await, and recorded
+/// onto the flow together — so a response for inputs the person has since
+/// changed is discarded instead of being recorded as though it described the
+/// new state.
+struct CarveRequest: Equatable {
+    let room: Data
+    let verb: NamingVerb
+    let tops: [Data]
+    let slug: String
+    let destination: Data?
+    let basis: RoomGraphBasis
+}
+
 /// Preview-before-Approve, as state rather than as view order.
 ///
 /// ui-direction §3 is unambiguous: "Preview must be equal or primary ahead of
@@ -354,6 +369,25 @@ struct CarveFlow: Equatable {
 
     /// Records a carve or move preview, binding it to the inputs, room, and
     /// graph revision it was computed for.
+    ///
+    /// The request is passed in whole (`CarveRequest`) rather than read from
+    /// `self`: the answer must describe the inputs the async call *started*
+    /// with, not whatever the person has since typed (#134-4).
+    mutating func record(
+        _ answer: CarvePreviewAnswer, request: CarveRequest
+    ) {
+        self.answer = answer
+        previewedTops = request.tops
+        previewedSlug = request.slug
+        previewedDestination = request.destination
+        previewedVerb = request.verb
+        previewedRoom = request.room
+        previewedBasis = request.basis
+        dissolve = nil
+    }
+
+    /// Records a carve or move preview for the flow's current state. Kept for
+    /// the pure-value tests that have no async request to race.
     mutating func record(
         _ answer: CarvePreviewAnswer, tops: [Data],
         room: Data? = nil, basis: RoomGraphBasis? = nil
@@ -475,6 +509,9 @@ struct CarveFlow: Equatable {
             return true
         case .move:
             guard let dest = destination, dest != plan.home else { return false }
+            // #134-4/#134-5: the plan must be for *this* destination, not just
+            // any destination — a response for X must never unlock a commit to Y.
+            guard plan.destination == dest else { return false }
             if let availableDestinations { return availableDestinations.contains(dest) }
             return true
         case .rename, .unname:
@@ -575,25 +612,34 @@ struct DissolveRunPlan: Equatable {
 /// Every verb carries a verified inverse:
 /// - `Name` → `Unname` of the created topic.
 /// - `Move` (source survived) → `Move` back to the source topic.
-/// - `Move` (emptied carved source deleted) → `Name` recreating that exact
-///   source `TopicId` and slug after verifying the run has not changed (#134 #7).
+/// - `Move` (emptied carved source deleted) → verified restoration of that
+///   exact `TopicId`, slug, and `original_origin` after checking the run has
+///   not changed. Core plans a whole-topic-capable sequence of legal ops and
+///   applies it atomically (#134 #7).
 /// - `Rename` → `Rename` back to the previous slug.
-/// - `Unname` → verified restoration of the exact `TopicId`, slug, and every
-///   run (including multi-source runs), refused with zero mutation if any
-///   intervening edit changed a run's membership or home (#134 #10).
+/// - `Unname` → verified restoration of the exact `TopicId`, slug, anchor, and
+///   every run (including multi-source runs and whole-topic returned runs),
+///   refused with zero mutation if any intervening edit changed a run's
+///   membership or home (#134 #10).
 enum UndoPlan: Equatable {
     case unname(topic: Data)
     case move(tops: [Data], destination: Data)
-    case recreateMovedTopic(topic: Data, tops: [Data], slug: String, expectedNodes: [Data])
-    case restoreDissolved(topic: Data, slug: String, runs: [DissolveRunPlan], expectedNodes: [Data])
+    case recreateMovedTopic(
+        topic: Data, tops: [Data], slug: String, destination: Data,
+        originalOrigin: Data?, expectedNodes: [Data]
+    )
+    case restoreDissolved(
+        topic: Data, slug: String, originalOrigin: Data?,
+        runs: [DissolveRunPlan], expectedNodes: [Data]
+    )
     case rename(topic: Data, slug: String)
 
     var title: String {
         switch self {
         case .unname: "Undo dissolves the new topic"
         case .move: "Undo moves the run back"
-        case let .recreateMovedTopic(_, _, slug, _): "Undo restores #\(slug)"
-        case let .restoreDissolved(_, slug, _, _): "Undo restores #\(slug)"
+        case let .recreateMovedTopic(_, _, slug, _, _, _): "Undo restores #\(slug)"
+        case let .restoreDissolved(_, slug, _, _, _): "Undo restores #\(slug)"
         case .rename: "Undo restores the old name"
         }
     }

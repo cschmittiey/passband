@@ -14,6 +14,7 @@ pub mod carve;
 pub mod ops;
 pub mod ownership;
 pub mod replay;
+pub mod restore;
 pub mod rhythm;
 pub mod state;
 
@@ -21,6 +22,7 @@ pub use carve::{CarveClosure, CarvePlan, closure, preview, solve};
 pub use ops::{PostTarget, create_topic, move_run, name, new_topic_id, post, rename, unname};
 pub use ownership::{Ownership, OwnershipDefect, Resolution, is_top_level, resolve};
 pub use replay::{ReplayReport, replay};
+pub use restore::{RestorePlan, RestorePlanError, RestoreRequest, RestoreRun, plan_restore};
 pub use rhythm::rhythm;
 pub use state::{NodeHeader, OpContext, SpaceState, TopicRow, new_topic};
 

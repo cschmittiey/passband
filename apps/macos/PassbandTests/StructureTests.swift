@@ -318,9 +318,10 @@ final class StructureTests: XCTestCase {
         let home = Data(repeating: 9, count: 16)
         var flow = CarveFlow()
         flow.verb = .move
-        flow.destination = Data(repeating: 7, count: 16)
+        let dest = Data(repeating: 7, count: 16)
+        flow.destination = dest
         flow.record(
-            .plan(CarvePlan(home: home, nodes: tops, runRoot: tops[0], wholeTopic: true)),
+            .plan(CarvePlan(home: home, nodes: tops, runRoot: tops[0], wholeTopic: true, destination: dest)),
             tops: tops
         )
         XCTAssertTrue(flow.canCommit(for: tops), "moving a whole carved topic is legal (RFC 001 §3.3)")
@@ -331,7 +332,7 @@ final class StructureTests: XCTestCase {
         flow.slug = "tangent"
         XCTAssertNil(flow.plan, "changing the verb invalidates the plan it described")
         flow.record(
-            .plan(CarvePlan(home: home, nodes: tops, runRoot: tops[0], wholeTopic: true)),
+            .plan(CarvePlan(home: home, nodes: tops, runRoot: tops[0], wholeTopic: true, destination: dest)),
             tops: tops
         )
         XCTAssertFalse(flow.canCommit(for: tops), "a whole topic may not be named")
@@ -372,7 +373,7 @@ final class StructureTests: XCTestCase {
         flow.verb = .move
         flow.destination = first
         flow.record(
-            .plan(CarvePlan(home: Data(repeating: 9, count: 16), nodes: tops, runRoot: tops[0], wholeTopic: false)),
+            .plan(CarvePlan(home: Data(repeating: 9, count: 16), nodes: tops, runRoot: tops[0], wholeTopic: false, destination: first)),
             tops: tops
         )
         XCTAssertTrue(flow.canCommit(for: tops))
@@ -1294,4 +1295,343 @@ final class StructureTests: XCTestCase {
             "newest departure stub must sit at the bottom of streamItems (M2)"
         )
     }
+
+    // MARK: #160 (PR #156 post-merge) regressions
+
+    /// #134-1: a top-level Dissolve refusal must attach to that topic's own
+    /// row, never to a lingering selected row from another topic (including
+    /// with the inspector closed, which uses `carveRefusal(for:)` per row).
+    func testTopLevelDissolveRefusalAttachesToTheRefusingTopicRowNotALingeringSelection() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let general = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "general" })
+
+        // Create a second top-level topic #second with its own root.
+        let secondTopic = TopicID.make()
+        let raw = try client(of: model)
+        let secondHub = DemoHub()
+        let secondRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "second top-level root",
+            targetTopic: .newTopic(topic: secondTopic, slug: "second")
+        )
+        _ = try await raw.flush(via: secondHub, expecting: [secondRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: secondTopic, root: secondRoot.nodeId, slug: "second")
+        )
+        await model.reloadAll()
+
+        // Resolve a selection in topic A (#general) — lingering tops + anchor.
+        model.inspectorPresented = false
+        model.toggleSelectionMode()
+        let rowInA = model.rows[1]
+        let selected = await model.select(rowInA)
+        XCTAssertTrue(selected)
+        XCTAssertFalse(model.selection.tops.isEmpty)
+
+        // Switch to Dissolve and pick top-level topic B (#second).
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = secondTopic
+        let answer = await model.previewCarve()
+        guard case .refused(.topLevelTopic(topic: secondTopic))? = answer else {
+            return XCTFail("top-level dissolve must refuse, got \(String(describing: answer))")
+        }
+
+        // The refusal belongs to B's row only — not to A's still-selected row.
+        let rowB = try XCTUnwrap(model.rows.first { $0.home == secondTopic })
+        XCTAssertNotNil(
+            model.carveRefusal(for: rowB),
+            "TopLevelTopic(B) must render under B's own row"
+        )
+        XCTAssertNil(
+            model.carveRefusal(for: rowInA),
+            "a lingering selection in topic A must not receive topic B's refusal"
+        )
+        XCTAssertNil(
+            model.carveRefusal(for: try XCTUnwrap(model.rows.first { $0.home == general.topicId && $0.id != rowInA.id })),
+            "other rows in topic A must not receive topic B's refusal either"
+        )
+    }
+
+    /// #134-4/#134-5: an async Move preview is bound to the exact request; a
+    /// response whose selection or destination changed while core was working
+    /// is discarded, and a commit uses only the captured (previewed) inputs.
+    func testAsyncPreviewDiscardsResponsesForChangedInputsAndBlocksStaleApply() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let origin = try XCTUnwrap(try XCTUnwrap(model.rows.first { $0.parents.isEmpty }).home)
+
+        // Carve #tangent out of rows[3] so there is a second destination.
+        model.toggleSelectionMode()
+        let firstTip = model.rows[3]
+        _ = await model.select(firstTip)
+        model.carveFlow.slug = "tangent"
+        _ = await model.previewCarve()
+        guard case let .applied(tangentOpt)? = await model.apply(.name, slug: "tangent") else {
+            return XCTFail("carving #tangent must land")
+        }
+        let tangent = try XCTUnwrap(tangentOpt)
+
+        // Select run A in #general and start a Move preview A -> #tangent.
+        model.toggleSelectionMode()
+        let runA = model.rows[2]
+        XCTAssertEqual(runA.home, origin)
+        let selectedA = await model.select(runA)
+        XCTAssertTrue(selectedA)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = tangent
+
+        // Interleave: as soon as core answers the preview, change the
+        // destination to #general (back home) before the model can record it.
+        var hookFired = 0
+        model.coreAwaitHook = { event in
+            guard event == "preview", hookFired == 0 else { return }
+            hookFired += 1
+            model.carveFlow.destination = origin
+        }
+        let stalePreview = await model.previewCarve()
+        model.coreAwaitHook = nil
+        XCTAssertNil(stalePreview, "answer for destination X must be discarded after switching to Y")
+        XCTAssertEqual(hookFired, 1, "the race actually happened")
+        XCTAssertNil(model.carveFlow.plan, "no plan may be recorded for changed inputs")
+        XCTAssertFalse(model.canCommitCarve, "Approve must stay unreachable")
+        let blocked = await model.apply(.move, destination: origin)
+        XCTAssertNil(blocked, "no unseen reply can be moved through a discarded preview")
+
+        // Now the selection races instead: start preview for run A, then swap
+        // to a different run B before the response lands.
+        model.carveFlow.destination = tangent
+        let runB = try XCTUnwrap(model.rows.last { $0.home == origin && $0.id != runA.id })
+        let selectedB = await model.select(runB)
+        XCTAssertTrue(selectedB)
+        // Restore the captured inputs for run A by selecting run A again, start
+        // the preview, and change selection mid-await.
+        let selectedAAgain = await model.select(runA)
+        XCTAssertTrue(selectedAAgain)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = tangent
+        var selectionHook = 0
+        model.coreAwaitHook = { event in
+            guard event == "preview", selectionHook == 0 else { return }
+            selectionHook += 1
+            // The person clicks another row while the preview is still in
+            // flight: the selection is no longer the captured one.
+            _ = await model.select(runB)
+        }
+        let racedSelection = await model.previewCarve()
+        model.coreAwaitHook = nil
+        XCTAssertEqual(selectionHook, 1)
+        XCTAssertNil(racedSelection, "answer for run A must be discarded after selecting run B")
+        XCTAssertNil(model.carveFlow.plan)
+        XCTAssertFalse(model.canCommitCarve)
+
+        // A clean selection + clean preview for run B -> #tangent works; then a
+        // graph change inside the apply window aborts the commit at the boundary.
+        let selectedBClean = await model.select(runB)
+        XCTAssertTrue(selectedBClean)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = tangent
+        guard case .plan? = await model.previewCarve() else {
+            return XCTFail("clean preview for run B must plan")
+        }
+        XCTAssertTrue(model.canCommitCarve)
+        var graphHook = 0
+        model.coreAwaitHook = { event in
+            guard event == "apply-before", graphHook == 0 else { return }
+            graphHook += 1
+            // A reply is queued below the previewed run in another handle,
+            // changing the graph after the guards but before the op is built.
+            let raw = try! CoreClient(databaseURL: self.database, signer: DemoSigner(name: "You"))
+            _ = try? await raw.enqueueText(
+                space: room, parents: [runB.id], body: "late reply below the run",
+                targetTopic: .topic(topic: origin)
+            )
+            await model.reloadAll()
+        }
+        let blockedApply = await model.apply(.move, destination: tangent)
+        model.coreAwaitHook = nil
+        XCTAssertEqual(graphHook, 1, "the apply-window race actually happened")
+        XCTAssertNil(blockedApply, "apply must revalidate the graph at the commit boundary")
+        XCTAssertEqual(
+            model.rows.first { $0.id == runB.id }?.home, origin,
+            "the unseen reply's run was not moved"
+        )
+        XCTAssertFalse(
+            model.rows.contains { $0.id == runB.id && $0.home == tangent },
+            "no part of the run reached the destination"
+        )
+    }
+
+    /// #134-7: consumed-topic Undo must succeed even when the destination now
+    /// owns exactly the moved run (an empty top-level topic after the move),
+    /// where core's `preview_carve` answers `WholeTopic` and the old Undo exited.
+    func testUndoAfterMovingWholeCarvedTopicIntoEmptyTopLevelDestination() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let origin = try XCTUnwrap(try XCTUnwrap(model.rows.first { $0.parents.isEmpty }).home)
+
+        // Create a second top-level topic #second, then EMPTY it into #general
+        // so moving a carved run into it makes the run the whole destination.
+        let secondTopic = TopicID.make()
+        let raw = try client(of: model)
+        let hub = DemoHub()
+        let secondRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "second root",
+            targetTopic: .newTopic(topic: secondTopic, slug: "second")
+        )
+        _ = try await raw.flush(via: hub, expecting: [secondRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: secondTopic, root: secondRoot.nodeId, slug: "second")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .move(tops: [secondRoot.nodeId], destination: origin)
+        )
+        await model.reloadAll()
+
+        // Carve #tangent out of rows[2], then move the WHOLE #tangent topic into
+        // the now-empty top-level #second; #tangent is consumed.
+        model.toggleSelectionMode()
+        let tip = model.rows[2]
+        let selectedTip = await model.select(tip)
+        XCTAssertTrue(selectedTip)
+        model.carveFlow.slug = "tangent"
+        _ = await model.previewCarve()
+        guard case let .applied(carvedOpt)? = await model.apply(.name, slug: "tangent") else {
+            return XCTFail("carve must land")
+        }
+        let carved = try XCTUnwrap(carvedOpt)
+
+        model.toggleSelectionMode()
+        let carvedRow = try XCTUnwrap(model.rows.first { $0.id == tip.id })
+        let selectedCarved = await model.select(carvedRow)
+        XCTAssertTrue(selectedCarved)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = secondTopic
+        guard case let .plan(movePlan)? = await model.previewCarve() else {
+            return XCTFail("whole-carved-topic move into empty destination must preview")
+        }
+        XCTAssertTrue(movePlan.sourceConsumed)
+        guard case .applied? = await model.apply(.move, destination: secondTopic) else {
+            return XCTFail("move must apply")
+        }
+        XCTAssertFalse((model.topicsByRoom[room] ?? []).contains { $0.topicId == carved })
+        // Precondition now: #second owns exactly the moved run.
+        let destinationMembers = Set(model.rows.filter { $0.home == secondTopic }.map(\.id))
+        XCTAssertEqual(destinationMembers, Set(movePlan.nodes), "destination owns exactly the moved run")
+
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .moved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "Undo must restore the consumed topic when the destination owns exactly the run")
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(topicsAfter.contains { $0.topicId == carved && $0.slug == "tangent" })
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == carved }.map(\.id)), Set(movePlan.nodes),
+            "exact run membership restored"
+        )
+        XCTAssertNil(model.undoRefusal(for: stub), "no refusal remains on the dismissed stub")
+    }
+
+    /// #134-10 (whole-topic returned run): move whole top-level A into carved
+    /// C, move C's original run away, then Dissolve C. The run returns to A
+    /// which owns exactly it, so every `preview_carve` candidate is
+    /// `WholeTopic` — Undo must still restore C exactly.
+    func testDissolveUndoRestoresWhenReturnedRunIsTheWholeOfItsDestination() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let general = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "general" }?.topicId)
+        let raw = try client(of: model)
+
+        // Top-level topic A (#alpha) with its own root.
+        let alpha = TopicID.make()
+        let alphaHub = DemoHub()
+        let alphaRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "alpha root",
+            targetTopic: .newTopic(topic: alpha, slug: "alpha")
+        )
+        _ = try await raw.flush(via: alphaHub, expecting: [alphaRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: alpha, root: alphaRoot.nodeId, slug: "alpha")
+        )
+        await model.reloadAll()
+
+        // Carved topic C from a run of #general (rows[4] is a run root-ish row
+        // with descendants; use rows[1]-descendant run rows[3] that carves cleanly).
+        model.toggleSelectionMode()
+        let cTip = model.rows[3]
+        let selectedC = await model.select(cTip)
+        XCTAssertTrue(selectedC)
+        model.carveFlow.verb = .name
+        model.carveFlow.slug = "carved"
+        _ = await model.previewCarve()
+        guard case let .applied(cOpt)? = await model.apply(.name, slug: "carved") else {
+            return XCTFail("carve #carved must land")
+        }
+        let carved = try XCTUnwrap(cOpt)
+        let cRunIDs = Set(model.rows.filter { $0.home == carved }.map(\.id))
+
+        // Move whole top-level A into C.
+        model.toggleSelectionMode()
+        let alphaRow = try XCTUnwrap(model.rows.first { $0.id == alphaRoot.nodeId })
+        let selectedAlpha = await model.select(alphaRow)
+        XCTAssertTrue(selectedAlpha)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = carved
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.move, destination: carved) else {
+            return XCTFail("moving whole A into C must land")
+        }
+        XCTAssertTrue(
+            (model.topicsByRoom[room] ?? []).contains { $0.topicId == alpha },
+            "an emptied top-level topic survives the move (RFC 001 §3.3)"
+        )
+
+        // Move C's original run away into #general.
+        model.toggleSelectionMode()
+        let originalRunRow = try XCTUnwrap(model.rows.first { cRunIDs.contains($0.id) && $0.id == cTip.id })
+        let selectedOriginal = await model.select(originalRunRow)
+        XCTAssertTrue(selectedOriginal)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = general
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.move, destination: general) else {
+            return XCTFail("moving C's original run away must land")
+        }
+
+        // Dissolve C: A's run returns to the empty top-level A.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = carved
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving C must land")
+        }
+        XCTAssertFalse((model.topicsByRoom[room] ?? []).contains { $0.topicId == carved })
+        XCTAssertEqual(
+            model.rows.first { $0.id == alphaRoot.nodeId }?.home, alpha,
+            "A's run returned to the emptied top-level A"
+        )
+        // The exact state where every old primary candidate was `WholeTopic`.
+        let rawAfter = try client(of: model)
+        if case let .refused(precondition) = try await rawAfter.previewCarve(
+            space: room, tops: [alphaRoot.nodeId]
+        ) {
+            guard case .wholeTopic = precondition else {
+                return XCTFail("expected WholeTopic for the returned whole-topic run, got \(precondition)")
+            }
+        } else {
+            XCTFail("precondition: preview_carve on the returned whole-topic run must refuse")
+        }
+
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "Dissolve Undo must restore a topic whose returned run is the whole destination")
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(
+            topicsAfter.contains { $0.topicId == carved && $0.slug == "carved" },
+            "exact TopicId and slug restored"
+        )
+        XCTAssertEqual(
+            model.rows.first { $0.id == alphaRoot.nodeId }?.home, carved,
+            "the returned run is back in the restored topic"
+        )
+    }
+
 }

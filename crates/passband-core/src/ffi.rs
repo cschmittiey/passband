@@ -118,6 +118,40 @@ fn v7_topic_of(bytes: &[u8]) -> Result<TopicId, FfiError> {
     Ok(topic)
 }
 
+/// Converts a restore request, checking every id before planning runs.
+///
+/// The restored topic id must be UUIDv7 (it becomes a `CreateTopic`/`Name`
+/// record); a malformed id is an input error, never a refusal.
+fn restore_request_of(
+    request: &FfiRestoreRequest,
+) -> Result<passband_dag::RestoreRequest, FfiError> {
+    let topic_id = v7_topic_of(&request.topic_id)?;
+    if request.slug.is_empty() {
+        return Err(invalid("restored topic slug must not be empty"));
+    }
+    let original_origin = request
+        .original_origin
+        .as_deref()
+        .map(node_of)
+        .transpose()?;
+    let mut runs = Vec::with_capacity(request.runs.len());
+    for run in &request.runs {
+        runs.push(passband_dag::RestoreRun {
+            tops: node_ids(&run.tops)?,
+            destination: topic_of(&run.destination)?,
+            expected_nodes: node_ids(&run.expected_nodes)?.into_iter().collect(),
+        });
+    }
+    Ok(passband_dag::RestoreRequest {
+        topic_id,
+        slug: request.slug.clone(),
+        lens: crate::DEFAULT_LENS,
+        original_origin,
+        runs,
+        expected_nodes: node_ids(&request.expected_nodes)?.into_iter().collect(),
+    })
+}
+
 fn post_target_of(target: FfiPostTarget) -> Result<PostTarget, FfiError> {
     Ok(match target {
         FfiPostTarget::Topic { topic } => PostTarget::Topic(topic_of(&topic)?),
@@ -837,6 +871,60 @@ pub struct FfiTopic {
     pub topic_id: Vec<u8>,
     /// Human-readable slug.
     pub slug: String,
+    /// 32-byte `original_origin`: the immutable anchor that decides whether the
+    /// topic is top-level (RFC 001 §3.1). A verified restoration must carry the
+    /// exact anchor the topic had, so Undo reads it from here rather than
+    /// guessing from current rows.
+    pub original_origin: Vec<u8>,
+}
+
+/// One run that returns to a restored topic (#134-7 / #134-10).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRestoreRun {
+    /// 32-byte node ids that re-carve this run from its current home.
+    pub tops: Vec<Vec<u8>>,
+    /// 16-byte topic that currently owns the run.
+    pub destination: Vec<u8>,
+    /// 32-byte node ids the run must own, exactly.
+    pub expected_nodes: Vec<Vec<u8>>,
+}
+
+/// A request to restore a topic a whole-topic `Move` consumed or `Unname`
+/// dissolved: exact id, slug, anchor, and every returned run.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRestoreRequest {
+    /// 16-byte `TopicId` to restore (UUIDv7).
+    pub topic_id: Vec<u8>,
+    /// Slug the topic had.
+    pub slug: String,
+    /// 32-byte `original_origin` the topic had; nil when the caller does not
+    /// know it (the plan then cannot verify the anchor).
+    pub original_origin: Option<Vec<u8>>,
+    /// Every run that returns to the topic.
+    pub runs: Vec<FfiRestoreRun>,
+    /// 32-byte exact union of every run's nodes.
+    pub expected_nodes: Vec<Vec<u8>>,
+}
+
+/// How a restore request ended. Only `Restored` changed anything; every other
+/// variant leaves the store byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiRestoreOutcome {
+    /// Exact topic identity and ownership partition were restored.
+    Restored {
+        /// 16-byte topic id restored.
+        topic: Vec<u8>,
+    },
+    /// A restoration step was refused with a wire refusal code; nothing changed.
+    Refused {
+        /// The decoded refusal.
+        refusal: FfiRefusal,
+    },
+    /// The live graph no longer matches the recorded runs/topic; nothing changed.
+    Changed,
+    /// No legal sequence of the existing naming ops rebuilds this exact state;
+    /// nothing changed.
+    Unsupported,
 }
 
 /// One entry of the Space-wide home table: which topic owns which node
@@ -1580,15 +1668,47 @@ impl PassbandCore {
     /// [`FfiError`] on a malformed id or a bad cache.
     pub fn topics(&self, space: Vec<u8>) -> Result<Vec<FfiTopic>, FfiError> {
         let space_id = space_of(&space)?;
-        Ok(self
-            .core()?
-            .topics(space_id)?
-            .into_iter()
-            .map(|(topic_id, slug)| FfiTopic {
-                topic_id: topic_id.as_bytes().to_vec(),
-                slug,
+        let state = self.core()?.cache().space_state(space_id)?;
+        Ok(state
+            .topics
+            .into_values()
+            .map(|topic| FfiTopic {
+                topic_id: topic.topic_id.as_bytes().to_vec(),
+                slug: topic.slug,
+                original_origin: topic.original_origin.0.to_vec(),
             })
             .collect())
+    }
+
+    /// Restores a consumed or dissolved topic as an exact, verified inverse
+    /// (#134-7, #134-10): exact `TopicId`, slug, `original_origin`, and every
+    /// run's nodes, applied in one atomic savepoint.
+    ///
+    /// The planner (`passband_dag::plan_restore`) is pure and supports
+    /// whole-topic runs by parking or by anchoring through `CreateTopic`. A
+    /// refusal, drift or unsupported state mutates nothing.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a malformed id, a bad cache, or a signer failure.
+    pub fn restore_topic(
+        &self,
+        space: Vec<u8>,
+        request: FfiRestoreRequest,
+    ) -> Result<FfiRestoreOutcome, FfiError> {
+        let space_id = space_of(&space)?;
+        let plan_request = restore_request_of(&request)?;
+        let mut core = self.core()?;
+        match core.restore_topic(space_id, &plan_request) {
+            Ok(crate::engine::RestoreOutcome::Restored(topic)) => Ok(FfiRestoreOutcome::Restored {
+                topic: topic.as_bytes().to_vec(),
+            }),
+            Ok(crate::engine::RestoreOutcome::Refused(code)) => Ok(FfiRestoreOutcome::Refused {
+                refusal: code.into(),
+            }),
+            Ok(crate::engine::RestoreOutcome::Changed) => Ok(FfiRestoreOutcome::Changed),
+            Ok(crate::engine::RestoreOutcome::Unsupported) => Ok(FfiRestoreOutcome::Unsupported),
+            Err(other) => Err(other.into()),
+        }
     }
 
     /// A topic's raw liveness inputs (RFC 001 §4.1).

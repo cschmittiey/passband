@@ -111,6 +111,13 @@ actor CoreClient {
         try core.applyNamingOp(space: space, op: op)
     }
 
+    /// Restores a consumed or dissolved topic as an exact, verified inverse
+    /// (#134-7, #134-10): exact `TopicId`, slug, `original_origin`, and every
+    /// run's nodes, applied in one atomic savepoint inside core.
+    func restoreTopic(space: Data, request: FfiRestoreRequest) throws -> FfiRestoreOutcome {
+        try core.restoreTopic(space: space, request: request)
+    }
+
     func outboxLength() throws -> UInt64 {
         try core.outboxLen()
     }
