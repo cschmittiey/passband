@@ -176,7 +176,7 @@ async fn get_thread(
 /// Resume is on the **Space's own global `seq`**, the same counter a board page
 /// and its cursor use, so a label issued between two page reads is never skipped
 /// (`REQ-RDR-09`).
-// r[impl req-rdr-06]
+// r[impl req-rdr-06+2]
 // r[impl req-rdr-07]
 async fn get_labels(
     State(state): State<Arc<HttpState>>,
@@ -199,7 +199,7 @@ async fn get_labels(
 
 /// `/v1/spaces/{space}/policy`: the served moderation policy document
 /// (RFC 008 §4.1.1).
-// r[impl req-rdr-06]
+// r[impl req-rdr-06+2]
 // r[impl req-rdr-07]
 async fn get_policy(
     State(state): State<Arc<HttpState>>,

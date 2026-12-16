@@ -61,7 +61,7 @@ impl From<LabelDenial> for CryptoError {
 ///
 /// # Errors
 /// [`LabelDenial`] naming exactly which rule failed.
-// r[impl req-rdr-06]
+// r[impl req-rdr-06+2]
 pub fn admit_label(
     label: &SignedLabel,
     devices: &dyn DeviceResolver,

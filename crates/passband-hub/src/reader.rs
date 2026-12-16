@@ -384,7 +384,7 @@ impl Reader {
     ///
     /// # Errors
     /// As [`Self::public_space`].
-    // r[impl req-rdr-06]
+    // r[impl req-rdr-06+2]
     pub async fn labels(
         &self,
         space: SpaceId,
@@ -409,13 +409,18 @@ impl Reader {
     /// answer is `[0]`, which is the fail-closed one: a reader applies no
     /// community defaults, and still honors every label it can verify itself.
     ///
+    /// `governance_chain` is the stored chain from its genesis anchor through
+    /// the head, each node with its detached approvals, so a guest can verify
+    /// every prior-threshold quorum itself rather than trusting this Hub's
+    /// `[1]` (RFC 008 §4.1.1, `REQ-RDR-06`).
+    ///
     /// `GovernancePayload` carries no default-labeler list (OQ-RDR-1), so
     /// `labelers` and `defaults` are empty; the approvals alone carry authority.
     ///
     /// # Errors
     /// As [`Self::public_space`], or [`ReaderError::NotFound`] for a Space with no
     /// governance head.
-    // r[impl req-rdr-06]
+    // r[impl req-rdr-06+2]
     pub async fn policy(&self, space: SpaceId) -> Result<BoardPolicy, ReaderError> {
         self.public_space(space).await?;
         let head = self
@@ -431,6 +436,7 @@ impl Reader {
             Some(approvals) => PolicyAuthority::StewardSigned { approvals },
             None => PolicyAuthority::Unverified,
         };
+        let governance_chain = self.policy_chain(&chain).await?;
         Ok(BoardPolicy {
             space,
             policy_seq: self.store.space_cursor(space).await?.seq,
@@ -440,7 +446,50 @@ impl Reader {
             labelers: Vec::new(),
             defaults: Vec::new(),
             authority,
+            governance_chain,
         })
+    }
+
+    /// The served governance chain: each stored node's exact signed bytes, its
+    /// detached approvals, and the key-log heads of every signer it is checked
+    /// against (the node's author and each approval's steward), so a guest
+    /// verifies the chain the way it verifies a board page (`REQ-RDR-06`).
+    // r[impl req-rdr-06+2]
+    async fn policy_chain(
+        &self,
+        chain: &[GovernanceChainNode],
+    ) -> Result<Vec<passband_proto::PolicyChainEntry>, ReaderError> {
+        let mut principals: Vec<passband_proto::PrincipalId> = Vec::new();
+        for node in chain {
+            principals.push(node.wire.envelope.author);
+            for approval in &node.approvals {
+                principals.push(approval.steward);
+            }
+        }
+        let heads = self.store.key_log_heads(&principals).await?;
+        let mut entries = Vec::with_capacity(chain.len());
+        for node in chain {
+            let mut signers = vec![node.wire.envelope.author];
+            signers.extend(node.approvals.iter().map(|approval| approval.steward));
+            let mut evidence: Vec<passband_proto::EvidenceRef> = Vec::new();
+            for principal in signers {
+                if let Some(head_log_seq) = heads.get(&principal).copied() {
+                    let reference = passband_proto::EvidenceRef {
+                        principal,
+                        head_log_seq,
+                    };
+                    if !evidence.contains(&reference) {
+                        evidence.push(reference);
+                    }
+                }
+            }
+            entries.push(passband_proto::PolicyChainEntry {
+                wire_node: passband_proto::canonical_cbor(&node.wire),
+                approvals: node.approvals.clone(),
+                evidence,
+            });
+        }
+        Ok(entries)
     }
 
     /// The approvals consenting to `head` when the stored chain verifies from

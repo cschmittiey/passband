@@ -282,6 +282,108 @@ async fn fetch_evidence(
     passband_hub::store::KeyLogDevices::new(states)
 }
 
+/// A guest's independent verification of a `/policy` document's authority
+/// (RFC 002 §4, RFC 008 §4.1.1 `REQ-RDR-06`).
+///
+/// This uses nothing but what the guest received over HTTP: the `BoardPolicy`
+/// itself, plus an `IdentityLookup` built from key logs fetched at the
+/// `evidence` references each `PolicyChainEntry` names. It re-derives the prior
+/// keyset at every link — the genesis payload's own keyset for the anchor, and
+/// the payload of the node superseded for each successor — and refuses a chain
+/// that does not start at a sentinel-space genesis whose `NodeId` is the SpaceId,
+/// does not link parent to child, does not end at `governance_head`, or whose
+/// approvals do not reach the derived threshold.
+///
+/// Returns the head's approved `NodeId` (the `governance_head` the walk proved
+/// quorate) and the number of links walked, or a `String` naming the first
+/// failure. Deliberately mirrors the Hub's own `verify_governance_chain` in
+/// `reader.rs` without calling it: a guest cannot call a Hub function.
+fn verify_served_policy_chain(
+    policy: &BoardPolicy,
+    identities: &passband_hub::store::KeyLogDevices,
+) -> Result<(NodeId, usize), String> {
+    use passband_crypto::IdentityLookup;
+    use passband_proto::{
+        NodeKind, NodePayload, SpaceId, canonical_decode, decode_wire_node, node_id,
+    };
+
+    let chain = &policy.governance_chain;
+    let first = chain.first().ok_or_else(|| "empty chain".to_owned())?;
+    let genesis_wire =
+        decode_wire_node(&first.wire_node).map_err(|e| format!("genesis wire: {e}"))?;
+    let genesis_id = node_id(&genesis_wire.envelope);
+    if genesis_wire.envelope.kind != NodeKind::Governance
+        || genesis_wire.envelope.space_id != SpaceId([0; 32])
+        || !genesis_wire.envelope.parents.is_empty()
+        || SpaceId(genesis_id.0) != policy.space
+    {
+        return Err("genesis is not the Space's sentinel-space anchor".to_owned());
+    }
+    let genesis_payload = match canonical_decode::<NodePayload>(
+        &genesis_wire
+            .payload
+            .clone()
+            .ok_or("genesis has no payload")?,
+    )
+    .map_err(|e| format!("genesis payload: {e}"))?
+    {
+        NodePayload::Governance(payload) => payload,
+        _ => return Err("genesis payload is not Governance".to_owned()),
+    };
+    let mut prior = genesis_payload;
+    let mut previous_id = genesis_id;
+    for (index, entry) in chain.iter().enumerate() {
+        let wire =
+            decode_wire_node(&entry.wire_node).map_err(|e| format!("link {index} wire: {e}"))?;
+        wire.verify_payload()
+            .map_err(|e| format!("link {index} payload commitment: {e}"))?;
+        let id = node_id(&wire.envelope);
+        if index == 0 {
+            // Re-check nothing here: genesis was validated above.
+        } else if wire.envelope.kind != NodeKind::Governance
+            || wire.envelope.space_id != policy.space
+            || wire.envelope.parents != vec![previous_id]
+        {
+            return Err(format!("link {index} does not link to its predecessor"));
+        }
+        // Every principal this link is checked against must be resolvable from
+        // the evidence the entry named over HTTP.
+        for reference in &entry.evidence {
+            if identities.identity(&reference.principal).is_none() {
+                return Err(format!(
+                    "link {index} names evidence for {} which was not fetched",
+                    reference.principal.to_hex()
+                ));
+            }
+        }
+        passband_crypto::verify_governance(
+            &wire.envelope,
+            &entry.approvals,
+            passband_crypto::PriorKeyset::of(&prior),
+            identities,
+            &passband_crypto::NoAdmissionEvidence,
+        )
+        .map_err(|e| format!("link {index} quorum: {e}"))?;
+        // The next link's prior keyset is this node's own payload.
+        if index + 1 < chain.len() {
+            let payload = match canonical_decode::<NodePayload>(
+                wire.payload.as_deref().ok_or("link has no payload")?,
+            )
+            .map_err(|e| format!("link {index} payload: {e}"))?
+            {
+                NodePayload::Governance(payload) => payload,
+                _ => return Err(format!("link {index} payload is not Governance")),
+            };
+            prior = payload;
+        }
+        previous_id = id;
+    }
+    if previous_id != policy.governance_head {
+        return Err("chain does not end at governance_head".to_owned());
+    }
+    Ok((previous_id, chain.len()))
+}
+
 // r[verify req-rdr-10]
 #[sqlx::test(migrations = false)]
 async fn tier1_fixture_imports_cleanly(pool: PgPool) {
@@ -1356,7 +1458,7 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
         IMMUTABLE_CACHE_CONTROL
     );
 }
-// r[verify req-rdr-06]
+// r[verify req-rdr-06+2]
 #[sqlx::test(migrations = false)]
 async fn labels_honor_and_fail_closed(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
@@ -2642,7 +2744,7 @@ async fn storage_outage_is_503_not_a_cacheable_404(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-06]
+// r[verify req-rdr-06+2]
 #[sqlx::test(migrations = false)]
 async fn imported_governance_chain_is_what_policy_serves(pool: PgPool) {
     // End to end through the production seeding path: a surviving client's
@@ -2747,4 +2849,317 @@ async fn imported_governance_chain_is_what_policy_serves(pool: PgPool) {
             panic!("a genesis-anchored, quorate stored chain must serve StewardSigned")
         },
     }
+}
+
+/// Fetch, over HTTP only, the evidence each `PolicyChainEntry` names, and
+/// replay it into an `IdentityLookup` the guest walk can use.
+async fn fetch_policy_evidence(
+    app: &axum::Router,
+    policy: &BoardPolicy,
+) -> passband_hub::store::KeyLogDevices {
+    let mut refs: BTreeSet<(passband_proto::PrincipalId, u64)> = BTreeSet::new();
+    for entry in &policy.governance_chain {
+        for reference in &entry.evidence {
+            refs.insert((reference.principal, reference.head_log_seq));
+        }
+    }
+    let mut states = Vec::new();
+    for (principal, head) in refs {
+        let uri = format!("/v1/keylogs/{}/{head}", principal.to_hex());
+        let response = get(app, &uri, None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a policy chain evidence ref must resolve: {uri}"
+        );
+        let evidence: AuthorEvidence = body(response).await;
+        assert_eq!(evidence.principal, principal);
+        assert_eq!(evidence.head_log_seq, head);
+        let log = passband_proto::PrincipalKeyLog::new(evidence.entries)
+            .expect("the served key log is well-formed");
+        let state = passband_crypto::replay_key_log(&log).expect("the served log replays");
+        assert_eq!(state.principal_id(), principal);
+        states.push(state);
+    }
+    passband_hub::store::KeyLogDevices::new(states)
+}
+
+// r[verify req-rdr-06+2]
+#[sqlx::test(migrations = false)]
+async fn policy_chain_is_independently_verifiable_by_a_guest(pool: PgPool) {
+    // Round-1 review blocker: `/policy` used to serve only the head's approvals,
+    // so a guest could not establish the prior keyset RFC 002 §4 counts them
+    // against. Now the document carries the chain from its genesis anchor, and
+    // this test is the guest: HTTP only, its own walk, its own quorum checks.
+    let (store, fixture) = loaded(&pool).await;
+    let app = app(&store);
+    let policy_uri = format!("/v1/spaces/{}/policy", fixture.space.to_hex());
+    let policy: BoardPolicy = body(get(&app, &policy_uri, None).await).await;
+
+    // The served chain is the sealed chain: genesis first, then the head, exact
+    // signed bytes (never re-encoded by the Hub).
+    assert_eq!(policy.governance_chain.len(), 2, "genesis + head");
+    assert_eq!(
+        policy.governance_chain[0].wire_node,
+        fixture.genesis_bytes(),
+        "the genesis anchor's exact signed bytes are served"
+    );
+    assert_eq!(
+        policy.governance_chain[1].wire_node,
+        fixture.governance_bytes(),
+        "the head's exact signed bytes are served"
+    );
+    let genesis_id = passband_proto::node_id(&fixture.policy_genesis.0.envelope);
+    let head_id = passband_proto::node_id(&fixture.policy_signed.0.envelope);
+    assert_eq!(genesis_id, NodeId(fixture.space.0));
+    assert_eq!(policy.governance_head, head_id);
+
+    // Each entry's evidence refs are the fixture head for the signer, and they
+    // resolve over `/v1/keylogs/{principal}/{head}`.
+    let evidence = fetch_policy_evidence(&app, &policy).await;
+    assert!(!evidence.is_empty(), "the chain names resolvable evidence");
+
+    // The guest walk: head to genesis, every prior-threshold quorum verified.
+    let (walked_head, links) = verify_served_policy_chain(&policy, &evidence)
+        .expect("the served chain must verify from its genesis anchor");
+    assert_eq!(walked_head, policy.governance_head);
+    assert_eq!(links, 2);
+    assert!(matches!(
+        policy.authority,
+        passband_proto::PolicyAuthority::StewardSigned { .. }
+    ));
+
+    // A missing ancestor approval: drop the genesis's approvals from the served
+    // document (the shape a Hub with a partial chain would serve) and the walk
+    // must fail on the anchor instead of accepting the head's approvals on faith.
+    let mut missing_ancestor = policy.clone();
+    missing_ancestor.governance_chain[0].approvals.clear();
+    assert!(
+        verify_served_policy_chain(&missing_ancestor, &evidence).is_err(),
+        "an anchor with no approvals must not verify"
+    );
+
+    // A forged ancestor approval: perturb the genesis approval's signature. The
+    // signature no longer verifies under the genesis keyset, so the walk must
+    // reject it and never reach the head.
+    let mut forged_ancestor = policy.clone();
+    let forged = &mut forged_ancestor.governance_chain[0].approvals[0];
+    let mut signature = match &forged.signature {
+        passband_proto::Signature::Ed25519(bytes) => *bytes,
+        other => panic!("expected an Ed25519 approval signature, got {other:?}"),
+    };
+    signature[0] ^= 0x01;
+    forged.signature = passband_proto::Signature::Ed25519(signature);
+    assert!(
+        verify_served_policy_chain(&forged_ancestor, &evidence).is_err(),
+        "a forged ancestor approval must not verify"
+    );
+
+    // A broken parent link: swap the head's bytes for a copy whose parent names
+    // something else can't happen without re-signing (the NodeId moves), so the
+    // structural attack is dropping the anchor entirely — the chain then starts
+    // at an in-Space node, not the sentinel-space genesis.
+    let mut unanchored = policy.clone();
+    unanchored.governance_chain.remove(0);
+    assert!(
+        verify_served_policy_chain(&unanchored, &evidence).is_err(),
+        "a chain that does not start at the sentinel-space genesis must not verify"
+    );
+
+    // And the fail-closed shape: if the Hub answers `[0]` (no approvals on the
+    // head), the chain is still served verbatim and the guest walk fails at the
+    // head's quorum rather than at a missing document.
+    let signed_chain = store.governance_chain(fixture.space).await.unwrap();
+    let mut bare_chain = signed_chain.clone();
+    bare_chain.last_mut().expect("a head").approvals.clear();
+    store
+        .store_governance_chain(fixture.space, &bare_chain)
+        .await
+        .unwrap();
+    let bare: BoardPolicy = body(get(&app, &policy_uri, None).await).await;
+    assert_eq!(
+        bare.authority,
+        passband_proto::PolicyAuthority::Unverified,
+        "an unquorate head is answered [0]"
+    );
+    assert_eq!(
+        bare.governance_chain.len(),
+        2,
+        "the evidence is still served"
+    );
+    assert!(
+        verify_served_policy_chain(&bare, &evidence).is_err(),
+        "a guest must reject a chain whose head quorum does not verify"
+    );
+    store
+        .store_governance_chain(fixture.space, &signed_chain)
+        .await
+        .unwrap();
+}
+
+// r[verify req-rdr-06+2]
+#[sqlx::test(migrations = false)]
+async fn policy_chain_walks_a_rotated_steward_keyset(pool: PgPool) {
+    // A depth-three chain where the **prior** keyset changes at every link:
+    // genesis 2-of-2 → successor 1-of-1 (approved by both founding stewards,
+    // so it is judged against the 2-of-2) → head 1-of-1 (approved by the single
+    // steward the successor seated, so it is judged against the successor's
+    // 1-of-1, NOT the genesis's 2-of-2). A guest that reused the genesis keyset
+    // for every link, or trusted the Hub's `[1]`, could not satisfy this.
+    use common::seed::{
+        GovernanceLink, Identity, LogVerifier, governance_genesis, governance_link,
+    };
+    use passband_hub::agents::GrantBook;
+    use passband_hub::http::{HttpState, router};
+    use passband_hub::seed::{GrantAdmission, NoBlobs, accept_import};
+    use passband_hub::version::BuildInfo;
+    use passband_proto::{Capability, ImportSeed};
+
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let alice = Identity::new(21);
+    let bob = Identity::new(22);
+    let verifier = LogVerifier::new(vec![alice.state.clone(), bob.state.clone()]);
+    let genesis = governance_genesis(&[&alice, &bob], 2);
+    let space = genesis.space;
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    // Successor: Bob only at threshold 1, approved by BOTH founding stewards
+    // (prior keyset is the genesis 2-of-2).
+    let (successor, successor_approvals) = governance_link(GovernanceLink {
+        author: &alice,
+        space,
+        parent: genesis.genesis,
+        stewards: &[&bob],
+        threshold: 1,
+        nonce: 0x91,
+        active_hub: "https://hub2.example",
+        approvers: &[&alice, &bob],
+    });
+    let successor_id = passband_proto::node_id(&successor.envelope);
+    // Head: Bob only at threshold 1, approved by Bob alone (prior keyset is
+    // the successor's 1-of-1 — Alice no longer holds a seat).
+    let (head, head_approvals) = governance_link(GovernanceLink {
+        author: &bob,
+        space,
+        parent: successor_id,
+        stewards: &[&bob],
+        threshold: 1,
+        nonce: 0x92,
+        active_hub: "https://hub3.example",
+        approvers: &[&bob],
+    });
+    let head_id = passband_proto::node_id(&head.envelope);
+
+    let mut book = GrantBook::new(space, [alice.id()]);
+    book.admit(
+        common::capability_grant(
+            alice.id(),
+            &alice.device,
+            alice.id(),
+            space,
+            &[Capability::Post, Capability::ManageCapabilities],
+        ),
+        &common::seed::device_resolver(&alice.state),
+        &passband_crypto::NoAdmissionEvidence,
+        common::T0 + 10,
+    )
+    .unwrap();
+    let authors = common::Authors(Default::default());
+    let admission = GrantAdmission::new(&book, &authors, common::T0 + 1_000);
+
+    let mut records = genesis.approvals.clone();
+    records.extend(successor_approvals);
+    records.extend(head_approvals);
+    let seed = ImportSeed {
+        nodes: vec![],
+        naming_ops: vec![],
+        key_logs: vec![alice.log().clone(), bob.log().clone()],
+        records,
+        governance_nodes: vec![genesis.nodes[0].clone(), successor.clone(), head.clone()],
+        blobs: vec![],
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.governance_chain,
+        vec![genesis.genesis, successor_id, head_id],
+        "all three links verified against their derived prior keysets: {outcome:?}"
+    );
+    assert_eq!(outcome.governance_head, Some(head_id));
+
+    let http = router(HttpState {
+        store: store.clone(),
+        build: BuildInfo {
+            version: "test",
+            commit: "0".repeat(40),
+        },
+        source: None,
+    });
+    let policy_uri = format!("/v1/spaces/{}/policy", space.to_hex());
+    let policy: BoardPolicy = body(get(&http, &policy_uri, None).await).await;
+    assert_eq!(
+        policy.governance_chain.len(),
+        3,
+        "genesis → successor → head"
+    );
+    assert_eq!(policy.governance_head, head_id);
+    match &policy.authority {
+        passband_proto::PolicyAuthority::StewardSigned { approvals } => {
+            assert_eq!(approvals.len(), 1, "only Bob's approval is on the head");
+            assert_eq!(approvals[0].steward, bob.id());
+        },
+        passband_proto::PolicyAuthority::Unverified => {
+            panic!("a rotated, quorate chain must serve StewardSigned")
+        },
+    }
+
+    // HTTP-only evidence for every signer the chain names: Alice (genesis author
+    // and approver, successor approver) and Bob (approver at every link).
+    let evidence = fetch_policy_evidence(&http, &policy).await;
+    assert!(
+        passband_crypto::IdentityLookup::identity(&evidence, &alice.id()).is_some(),
+        "Alice's key log is referenced and fetched"
+    );
+    assert!(
+        passband_crypto::IdentityLookup::identity(&evidence, &bob.id()).is_some(),
+        "Bob's key log is referenced and fetched"
+    );
+    let (walked_head, links) = verify_served_policy_chain(&policy, &evidence)
+        .expect("the guest walk must verify every prior-threshold quorum");
+    assert_eq!(walked_head, head_id);
+    assert_eq!(links, 3);
+
+    // The prior-keyset derivation is load-bearing: if the guest kept counting
+    // the head's approval against the GENESIS 2-of-2, Bob alone would be one
+    // short of quorum. Assert that directly by checking the head against the
+    // genesis keyset — it must fail, proving the walk genuinely uses the
+    // successor's keyset.
+    let head_wire =
+        passband_proto::decode_wire_node(&policy.governance_chain[2].wire_node).unwrap();
+    let genesis_wire =
+        passband_proto::decode_wire_node(&policy.governance_chain[0].wire_node).unwrap();
+    let genesis_payload = match passband_proto::canonical_decode::<passband_proto::NodePayload>(
+        genesis_wire.payload.as_deref().unwrap(),
+    )
+    .unwrap()
+    {
+        passband_proto::NodePayload::Governance(payload) => payload,
+        _ => panic!("genesis is a Governance node"),
+    };
+    assert!(
+        passband_crypto::verify_governance(
+            &head_wire.envelope,
+            &policy.governance_chain[2].approvals,
+            passband_crypto::PriorKeyset::of(&genesis_payload),
+            &evidence,
+            &passband_crypto::NoAdmissionEvidence,
+        )
+        .is_err(),
+        "the head's single approval does not reach the genesis 2-of-2 quorum"
+    );
 }
