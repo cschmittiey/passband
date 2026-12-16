@@ -332,7 +332,9 @@ pub enum ImportRejection {
     /// The Hub has nowhere to put the blob.
     NoBlobStore(String),
     /// A governance approval that did not count, so the node's threshold was
-    /// never reached (RFC 002 §4).
+    /// never reached (RFC 002 §4), or two distinct quorate governance
+    /// successors competing at one position (an unresolved `OQ-CRY-4(a)` fork
+    /// this Hub refuses to choose between).
     Governance(String),
 }
 
@@ -391,10 +393,11 @@ impl ImportOutcome {
 /// 3. **Governance chain** — anchored on the genesis node (`space_id` = the
 ///    all-zero sentinel, `SpaceId := NodeId(genesis)` per RFC 002 §4 /
 ///    `REQ-CRY-12`), walked forward, each node's detached approvals counted
-///    against the **prior** keyset. The accepted chain is reported; persisting it
-///    waits on a schema that can hold the space-0 anchor and its cross-space edge
-///    (#69), so an unquorate node never enters the DAG and a quorate one is not
-///    faked into it either.
+///    against the **prior** keyset. The accepted chain is reported and stored in
+///    `governance_nodes` (migration 0009), apart from `dag_nodes`, so an
+///    unquorate node never enters the DAG and a quorate one is never faked into
+///    it either. A fork between two distinct quorate successors is left
+///    unresolved (`OQ-CRY-4(a)`): the walk stops at the last unambiguous node.
 /// 4. **Layer 2** — the naming ops replayed over the now-complete node set, which
 ///    is what happens inside [`HubStore::seed_naming`].
 /// 5. **Blobs** — content addresses checked, then handed to the caller's
@@ -631,10 +634,14 @@ fn verified_governance_payload(node: &WireNode) -> Option<GovernancePayload> {
 /// signature (RFC 002 §2.1), so a same-ID clone with a bad signature would
 /// otherwise be persisted in place of the genuine candidate.
 ///
-/// Competing anchors and competing successors are all checked before one is
-/// chosen: a forged or unquorate sibling must not be able to block the genuine
-/// one simply by sorting first (OQ-CRY-4(a) leaves the choice between two
-/// *valid* siblings open, so ids break that tie deterministically).
+/// Competing anchors and competing successors are all checked before the walk
+/// moves on: a forged or unquorate sibling must not be able to block the
+/// genuine one simply by sorting first, and a tie between two *distinct*
+/// threshold-signed successors is not broken here at all. RFC 002 §4 leaves
+/// the choice between competing quorate successors open (`OQ-CRY-4(a)`), and
+/// RFC 000 §7 forbids an implementation answering an open question itself, so
+/// the walk stops at the last unambiguous node, reports every competitor, and
+/// installs nothing beyond it.
 fn verify_governance_chain(
     space: SpaceId,
     governance_nodes: &[WireNode],
@@ -648,10 +655,12 @@ fn verify_governance_chain(
     let mut rejected = Vec::new();
     // RFC 002 §4 / `REQ-CRY-12`: the genesis node is signed in the all-zero
     // sentinel space and its `NodeId` *is* the space's permanent identity.
-    let mut anchors = governance_anchors(governance_nodes);
-    anchors.sort_by_key(|node| node_id(&node.envelope));
-    let mut accepted: Option<(GovernanceChainNode, GovernancePayload)> = None;
-    for genesis in anchors {
+    // Every parentless candidate is verified rather than only the first: a
+    // forged clone sharing the genuine anchor's `NodeId` must not stop the
+    // genuine one from being tried.
+    let mut valid_anchors: BTreeMap<NodeId, (GovernanceChainNode, GovernancePayload)> =
+        BTreeMap::new();
+    for genesis in governance_anchors(governance_nodes) {
         let genesis_id = node_id(&genesis.envelope);
         if genesis.envelope.space_id != SpaceId([0; 32]) {
             rejected.push((
@@ -685,48 +694,46 @@ fn verify_governance_chain(
             &NoAdmissionEvidence,
         ) {
             Ok(_) => {
-                accepted = Some((
+                valid_anchors.entry(genesis_id).or_insert((
                     GovernanceChainNode {
                         wire: genesis.clone(),
                         approvals: genesis_approvals,
                     },
                     payload,
                 ));
-                break;
             },
             Err(error) => {
                 rejected.push((genesis_id, ImportRejection::Governance(error.to_string())));
             },
         }
     }
-    let Some((genesis_node, mut prior)) = accepted else {
+    if valid_anchors.is_empty() {
         // No anchor, no chain: a keyset nobody's signature introduces is a
         // keyset somebody invented.
         return (Vec::new(), None, rejected);
-    };
+    }
+    let (genesis_node, mut prior) = valid_anchors
+        .into_values()
+        .next()
+        .expect("at least one valid genesis anchor");
 
     let mut chain = vec![genesis_node];
     // The genesis is the anchor, not a DAG node of this Space (RFC 002 §4), so
     // the installed head is the newest *in-space* governance node: `None` until a
-    // successor reaches quorum. Persisting the genesis itself needs a place in
-    // `spaces` that holds a space-0 node; that is a schema gap (#69).
+    // successor reaches quorum. The chain itself — genesis included — is stored
+    // in `governance_nodes` (migration 0009), apart from `dag_nodes`.
     let mut head = None;
     loop {
         let current = chain
             .last()
             .map(|node| node_id(&node.wire.envelope))
             .expect("chain starts with the genesis");
-        let mut candidates: Vec<&WireNode> = governance_nodes
-            .iter()
-            .filter(|node| {
-                node.envelope.kind == NodeKind::Governance
-                    && node.envelope.space_id == space
-                    && node.envelope.parents.as_slice() == [current]
-            })
-            .collect();
-        candidates.sort_by_key(|node| node_id(&node.envelope));
-        let mut advanced: Option<(GovernanceChainNode, GovernancePayload)> = None;
-        for candidate in candidates {
+        let mut valid: BTreeMap<NodeId, (GovernanceChainNode, GovernancePayload)> = BTreeMap::new();
+        for candidate in governance_nodes.iter().filter(|node| {
+            node.envelope.kind == NodeKind::Governance
+                && node.envelope.space_id == space
+                && node.envelope.parents.as_slice() == [current]
+        }) {
             let id = node_id(&candidate.envelope);
             let Some(payload) = verified_governance_payload(candidate) else {
                 rejected.push((id, ImportRejection::Tampered));
@@ -741,26 +748,42 @@ fn verify_governance_chain(
                 &NoAdmissionEvidence,
             ) {
                 Ok(_) => {
-                    advanced = Some((
+                    valid.entry(id).or_insert((
                         GovernanceChainNode {
                             wire: candidate.clone(),
                             approvals: candidate_approvals,
                         },
                         payload,
                     ));
-                    break;
                 },
                 Err(error) => rejected.push((id, ImportRejection::Governance(error.to_string()))),
             }
         }
-        match advanced {
-            Some((node, payload)) => {
-                let id = node_id(&node.wire.envelope);
+        match valid.len() {
+            0 => break,
+            1 => {
+                let (id, (node, payload)) = valid.into_iter().next().expect("one valid successor");
                 chain.push(node);
                 head = Some(id);
                 prior = payload;
             },
-            None => break,
+            _ => {
+                // Two or more distinct threshold-signed successors of `current`:
+                // OQ-CRY-4(a) leaves the choice open, so fail closed. Stop at
+                // `current` (the last unambiguous node), report every competing
+                // successor, and install nothing beyond it.
+                for id in valid.keys() {
+                    rejected.push((
+                        *id,
+                        ImportRejection::Governance(format!(
+                            "unresolved OQ-CRY-4(a) fork: multiple distinct threshold-signed \
+                             governance successors of {}; refusing to choose a governance branch",
+                            current.to_hex()
+                        )),
+                    ));
+                }
+                break;
+            },
         }
     }
     (chain, head, rejected)

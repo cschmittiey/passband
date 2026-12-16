@@ -3563,3 +3563,242 @@ async fn governance_node_permalink_and_envelope_agree(pool: PgPool) {
         );
     }
 }
+
+// r[verify req-rdr-06+2]
+#[sqlx::test(migrations = false)]
+async fn a_quorate_governance_fork_is_not_resolved_by_node_id(pool: PgPool) {
+    // Round-3 finding: two distinct threshold-signed successors of one parent
+    // are an unresolved OQ-CRY-4(a) fork (RFC 002 §4, RFC 000 §7). The Hub must
+    // fail closed — never pick the lower NodeId, never install or change a head
+    // on an arbitrary branch, and never report an uncommitted branch as the
+    // installed chain. The single-valid/bad-clone case above stays the only
+    // path that advances.
+    use common::seed::{GovernanceLink, Identity, LogVerifier, governance_link, governance_seed};
+    use passband_hub::agents::GrantBook;
+    use passband_hub::http::{HttpState, router};
+    use passband_hub::seed::{GrantAdmission, NoBlobs, accept_import};
+    use passband_hub::version::BuildInfo;
+    use passband_proto::{Capability, ImportSeed};
+
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let identity = Identity::new(51);
+    let verifier = LogVerifier::new(vec![identity.state.clone()]);
+    let genesis = governance_seed(&identity);
+    let space = genesis.space;
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let mut book = GrantBook::new(space, [identity.id()]);
+    book.admit(
+        common::capability_grant(
+            identity.id(),
+            &identity.device,
+            identity.id(),
+            space,
+            &[Capability::Post, Capability::ManageCapabilities],
+        ),
+        &common::seed::device_resolver(&identity.state),
+        &passband_crypto::NoAdmissionEvidence,
+        common::T0 + 10,
+    )
+    .unwrap();
+    let authors = common::Authors(Default::default());
+    let admission = GrantAdmission::new(&book, &authors, common::T0 + 1_000);
+    let http = router(HttpState {
+        store: store.clone(),
+        build: BuildInfo {
+            version: "test",
+            commit: "0".repeat(40),
+        },
+        source: None,
+    });
+    let policy_uri = format!("/v1/spaces/{}/policy", space.to_hex());
+
+    // Two distinct, independently quorate successors of the same parent.
+    let (sibling_a, approvals_a) = governance_link(GovernanceLink {
+        author: &identity,
+        space,
+        parent: genesis.genesis,
+        stewards: &[&identity],
+        threshold: 1,
+        nonce: 0x81,
+        active_hub: "https://hub-a.example",
+        approvers: &[&identity],
+    });
+    let (sibling_b, approvals_b) = governance_link(GovernanceLink {
+        author: &identity,
+        space,
+        parent: genesis.genesis,
+        stewards: &[&identity],
+        threshold: 1,
+        nonce: 0x82,
+        active_hub: "https://hub-b.example",
+        approvers: &[&identity],
+    });
+    let id_a = passband_proto::node_id(&sibling_a.envelope);
+    let id_b = passband_proto::node_id(&sibling_b.envelope);
+    assert_ne!(id_a, id_b);
+
+    for (order, siblings) in [
+        ("a-then-b", [sibling_a.clone(), sibling_b.clone()]),
+        ("b-then-a", [sibling_b.clone(), sibling_a.clone()]),
+    ] {
+        // An empty Hub given both branches: no winner, no head, [0] policy.
+        let seed = ImportSeed {
+            nodes: vec![],
+            naming_ops: vec![],
+            key_logs: vec![identity.log().clone()],
+            records: vec![
+                genesis.approvals[0].clone(),
+                approvals_a[0].clone(),
+                approvals_b[0].clone(),
+            ],
+            governance_nodes: vec![
+                genesis.nodes[0].clone(),
+                siblings[0].clone(),
+                siblings[1].clone(),
+            ],
+            blobs: vec![],
+        };
+        let outcome = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.governance_chain,
+            vec![genesis.genesis],
+            "{order}: the fork must stop at the last unambiguous node"
+        );
+        assert_eq!(
+            outcome.governance_head, None,
+            "{order}: no arbitrary branch may install a head"
+        );
+        for id in [id_a, id_b] {
+            assert!(
+                outcome.rejected_governance.iter().any(|(node, reason)| {
+                    *node == id
+                        && matches!(reason, passband_hub::seed::ImportRejection::Governance(msg) if msg.contains("unresolved OQ-CRY-4(a) fork"))
+                }),
+                "{order}: both siblings must be reported as the unresolved fork: {:?}",
+                outcome.rejected_governance
+            );
+        }
+        assert_eq!(
+            get(&http, &policy_uri, None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{order}: a forked chain yields no policy document"
+        );
+        assert!(
+            store.governance_head(space).await.unwrap().is_none(),
+            "{order}: the stored head stays empty"
+        );
+        // Leave nothing stored between the two orders: an earlier attempt's
+        // chain cannot make the reversed order look like a deterministic
+        // extension instead of the same fork.
+        sqlx::query("DELETE FROM governance_nodes WHERE space_id = $1")
+            .bind(space.0.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    // Now the stored-chain shape: install [g, A], then a later seed carrying a
+    // valid sibling B of A plus a valid successor A2 of A. The hub must keep
+    // [g, A] with head A, and must not report B as installed.
+    let first = ImportSeed {
+        nodes: vec![],
+        naming_ops: vec![],
+        key_logs: vec![identity.log().clone()],
+        records: vec![genesis.approvals[0].clone(), approvals_a[0].clone()],
+        governance_nodes: vec![genesis.nodes[0].clone(), sibling_a.clone()],
+        blobs: vec![],
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &first, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(outcome.governance_head, Some(id_a));
+    let (child_a, approvals_a2) = governance_link(GovernanceLink {
+        author: &identity,
+        space,
+        parent: id_a,
+        stewards: &[&identity],
+        threshold: 1,
+        nonce: 0x83,
+        active_hub: "https://hub-a2.example",
+        approvers: &[&identity],
+    });
+    // In both input orders the seed carries A and B as quorate siblings of g,
+    // plus A2 as a valid child of A. The walk stops at g — the last unambiguous
+    // node — reports both siblings as the unresolved fork, and leaves the
+    // already-stored [g, A] chain and its head A exactly where they were. In
+    // particular it never takes B (which would be a non-extension and report a
+    // branch that is not installed) and never takes A2 in preference to the
+    // competing B.
+    for (order, fork_nodes) in [
+        ("b-first", [sibling_b.clone(), child_a.clone()]),
+        ("a2-first", [child_a.clone(), sibling_b.clone()]),
+    ] {
+        let seed = ImportSeed {
+            nodes: vec![],
+            naming_ops: vec![],
+            key_logs: vec![identity.log().clone()],
+            records: vec![
+                genesis.approvals[0].clone(),
+                approvals_a[0].clone(),
+                approvals_b[0].clone(),
+                approvals_a2[0].clone(),
+            ],
+            governance_nodes: vec![
+                genesis.nodes[0].clone(),
+                sibling_a.clone(),
+                fork_nodes[0].clone(),
+                fork_nodes[1].clone(),
+            ],
+            blobs: vec![],
+        };
+        let outcome = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.governance_chain,
+            vec![genesis.genesis],
+            "{order}: the walk must stop at the last unambiguous node g and never report a fork branch as the verified chain"
+        );
+        assert_eq!(
+            outcome.governance_head,
+            Some(id_a),
+            "{order}: the installed head stays A"
+        );
+        for id in [id_a, id_b] {
+            assert!(
+                outcome.rejected_governance.iter().any(|(node, reason)| {
+                    *node == id
+                        && matches!(reason, passband_hub::seed::ImportRejection::Governance(msg) if msg.contains("unresolved OQ-CRY-4(a) fork"))
+                }),
+                "{order}: {id:?} must be reported as the unresolved fork: {:?}",
+                outcome.rejected_governance
+            );
+        }
+        assert_eq!(
+            store.governance_head(space).await.unwrap().unwrap().node_id,
+            id_a,
+            "{order}: stored head must not move off A"
+        );
+        let stored: Vec<NodeId> = store
+            .governance_chain(space)
+            .await
+            .unwrap()
+            .iter()
+            .map(|node| passband_proto::node_id(&node.wire.envelope))
+            .collect();
+        assert_eq!(
+            stored,
+            vec![genesis.genesis, id_a],
+            "{order}: no fork branch may be stored"
+        );
+        let policy: BoardPolicy = body(get(&http, &policy_uri, None).await).await;
+        assert_eq!(policy.governance_head, id_a);
+        assert_eq!(policy.governance_chain.len(), 2);
+    }
+}
