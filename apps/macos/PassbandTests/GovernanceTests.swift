@@ -775,7 +775,64 @@ final class GovernanceTests: XCTestCase {
         }
         // A closed poll shows them to everyone.
         guard case .shown = TallyDisplay.display(content, ballots: ballots, viewer: me, policy: .afterYouVote, now: closes.addingTimeInterval(1)) else {
-            return XCTFail("closing reveals the tallies")
+            return XCTFail("a closed poll shows its tallies")
+        }
+    }
+
+    /// A malformed viewer ballot counts for nothing and must NOT reveal a live
+    /// masked poll tally (#155). A valid ballot or poll close still reveals it,
+    /// and unreadable ballot targets stay `.unavailable`.
+    func testMalformedViewerBallotDoesNotUnmaskLivePollTally() {
+        let closes = Date(timeIntervalSince1970: 1_700_100_000)
+        let now = closes.addingTimeInterval(-100)
+        let singleSelect = poll(allowChange: true, closesAt: closes)
+        let otherBallot = PollBallot(
+            principal: Data.demoID("a"), choices: [0], abstain: false,
+            authored: closes.addingTimeInterval(-500)
+        )
+        // Two choices on a single-select poll is malformed under `PollTally.wellFormed`.
+        let malformedViewer = PollBallot(
+            principal: me, choices: [0, 1], abstain: false,
+            authored: closes.addingTimeInterval(-400)
+        )
+        let outOfRangeViewer = PollBallot(
+            principal: me, choices: [99], abstain: false,
+            authored: closes.addingTimeInterval(-350)
+        )
+        let abstainWithChoice = PollBallot(
+            principal: me, choices: [0], abstain: true,
+            authored: closes.addingTimeInterval(-300)
+        )
+        let withMalformed = [otherBallot, malformedViewer, outOfRangeViewer, abstainWithChoice]
+
+        let masked = TallyDisplay.display(
+            singleSelect, ballots: withMalformed, viewer: me, policy: .afterYouVote, now: now
+        )
+        guard case let .masked(count) = masked else {
+            return XCTFail("malformed viewer ballots must keep a live tally masked (#155)")
+        }
+        XCTAssertEqual(count, 1, "only the valid non-viewer ballot counts")
+
+        // A valid viewer ballot reveals the tally.
+        let validViewer = PollBallot(
+            principal: me, choices: [1], abstain: false,
+            authored: closes.addingTimeInterval(-200)
+        )
+        guard case let .shown(shownAfterVote) = TallyDisplay.display(
+            singleSelect, ballots: withMalformed + [validViewer],
+            viewer: me, policy: .afterYouVote, now: now
+        ) else {
+            return XCTFail("a valid viewer ballot must still reveal the tally")
+        }
+        XCTAssertEqual(shownAfterVote.ballotsCounted, 2)
+        XCTAssertEqual(shownAfterVote.ballotsMalformed, 3)
+
+        // Poll close still reveals the tally even when the viewer only sent malformed ballots.
+        guard case .shown = TallyDisplay.display(
+            singleSelect, ballots: withMalformed,
+            viewer: me, policy: .afterYouVote, now: closes.addingTimeInterval(1)
+        ) else {
+            return XCTFail("poll close must still reveal the tally")
         }
     }
 
