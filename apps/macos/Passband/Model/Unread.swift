@@ -323,6 +323,61 @@ final class ReadStateStore {
     }
 }
 
+/// One queued root waiting to open its topic via `CreateTopic` once the hub
+/// mirrors it (#134 finding 9). Persisted beside `read-state.json` so a first
+/// root sent while offline still creates its topic after a relaunch.
+struct PendingTopicRecord: Codable, Equatable {
+    let spaceHex: String
+    let topicHex: String
+    let rootHex: String
+    let slug: String
+
+    init(space: Data, topic: Data, root: Data, slug: String) {
+        spaceHex = space.hex
+        topicHex = topic.hex
+        rootHex = root.hex
+        self.slug = slug
+    }
+
+    var space: Data? { Data(hex: spaceHex) }
+    var topic: Data? { Data(hex: topicHex) }
+    var root: Data? { Data(hex: rootHex) }
+}
+
+/// Atomic JSON store for pending first-root `CreateTopic` records so offline
+/// room creation survives app relaunch.
+final class PendingTopicStore {
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func load() -> [PendingTopicRecord] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        return (try? JSONDecoder().decode([PendingTopicRecord].self, from: data)) ?? []
+    }
+
+    @discardableResult
+    func save(_ records: [PendingTopicRecord]) -> String? {
+        do {
+            if records.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(records).write(to: url, options: .atomic)
+            return nil
+        } catch {
+            return "Could not save pending topic records: \(error.localizedDescription)"
+        }
+    }
+}
+
 /// What the Catch-up card says. On-device counts only: the app has no model
 /// and never invents a summary of text.
 struct CatchUpSummary: Equatable {

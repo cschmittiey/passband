@@ -276,8 +276,15 @@ private struct CarveFacts: View {
 
         // The refusal, attached to the offending node: summary, sentence, and the
         // one click that resolves it (ui-direction §3.5 — never a toast).
-        if let refusal = model.selection.refusal ?? model.carveFlow.refusal {
+        if let refusal = model.activeCarveRefusal {
             InlineRefusal(explanation: refusal.explanation, model: model)
+        }
+
+        if model.isCarvePreviewStale {
+            Text("The conversation changed since this preview. Preview again before approving.")
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.warning)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
         // Preview is primary ahead of Approve: Preview can be pressed whenever the
@@ -307,6 +314,12 @@ private struct CarveFacts: View {
                     label: "Would move",
                     value: "\(plan.nodes.count) \(plan.nodes.count == 1 ? "message" : "messages")"
                 )
+                if plan.sourceConsumed {
+                    Text("Moving this run empties its carved source topic and removes that topic.")
+                        .themeFont(Theme.TypeScale.caption)
+                        .foregroundStyle(Roles.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if model.selection.isEmpty {
                 Text("Select the run to carve first (S).")
@@ -326,10 +339,11 @@ private struct CarveFacts: View {
     }
 
     private var canPreview: Bool {
-        switch model.carveFlow.verb.previewSource {
-        case .carve: !model.selection.isEmpty
-        case .ownership: model.carveFlow.topic != nil
-        case .none: false
+        switch model.carveFlow.verb {
+        case .name: !model.selection.isEmpty
+        case .move: !model.selection.isEmpty && model.carveFlow.destination != nil
+        case .unname: model.carveFlow.topic != nil
+        case .rename: false
         }
     }
 }
@@ -355,7 +369,7 @@ private struct SlugOrDestination: View {
             if model.carveFlow.verb == .name {
                 TextField("New topic name", text: Bindable(model).carveFlow.slug)
                     .textFieldStyle(.roundedBorder)
-                if let message = check.message {
+                if let message = model.currentSlugCheck().message ?? check.message {
                     Text(message)
                         .themeFont(Theme.TypeScale.caption)
                         .foregroundStyle(Roles.warning)
@@ -466,9 +480,7 @@ private struct DissolveFields: View {
         if let dissolve = model.carveFlow.dissolve {
             Fact(
                 label: "#\(dissolve.slug)",
-                value: dissolve.members.count == 1
-                    ? "1 message goes back to its topic"
-                    : "\(dissolve.members.count) messages go back to their topics"
+                value: dissolveSummary(for: dissolve)
             )
             Text(
                 "Each run goes back to the topic it was carved out of, which is recorded in the signed "
@@ -482,6 +494,7 @@ private struct DissolveFields: View {
             Button("Preview") {
                 Task { await model.previewCarve() }
             }
+            .disabled(model.carveFlow.topic == nil)
             Button("Dissolve") {
                 Task { await model.apply(.unname) }
             }
@@ -492,14 +505,25 @@ private struct DissolveFields: View {
             topics = model.topicsByRoom[model.selectedRoomID ?? Data()] ?? []
         }
     }
+
+    private func dissolveSummary(for dissolve: DissolvePreview) -> String {
+        let count = dissolve.members.count == 1 ? "1 message" : "\(dissolve.members.count) messages"
+        if dissolve.destinationSlugs.isEmpty {
+            return dissolve.members.count == 1
+                ? "1 message goes back to its topic"
+                : "\(dissolve.members.count) messages go back to their topics"
+        }
+        let targets = dissolve.destinationSlugs.map { "#\($0)" }.joined(separator: ", ")
+        return "\(count) return to \(targets)"
+    }
 }
 
 /// A refusal, inline, with its one click.
 ///
 /// The recovery is a real action (`AppModel.recover(from:)`), not a disabled
-/// button: `StrandedReply`'s "Include it" adds the stranded reply to the selection
+/// button: `StrandedReply`'s "Include it" adds the offending reply to the selection
 /// and re-solves, so the flow continues where it was.
-private struct InlineRefusal: View {
+struct InlineRefusal: View {
     let explanation: RefusalExplanation
     let model: AppModel
 

@@ -32,12 +32,18 @@ struct StreamRowView: View {
     }
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             switch row.presentation {
             case .systemEvent:
                 SystemEventBody(row: row)
             case .message, .bodyUnavailable:
                 MessageBody(row: row, model: model)
+            }
+            // Carve refusal attached directly to the offending row, with its
+            // one-click recovery, so it stays visible even with the inspector
+            // closed (ui-direction §3.5, #134 finding 1).
+            if let carveRefusal = model.carveRefusal(for: row) {
+                InlineRefusal(explanation: carveRefusal, model: model)
             }
         }
         .padding(.vertical, row.presentation == .systemEvent ? Theme.Spacing.xs / 2 : Theme.Spacing.xs)
@@ -339,8 +345,14 @@ private struct RowMenu: View {
         }
         Divider()
         if model.selectionMode {
-            Button(model.selection.contains(row.id) ? "Remove from selection" : "Add to selection") {
-                Task { await model.extendSelection(to: row) }
+            if model.selection.contains(row.id) {
+                Button("Remove from selection") {
+                    Task { await model.removeFromSelection(row) }
+                }
+            } else {
+                Button("Add to selection") {
+                    Task { await model.extendSelection(to: row) }
+                }
             }
         } else {
             Button("Select to carve (S)") { model.toggleSelectionMode() }

@@ -147,7 +147,13 @@ struct StreamView: View {
                     // vocabulary of the carve flow owns the keyboard while it is
                     // on, so `r` extends the selection instead.
                     if model.selectionMode {
-                        Task { await model.extendSelection(to: row) }
+                        Task {
+                            if model.selection.contains(row.id) {
+                                await model.removeFromSelection(row)
+                            } else {
+                                await model.extendSelection(to: row)
+                            }
+                        }
                         return .handled
                     }
                     model.reply(to: row, adding: press.modifiers.contains(.option))
@@ -161,6 +167,10 @@ struct StreamView: View {
             .onChange(of: model.selectedRowID) { _, selected in
                 guard let selected else { return }
                 proxy.scrollTo(selected)
+            }
+            .onChange(of: model.latestDepartureItemID) { _, latest in
+                guard let latest else { return }
+                proxy.scrollTo(latest, anchor: .bottom)
             }
             .onAppear {
                 if let last = model.rows.last?.id {

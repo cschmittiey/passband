@@ -54,6 +54,13 @@ struct RefusalExplanation: Equatable {
     /// instead of floating it somewhere global.
     let offendingNode: Data?
 
+    init(summary: String, detail: String, recovery: RefusalRecovery?, offendingNode: Data?) {
+        self.summary = summary
+        self.detail = detail
+        self.recovery = recovery
+        self.offendingNode = offendingNode
+    }
+
     /// `nil` only for a code this build has no words for, which is impossible:
     /// `FfiRefusal`'s Rust `From<RefusalCode>` match is exhaustive on purpose,
     /// so a new protocol code fails the core build rather than arriving here

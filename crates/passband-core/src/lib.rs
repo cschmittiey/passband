@@ -947,6 +947,38 @@ impl SpaceCache {
         Ok(out)
     }
 
+    /// The `op_id` of the most recently applied naming op in `space`, if any.
+    ///
+    /// Local naming ops chain `prev_op_id` onto this head so rapid sequences
+    /// (including same-millisecond `Undo` that restores the same `TopicId` and
+    /// slug) stay causally ordered under `replay::deterministic_order` and
+    /// never collide on `op_id` (RFC 001 §3.6).
+    pub(crate) fn last_applied_naming_op_id(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<[u8; 32]>, CoreError> {
+        let row: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT op_id FROM naming_ops
+                 WHERE space_id = ?1 AND applied = 1
+                 ORDER BY rowid DESC LIMIT 1",
+                params![space.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match row {
+            Some(bytes) => {
+                let id: [u8; 32] = bytes
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CoreError::Corrupt("op id is not 32 bytes".to_owned()))?;
+                Ok(Some(id))
+            },
+            None => Ok(None),
+        }
+    }
+
     fn naming_ops(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, CoreError> {
         let mut stmt = self
             .conn

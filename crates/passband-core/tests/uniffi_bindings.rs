@@ -125,6 +125,12 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "func topicRhythm(",
         "struct FfiTopicRhythm",
         "struct FfiGapBucket",
+        // #151 + #134: read-only Move and Unname previews backed by the
+        // canonical DAG ops rather than duplicated logic in Swift.
+        "func previewMove(",
+        "enum FfiMovePreview",
+        "func previewUnname(",
+        "enum FfiDissolvePreview",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }

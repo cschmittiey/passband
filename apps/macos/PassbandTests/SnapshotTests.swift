@@ -234,15 +234,38 @@ final class SnapshotTests: XCTestCase {
         carved.inspectorPresented = true
         try render(carved, named: "12-departure-stub-and-undo", into: dir)
 
-        // Leaving selection mode: the two verbs that act on a whole topic are
-        // always present, so they are shown where the pane puts them rather than
-        // hidden behind a mode nobody is in.
+        // Leaving selection mode: Rename and Dissolve act on a whole topic.
+        // Frame 13 shows Rename; 13b shows Dissolve preview on a carved topic
+        // (with core's move-ledger destination) so both verbs are visually checked.
         let renaming = try await seededModel()
         renaming.carveFlow.verb = .rename
         renaming.carveFlow.topic = renaming.topicsByRoom[renaming.selectedRoomID ?? Data()]?.first?.topicId
         renaming.inspectorMode = .structure
         renaming.inspectorPresented = true
         try render(renaming, named: "13-rename-and-dissolve", into: dir)
+
+        let dissolving = try await seededModel()
+        dissolving.toggleSelectionMode()
+        _ = await dissolving.select(dissolving.rows[1])
+        dissolving.carveFlow.slug = "tangent"
+        _ = await dissolving.previewCarve()
+        if case let .applied(carvedTopic)? = await dissolving.apply(.name, slug: "tangent") {
+            dissolving.carveFlow.verb = .unname
+            dissolving.carveFlow.topic = carvedTopic
+            _ = await dissolving.previewCarve()
+        }
+        dissolving.inspectorMode = .structure
+        dissolving.inspectorPresented = true
+        try render(dissolving, named: "13b-dissolve-preview", into: dir)
+
+        // Real stream with inspector CLOSED and a StrandedReply carve refusal
+        // attached directly to the offending row (#134 finding 1 & M4).
+        let stranded = try await seededModel()
+        stranded.inspectorPresented = false
+        stranded.toggleSelectionMode()
+        _ = await stranded.select(stranded.rows[1])
+        _ = await stranded.removeFromSelection(stranded.rows[2])
+        try render(stranded, named: "14b-refusal-attached-to-row", into: dir)
 
         // The typed refusals ui-direction §3.5 names by hand, each with the one
         // click that resolves it. Drawn with the same tokens and the same shape
