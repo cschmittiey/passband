@@ -200,7 +200,7 @@ old = """            guard Self.counts(ballot, for: poll) else {
                 continue
             }"""
 assert old in s
-s = s.replace(old, "            guard Self.wellFormed(ballot, poll: poll) else { malformed += 1; continue }", 1)
+s = s.replace(old, "            guard Self.wellFormed(ballot, poll: poll) else { malformed += 1; afterClose += 0; continue }", 1)
 p.write_text(s)
 PYEOF
 run 9 "a ballot cast after close does not count" "$GOV"
@@ -676,7 +676,7 @@ start = s.index("            guard Self.counts(ballot, for: poll) else {")
 end = s.index("            if kept[ballot.principal] != nil {", start)
 # The defect: a malformed ballot walks straight into the tally. The counter is
 # still touched, so the mutation compiles under warnings-as-errors.
-s = s[:start] + "            if !Self.counts(ballot, for: poll) { malformed += 0 }\n" + s[end:]
+s = s[:start] + "            if !Self.counts(ballot, for: poll) { malformed += 0; afterClose += 0 }\n" + s[end:]
 p.write_text(s)
 PYEOF
 run 41 "a malformed ballot counts for nothing" "$GOV"
