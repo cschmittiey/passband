@@ -120,8 +120,9 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(model.rows.contains { $0.text == "reply to nothing" })
     }
 
-    /// The outbox is core's, on disk: a relaunch shows the queued draft and
-    /// can still deliver it.
+    /// The outbox is core's, on disk: a relaunch shows the queued draft,
+    /// delivers it, AND creates the room's opening topic so the row has a home
+    /// (#134 finding 9).
     func testQueuedDraftSurvivesRelaunch() async throws {
         let world = try DemoWorld()
         let offline = DemoHub(online: false)
@@ -132,8 +133,13 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(model.rows.last?.delivery, .inOutbox)
         }
         let relaunched = try await makeModel(world: world, hub: DemoHub(online: true))
+        let room = try XCTUnwrap(relaunched.selectedRoomID)
         let row = try XCTUnwrap(relaunched.rows.first { $0.text == "survives a restart" })
         XCTAssertEqual(row.delivery, .hubAccepted, "load() flushes the outbox when the hub is up")
+        let topics = relaunched.topicsByRoom[room] ?? []
+        XCTAssertEqual(topics.count, 1, "relaunch flush must apply the persisted CreateTopic op")
+        let created = try XCTUnwrap(topics.first)
+        XCTAssertEqual(row.home, created.topicId, "the delivered root must be homed in its new topic")
     }
 
     /// A hub that acknowledges the wrong id is caught by core, not believed.

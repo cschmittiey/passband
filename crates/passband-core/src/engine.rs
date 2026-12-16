@@ -601,12 +601,16 @@ impl Core {
             (touched, probe)
         };
 
+        let prev_op_id = self
+            .cache
+            .last_applied_naming_op_id(space)?
+            .map(minicbor::bytes::ByteArray::from);
         let mut record = passband_proto::SignedNamingOp {
             op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
             space_id: space,
             actor: ctx.actor,
             device_seq: self.signer.device_seq(),
-            prev_op_id: None,
+            prev_op_id,
             authored_at_ms: ctx.at_ms,
             op,
             proposal_ref: None,

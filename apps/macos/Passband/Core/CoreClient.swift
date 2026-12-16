@@ -68,6 +68,21 @@ actor CoreClient {
         try core.previewCarve(space: space, tops: tops)
     }
 
+    /// Read-only `Move` preview from core's canonical `move_run` evaluation
+    /// (RFC 001 §3.3, #151): checks destination existence, does not inherit
+    /// `Name`'s `WholeTopic`/`ParentlessRoot` refusals, and reports whether a
+    /// carved source topic would be consumed.
+    func previewMove(space: Data, tops: [Data], destination: Data) throws -> FfiMovePreview {
+        try core.previewMove(space: space, tops: tops, destination: destination)
+    }
+
+    /// Read-only `Unname` (dissolve) preview from core's canonical `unname`
+    /// evaluation (RFC 001 §3.3): refuses top-level topics (`TopLevelTopic`)
+    /// and reports the exact leaving nodes and move-ledger destinations.
+    func previewUnname(space: Data, topic: Data) throws -> FfiDissolvePreview {
+        try core.previewUnname(space: space, topic: topic)
+    }
+
     /// The run a selection would carve, from the same solver `Preview` runs, but
     /// without the two refusals that only concern committing (`WholeTopic`,
     /// `ParentlessRoot`) — RFC 001 §3.4 containment plus descendant-closure.

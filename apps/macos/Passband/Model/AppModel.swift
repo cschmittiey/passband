@@ -19,6 +19,7 @@ final class AppModel {
     private let client: CoreClient
     private let hub: DemoHub
     private let readStore: ReadStateStore
+    private let pendingTopicStore: PendingTopicStore
 
     var selectedRoomID: Data?
     private(set) var rowsByRoom: [Data: [StreamRow]] = [:]
@@ -76,9 +77,30 @@ final class AppModel {
         self.people = people
         self.rooms = rooms
         self.readStore = readStore
+        pendingTopicStore = PendingTopicStore(
+            url: readStore.url.deletingLastPathComponent().appendingPathComponent("pending-topics.json")
+        )
         readState = readStore.state
         hubOnline = hub.isOnline
         selectedRoomID = rooms.first(where: \.hasStream)?.id
+        // Restore any offline first-root CreateTopic intents so a root queued
+        // before a relaunch still creates its topic on flush (#134 finding 9).
+        for record in pendingTopicStore.load() {
+            if let space = record.space, let topic = record.topic, let root = record.root {
+                pendingTopics[topic] = PendingTopic(
+                    space: space, topic: topic, root: root, slug: record.slug
+                )
+            }
+        }
+    }
+
+    private func persistPendingTopics() {
+        let records = pendingTopics.values
+            .sorted { $0.topic.hex < $1.topic.hex }
+            .map { PendingTopicRecord(space: $0.space, topic: $0.topic, root: $0.root, slug: $0.slug) }
+        if let failure = pendingTopicStore.save(records) {
+            lastError = failure
+        }
     }
 
     // MARK: Reading
@@ -341,22 +363,31 @@ final class AppModel {
         let rows = self.rows
         guard let room = selectedRoomID else { return [] }
         var out: [StreamItem] = []
-        out.append(contentsOf: departureStubs(for: room).map(StreamItem.departure))
         let arrival = arrivals[room]
         if let arrival, arrival.unread >= UnreadPolicy.catchUpThreshold {
             out.append(.catchUp(CatchUpSummary(summary: arrival), room: room))
         }
-        guard let boundary = dividerBoundary(for: room),
-              let split = splitIndex(for: boundary, in: rows)
-        else {
+        if let boundary = dividerBoundary(for: room),
+           let split = splitIndex(for: boundary, in: rows) {
+            let divider = StreamItem.newDivider(count: boundary.count, boundaryLost: boundary.boundaryLost)
+            out.append(contentsOf: rows[..<split].map(StreamItem.row))
+            out.append(divider)
+            out.append(contentsOf: rows[split...].map(StreamItem.row))
+        } else {
             out.append(contentsOf: rows.map(StreamItem.row))
-            return out
         }
-        let divider = StreamItem.newDivider(count: boundary.count, boundaryLost: boundary.boundaryLost)
-        out.append(contentsOf: rows[..<split].map(StreamItem.row))
-        out.append(divider)
-        out.append(contentsOf: rows[split...].map(StreamItem.row))
+        // Departure stubs sit at the bottom of the stream, right beside the
+        // composer where the scroll position lives, so Undo is visible right
+        // after commit (#134 minor finding 2).
+        out.append(contentsOf: departureStubs(for: room).reversed().map(StreamItem.departure))
         return out
+    }
+
+    /// Stable item id of the newest departure stub in the active room, so
+    /// `StreamView` scrolls directly to it after a commit.
+    var latestDepartureItemID: String? {
+        guard let room = selectedRoomID, let newest = departureStubs(for: room).first else { return nil }
+        return StreamItem.departure(newest).id
     }
 
     /// Where the first new row sits. `nil` when the boundary cannot be placed,
@@ -453,6 +484,7 @@ final class AppModel {
                     space: room.id, topic: opening.topic, root: entry.nodeId, slug: opening.slug
                 )
                 pendingTopics[pending.topic] = pending
+                persistPendingTopics()
             }
             // Only clear what was sent; anything typed meanwhile stays.
             if draft == submittedDraft { draft = "" }
@@ -672,6 +704,91 @@ final class AppModel {
         return await resolveSelection()
     }
 
+    /// Removes a row from the carve selection (#134 finding 8).
+    ///
+    /// - If the row is a selected **top**, removes it from `tops` and re-solves.
+    /// - If the row is a closure-included **descendant** (a member that is not a
+    ///   top), descendant-closure (RFC 001 §3.4) forbids leaving an in-topic
+    ///   descendant behind: this NEVER adds the row as a top; it excludes it from
+    ///   the outline, invalidates any preview, and attaches a typed
+    ///   `StrandedReply` refusal directly to that row with its one-click
+    ///   "Include it" recovery.
+    @discardableResult
+    func removeFromSelection(_ row: StreamRow) async -> Bool {
+        rangeAnchor = row.id
+        if selection.isTop(row.id) {
+            selection.removeTop(row.id)
+            return await resolveSelection()
+        }
+        if selection.contains(row.id) {
+            let home = selection.home ?? row.home ?? Data()
+            selection.excludeMember(row.id, home: home)
+            carveFlow.invalidate()
+            return false
+        }
+        return true
+    }
+
+    /// The room's current graph + partition snapshot, bound to carve and
+    /// dissolve previews so any send, reload, or naming op makes an old preview
+    /// stale (#134 finding 4).
+    func graphBasis(for room: Data) -> RoomGraphBasis {
+        let entryIDs = (entriesByRoom[room] ?? []).map(\.nodeId)
+        let homes = homesByRoom[room] ?? [:]
+        let topicSlugs = Dictionary(
+            (topicsByRoom[room] ?? []).map { ($0.topicId, $0.slug) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return RoomGraphBasis(room: room, entryIDs: entryIDs, homes: homes, topicSlugs: topicSlugs)
+    }
+
+    /// Active carve refusal in the room on screen, or `nil`.
+    var activeCarveRefusal: FfiRefusal? {
+        if let selectionRefusal = selection.refusal {
+            return selectionRefusal
+        }
+        if let flowRefusal = carveFlow.refusal {
+            if let room = carveFlow.previewedRoom, room != selectedRoomID { return nil }
+            return flowRefusal
+        }
+        return nil
+    }
+
+    /// Inline carve refusal attached directly to `row` (ui-direction §3.5,
+    /// #134 finding 1). Reads `RefusalExplanation.offendingNode` first; for
+    /// refusals without a single offending node (`WholeTopic`, `DisconnectedRun`,
+    /// `TopsSpanTopics`, `TopLevelTopic`), attaches to the clicked anchor row (or
+    /// the top-level topic's first row) so the explanation and recovery stay
+    /// visible in the stream even when the inspector is closed.
+    func carveRefusal(for row: StreamRow) -> RefusalExplanation? {
+        guard let refusal = activeCarveRefusal else { return nil }
+        let explanation = refusal.explanation
+        if let offending = explanation.offendingNode {
+            return offending == row.id ? explanation : nil
+        }
+        if case let .topLevelTopic(topic) = refusal, selection.tops.isEmpty {
+            return rows.first { $0.home == topic }?.id == row.id ? explanation : nil
+        }
+        guard let anchor = rangeAnchor ?? selection.tops.last else { return nil }
+        return anchor == row.id ? explanation : nil
+    }
+
+    /// Whether a recorded carve or dissolve preview for the active room has gone
+    /// stale because the conversation or partition changed (#134 finding 4).
+    var isCarvePreviewStale: Bool {
+        guard let room = selectedRoomID else { return false }
+        let basis = graphBasis(for: room)
+        switch carveFlow.verb {
+        case .name, .move:
+            return carveFlow.plan != nil && carveFlow.isStale(for: selection.tops, room: room, basis: basis)
+        case .unname:
+            guard let topic = carveFlow.topic else { return false }
+            return carveFlow.dissolve != nil && carveFlow.isDissolveStale(for: topic, room: room, basis: basis)
+        case .rename:
+            return false
+        }
+    }
+
     /// `⇧`-click on a row: select the whole run of rows between the anchor and
     /// this one, as tips.
     ///
@@ -750,18 +867,31 @@ final class AppModel {
     @discardableResult
     func previewCarve(space: Data? = nil) async -> CarvePreviewAnswer? {
         guard let room = space ?? selectedRoomID else { return nil }
+        let basis = graphBasis(for: room)
         switch carveFlow.verb {
-        case .name, .move:
+        case .name:
             guard !selection.tops.isEmpty else { return nil }
             do {
                 let preview = try await client.previewCarve(space: room, tops: selection.tops)
                 let answer = try await plan(
-                    from: preview, verb: carveFlow.verb, space: room, tops: selection.tops
+                    from: preview, space: room
                 )
-                carveFlow.record(answer, tops: selection.tops)
-                if case let .refused(refusal) = answer {
-                    record(refusal)
-                }
+                carveFlow.record(answer, tops: selection.tops, room: room, basis: basis)
+                // Preview refusals stay on `carveFlow` without wiping
+                // `selection.members` so the run outline stays visible (M1).
+                return answer
+            } catch {
+                report(error)
+                return nil
+            }
+        case .move:
+            guard !selection.tops.isEmpty, let destination = carveFlow.destination else { return nil }
+            do {
+                let preview = try await client.previewMove(
+                    space: room, tops: selection.tops, destination: destination
+                )
+                let answer = try await plan(fromMove: preview, space: room)
+                carveFlow.record(answer, tops: selection.tops, room: room, basis: basis)
                 return answer
             } catch {
                 report(error)
@@ -777,70 +907,128 @@ final class AppModel {
         }
     }
 
-    /// Turns core's preview into the app's plan, for the verb being applied.
+    /// Turns core's `Name` preview into the app's plan.
     private func plan(
-        from preview: FfiCarvePreview, verb: NamingVerb, space: Data, tops: [Data]
+        from preview: FfiCarvePreview, space: Data
     ) async throws -> CarvePreviewAnswer {
         switch preview {
         case let .plan(home, runRoot, nodes):
-            let whole = try await isWholeTopic(space: space, home: home)
+            let whole = try await isWholeTopic(space: space, home: home, nodes: nodes)
             return .plan(CarvePlan(home: home, nodes: nodes, runRoot: runRoot, wholeTopic: whole))
         case let .refused(refusal):
-            // `Move` may relocate an entire topic (RFC 001 §3.3); `Name` may not.
-            if verb == .move, case .wholeTopic = refusal {
-                switch try await client.carveClosure(space: space, tops: tops) {
-                case let .run(closure):
-                    return .plan(
-                        CarvePlan(
-                            home: closure.home, nodes: closure.nodes, runRoot: nil, wholeTopic: true
-                        )
-                    )
-                case let .refused(closureRefusal):
-                    return .refused(closureRefusal)
-                }
-            }
             return .refused(refusal)
         }
     }
 
-    /// Whether a topic's run is everything it owns. Core's ownership pass is the
-    /// only thing that answers this; comparing a preview's node set with a
-    /// locally-filtered row list would be the second partition pass AGENTS.md
-    /// rule 2 forbids.
-    private func isWholeTopic(space: Data, home: Data) async throws -> Bool {
-        let homes = try await client.nodeHomes(space: space)
-        let members = homes.filter { !$0.annotation && $0.topic == home }.map(\.node)
-        return !members.isEmpty && Set(members) == Set(selection.members)
+    /// Turns core's read-only `Move` preview into the app's plan (#134 finding 3,
+    /// #151): never inherits `Name`'s `WholeTopic` or `ParentlessRoot` refusals.
+    private func plan(
+        fromMove preview: FfiMovePreview, space: Data
+    ) async throws -> CarvePreviewAnswer {
+        switch preview {
+        case let .plan(home, runRoot, destination, nodes, sourceConsumed):
+            let whole: Bool
+            if sourceConsumed {
+                whole = true
+            } else {
+                whole = try await isWholeTopic(space: space, home: home, nodes: nodes)
+            }
+            return .plan(
+                CarvePlan(
+                    home: home, nodes: nodes, runRoot: runRoot, wholeTopic: whole,
+                    destination: destination, sourceConsumed: sourceConsumed
+                )
+            )
+        case let .refused(refusal):
+            return .refused(refusal)
+        }
     }
 
-    /// Preview for `Unname`: which nodes leave, from core's ownership pass.
+    /// Whether `nodes` is everything `home` owns. Core's ownership pass is the
+    /// only thing that answers this (AGENTS.md rule 2).
+    private func isWholeTopic(space: Data, home: Data, nodes: [Data]) async throws -> Bool {
+        let homes = try await client.nodeHomes(space: space)
+        let members = homes.filter { !$0.annotation && $0.topic == home }.map(\.node)
+        return !members.isEmpty && Set(members) == Set(nodes)
+    }
+
+    /// Preview for `Unname`, driven by core's read-only `preview_unname` so
+    /// top-level topics are refused at preview time with `TopLevelTopic` instead
+    /// of showing a false dissolve plan (#134 finding 2).
     private func previewDissolve(space: Data) async -> CarvePreviewAnswer? {
-        guard let topic = carveFlow.topic ?? selection.home,
-              let named = topicsByRoom[space]?.first(where: { $0.topicId == topic })
-        else { return nil }
+        guard let topic = carveFlow.topic ?? selection.home else { return nil }
+        let basis = graphBasis(for: space)
         do {
-            let homes = try await client.nodeHomes(space: space)
-            let members = homes.filter { !$0.annotation && $0.topic == topic }.map(\.node)
-            let dissolve = DissolvePreview(topic: topic, slug: named.slug, members: members)
-            carveFlow.record(dissolve)
-            return .plan(
-                CarvePlan(home: topic, nodes: members.sorted(by: { $0.hex < $1.hex }), runRoot: nil, wholeTopic: true)
-            )
+            switch try await client.previewUnname(space: space, topic: topic) {
+            case let .refused(refusal):
+                carveFlow.recordDissolveRefusal(refusal, topic: topic, room: space, basis: basis)
+                return .refused(refusal)
+            case let .plan(_, nodes, destinations):
+                let topics = topicsByRoom[space] ?? []
+                let slugMap = Dictionary(
+                    topics.map { ($0.topicId, $0.slug) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let slug = slugMap[topic] ?? topic.shortHex
+                let destSlugs = destinations.compactMap { slugMap[$0] }.sorted()
+                let dissolve = DissolvePreview(
+                    topic: topic, slug: slug, members: nodes,
+                    destinations: destinations, destinationSlugs: destSlugs
+                )
+                carveFlow.record(dissolve, room: space, basis: basis)
+                return .plan(
+                    CarvePlan(
+                        home: topic, nodes: nodes.sorted(by: { $0.hex < $1.hex }),
+                        runRoot: nil, wholeTopic: true
+                    )
+                )
+            }
         } catch {
             report(error)
             return nil
         }
     }
 
+    /// Synchronous slug verdict computed from the room's loaded topic list, so
+    /// `canCommitCarve` and the inspector field agree on one rule (#134 finding 5).
+    func currentSlugCheck(in space: Data? = nil) -> SlugCheck {
+        guard let room = space ?? selectedRoomID else { return .empty }
+        let topics = topicsByRoom[room] ?? []
+        let own = carveFlow.verb == .rename
+            ? carveFlow.topic.flatMap { id in topics.first { $0.topicId == id }?.slug }
+            : nil
+        return SlugCheck.check(carveFlow.slug, existing: topics.map(\.slug), ignoring: own)
+    }
+
+    /// Valid destination topic ids for a `Move` in `space`.
+    private func availableMoveDestinations(in space: Data) -> Set<Data> {
+        Set((topicsByRoom[space] ?? []).map(\.topicId))
+    }
+
     /// Whether Approve / commit is reachable right now.
     ///
     /// A view reads this and nothing else. It is false before a Preview, after a
-    /// refusal, and when the plan no longer matches the inputs it described.
+    /// refusal, when the room or graph moved since Preview, or when the verb's
+    /// required inputs (usable slug / valid destination) are missing (#134 #4, #5).
     var canCommitCarve: Bool {
+        guard let room = selectedRoomID else { return false }
+        let basis = graphBasis(for: room)
         switch carveFlow.verb {
-        case .name, .move: carveFlow.canCommit(for: selection.tops)
-        case .rename: false
-        case .unname: carveFlow.topic.map(carveFlow.canDissolve) ?? false
+        case .name:
+            return carveFlow.canCommit(
+                for: selection.tops, room: room, basis: basis,
+                slugCheck: currentSlugCheck(in: room)
+            )
+        case .move:
+            return carveFlow.canCommit(
+                for: selection.tops, room: room, basis: basis,
+                availableDestinations: availableMoveDestinations(in: room)
+            )
+        case .rename:
+            return false
+        case .unname:
+            guard let topic = carveFlow.topic else { return false }
+            return carveFlow.canDissolve(topic, room: room, basis: basis)
         }
     }
 
@@ -852,6 +1040,7 @@ final class AppModel {
         guard let room = space ?? selectedRoomID else { return .empty }
         do {
             let topics = try await client.topics(space: room)
+            topicsByRoom[room] = topics
             let own = carveFlow.verb == .rename
                 ? carveFlow.topic.flatMap { id in topics.first { $0.topicId == id }?.slug }
                 : nil
@@ -875,62 +1064,104 @@ final class AppModel {
     @discardableResult
     func apply(_ verb: NamingVerb, slug: String = "", destination: Data? = nil) async -> FfiNamingOutcome? {
         guard let room = selectedRoomID else { return nil }
-        let subject = carveFlow.topic ?? selection.home
         switch verb {
-        case .name, .move:
-            // The gate, in the model: no plan for exactly these inputs means no
-            // commit, whatever the view drew.
-            guard canCommitCarve, let home = subject, let plan = carveFlow.plan else { return nil }
-            // Everything a departure stub needs, captured *before* the commit: the
-            // commit leaves the selection, and a stub built afterwards would say "0
-            // messages" about a run that really moved.
+        case .name:
+            guard canCommitCarve, carveFlow.verb == .name,
+                  carveFlow.previewedRoom == room,
+                  carveFlow.previewedBasis == graphBasis(for: room),
+                  let plan = carveFlow.plan
+            else { return nil }
+            let effectiveSlug = slug.isEmpty ? carveFlow.slug : slug
+            guard effectiveSlug == carveFlow.slug else { return nil }
+            let check = await slugCheck(room)
+            guard check.isUsable else { return nil }
+            // Origin always comes from `plan.home`, never from the shared
+            // Rename/Dissolve picker `carveFlow.topic` (#134 finding 6).
+            let home = plan.home
             let tips = plan.runRoot.map { [$0] } ?? selection.tops
             let before = await homeSnapshot(room)
             guard let op = verb.op(
-                topic: home, tops: selection.tops, slug: slug, destination: destination,
-                minted: verb == .name ? TopicID.make() : nil
+                topic: home, tops: selection.tops, slug: effectiveSlug, destination: nil,
+                minted: TopicID.make()
             ) else { return nil }
             guard let outcome = await commit(op, in: room) else { return nil }
             if case let .applied(topic) = outcome {
                 recordDeparture(
-                    verb: verb, room: room, before: before, after: await homeSnapshot(room),
-                    topic: topic ?? home, slug: slug, destination: destination,
+                    verb: .name, room: room, before: before, after: await homeSnapshot(room),
+                    topic: topic ?? home, slug: effectiveSlug, destination: nil,
                     tips: tips, origin: home
                 )
             }
             return outcome
+        case .move:
+            guard canCommitCarve, carveFlow.verb == .move,
+                  carveFlow.previewedRoom == room,
+                  carveFlow.previewedBasis == graphBasis(for: room),
+                  let plan = carveFlow.plan
+            else { return nil }
+            let effectiveDest = destination ?? carveFlow.destination
+            guard let effectiveDest, effectiveDest == carveFlow.destination else { return nil }
+            // Origin always comes from `plan.home`, never `carveFlow.topic` (#134 #6).
+            let home = plan.home
+            let tips = plan.runRoot.map { [$0] } ?? selection.tops
+            let before = await homeSnapshot(room)
+            let topicsBefore = topicsByRoom[room] ?? []
+            let originSlug = topicsBefore.first { $0.topicId == home }?.slug
+            guard let op = verb.op(
+                topic: home, tops: selection.tops, slug: "", destination: effectiveDest,
+                minted: nil
+            ) else { return nil }
+            guard let outcome = await commit(op, in: room) else { return nil }
+            if case let .applied(topic) = outcome {
+                let after = await homeSnapshot(room)
+                let topicsAfter = topicsByRoom[room] ?? []
+                let sourceConsumed = topicsBefore.contains { $0.topicId == home }
+                    && !topicsAfter.contains { $0.topicId == home }
+                recordDeparture(
+                    verb: .move, room: room, before: before, after: after,
+                    topic: topic ?? effectiveDest, slug: nil, destination: effectiveDest,
+                    tips: tips, origin: home,
+                    originSlug: originSlug, sourceConsumed: sourceConsumed
+                )
+            }
+            return outcome
         case .rename:
-            guard let home = subject else { return nil }
-            // A rename cannot alter a topic's extent (RFC 001 §3.3), so there is
-            // nothing to preview in core; it must still pass the same live slug
-            // check the field shows, because `DuplicateSlug` is a refusal a person
-            // can only fix before submitting.
+            guard let home = carveFlow.topic ?? selection.home else { return nil }
+            let effectiveSlug = slug.isEmpty ? carveFlow.slug : slug
             let check = await slugCheck(room)
             guard carveFlow.canRename(check), check.isUsable else { return nil }
             let oldSlug = topicsByRoom[room]?.first { $0.topicId == home }?.slug
             guard let op = verb.op(
-                topic: home, tops: [], slug: slug, destination: nil, minted: nil
+                topic: home, tops: [], slug: effectiveSlug, destination: nil, minted: nil
             ) else { return nil }
             guard let outcome = await commit(op, in: room) else { return nil }
             if case .applied = outcome {
                 recordDeparture(
                     verb: .rename, room: room, before: [:], after: nil,
-                    topic: home, slug: slug, destination: nil, tips: [],
+                    topic: home, slug: effectiveSlug, destination: nil, tips: [],
                     origin: home, previousSlug: oldSlug
                 )
             }
             return outcome
         case .unname:
-            guard let home = subject, canCommitCarve else { return nil }
+            guard let home = carveFlow.topic ?? selection.home,
+                  canCommitCarve,
+                  carveFlow.previewedRoom == room,
+                  carveFlow.previewedBasis == graphBasis(for: room)
+            else { return nil }
             let before = await homeSnapshot(room)
+            let oldSlug = topicsByRoom[room]?.first { $0.topicId == home }?.slug
+            let entriesBefore = entriesByRoom[room] ?? []
             guard let op = verb.op(
                 topic: home, tops: [], slug: "", destination: nil, minted: nil
             ) else { return nil }
             guard let outcome = await commit(op, in: room) else { return nil }
             if case .applied = outcome {
+                let after = await homeSnapshot(room)
                 recordDeparture(
-                    verb: .unname, room: room, before: before, after: await homeSnapshot(room),
-                    topic: home, slug: nil, destination: nil, tips: [], origin: home
+                    verb: .unname, room: room, before: before, after: after,
+                    topic: home, slug: oldSlug, destination: nil, tips: [], origin: home,
+                    entriesBefore: entriesBefore
                 )
             }
             return outcome
@@ -984,7 +1215,8 @@ final class AppModel {
     private func recordDeparture(
         verb: NamingVerb, room: Data, before: [Data: Data], after: [Data: Data]?,
         topic: Data, slug: String?, destination: Data?, tips: [Data], origin: Data,
-        previousSlug: String? = nil
+        previousSlug: String? = nil, originSlug: String? = nil,
+        sourceConsumed: Bool = false, entriesBefore: [FfiEntry] = []
     ) {
         let slugs = Dictionary(
             (topicsByRoom[room] ?? []).map { ($0.topicId, $0.slug) },
@@ -994,14 +1226,22 @@ final class AppModel {
         case .name, .move:
             let moved = moved(from: before, to: after ?? [:])
             let kind: DepartureStub.Kind = verb == .name ? .named : .moved
-            // `Name` is reversible by dissolving the topic it made; `Move` by
-            // moving the same root back where it came from.
-            let undo: UndoPlan
+            let undo: UndoPlan?
             switch verb {
             case .name:
                 undo = .unname(topic: topic)
             default:
-                undo = .move(tops: tips, destination: origin)
+                if sourceConsumed, let originSlug {
+                    // Moving a whole carved topic deleted `origin`; Undo
+                    // recreates that exact TopicId and slug after verifying the
+                    // run has not changed (#134 finding 7).
+                    let expected = Array(moved.keys).sorted { $0.hex < $1.hex }
+                    undo = .recreateMovedTopic(
+                        topic: origin, tops: tips, slug: originSlug, expectedNodes: expected
+                    )
+                } else {
+                    undo = .move(tops: tips, destination: origin)
+                }
             }
             departures.append(
                 DepartureStub(
@@ -1020,13 +1260,69 @@ final class AppModel {
         case .unname:
             let moved = moved(from: before, to: after ?? [:])
             let destinations = Array(Set(moved.values)).compactMap { slugs[$0] }.sorted()
+            let undo: UndoPlan?
+            if let slug, !moved.isEmpty {
+                let runs = buildDissolveRuns(moved: moved, entries: entriesBefore)
+                let expected = Array(moved.keys).sorted { $0.hex < $1.hex }
+                undo = runs.isEmpty
+                    ? nil
+                    : .restoreDissolved(topic: topic, slug: slug, runs: runs, expectedNodes: expected)
+            } else {
+                undo = nil
+            }
             departures.append(
                 DepartureStub(
-                    room: room, id: topic, kind: .dissolved, count: moved.count, slug: nil,
-                    destinations: destinations, undo: nil
+                    room: room, id: topic, kind: .dissolved, count: moved.count, slug: slug,
+                    destinations: destinations, undo: undo
                 )
             )
         }
+    }
+
+    /// Groups dissolved nodes by post-dissolve destination topic and connected
+    /// component so `restoreDissolved` can verify multi-source runs and
+    /// intervening edits before restoring the dissolved topic (#134 finding 10).
+    private func buildDissolveRuns(moved: [Data: Data], entries: [FfiEntry]) -> [DissolveRunPlan] {
+        let parentsByID = Dictionary(
+            entries.map { ($0.nodeId, $0.parents) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let byDestination = Dictionary(grouping: moved.keys, by: { moved[$0]! })
+        var plans: [DissolveRunPlan] = []
+        for dest in byDestination.keys.sorted(by: { $0.hex < $1.hex }) {
+            let group = Set(byDestination[dest] ?? [])
+            // Build undirected adjacency inside `group` to split disconnected
+            // runs that happened to land in the same destination topic.
+            var adj: [Data: Set<Data>] = [:]
+            for node in group {
+                for parent in parentsByID[node] ?? [] where group.contains(parent) {
+                    adj[node, default: []].insert(parent)
+                    adj[parent, default: []].insert(node)
+                }
+            }
+            var visited: Set<Data> = []
+            for start in group.sorted(by: { $0.hex < $1.hex }) where !visited.contains(start) {
+                var component: Set<Data> = []
+                var stack = [start]
+                while let cur = stack.popLast() {
+                    guard visited.insert(cur).inserted else { continue }
+                    component.insert(cur)
+                    for next in adj[cur] ?? [] where !visited.contains(next) {
+                        stack.append(next)
+                    }
+                }
+                let roots = component.filter { node in
+                    !(parentsByID[node] ?? []).contains { component.contains($0) }
+                }.sorted { $0.hex < $1.hex }
+                let expected = component.sorted { $0.hex < $1.hex }
+                if !roots.isEmpty {
+                    plans.append(
+                        DissolveRunPlan(destination: dest, tops: roots, expectedNodes: expected)
+                    )
+                }
+            }
+        }
+        return plans
     }
 
     /// Nodes whose home changed between two snapshots, with their new home.
@@ -1069,22 +1365,29 @@ final class AppModel {
     @discardableResult
     func undo(_ stub: DepartureStub) async -> Bool {
         guard let plan = stub.undo else { return false }
-        let op: FfiNamingOp
         switch plan {
         case let .unname(topic):
-            op = .unname(topic: topic)
+            return await applySimpleUndo(stub, op: .unname(topic: topic))
         case let .move(tops, destination):
-            op = .move(tops: tops, destination: destination)
+            return await applySimpleUndo(stub, op: .move(tops: tops, destination: destination))
         case let .rename(topic, slug):
-            op = .rename(topic: topic, slug: slug)
+            return await applySimpleUndo(stub, op: .rename(topic: topic, slug: slug))
+        case let .recreateMovedTopic(topic, tops, slug, expectedNodes):
+            return await undoConsumedMove(
+                stub, topic: topic, tops: tops, slug: slug, expectedNodes: expectedNodes
+            )
+        case let .restoreDissolved(topic, slug, runs, expectedNodes):
+            return await undoDissolve(
+                stub, topic: topic, slug: slug, runs: runs, expectedNodes: expectedNodes
+            )
         }
+    }
+
+    private func applySimpleUndo(_ stub: DepartureStub, op: FfiNamingOp) async -> Bool {
         do {
             let outcome = try await client.applyNamingOp(space: stub.room, op: op)
             switch outcome {
             case let .refused(refusal):
-                // Surface the reason on the stub that offered the button, and clear
-                // it on the next successful undo of the same stub so a stale reason
-                // cannot outlive the state it described.
                 undoRefusal[stubKey(stub)] = refusal.explanation
                 return false
             case .applied:
@@ -1093,6 +1396,152 @@ final class AppModel {
                 await reload(stub.room)
                 return true
             }
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    /// Reverses a Move that emptied and deleted a carved source topic (#134 #7):
+    /// verifies the moved run has not changed before recreating that exact
+    /// `TopicId` and slug.
+    private func undoConsumedMove(
+        _ stub: DepartureStub, topic: Data, tops: [Data], slug: String, expectedNodes: [Data]
+    ) async -> Bool {
+        do {
+            let topics = try await client.topics(space: stub.room)
+            if topics.contains(where: { $0.slug == slug }) {
+                undoRefusal[stubKey(stub)] = FfiRefusal.duplicateSlug(slug: slug).explanation
+                return false
+            }
+            switch try await client.previewCarve(space: stub.room, tops: tops) {
+            case let .refused(refusal):
+                undoRefusal[stubKey(stub)] = refusal.explanation
+                return false
+            case let .plan(_, _, nodes):
+                guard Set(nodes) == Set(expectedNodes) else {
+                    undoRefusal[stubKey(stub)] = RefusalExplanation(
+                        summary: "Topic changed since it moved",
+                        detail: "Messages in this run changed after the move, so Undo cannot "
+                            + "restore #\(slug) without changing what it held.",
+                        recovery: nil, offendingNode: nil
+                    )
+                    return false
+                }
+            }
+            return await applySimpleUndo(
+                stub, op: .name(topic: topic, tops: tops, slug: slug)
+            )
+        } catch {
+            report(error)
+            return false
+        }
+    }
+
+    /// Reverses a Dissolve (`Unname`) by verifying topic identity, slug
+    /// availability, and every run's exact home and membership BEFORE mutating
+    /// anything (#134 finding 10). Supports multi-source runs by recreating the
+    /// exact `TopicId` with the primary run (`Name`) and moving remaining runs
+    /// into it (`Move`), then verifying the resulting partition matches the
+    /// original node set.
+    private func undoDissolve(
+        _ stub: DepartureStub, topic: Data, slug: String,
+        runs: [DissolveRunPlan], expectedNodes: [Data]
+    ) async -> Bool {
+        guard !runs.isEmpty, !expectedNodes.isEmpty else { return false }
+        let driftNote = RefusalExplanation(
+            summary: "Topic changed after it dissolved",
+            detail: "Messages or topics changed after #\(slug) was dissolved, so Undo cannot "
+                + "restore the original topic safely.",
+            recovery: nil, offendingNode: nil
+        )
+        do {
+            let topics = try await client.topics(space: stub.room)
+            if topics.contains(where: { $0.topicId == topic }) {
+                undoRefusal[stubKey(stub)] = driftNote
+                return false
+            }
+            if topics.contains(where: { $0.slug == slug }) {
+                undoRefusal[stubKey(stub)] = FfiRefusal.duplicateSlug(slug: slug).explanation
+                return false
+            }
+
+            // Preflight EVERY run against current core state with zero mutation:
+            // pick one run that `preview_carve` permits for `Name` (not a whole
+            // topic, not a parentless root), and verify every other run's closure
+            // still matches its exact home and expected membership.
+            var primaryIndex: Int?
+            var firstRefusal: FfiRefusal?
+            for (index, run) in runs.enumerated() {
+                switch try await client.carveClosure(space: stub.room, tops: run.tops) {
+                case let .refused(refusal):
+                    undoRefusal[stubKey(stub)] = refusal.explanation
+                    return false
+                case let .run(closure):
+                    guard closure.home == run.destination,
+                          Set(closure.nodes) == Set(run.expectedNodes)
+                    else {
+                        undoRefusal[stubKey(stub)] = driftNote
+                        return false
+                    }
+                }
+                if primaryIndex == nil {
+                    switch try await client.previewCarve(space: stub.room, tops: run.tops) {
+                    case let .plan(home, _, nodes)
+                        where home == run.destination && Set(nodes) == Set(run.expectedNodes):
+                        primaryIndex = index
+                    case let .refused(refusal):
+                        if firstRefusal == nil { firstRefusal = refusal }
+                    case .plan:
+                        undoRefusal[stubKey(stub)] = driftNote
+                        return false
+                    }
+                }
+            }
+
+            guard let primary = primaryIndex else {
+                undoRefusal[stubKey(stub)] = firstRefusal?.explanation ?? driftNote
+                return false
+            }
+
+            // Execute restoration: recreate the exact TopicId with the primary run,
+            // then move any additional runs back into that same topic.
+            let nameOutcome = try await client.applyNamingOp(
+                space: stub.room,
+                op: .name(topic: topic, tops: runs[primary].tops, slug: slug)
+            )
+            if case let .refused(refusal) = nameOutcome {
+                undoRefusal[stubKey(stub)] = refusal.explanation
+                return false
+            }
+            for (index, run) in runs.enumerated() where index != primary {
+                let moveOutcome = try await client.applyNamingOp(
+                    space: stub.room,
+                    op: .move(tops: run.tops, destination: topic)
+                )
+                if case let .refused(refusal) = moveOutcome {
+                    undoRefusal[stubKey(stub)] = refusal.explanation
+                    await reload(stub.room)
+                    return false
+                }
+            }
+
+            // Post-condition verification: confirm exact TopicId, slug, and node set.
+            await reload(stub.room)
+            let restoredTopics = topicsByRoom[stub.room] ?? []
+            let restoredMembers = Set(
+                (homesByRoom[stub.room] ?? [:]).filter { $0.value == topic }.keys
+            )
+            guard restoredTopics.contains(where: { $0.topicId == topic && $0.slug == slug }),
+                  restoredMembers == Set(expectedNodes)
+            else {
+                undoRefusal[stubKey(stub)] = driftNote
+                return false
+            }
+
+            undoRefusal.removeValue(forKey: stubKey(stub))
+            dismissDeparture(stub)
+            return true
         } catch {
             report(error)
             return false
@@ -1118,16 +1567,24 @@ final class AppModel {
     func recover(from recovery: RefusalRecovery) async -> Bool {
         switch recovery {
         case let .includeNode(node):
-            // The offending reply joins the selection as a top; core re-solves the
-            // closure over the whole set, and either the run now holds or it refuses
-            // again with the next reason — which replaces this one.
+            // First try re-resolving existing tops: if `node` was an excluded
+            // in-topic descendant (#134 finding 8), re-resolving puts it right
+            // back in `members` without polluting `tops`. If core still refuses
+            // (a real tunnel `StrandedReply`), add `node` as a top and re-resolve.
+            if !selection.tops.isEmpty, !selection.tops.contains(node) {
+                if await resolveSelection(), selection.contains(node) {
+                    return true
+                }
+            }
             if !selection.tops.contains(node) {
                 selection.toggle(node)
             }
             return await resolveSelection()
         case let .renameTopic(topic):
             // Leave carving behind: this is a rename of that topic, and RFC 001 §3.3
-            // says a rename cannot alter extent.
+            // says a rename cannot alter extent. Clear old refusals (M1).
+            selection.clearRefusal()
+            carveFlow.clearRefusal()
             carveFlow.verb = .rename
             carveFlow.topic = topic
             carveFlow.slug = topicsByRoom[selectedRoomID ?? Data()]?
@@ -1135,12 +1592,15 @@ final class AppModel {
             carveFlow.invalidate()
             return true
         case .changeSlug:
-            // The field is the fix: drop the taken name and put the caret back in
-            // it, rather than refusing the same slug a second time.
+            // The field is the fix: drop the taken name and clear the refusal (M1).
+            selection.clearRefusal()
+            carveFlow.clearRefusal()
             carveFlow.slug = ""
             return true
         case let .retargetTopic(topic):
             guard let topic else { return false }
+            selection.clearRefusal()
+            carveFlow.clearRefusal()
             carveFlow.destination = topic
             return true
         }
@@ -1645,9 +2105,12 @@ final class AppModel {
                 switch outcome {
                 case .applied:
                     pendingTopics.removeValue(forKey: topic)
+                    persistPendingTopics()
                     await reloadPartition(opening.space)
+                    rebuildRows(opening.space)
                 case let .refused(refusal):
                     pendingTopics.removeValue(forKey: topic)
+                    persistPendingTopics()
                     // `DuplicateSlug` here means the topic (or its slug) is already
                     // there, which is the outcome this wanted. Anything else is a
                     // real refusal and is shown on the row that caused it, never as
@@ -1660,6 +2123,7 @@ final class AppModel {
                 // A malformed id or a signer failure: drop it rather than retrying
                 // forever, and say why.
                 pendingTopics.removeValue(forKey: topic)
+                persistPendingTopics()
                 report(error)
             }
         }
@@ -1790,6 +2254,15 @@ final class AppModel {
         // and `selectRoom` both land here, so without this the second call
         // would mark the room read again and drop the boundary it just drew.
         guard selectedRoomID != arrivedRoom else { return }
+        // Carve selections and previews belong strictly to one room: switching
+        // rooms drops selection mode, selection tops, and any bound preview
+        // (#134 finding 4).
+        selectionMode = false
+        selection.clear()
+        rangeAnchor = nil
+        carveFlow.invalidate()
+        carveFlow.topic = nil
+        carveFlow.destination = nil
         rooms
             .filter(\.hasStream)
             .map(\.id)

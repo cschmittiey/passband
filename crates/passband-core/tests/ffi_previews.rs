@@ -1,0 +1,517 @@
+//! Read-only `preview_move` (#151) and `preview_unname` (#134 finding 2) FFI
+//! contract tests.
+//!
+//! Every case verifies both the returned plan/refusal and that persisted nodes,
+//! topics, and ownership homes are completely unchanged after the preview.
+#![cfg(feature = "uniffi")]
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use passband_core::ffi::{
+    FfiCursor, FfiDissolvePreview, FfiError, FfiFrontierReply, FfiLeaf, FfiMovePreview,
+    FfiNamingOp, FfiNamingOutcome, FfiPostTarget, FfiRefusal, FfiSigner, FfiSubmitOutcome,
+    FfiSyncReply, FfiTransport, FfiVisibility, PassbandCore,
+};
+
+struct StubSigner {
+    author: Vec<u8>,
+}
+
+impl FfiSigner for StubSigner {
+    fn author(&self) -> Vec<u8> {
+        self.author.clone()
+    }
+
+    fn device_seq(&self) -> u32 {
+        1
+    }
+
+    fn sign(&self, _payload: Vec<u8>) -> Result<Vec<u8>, FfiError> {
+        Ok(vec![0x55; 64])
+    }
+}
+
+struct AcceptHub {
+    next_id: Mutex<Option<Vec<u8>>>,
+}
+
+impl FfiTransport for AcceptHub {
+    fn plan_sync(
+        &self,
+        _space: Vec<u8>,
+        _cursor: Option<FfiCursor>,
+    ) -> Result<FfiSyncReply, FfiError> {
+        Ok(FfiSyncReply::UpToDate)
+    }
+
+    fn frontier(
+        &self,
+        _space: Vec<u8>,
+        _leaves: Vec<FfiLeaf>,
+    ) -> Result<FfiFrontierReply, FfiError> {
+        Ok(FfiFrontierReply {
+            batch: Vec::new(),
+            missing_from_hub: Vec::new(),
+            current: FfiCursor { epoch: 0, seq: 0 },
+        })
+    }
+
+    fn submit(
+        &self,
+        _wire_node: Vec<u8>,
+        _target_topic: Option<FfiPostTarget>,
+    ) -> Result<FfiSubmitOutcome, FfiError> {
+        let id = self
+            .next_id
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("expected id queued");
+        Ok(FfiSubmitOutcome::Accepted {
+            node_id: id,
+            seq: Some(1),
+        })
+    }
+}
+
+fn open_core(
+    name: &str,
+) -> (
+    Arc<PassbandCore>,
+    Arc<AcceptHub>,
+    Vec<u8>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join(format!("{name}.sqlite"));
+    let signer = Arc::new(StubSigner {
+        author: common::AUTHOR.0.to_vec(),
+    });
+    let core = PassbandCore::open(db.to_str().expect("utf8").to_owned(), signer).expect("open");
+    let space = common::SPACE.0.to_vec();
+    core.register_space(space.clone(), FfiVisibility::PublicSigned)
+        .expect("register");
+    let hub = Arc::new(AcceptHub {
+        next_id: Mutex::new(None),
+    });
+    (core, hub, space, dir)
+}
+
+fn post(
+    core: &PassbandCore,
+    hub: &Arc<AcceptHub>,
+    space: &[u8],
+    parents: Vec<Vec<u8>>,
+    body: &str,
+    target: Option<FfiPostTarget>,
+) -> Vec<u8> {
+    let entry = core
+        .enqueue_text(space.to_vec(), parents, body.to_owned(), target, Vec::new())
+        .expect("enqueue");
+    *hub.next_id.lock().expect("lock") = Some(entry.node_id.clone());
+    let report = core.flush_outbox(hub.clone()).expect("flush");
+    assert_eq!(report.acked, vec![entry.node_id.clone()]);
+    entry.node_id
+}
+
+#[test]
+fn preview_move_covers_valid_refused_consumption_and_parentless_root_without_mutating() {
+    let (core, hub, space, _dir) = open_core("preview_move");
+    let general = common::topic(0x10).as_bytes().to_vec();
+    let other = common::topic(0x20).as_bytes().to_vec();
+    let missing = common::topic(0x99).as_bytes().to_vec();
+
+    // Open top-level topic #general with root -> r1 -> r2.
+    let root = post(
+        &core,
+        &hub,
+        &space,
+        Vec::new(),
+        "root",
+        Some(FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::CreateTopic {
+                topic: general.clone(),
+                root: root.clone(),
+                slug: "general".to_owned(),
+            }
+        )
+        .expect("create general"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    let r1 = post(
+        &core,
+        &hub,
+        &space,
+        vec![root.clone()],
+        "r1",
+        Some(FfiPostTarget::Topic {
+            topic: general.clone(),
+        }),
+    );
+    let r2 = post(
+        &core,
+        &hub,
+        &space,
+        vec![r1.clone()],
+        "r2",
+        Some(FfiPostTarget::Topic {
+            topic: general.clone(),
+        }),
+    );
+
+    // Carve r2 into #other so we have two topics.
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Name {
+                topic: other.clone(),
+                tops: vec![r2.clone()],
+                slug: "other".to_owned(),
+            }
+        )
+        .expect("name other"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+
+    let topics_before = core.topics(space.clone()).expect("topics");
+    let homes_before = core.node_homes(space.clone()).expect("homes");
+
+    // 1. Unknown destination is refused with UnknownTopic.
+    assert_eq!(
+        core.preview_move(space.clone(), vec![r1.clone()], missing.clone())
+            .expect("preview missing"),
+        FfiMovePreview::Refused {
+            refusal: FfiRefusal::UnknownTopic { topic: missing },
+        }
+    );
+
+    // 2. Valid partial move from #general to #other: source is NOT consumed.
+    assert_eq!(
+        core.preview_move(space.clone(), vec![r1.clone()], other.clone())
+            .expect("preview partial"),
+        FfiMovePreview::Plan {
+            home: general.clone(),
+            run_root: r1.clone(),
+            destination: other.clone(),
+            nodes: vec![r1.clone()],
+            source_consumed: false,
+        }
+    );
+
+    // 3. Moving the whole carved topic #other back to #general consumes #other.
+    assert_eq!(
+        core.preview_move(space.clone(), vec![r2.clone()], general.clone())
+            .expect("preview consume"),
+        FfiMovePreview::Plan {
+            home: other.clone(),
+            run_root: r2.clone(),
+            destination: general.clone(),
+            nodes: vec![r2.clone()],
+            source_consumed: true,
+        }
+    );
+
+    // 4. Moving a whole top-level topic #general into #other does NOT consume #general.
+    assert_eq!(
+        core.preview_move(space.clone(), vec![root.clone()], other.clone())
+            .expect("preview whole top-level"),
+        FfiMovePreview::Plan {
+            home: general.clone(),
+            run_root: root.clone(),
+            destination: other.clone(),
+            nodes: {
+                let mut n = vec![root.clone(), r1.clone()];
+                n.sort();
+                n
+            },
+            source_consumed: false,
+        }
+    );
+
+    // Zero mutation check.
+    assert_eq!(core.topics(space.clone()).expect("topics"), topics_before);
+    assert_eq!(core.node_homes(space.clone()).expect("homes"), homes_before);
+
+    // 5. #134 finding 3 repro: move whole #general (including parentless root)
+    // into an occupied topic whose existing content does NOT descend from root
+    // (a second top-level topic #second with its own root2), then preview
+    // moving just the moved parentless-root run back to #general.
+    // `preview_carve` refuses ParentlessRoot (it is not the whole topic, and
+    // run_root is parentless), while `preview_move` permits it!
+    let second = common::topic(0x25).as_bytes().to_vec();
+    let root2 = post(
+        &core,
+        &hub,
+        &space,
+        Vec::new(),
+        "root2",
+        Some(FfiPostTarget::NewTopic {
+            topic: second.clone(),
+            slug: "second".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::CreateTopic {
+                topic: second.clone(),
+                root: root2,
+                slug: "second".to_owned(),
+            }
+        )
+        .expect("create second"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Move {
+                tops: vec![root.clone()],
+                destination: second.clone(),
+            }
+        )
+        .expect("move whole general into second"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    let topics_after_move = core.topics(space.clone()).expect("topics");
+    let homes_after_move = core.node_homes(space.clone()).expect("homes");
+
+    // Verify the exact precondition: `preview_carve` returns ParentlessRoot.
+    assert_eq!(
+        core.preview_carve(space.clone(), vec![root.clone()])
+            .expect("preview_carve parentless"),
+        passband_core::ffi::FfiCarvePreview::Refused {
+            refusal: FfiRefusal::ParentlessRoot { node: root.clone() },
+        }
+    );
+    // And `preview_move` succeeds for moving that exact parentless-root run back!
+    assert_eq!(
+        core.preview_move(space.clone(), vec![root.clone()], general.clone())
+            .expect("preview_move parentless"),
+        FfiMovePreview::Plan {
+            home: second,
+            run_root: root.clone(),
+            destination: general,
+            nodes: {
+                let mut n = vec![root, r1];
+                n.sort();
+                n
+            },
+            source_consumed: false,
+        }
+    );
+    // Still zero mutation from previews.
+    assert_eq!(
+        core.topics(space.clone()).expect("topics"),
+        topics_after_move
+    );
+    assert_eq!(core.node_homes(space).expect("homes"), homes_after_move);
+}
+
+#[test]
+fn preview_unname_refuses_top_level_and_previews_carved_destinations_without_mutating() {
+    let (core, hub, space, _dir) = open_core("preview_unname");
+    let general = common::topic(0x30).as_bytes().to_vec();
+    let carved = common::topic(0x40).as_bytes().to_vec();
+    let missing = common::topic(0x98).as_bytes().to_vec();
+
+    let root = post(
+        &core,
+        &hub,
+        &space,
+        Vec::new(),
+        "root",
+        Some(FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::CreateTopic {
+                topic: general.clone(),
+                root: root.clone(),
+                slug: "general".to_owned(),
+            }
+        )
+        .expect("create general"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    let r1 = post(
+        &core,
+        &hub,
+        &space,
+        vec![root],
+        "r1",
+        Some(FfiPostTarget::Topic {
+            topic: general.clone(),
+        }),
+    );
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Name {
+                topic: carved.clone(),
+                tops: vec![r1.clone()],
+                slug: "carved".to_owned(),
+            }
+        )
+        .expect("name carved"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+
+    let topics_before = core.topics(space.clone()).expect("topics");
+    let homes_before = core.node_homes(space.clone()).expect("homes");
+
+    // Top-level topic is refused with TopLevelTopic at preview time.
+    assert_eq!(
+        core.preview_unname(space.clone(), general.clone())
+            .expect("preview top level"),
+        FfiDissolvePreview::Refused {
+            refusal: FfiRefusal::TopLevelTopic {
+                topic: general.clone(),
+            },
+        }
+    );
+    // Unknown topic is refused with UnknownTopic.
+    assert_eq!(
+        core.preview_unname(space.clone(), missing.clone())
+            .expect("preview unknown"),
+        FfiDissolvePreview::Refused {
+            refusal: FfiRefusal::UnknownTopic { topic: missing },
+        }
+    );
+    // Carved topic returns exact nodes and destination topics.
+    assert_eq!(
+        core.preview_unname(space.clone(), carved.clone())
+            .expect("preview carved"),
+        FfiDissolvePreview::Plan {
+            topic: carved,
+            nodes: vec![r1],
+            destinations: vec![general],
+        }
+    );
+
+    // Zero mutation check.
+    assert_eq!(core.topics(space.clone()).expect("topics"), topics_before);
+    assert_eq!(core.node_homes(space).expect("homes"), homes_before);
+}
+
+#[test]
+fn local_naming_ops_chain_prev_op_id_for_rapid_undo() {
+    let (core, hub, space, _dir) = open_core("rapid_undo");
+    let general = common::topic(0x50).as_bytes().to_vec();
+    let carved = common::topic(0x51).as_bytes().to_vec();
+
+    let root = post(
+        &core,
+        &hub,
+        &space,
+        Vec::new(),
+        "root",
+        Some(FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".to_owned(),
+        }),
+    );
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::CreateTopic {
+                topic: general.clone(),
+                root: root.clone(),
+                slug: "general".to_owned(),
+            }
+        )
+        .expect("create general"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    let reply = post(
+        &core,
+        &hub,
+        &space,
+        vec![root],
+        "reply",
+        Some(FfiPostTarget::Topic {
+            topic: general.clone(),
+        }),
+    );
+
+    // Same-millisecond Name -> Unname -> Name restoring the exact same TopicId
+    // and slug must stay causally ordered and never collide on op_id.
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Name {
+                topic: carved.clone(),
+                tops: vec![reply.clone()],
+                slug: "tangent".to_owned(),
+            }
+        )
+        .expect("initial name"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Unname {
+                topic: carved.clone(),
+            }
+        )
+        .expect("unname"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Name {
+                topic: carved.clone(),
+                tops: vec![reply.clone()],
+                slug: "tangent".to_owned(),
+            }
+        )
+        .expect("undo unname restoring exact topic id"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+
+    // Same-millisecond Move consuming carved -> Name recreating exact TopicId.
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Move {
+                tops: vec![reply.clone()],
+                destination: general,
+            }
+        )
+        .expect("move consuming carved"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    assert!(matches!(
+        core.apply_naming_op(
+            space.clone(),
+            FfiNamingOp::Name {
+                topic: carved.clone(),
+                tops: vec![reply],
+                slug: "tangent".to_owned(),
+            }
+        )
+        .expect("undo consumed move restoring exact topic id"),
+        FfiNamingOutcome::Applied { .. }
+    ));
+    let topics = core.topics(space).expect("topics");
+    assert!(
+        topics
+            .iter()
+            .any(|t| t.topic_id == carved && t.slug == "tangent")
+    );
+}

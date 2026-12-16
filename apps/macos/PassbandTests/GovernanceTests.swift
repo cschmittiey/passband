@@ -1381,6 +1381,7 @@ final class GovernanceTests: XCTestCase {
             .deletingLastPathComponent()
             .appendingPathComponent("Passband")
         let files = [
+            "Model/Carve.swift",
             "Model/Governance.swift", "Model/GovernancePresentation.swift",
             "Model/ProposalCard.swift", "Model/ProposalRefusal.swift",
             "Model/Refusal.swift", "Views/ProposalCardView.swift", "Views/AgentBadge.swift",

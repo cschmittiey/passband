@@ -23,9 +23,10 @@ struct CarveSelection: Equatable {
     private(set) var members: [Data] = []
     /// The topic the run lives in, as core reported it.
     private(set) var home: Data?
-    /// Set when the last closure request came back refused, so the pane can
-    /// attach the reason to the rows instead of ignoring the click (ui-direction
-    /// §3.5: a typed refusal, never a toast).
+    /// Set when the last closure request came back refused (or when a person
+    /// tried to exclude an in-topic descendant that descendant-closure requires),
+    /// so the stream and pane can attach the reason to the offending node
+    /// (ui-direction §3.5: a typed refusal, never a toast).
     private(set) var refusal: FfiRefusal?
 
     var isEmpty: Bool { tops.isEmpty }
@@ -59,6 +60,21 @@ struct CarveSelection: Equatable {
         }
     }
 
+    /// Removes one row from `tops` if present, without ever adding it.
+    mutating func removeTop(_ id: Data) {
+        tops.removeAll { $0 == id }
+    }
+
+    /// Records that the person asked to remove a closure-included descendant
+    /// (a member that is not a top). Under RFC 001 §3.4 descendant-closure, an
+    /// in-topic descendant cannot be left behind, so this removes it from the
+    /// visual member set without adding it to `tops` and surfaces a typed
+    /// `StrandedReply` refusal on that exact row (#134 finding 8).
+    mutating func excludeMember(_ id: Data, home: Data) {
+        members.removeAll { $0 == id }
+        refusal = .strandedReply(topic: home, node: id)
+    }
+
     /// Replaces the tops with a range (a `⇧`-click). The rows in between are the
     /// new set of tips and core decides what they carve, so the stale closure is
     /// dropped here rather than left looking like it still describes them.
@@ -76,8 +92,13 @@ struct CarveSelection: Equatable {
         refusal = nil
     }
 
-    /// Remembers a refusal without dropping the tops, so the pane can attach the
-    /// reason to the rows the person is still looking at.
+    /// Clears a refusal without disturbing the selected tops or outline (M1).
+    mutating func clearRefusal() {
+        refusal = nil
+    }
+
+    /// Remembers a closure refusal without dropping the tops, so the stream and
+    /// pane can attach the reason to the rows the person is still looking at.
     mutating func note(_ refusal: FfiRefusal) {
         self.refusal = refusal
         members = []
@@ -85,24 +106,47 @@ struct CarveSelection: Equatable {
     }
 }
 
+/// A snapshot of a room's graph and topic partition, bound to a preview so any
+/// send, arrival, room switch or naming op invalidates it (#134 finding 4).
+struct RoomGraphBasis: Equatable {
+    let room: Data
+    let entryIDs: [Data]
+    let homes: [Data: Data]
+    let topicSlugs: [Data: String]
+}
+
 /// A carve preview, in the app's own terms.
 ///
 /// Deliberately not `FfiCarvePreview`: `Move` is allowed to relocate a whole topic
-/// where `Name` is refused (`WholeTopic`), so the plan carries the two facts the
-/// pane needs — the node set and whether it is the entire topic — instead of a
-/// wire enum whose variants mean different things per verb.
+/// or a parentless-root run where `Name` is refused (`WholeTopic`,
+/// `ParentlessRoot`), and `Move` comes from core's read-only `preview_move`.
 struct CarvePlan: Equatable {
     /// The topic the run lives in, as core reported it.
     let home: Data
     /// Every node that travels, in core's stable id order.
     let nodes: [Data]
-    /// The run's root, when core named one. `nil` for a `Move` preview built from
-    /// the containment closure, which names the set but not a single root.
+    /// The run's root, when core named one.
     let runRoot: Data?
     /// Whether the run is everything the topic owns. RFC 001 §3.3 refuses that for
     /// `Name` (`WholeTopic`, so the client offers `Rename`); `Move` may take it,
     /// because relocating a whole carved topic is legal.
     let wholeTopic: Bool
+    /// The destination topic for a `Move` plan, or `nil` for `Name`.
+    let destination: Data?
+    /// Whether a `Move` consumes (deletes) an emptied carved source topic.
+    let sourceConsumed: Bool
+
+    init(
+        home: Data, nodes: [Data], runRoot: Data?, wholeTopic: Bool,
+        destination: Data? = nil, sourceConsumed: Bool = false
+    ) {
+        self.home = home
+        self.nodes = nodes
+        self.runRoot = runRoot
+        self.wholeTopic = wholeTopic
+        self.destination = destination
+        self.sourceConsumed = sourceConsumed
+    }
 
     /// Whether this plan may be committed as `verb`.
     func permits(_ verb: NamingVerb) -> Bool {
@@ -139,7 +183,7 @@ enum NamingVerb: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// What the verb does, in RFC 001 §3.3's terms.
+    /// What the verb does, in plain language.
     var detail: String {
         switch self {
         case .name: "Carve the selected run into a brand-new topic."
@@ -155,16 +199,15 @@ enum NamingVerb: String, CaseIterable, Identifiable {
     /// `Rename` is the one verb structurally unable to alter a topic's extent
     /// (RFC 001 §3.3), so there is nothing for core to preview: the live slug
     /// check is its whole gate. `Unname` moves nodes (each run returns to its home)
-    /// but cannot be previewed by `preview_carve`, so its preview comes from core's
-    /// ownership pass — see `DissolvePreview`.
+    /// and is previewed by core's read-only `preview_unname`.
     var changesExtent: Bool { self != .rename }
 
     /// How this verb's Preview is produced, which is what the pane's Preview button
     /// is gated on.
     enum PreviewSource: Equatable {
-        /// `preview_carve` over the selected run.
+        /// `preview_carve` (for `Name`) or `preview_move` (for `Move`).
         case carve
-        /// `nodeHomes` for the topic being dissolved.
+        /// `preview_unname` for the topic being dissolved.
         case ownership
         /// Nothing to preview: RFC 001 §3.3 says a rename cannot alter extent.
         case none
@@ -237,20 +280,29 @@ enum SlugCheck: Equatable {
     var isUsable: Bool { self == .ok }
 }
 
-/// A dissolve (RFC 001 §3.3 `Unname`) preview: which nodes leave the topic.
-///
-/// `preview_carve` cannot describe an `Unname` — it takes tops and answers about
-/// a carve — and core has no separate preview for one. What core *can* answer is
-/// which nodes a topic owns (`nodeHomes`), so the pane shows exactly that and
-/// says in words that the destinations are core's decision: each run goes back
-/// where it came from, from the signed move ledger. Naming a destination here
-/// would be inventing Layer 2 semantics, which the app is not allowed to do
-/// (AGENTS.md rule 1).
+/// A dissolve (RFC 001 §3.3 `Unname`) preview, directly from core's read-only
+/// `preview_unname` evaluation: which nodes leave the topic and which topics
+/// core's move ledger returns them to (#134 finding 2).
 struct DissolvePreview: Equatable {
     let topic: Data
     let slug: String
-    /// The nodes that leave, from core's ownership pass.
+    /// The nodes that leave, from core's `preview_unname`.
     let members: [Data]
+    /// Destination topic ids receiving those nodes.
+    let destinations: [Data]
+    /// Destination topic slugs, sorted, for human-readable display.
+    let destinationSlugs: [String]
+
+    init(
+        topic: Data, slug: String, members: [Data],
+        destinations: [Data] = [], destinationSlugs: [String] = []
+    ) {
+        self.topic = topic
+        self.slug = slug
+        self.members = members
+        self.destinations = destinations
+        self.destinationSlugs = destinationSlugs
+    }
 }
 
 /// Preview-before-Approve, as state rather than as view order.
@@ -259,13 +311,9 @@ struct DissolvePreview: Equatable {
 /// Approve", and issue #13's acceptance criterion is that the Approve control is
 /// **unreachable** before a Preview has rendered. Making it a rule of the model —
 /// `canCommit` is false unless an answer exists for exactly the current
-/// selection, slug, destination and verb — means a view cannot accidentally
-/// offer it, and a sabotage that removes the gate fails a test rather than
-/// shipping.
-///
-/// An answer also goes **stale**: if any input changes after the preview, it no
-/// longer describes what would be committed (ui-direction §3 "plan_digest
-/// staleness"), so `canCommit` goes false.
+/// selection, slug, destination, verb, room, and graph revision — means a view
+/// cannot accidentally offer it, and a sabotage that removes the gate fails a
+/// test rather than shipping (#134 findings 4 & 5).
 struct CarveFlow: Equatable {
     var verb: NamingVerb = .name {
         didSet { if verb != oldValue { invalidate() } }
@@ -279,12 +327,13 @@ struct CarveFlow: Equatable {
         didSet { if destination != oldValue { invalidate() } }
     }
     /// The topic `Rename` / `Unname` acts on, filled from the run's home or from
-    /// a `WholeTopic` / `TopLevelTopic` refusal's topic.
+    /// a `WholeTopic` / `TopLevelTopic` refusal's topic. Never used as the origin
+    /// of a `Name` or `Move` (#134 finding 6).
     var topic: Data? {
         didSet { if topic != oldValue { invalidate() } }
     }
 
-    /// The last answer core gave for a carve preview, or `nil` before one.
+    /// The last answer core gave for a preview, or `nil` before one.
     private(set) var answer: CarvePreviewAnswer?
     /// The exact tops the answer described.
     private(set) var previewedTops: [Data]?
@@ -295,22 +344,35 @@ struct CarveFlow: Equatable {
     /// The verb the answer described: a preview of `Name` must not unlock
     /// `Move`.
     private(set) var previewedVerb: NamingVerb?
-    /// The dissolve preview, for `Unname`, bound to its topic.
+    /// The room the preview was computed in (#134 finding 4).
+    private(set) var previewedRoom: Data?
+    /// The room graph + partition snapshot the preview was computed against
+    /// (#134 finding 4).
+    private(set) var previewedBasis: RoomGraphBasis?
+    /// The dissolve preview, for `Unname`, bound to its topic, room and basis.
     private(set) var dissolve: DissolvePreview?
 
-    /// Records a carve preview, binding it to the inputs it was computed for.
-    mutating func record(_ answer: CarvePreviewAnswer, tops: [Data]) {
+    /// Records a carve or move preview, binding it to the inputs, room, and
+    /// graph revision it was computed for.
+    mutating func record(
+        _ answer: CarvePreviewAnswer, tops: [Data],
+        room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) {
         self.answer = answer
         previewedTops = tops
         previewedSlug = slug
         previewedDestination = destination
         previewedVerb = verb
+        previewedRoom = room
+        previewedBasis = basis
         dissolve = nil
     }
 
     /// Records a dissolve preview. It sets `topic` itself, so binding it cannot
     /// go stale on the assignment that made it true.
-    mutating func record(_ dissolve: DissolvePreview) {
+    mutating func record(
+        _ dissolve: DissolvePreview, room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) {
         topic = dissolve.topic
         self.dissolve = dissolve
         answer = nil
@@ -318,6 +380,31 @@ struct CarveFlow: Equatable {
         previewedSlug = nil
         previewedDestination = nil
         previewedVerb = .unname
+        previewedRoom = room
+        previewedBasis = basis
+    }
+
+    /// Records a dissolve refusal (such as `TopLevelTopic` from core's
+    /// `preview_unname`) without fabricating a `DissolvePreview` (#134 finding 2).
+    mutating func recordDissolveRefusal(
+        _ refusal: FfiRefusal, topic: Data, room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) {
+        self.topic = topic
+        dissolve = nil
+        answer = .refused(refusal)
+        previewedTops = nil
+        previewedSlug = nil
+        previewedDestination = nil
+        previewedVerb = .unname
+        previewedRoom = room
+        previewedBasis = basis
+    }
+
+    /// Drops only a refusal answer, leaving non-refusal state intact (M1).
+    mutating func clearRefusal() {
+        if case .refused = answer {
+            answer = nil
+        }
     }
 
     /// Drops the answer. Called whenever an input it described changes.
@@ -327,6 +414,8 @@ struct CarveFlow: Equatable {
         previewedSlug = nil
         previewedDestination = nil
         previewedVerb = nil
+        previewedRoom = nil
+        previewedBasis = nil
         dissolve = nil
     }
 
@@ -343,34 +432,65 @@ struct CarveFlow: Equatable {
         return refusal
     }
 
-    /// Whether the answer still describes the current inputs.
-    ///
-    /// This is the single definition of "the preview matches what would be
-    /// committed": a different selection, slug, destination or verb.
-    func isStale(for tops: [Data]) -> Bool {
+    /// Whether the answer still describes the current inputs, room, and graph
+    /// revision (#134 finding 4).
+    func isStale(
+        for tops: [Data], room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) -> Bool {
         guard answer != nil else { return false }
-        return previewedTops != tops || previewedSlug != slug
-            || previewedDestination != destination || previewedVerb != verb
+        if previewedTops != tops || previewedSlug != slug
+            || previewedDestination != destination || previewedVerb != verb {
+            return true
+        }
+        if let previewedRoom, previewedRoom != room { return true }
+        if let previewedBasis, previewedBasis != basis { return true }
+        return false
+    }
+
+    /// Whether a recorded dissolve preview has gone stale (#134 finding 4).
+    func isDissolveStale(
+        for topic: Data, room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) -> Bool {
+        guard let dissolve else { return false }
+        if dissolve.topic != topic || previewedVerb != .unname { return true }
+        if let previewedRoom, previewedRoom != room { return true }
+        if let previewedBasis, previewedBasis != basis { return true }
+        return false
     }
 
     /// The one gate for `Name` / `Move`: a commit is reachable only with a `Plan`
-    /// that matches the current selection, slug and destination, and that the
-    /// current verb may apply (a `Name` cannot take a whole topic). No preview, a
-    /// refusal and a stale plan are all unreachable — exactly what the acceptance
-    /// criterion asks for.
-    ///
-    /// It reads `isStale` rather than repeating the comparisons, so the rule
-    /// that a plan must describe its inputs has one definition.
-    func canCommit(for tops: [Data]) -> Bool {
-        guard let plan, !isStale(for: tops) else { return false }
-        return plan.permits(verb)
+    /// that matches the current selection, slug, destination, room, and graph
+    /// revision, that the current verb permits, and whose required verb inputs
+    /// are present and valid (#134 findings 4 & 5).
+    func canCommit(
+        for tops: [Data], room: Data? = nil, basis: RoomGraphBasis? = nil,
+        slugCheck: SlugCheck? = nil, availableDestinations: Set<Data>? = nil
+    ) -> Bool {
+        guard let plan, !isStale(for: tops, room: room, basis: basis) else { return false }
+        guard plan.permits(verb) else { return false }
+        switch verb {
+        case .name:
+            guard !slug.isEmpty else { return false }
+            if let slugCheck { return slugCheck.isUsable }
+            return true
+        case .move:
+            guard let dest = destination, dest != plan.home else { return false }
+            if let availableDestinations { return availableDestinations.contains(dest) }
+            return true
+        case .rename, .unname:
+            return false
+        }
     }
 
-    /// The gate for `Unname`: a dissolve preview for exactly this topic. A
-    /// dissolve cannot be previewed by `preview_carve`, so its preview is the
-    /// member list core's ownership pass reports.
-    func canDissolve(_ topic: Data) -> Bool {
-        previewedVerb == .unname && dissolve?.topic == topic && !(dissolve?.members.isEmpty ?? true)
+    /// The gate for `Unname`: a non-stale dissolve preview for exactly this
+    /// topic, room, and graph revision (#134 findings 2 & 4).
+    func canDissolve(
+        _ topic: Data, room: Data? = nil, basis: RoomGraphBasis? = nil
+    ) -> Bool {
+        previewedVerb == .unname
+            && dissolve?.topic == topic
+            && !isDissolveStale(for: topic, room: room, basis: basis)
+            && !(dissolve?.members.isEmpty ?? true)
     }
 
     /// The gate for `Rename`: no preview (RFC 001 §3.3 — a rename cannot alter
@@ -432,36 +552,48 @@ struct DepartureStub: Identifiable, Equatable {
         }
     }
 
-    /// The second line: what Undo would do, or why it cannot be reversed.
+    /// The second line: what Undo would do, or `nil` when no Undo is offered.
     var undoNote: String? {
-        guard let undo else {
-            return kind == .dissolved
-                ? "A dissolve cannot be undone: its runs went to different topics, and rebuilding it "
-                    + "would make a new topic rather than restore this one."
-                : nil
-        }
-        return undo.title
+        undo?.title
     }
+}
+
+/// One run that left a dissolved topic, captured so Undo can verify each run's
+/// home and exact membership before restoring the topic (#134 finding 10).
+struct DissolveRunPlan: Equatable {
+    /// Topic this run returned to when the carved topic was dissolved.
+    let destination: Data
+    /// Minimal run root(s) in `destination` that re-carve this run.
+    let tops: [Data]
+    /// Exact topology nodes that belonged to this run before dissolve.
+    let expectedNodes: [Data]
 }
 
 /// How to reverse a committed naming operation (ui-direction §4, "Reversible
 /// provenance").
 ///
-/// Only inverses that exist are offered. RFC 001 §3.3 makes `Name` reversible by
-/// `Unname` and `Move` reversible by a `Move` back (it rejoins by inheritance, so
-/// the pair is lossless); `Rename` by a `Rename` back. A dissolved topic has **no**
-/// inverse: its runs fanned out to several homes and rebuilding it would need a
-/// fresh topic id and one `Name` per run, so the stub says so instead of offering
-/// a button that would quietly make a different topic.
+/// Every verb carries a verified inverse:
+/// - `Name` → `Unname` of the created topic.
+/// - `Move` (source survived) → `Move` back to the source topic.
+/// - `Move` (emptied carved source deleted) → `Name` recreating that exact
+///   source `TopicId` and slug after verifying the run has not changed (#134 #7).
+/// - `Rename` → `Rename` back to the previous slug.
+/// - `Unname` → verified restoration of the exact `TopicId`, slug, and every
+///   run (including multi-source runs), refused with zero mutation if any
+///   intervening edit changed a run's membership or home (#134 #10).
 enum UndoPlan: Equatable {
     case unname(topic: Data)
     case move(tops: [Data], destination: Data)
+    case recreateMovedTopic(topic: Data, tops: [Data], slug: String, expectedNodes: [Data])
+    case restoreDissolved(topic: Data, slug: String, runs: [DissolveRunPlan], expectedNodes: [Data])
     case rename(topic: Data, slug: String)
 
     var title: String {
         switch self {
         case .unname: "Undo dissolves the new topic"
         case .move: "Undo moves the run back"
+        case let .recreateMovedTopic(_, _, slug, _): "Undo restores #\(slug)"
+        case let .restoreDissolved(_, slug, _, _): "Undo restores #\(slug)"
         case .rename: "Undo restores the old name"
         }
     }

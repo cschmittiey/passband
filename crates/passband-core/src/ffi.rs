@@ -904,6 +904,59 @@ pub enum FfiCarvePreview {
     },
 }
 
+/// The result of a read-only `Move` preview (RFC 001 §3.3, #151).
+///
+/// Evaluated by running `passband_dag::move_run` on a cloned snapshot of the
+/// Space's state — the exact same canonical DAG move evaluation a commit runs,
+/// with zero persisted mutation. Unlike [`FfiCarvePreview`] (which models
+/// `Name`), a `Move` may relocate a whole topic or a parentless-root run, checks
+/// destination existence, and reports whether a carved source topic would be
+/// consumed.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMovePreview {
+    /// The move would succeed.
+    Plan {
+        /// 16-byte topic the run currently lives in.
+        home: Vec<u8>,
+        /// 32-byte id of the run's root.
+        run_root: Vec<u8>,
+        /// 16-byte destination topic id.
+        destination: Vec<u8>,
+        /// 32-byte ids of every node whose home changes (empty if already home).
+        nodes: Vec<Vec<u8>>,
+        /// Whether moving this run empties and consumes a carved source topic.
+        source_consumed: bool,
+    },
+    /// The move would be refused by `passband_dag::move_run`.
+    Refused {
+        /// The decoded refusal.
+        refusal: FfiRefusal,
+    },
+}
+
+/// The result of a read-only `Unname` (dissolve) preview (RFC 001 §3.3).
+///
+/// Evaluated by running `passband_dag::unname` on a cloned snapshot of the
+/// Space's state so shells never duplicate the `TopLevelTopic` or move-ledger
+/// destination rules (AGENTS.md rule 2).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDissolvePreview {
+    /// The dissolve would succeed.
+    Plan {
+        /// 16-byte topic id being dissolved.
+        topic: Vec<u8>,
+        /// 32-byte ids of every topology node leaving this topic, in stable id order.
+        nodes: Vec<Vec<u8>>,
+        /// 16-byte ids of every destination topic receiving nodes, in stable id order.
+        destinations: Vec<Vec<u8>>,
+    },
+    /// The dissolve would be refused by `passband_dag::unname`.
+    Refused {
+        /// The decoded refusal.
+        refusal: FfiRefusal,
+    },
+}
+
 /// One naming operation a shell can request (RFC 001 §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiNamingOp {
@@ -1287,6 +1340,96 @@ impl PassbandCore {
             Err(refusal) => FfiCarvePreview::Refused {
                 refusal: refusal.into(),
             },
+        })
+    }
+
+    /// Read-only `Move` preview over `tops` and `destination` (RFC 001 §3.3, #151).
+    ///
+    /// Runs `passband_dag::move_run` on a cloned snapshot of the Space's state
+    /// without touching the cache, returning the affected nodes, whether the
+    /// carved source topic would be consumed, or the exact typed refusal (such
+    /// as `UnknownTopic`, `StrandedReply`, or `DisconnectedRun`). Does not
+    /// inherit `Name`'s `WholeTopic` or `ParentlessRoot` refusals.
+    ///
+    /// # Errors
+    /// [`FfiError`] on malformed ids or a bad cache.
+    pub fn preview_move(
+        &self,
+        space: Vec<u8>,
+        tops: Vec<Vec<u8>>,
+        destination: Vec<u8>,
+    ) -> Result<FfiMovePreview, FfiError> {
+        let space_id = space_of(&space)?;
+        let tops = node_ids(&tops)?;
+        let dest_id = topic_of(&destination)?;
+        let state = self.core()?.cache().space_state(space_id)?;
+        let mut simulated = state.clone();
+        let ctx = passband_dag::OpContext::new(PrincipalId([0; 32]), 0);
+        if let Err(refusal) = passband_dag::move_run(&mut simulated, &tops, dest_id, ctx) {
+            return Ok(FfiMovePreview::Refused {
+                refusal: refusal.into(),
+            });
+        }
+        let plan = match passband_dag::carve::solve(&state, &tops) {
+            Ok(plan) => plan,
+            Err(refusal) => {
+                return Ok(FfiMovePreview::Refused {
+                    refusal: refusal.into(),
+                });
+            },
+        };
+        let nodes = if dest_id == plan.home {
+            Vec::new()
+        } else {
+            plan.nodes.iter().map(|id| id.0.to_vec()).collect()
+        };
+        let source_consumed = !simulated.topics.contains_key(&plan.home);
+        Ok(FfiMovePreview::Plan {
+            home: plan.home.as_bytes().to_vec(),
+            run_root: plan.run_root.0.to_vec(),
+            destination: dest_id.as_bytes().to_vec(),
+            nodes,
+            source_consumed,
+        })
+    }
+
+    /// Read-only `Unname` (dissolve) preview for `topic` (RFC 001 §3.3).
+    ///
+    /// Runs `passband_dag::unname` on a cloned snapshot of the Space's state
+    /// without touching the cache, returning the nodes leaving and their
+    /// move-ledger destinations, or the exact typed refusal (such as
+    /// `TopLevelTopic` or `UnknownTopic`).
+    ///
+    /// # Errors
+    /// [`FfiError`] on malformed ids or a bad cache.
+    pub fn preview_unname(
+        &self,
+        space: Vec<u8>,
+        topic: Vec<u8>,
+    ) -> Result<FfiDissolvePreview, FfiError> {
+        let space_id = space_of(&space)?;
+        let topic_id = topic_of(&topic)?;
+        let state = self.core()?.cache().space_state(space_id)?;
+        let before = passband_dag::ownership::resolve(&state);
+        let mut simulated = state.clone();
+        if let Err(refusal) = passband_dag::unname(&mut simulated, topic_id) {
+            return Ok(FfiDissolvePreview::Refused {
+                refusal: refusal.into(),
+            });
+        }
+        let after = passband_dag::ownership::resolve(&simulated);
+        let members = before.members(topic_id);
+        let destinations: std::collections::BTreeSet<TopicId> = members
+            .iter()
+            .filter_map(|node| after.home.get(node).copied())
+            .collect();
+        Ok(FfiDissolvePreview::Plan {
+            topic: topic_id.as_bytes().to_vec(),
+            nodes: members.iter().map(|id| id.0.to_vec()).collect(),
+            destinations: destinations
+                .iter()
+                .map(|id| id.as_bytes().to_vec())
+                .collect(),
         })
     }
 
