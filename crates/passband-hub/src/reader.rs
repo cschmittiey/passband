@@ -336,7 +336,24 @@ impl Reader {
     /// # Errors
     /// As [`Self::node_bytes`].
     pub async fn envelope_bytes(&self, node: NodeId) -> Result<Option<ServedNode>, ReaderError> {
-        let Some((space, envelope, _)) = self.store.stored_wire(node).await? else {
+        let stored = self.store.stored_wire(node).await?;
+        if let Some((space, envelope, _)) = stored {
+            match self.public_space(space).await {
+                Ok(()) => {},
+                Err(ReaderError::NotFound) => return Ok(None),
+                Err(other) => return Err(other),
+            }
+            return Ok(Some(ServedNode {
+                space,
+                wire_node: wire_node_cbor(&envelope, None),
+                // Always present-or-purged: the header-only form never varies.
+                purged: true,
+            }));
+        }
+        // A governance-chain node is stored apart from `dag_nodes`; serve its
+        // header-only form too, so `/v1/nodes/{node}` and its `/envelope` pair
+        // agree on which public nodes exist (RFC 008 §4.1.1, REQ-RDR-03/09).
+        let Some((space, envelope)) = self.store.governance_node_envelope(node).await? else {
             return Ok(None);
         };
         match self.public_space(space).await {
@@ -347,7 +364,6 @@ impl Reader {
         Ok(Some(ServedNode {
             space,
             wire_node: wire_node_cbor(&envelope, None),
-            // Always present-or-purged: the header-only form never varies.
             purged: true,
         }))
     }

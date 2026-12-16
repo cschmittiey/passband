@@ -189,6 +189,90 @@ impl HubStore {
         Ok(())
     }
 
+    /// Commits `nodes` as `space`'s governance chain and installs `head`, all
+    /// under one Space write lock and one transaction.
+    ///
+    /// The stored-prefix check, the chain write and the head-pointer update are
+    /// atomic: a failure part-way can never leave a chain stored without its
+    /// head, and two concurrent extending imports serialize so a longer chain
+    /// cannot carry a regressed head. Replaying an older or identical prefix
+    /// never truncates the chain or rolls the head back (`REQ-SYN-09`). An
+    /// identical chain whose head pointer is missing or lags inside the chain
+    /// gets its chain-derived `head` installed, so an ordinary retry repairs
+    /// that state.
+    ///
+    /// Storage only: the caller owns chain verification (RFC 002 §4).
+    ///
+    /// # Errors
+    /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure.
+    pub async fn commit_governance_chain(
+        &self,
+        space: SpaceId,
+        nodes: &[GovernanceChainNode],
+        head: Option<NodeId>,
+    ) -> Result<(), StoreError> {
+        let mut write = self.write_space(space).await?;
+        write.require_visibility(false)?;
+        write.require_active().await?;
+        let stored: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT node_id FROM governance_nodes WHERE space_id = $1 ORDER BY seq",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *write.tx)
+        .await?;
+        let stored_ids: Vec<NodeId> = stored
+            .into_iter()
+            .map(id_from_row)
+            .collect::<Result<_, _>>()?;
+        let accepted_ids: Vec<NodeId> = nodes
+            .iter()
+            .map(|node| node_id(&node.wire.envelope))
+            .collect();
+        let extends = accepted_ids.len() > stored_ids.len()
+            && accepted_ids.get(..stored_ids.len()) == Some(stored_ids.as_slice());
+        let recover_head = accepted_ids == stored_ids
+            && head.is_some()
+            && head != write.head()
+            && write
+                .head()
+                .is_none_or(|current| accepted_ids.contains(&current));
+        if !extends && !recover_head {
+            return Ok(());
+        }
+        if extends {
+            for (index, node) in nodes.iter().enumerate() {
+                let id = node_id(&node.wire.envelope);
+                let seq = i64::try_from(index).map_err(|_| StoreError::InvalidRow("chain seq"))?;
+                let approvals = canonical_cbor(&node.approvals);
+                sqlx::query(
+                    "INSERT INTO governance_nodes
+                        (space_id, node_id, seq, wire_cbor, approvals_cbor)
+                     VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (space_id, node_id) DO UPDATE SET
+                        seq = EXCLUDED.seq,
+                        wire_cbor = EXCLUDED.wire_cbor,
+                        approvals_cbor = EXCLUDED.approvals_cbor",
+                )
+                .bind(space.0.as_slice())
+                .bind(id.0.as_slice())
+                .bind(seq)
+                .bind(canonical_cbor(&node.wire))
+                .bind(approvals)
+                .execute(&mut *write.tx)
+                .await?;
+            }
+        }
+        if let Some(head) = head {
+            sqlx::query("UPDATE spaces SET governance_head = $2 WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .bind(head.0.as_slice())
+                .execute(&mut *write.tx)
+                .await?;
+        }
+        write.tx.commit().await?;
+        Ok(())
+    }
+
     /// This Space's stored governance chain, genesis first. Empty when no chain
     /// has been stored.
     ///
@@ -244,6 +328,22 @@ impl HubStore {
                 .map_err(|_| StoreError::InvalidRow("governance chain space ID"))?,
         );
         Ok(Some((space, wire)))
+    }
+
+    /// A governance-chain node's canonical envelope bytes and the Space whose
+    /// chain it belongs to, for the header-only `/envelope` URL.
+    ///
+    /// # Errors
+    /// A stored atom that will not decode, or a database failure.
+    pub async fn governance_node_envelope(
+        &self,
+        node: NodeId,
+    ) -> Result<Option<(SpaceId, Vec<u8>)>, StoreError> {
+        let Some((space, wire)) = self.governance_node_wire(node).await? else {
+            return Ok(None);
+        };
+        let wire = decode_wire_node(&wire)?;
+        Ok(Some((space, canonical_cbor(&wire.envelope))))
     }
 }
 

@@ -3162,4 +3162,404 @@ async fn policy_chain_walks_a_rotated_steward_keyset(pool: PgPool) {
         .is_err(),
         "the head's single approval does not reach the genesis 2-of-2 quorum"
     );
+
+    // A broken parent link, exercised through the guest walk rather than the
+    // anonymous-copy anchor check: drop the MIDDLE link (the successor) while
+    // keeping the genesis anchor and the head. The remaining chain is
+    // [genesis, head], where the head still names the successor as its parent,
+    // so the walk must fail specifically on the link check ("does not link"),
+    // not on the anchor check and not on a missing approval.
+    let mut broken_link = policy.clone();
+    broken_link.governance_chain.remove(1);
+    assert_eq!(broken_link.governance_chain.len(), 2);
+    let error = verify_served_policy_chain(&broken_link, &evidence)
+        .expect_err("a chain whose parent link is broken must not verify");
+    assert!(
+        error.contains("does not link"),
+        "expected the parent-link failure, got: {error}"
+    );
+
+    // Dropping the anchor is the *other* failure the round-2 test already
+    // covered; keep it distinct from the broken link.
+    let mut unanchored = policy.clone();
+    unanchored.governance_chain.remove(0);
+    let error = verify_served_policy_chain(&unanchored, &evidence)
+        .expect_err("a chain that does not start at the sentinel-space genesis must not verify");
+    assert!(
+        error.contains("genesis is not the Space's sentinel-space anchor"),
+        "expected the anchor failure, got: {error}"
+    );
+}
+
+// r[verify req-rdr-06+2]
+#[sqlx::test(migrations = false)]
+async fn accepted_governance_chain_persists_the_verified_wire_bytes(pool: PgPool) {
+    // Round-2 finding 1: verification rejects an invalid-signature clone and
+    // accepts the genuine same-ID successor (NodeId excludes the signature), but
+    // storage used to re-select by NodeId and persist the clone. The bytes
+    // `/policy` serves must be the verified candidate's, for both a duplicated
+    // successor and a duplicated genesis anchor.
+    use common::seed::{Identity, LogVerifier, governance_seed, governance_successor};
+    use passband_hub::agents::GrantBook;
+    use passband_hub::http::{HttpState, router};
+    use passband_hub::seed::{GrantAdmission, NoBlobs, accept_import};
+    use passband_hub::version::BuildInfo;
+    use passband_proto::{Capability, ImportSeed};
+
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let identity = Identity::new(31);
+    let verifier = LogVerifier::new(vec![identity.state.clone()]);
+    let genesis = governance_seed(&identity);
+    let space = genesis.space;
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let (successor, approval) = governance_successor(&identity, &genesis);
+    let successor_id = passband_proto::node_id(&successor.envelope);
+
+    // Clones with a corrupted author signature but the SAME NodeId (NodeId
+    // covers the signature-independent envelope + payload digest, not the
+    // signature bytes themselves), placed before the genuine nodes so a
+    // re-lookup by id would pick them.
+    let mut bad_genesis = genesis.nodes[0].clone();
+    let mut sig = match bad_genesis.envelope.signature {
+        passband_proto::Signature::Ed25519(bytes) => bytes,
+        other => panic!("expected Ed25519 genesis signature, got {other:?}"),
+    };
+    sig[0] ^= 0x01;
+    bad_genesis.envelope.signature = passband_proto::Signature::Ed25519(sig);
+    let mut bad_successor = successor.clone();
+    let mut sig = match bad_successor.envelope.signature {
+        passband_proto::Signature::Ed25519(bytes) => bytes,
+        other => panic!("expected Ed25519 successor signature, got {other:?}"),
+    };
+    sig[0] ^= 0x01;
+    bad_successor.envelope.signature = passband_proto::Signature::Ed25519(sig);
+    assert_eq!(
+        passband_proto::node_id(&bad_successor.envelope),
+        successor_id
+    );
+    assert_eq!(
+        passband_proto::node_id(&bad_genesis.envelope),
+        genesis.genesis
+    );
+    assert_ne!(
+        canonical_cbor(&bad_successor),
+        canonical_cbor(&successor),
+        "the forged copy carries different signed bytes"
+    );
+
+    let mut book = GrantBook::new(space, [identity.id()]);
+    book.admit(
+        common::capability_grant(
+            identity.id(),
+            &identity.device,
+            identity.id(),
+            space,
+            &[Capability::Post, Capability::ManageCapabilities],
+        ),
+        &common::seed::device_resolver(&identity.state),
+        &passband_crypto::NoAdmissionEvidence,
+        common::T0 + 10,
+    )
+    .unwrap();
+    let authors = common::Authors(Default::default());
+    let admission = GrantAdmission::new(&book, &authors, common::T0 + 1_000);
+
+    let seed = ImportSeed {
+        nodes: vec![],
+        naming_ops: vec![],
+        key_logs: vec![identity.log().clone()],
+        records: vec![genesis.approvals[0].clone(), approval],
+        // Forged clones first: bad genesis, then the genuine anchor; bad
+        // successor, then the genuine successor.
+        governance_nodes: vec![
+            bad_genesis,
+            genesis.nodes[0].clone(),
+            bad_successor,
+            successor.clone(),
+        ],
+        blobs: vec![],
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.governance_chain,
+        vec![genesis.genesis, successor_id]
+    );
+    assert_eq!(outcome.governance_head, Some(successor_id));
+
+    let http = router(HttpState {
+        store: store.clone(),
+        build: BuildInfo {
+            version: "test",
+            commit: "0".repeat(40),
+        },
+        source: None,
+    });
+    let policy: BoardPolicy = body(
+        get(
+            &http,
+            &format!("/v1/spaces/{}/policy", space.to_hex()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(policy.governance_chain.len(), 2);
+
+    // The served genesis bytes are the genuine anchor's, and the served head
+    // bytes are the genuine successor's — not either same-ID forged clone.
+    let served_genesis =
+        passband_proto::decode_wire_node(&policy.governance_chain[0].wire_node).unwrap();
+    let served_head =
+        passband_proto::decode_wire_node(&policy.governance_chain[1].wire_node).unwrap();
+    assert_eq!(
+        served_genesis.envelope.signature, genesis.nodes[0].envelope.signature,
+        "the served genesis carries the verified signature, not the clone's"
+    );
+    assert_eq!(
+        served_head.envelope.signature, successor.envelope.signature,
+        "the served head carries the verified signature, not the clone's"
+    );
+
+    // And the authority is StewardSigned, not a `[0]` produced by the clone.
+    match &policy.authority {
+        passband_proto::PolicyAuthority::StewardSigned { approvals } => {
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].steward, identity.id());
+        },
+        passband_proto::PolicyAuthority::Unverified => {
+            panic!("verified bytes must yield StewardSigned, not [0]")
+        },
+    }
+    let evidence = fetch_policy_evidence(&http, &policy).await;
+    let (walked_head, links) = verify_served_policy_chain(&policy, &evidence)
+        .expect("the served chain must verify from its genesis anchor");
+    assert_eq!(walked_head, successor_id);
+    assert_eq!(links, 2);
+}
+
+// r[verify req-rdr-06+2]
+#[sqlx::test(migrations = false)]
+async fn a_retried_seed_repairs_a_missing_head_and_an_atomic_import_lands_both(pool: PgPool) {
+    // Round-2 finding 2: chain and head installation must be atomic, and an
+    // ordinary retry of the identical seed must repair a chain-only state
+    // (chain stored, head pointer missing) so `/policy` recovers.
+    use common::seed::{Identity, LogVerifier, governance_seed, governance_successor};
+    use passband_hub::agents::GrantBook;
+    use passband_hub::http::{HttpState, router};
+    use passband_hub::seed::{GrantAdmission, NoBlobs, accept_import};
+    use passband_hub::version::BuildInfo;
+    use passband_proto::{Capability, ImportSeed};
+
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let identity = Identity::new(41);
+    let verifier = LogVerifier::new(vec![identity.state.clone()]);
+    let genesis = governance_seed(&identity);
+    let space = genesis.space;
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let (successor, approval) = governance_successor(&identity, &genesis);
+    let successor_id = passband_proto::node_id(&successor.envelope);
+
+    let mut book = GrantBook::new(space, [identity.id()]);
+    book.admit(
+        common::capability_grant(
+            identity.id(),
+            &identity.device,
+            identity.id(),
+            space,
+            &[Capability::Post, Capability::ManageCapabilities],
+        ),
+        &common::seed::device_resolver(&identity.state),
+        &passband_crypto::NoAdmissionEvidence,
+        common::T0 + 10,
+    )
+    .unwrap();
+    let authors = common::Authors(Default::default());
+    let admission = GrantAdmission::new(&book, &authors, common::T0 + 1_000);
+
+    let seed = ImportSeed {
+        nodes: vec![],
+        naming_ops: vec![],
+        key_logs: vec![identity.log().clone()],
+        records: vec![genesis.approvals[0].clone(), approval],
+        governance_nodes: vec![genesis.nodes[0].clone(), successor.clone()],
+        blobs: vec![],
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(outcome.governance_head, Some(successor_id));
+
+    // Simulate the pre-atomicity failure state: the chain committed but the
+    // head pointer never installed (chain-only).
+    sqlx::query("UPDATE spaces SET governance_head = NULL WHERE space_id = $1")
+        .bind(space.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let http = router(HttpState {
+        store: store.clone(),
+        build: BuildInfo {
+            version: "test",
+            commit: "0".repeat(40),
+        },
+        source: None,
+    });
+    let policy_uri = format!("/v1/spaces/{}/policy", space.to_hex());
+    assert_eq!(
+        get(&http, &policy_uri, None).await.status(),
+        StatusCode::NOT_FOUND,
+        "chain-only state has no policy document yet"
+    );
+
+    // Retrying the identical seed repairs the head from the stored chain and
+    // `/policy` recovers both authority and the served chain.
+    let retried = accept_import(&store, space, &verifier, &admission, &seed, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(
+        retried.governance_head,
+        Some(successor_id),
+        "an ordinary retry repairs the missing head: {retried:?}"
+    );
+    assert_eq!(
+        store.governance_chain(space).await.unwrap().len(),
+        2,
+        "the repair does not duplicate the chain"
+    );
+    let policy: BoardPolicy = body(get(&http, &policy_uri, None).await).await;
+    assert_eq!(policy.governance_head, successor_id);
+    assert_eq!(policy.governance_chain.len(), 2);
+    assert!(matches!(
+        policy.authority,
+        passband_proto::PolicyAuthority::StewardSigned { .. }
+    ));
+
+    // A longer chain extending the stored one installs the newer head.
+    let mut book2 = GrantBook::new(space, [identity.id()]);
+    book2
+        .admit(
+            common::capability_grant(
+                identity.id(),
+                &identity.device,
+                identity.id(),
+                space,
+                &[Capability::Post, Capability::ManageCapabilities],
+            ),
+            &common::seed::device_resolver(&identity.state),
+            &passband_crypto::NoAdmissionEvidence,
+            common::T0 + 10,
+        )
+        .unwrap();
+    let admission2 = GrantAdmission::new(&book2, &authors, common::T0 + 1_000);
+    let (head2, head2_approvals) = common::seed::governance_link(common::seed::GovernanceLink {
+        author: &identity,
+        space,
+        parent: successor_id,
+        stewards: &[&identity],
+        threshold: 1,
+        nonce: 0xAB,
+        active_hub: "https://hub2.example",
+        approvers: &[&identity],
+    });
+    let head2_id = passband_proto::node_id(&head2.envelope);
+    let longer = ImportSeed {
+        records: vec![
+            genesis.approvals[0].clone(),
+            seed.records[1].clone(),
+            head2_approvals[0].clone(),
+        ],
+        governance_nodes: vec![genesis.nodes[0].clone(), successor.clone(), head2.clone()],
+        ..seed.clone()
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission2, &longer, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(outcome.governance_head, Some(head2_id));
+    let policy: BoardPolicy = body(get(&http, &policy_uri, None).await).await;
+    assert_eq!(policy.governance_head, head2_id);
+    assert_eq!(policy.governance_chain.len(), 3);
+}
+
+// Governance-node permalink/envelope agreement (RFC 008 §4.1.1 endpoint pair).
+#[sqlx::test(migrations = false)]
+async fn governance_node_permalink_and_envelope_agree(pool: PgPool) {
+    // Round-2 finding 3: `/v1/nodes/{node}` served a chain node (200) while
+    // `/v1/nodes/{node}/envelope` answered the cacheable absence 404. The pair
+    // must agree for both the genesis anchor and an in-space successor, and the
+    // envelope must be the immutable header-only `WireNode` of the exact bytes.
+    let (store, fixture) = loaded(&pool).await;
+    let app = app(&store);
+    let genesis_id = NodeId(fixture.space.0);
+    let head_id = passband_proto::node_id(&fixture.policy_signed.0.envelope);
+    for (label, id, full_bytes) in [
+        ("genesis", genesis_id, fixture.genesis_bytes()),
+        ("head", head_id, fixture.governance_bytes()),
+    ] {
+        let node = get(&app, &format!("/v1/nodes/{}", id.to_hex()), None).await;
+        assert_eq!(
+            node.status(),
+            StatusCode::OK,
+            "{label}: /v1/nodes/{{node}} must serve a governance chain node"
+        );
+        assert_eq!(
+            node.headers()[header::CACHE_CONTROL],
+            PURGEABLE_CACHE_CONTROL,
+            "{label}: the full-node URL stays revalidating"
+        );
+        let node_bytes = node.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(node_bytes.as_ref(), full_bytes.as_slice());
+
+        let envelope = get(&app, &format!("/v1/nodes/{}/envelope", id.to_hex()), None).await;
+        assert_eq!(
+            envelope.status(),
+            StatusCode::OK,
+            "{label}: /v1/nodes/{{node}}/envelope must agree with the full-node URL"
+        );
+        assert_eq!(
+            envelope.headers()[header::CACHE_CONTROL],
+            IMMUTABLE_CACHE_CONTROL,
+            "{label}: the envelope URL is immutable"
+        );
+        let etag = header_of(&envelope, header::ETAG);
+        let envelope_bytes = envelope.into_body().collect().await.unwrap().to_bytes();
+        let wire: passband_proto::WireNode =
+            passband_proto::decode_wire_node(&envelope_bytes).expect("header-only wire node");
+        assert!(
+            wire.payload.is_none(),
+            "{label}: envelope has payload: null"
+        );
+        let full: passband_proto::WireNode =
+            passband_proto::decode_wire_node(&full_bytes).expect("full wire node");
+        assert_eq!(
+            wire.envelope, full.envelope,
+            "{label}: the envelope is the full node's exact signed envelope"
+        );
+        assert_eq!(
+            passband_proto::node_id(&wire.envelope),
+            id,
+            "{label}: node id round-trips"
+        );
+        // The immutable envelope answers 304 to its own ETag.
+        let again = get(
+            &app,
+            &format!("/v1/nodes/{}/envelope", id.to_hex()),
+            Some(&etag),
+        )
+        .await;
+        assert_eq!(
+            again.status(),
+            StatusCode::NOT_MODIFIED,
+            "{label}: envelope revalidates to 304"
+        );
+    }
 }
