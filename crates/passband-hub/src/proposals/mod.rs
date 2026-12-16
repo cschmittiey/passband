@@ -12,10 +12,8 @@
 //! # Identity
 //!
 //! A Proposal is a Layer 1 node, so its id is the envelope's `NodeId`
-//! (RFC 005 §4). The embedded `ProposalPayload.proposal_id` sits inside the
-//! bytes that `NodeId` hashes, so no producer can fill it honestly yet
-//! (issue #60). The engine therefore never reads it: whichever way #60
-//! resolves, the envelope id is the identity.
+//! (RFC 005 §4). `ProposalPayload` carries no `proposal_id` field, so the
+//! engine derives the identity from the verified envelope alone.
 //!
 //! # Execution
 //!

@@ -117,7 +117,6 @@ pub fn post(body: &str) -> PostPayload {
 
 pub fn proposal() -> ProposalPayload {
     ProposalPayload {
-        proposal_id: node_id(0x30),
         target_space: space(),
         summary: "which codec should the fixture use?".into(),
         action: ProposedAction::Poll {

@@ -299,10 +299,6 @@ impl<T: GovernanceTransport> McpServer<T> {
             .ok_or_else(|| ToolError::invalid("`action` is required"))
             .and_then(parse_action)?;
         let payload = ProposalPayload {
-            // `proposal_id` sits inside the bytes its own `NodeId` hashes, so
-            // no producer can fill it honestly; the Hub keys on the envelope
-            // id and ignores this field (#60).
-            proposal_id: NodeId([0; 32]),
             target_space: space,
             summary: summary.to_owned(),
             action,

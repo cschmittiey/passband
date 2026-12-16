@@ -318,10 +318,6 @@ impl World {
         nonce: u128,
     ) -> (passband_proto::WireNode, ProposalPayload) {
         let payload = ProposalPayload {
-            // A placeholder: `proposal_id` sits inside the bytes its own `NodeId`
-            // hashes, so no producer can fill it honestly yet (#60). The engine keys on
-            // the envelope id, which is what these tests assert against.
-            proposal_id: NodeId([0; 32]),
             target_space: SPACE,
             summary: "tidy the tangent".into(),
             action,
