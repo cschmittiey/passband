@@ -38,7 +38,9 @@
 //! * `labels/` — 150 records: `Inform`, `Warn`, `Blur`, `Collapse`, `Hide`, one
 //!   retracted, one expired, one hybrid-signed, with each record's scheme
 //!   recorded, because that one input moves the board by ~485 KiB.
-//! * `policy_signed/` — the in-Space head and the
+//! * `policy_genesis/` — the genesis governance anchor, signed in the all-zero
+//!   sentinel Space; its `NodeId` derives `space_public/space_id.hex`.
+//! * `policy_signed/` — the in-Space head (parented on the genesis) and the
 //!   approval reaching quorum.
 //! * `policy_unsigned/` — the same head, no approvals (`authority: [0]`).
 
@@ -62,9 +64,10 @@ pub const AUTHORS: usize = 38;
 /// How many labels the fixture carries (RFC 008 §4.1.1 composition).
 pub const LABELS: usize = 150;
 
-/// The public Space.
-pub const PUBLIC_SPACE: SpaceId = SpaceId([0xA1; 32]);
-/// The unlisted Space, reusing `PUBLIC_SPACE`'s slugs and one node body.
+/// The unlisted Space, reusing the public Space's slugs and one node body.
+///
+/// The public Space's identity is **not** a constant: it is the `NodeId` of the
+/// governance genesis anchor, derived at load time (`REQ-CRY-12`).
 pub const UNLISTED_SPACE: SpaceId = SpaceId([0xA2; 32]);
 /// The E2EE Space: ciphertext only, never a plaintext DAG.
 pub const E2EE_SPACE: SpaceId = SpaceId([0xA3; 32]);
@@ -184,6 +187,10 @@ pub struct Tier1Fixture {
     pub dir: PathBuf,
     /// 38 principals, in `PrincipalId` order (the artifact's directory order).
     pub authors: Vec<Author>,
+    /// The public Space's identity, **derived from its genesis governance
+    /// node** (`SpaceId := SpaceId(NodeId(genesis).0)`, RFC 002 §4 /
+    /// `REQ-CRY-12`) and cross-checked against `space_public/space_id.hex`.
+    pub space: SpaceId,
     /// The public Space's 500 posts in **stream order** (oldest first), as the
     /// artifact's `stream_order` file records it.
     pub posts: Vec<WireNode>,
@@ -203,6 +210,9 @@ pub struct Tier1Fixture {
     pub ciphertext: Vec<Vec<u8>>,
     /// Every label, in the artifact's order.
     pub labels: Vec<FixtureLabel>,
+    /// The governance chain's genesis anchor (signed in the all-zero sentinel
+    /// Space) and its founding approvals.
+    pub policy_genesis: (WireNode, Vec<SignedRecord>),
     /// The signed policy: the in-Space governance head and the approval reaching
     /// quorum.
     pub policy_signed: (WireNode, Vec<SignedRecord>),
@@ -233,6 +243,11 @@ impl Tier1Fixture {
 
     pub fn governance_bytes(&self) -> Vec<u8> {
         read(&self.dir, "policy_signed/governance.cbor").expect("sealed governance bytes")
+    }
+
+    /// The genesis governance node's exact sealed bytes.
+    pub fn genesis_bytes(&self) -> Vec<u8> {
+        read(&self.dir, "policy_genesis/governance.cbor").expect("sealed genesis bytes")
     }
 
     /// The label scheme inputs, as `REQ-RDR-10` requires them to be recorded.
@@ -350,10 +365,38 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
             dir.display()
         )));
     }
-    // The Spaces are recorded, so a regenerated fixture that moved one is caught
-    // instead of quietly serving a different Space than the constants name.
+    // Read the recorded public Space id first so an empty directory fails on a
+    // named artifact file. Its value is checked against the genesis derivation
+    // below — it is not trusted on its own.
+    let recorded_space = read_text(dir, "space_public/space_id.hex")?;
+    // The public Space's identity is **derived**, not asserted: it is the
+    // `NodeId` of the governance chain's genesis anchor, signed in the all-zero
+    // sentinel Space (RFC 002 §4, `REQ-CRY-12`). The recorded `space_id.hex`
+    // must agree with that derivation, or the artifact is internally
+    // inconsistent and no reader can tell which identifier is authoritative.
+    let (policy_genesis, policy_signed, policy_unsigned) = read_policies(dir)?;
+    let genesis = &policy_genesis.0;
+    if genesis.envelope.kind != passband_proto::NodeKind::Governance
+        || genesis.envelope.space_id != SpaceId([0; 32])
+        || !genesis.envelope.parents.is_empty()
+    {
+        return Err(LoadError::new(
+            "policy_genesis/governance.cbor: the genesis must be a parentless Governance node \
+             in the all-zero sentinel Space",
+        ));
+    }
+    let space = SpaceId(passband_proto::node_id(&genesis.envelope).0);
+    if recorded_space != passband_proto::encode_hex(&space.0) {
+        return Err(LoadError::new(format!(
+            "space_public/space_id.hex: artifact says {recorded_space}, but the genesis node \
+             derives {} (REQ-CRY-12)",
+            passband_proto::encode_hex(&space.0)
+        )));
+    }
+    // The other Spaces are recorded too, so a regenerated fixture that moved one
+    // is caught instead of quietly serving a different Space than the constants
+    // name.
     for (name, expected) in [
-        ("space_public", PUBLIC_SPACE),
         ("space_unlisted", UNLISTED_SPACE),
         ("space_e2ee", E2EE_SPACE),
     ] {
@@ -364,6 +407,16 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
                 passband_proto::encode_hex(&expected.0)
             )));
         }
+    }
+    // The head is parented on the genesis, so the chain `/policy` names walks
+    // forward from its anchor rather than starting from a bare keyset.
+    if policy_signed.0.envelope.parents != vec![passband_proto::node_id(&genesis.envelope)]
+        || policy_signed.0.envelope.space_id != space
+    {
+        return Err(LoadError::new(
+            "policy_signed/governance.cbor: the head must be parented on the genesis and \
+             signed for the derived Space",
+        ));
     }
 
     let posts = read_stream(dir, "space_public/stream_order")?;
@@ -404,7 +457,6 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
     let (layering_target, layering) = read_layering(dir)?;
     let extra_label = read_extra_label(dir)?;
     let naming = read_naming(dir)?;
-    let (policy_signed, policy_unsigned) = read_policies(dir)?;
     let topic_slugs = read_text(dir, "points/topics")?
         .lines()
         .map(str::to_owned)
@@ -418,6 +470,7 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
     Ok(Tier1Fixture {
         dir: dir.to_path_buf(),
         authors,
+        space,
         posts,
         merge,
         merge_parents,
@@ -427,6 +480,7 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
         unlisted,
         ciphertext: read_ciphertext(dir)?,
         labels,
+        policy_genesis,
         policy_signed,
         policy_unsigned,
         layering: (layering_target, layering),
@@ -595,36 +649,35 @@ fn read_extra_label(dir: &Path) -> Loaded<FixtureLabel> {
 
 /// The two policy documents: the signed head with its approvals, and the same head
 /// served with none.
-type Policies = ((WireNode, Vec<SignedRecord>), (WireNode, Vec<SignedRecord>));
+type Policies = (
+    (WireNode, Vec<SignedRecord>),
+    (WireNode, Vec<SignedRecord>),
+    (WireNode, Vec<SignedRecord>),
+);
 
-fn read_policies(dir: &Path) -> Loaded<Policies> {
-    let head: WireNode = read_cbor(dir, "policy_signed/governance.cbor")?;
-    let count = read_text(dir, "policy_signed/approvals")?
+/// Reads one policy directory: the governance node and its detached approvals.
+fn read_policy_dir(dir: &Path, prefix: &str) -> Loaded<(WireNode, Vec<SignedRecord>)> {
+    let head: WireNode = read_cbor(dir, &format!("{prefix}/governance.cbor"))?;
+    let count = read_text(dir, &format!("{prefix}/approvals"))
+        .map_err(|error| LoadError::new(format!("{prefix}/approvals: {error}")))?
         .parse::<usize>()
-        .map_err(|error| LoadError::new(format!("policy_signed/approvals: {error}")))?;
+        .map_err(|error| LoadError::new(format!("{prefix}/approvals: {error}")))?;
     let mut records = Vec::with_capacity(count);
     for index in 0..count {
         records.push(read_cbor::<SignedRecord>(
             dir,
-            &format!("policy_signed/record-{index:02}.cbor"),
-        )?);
-    }
-    Ok(((head, records), read_unsigned_policy(dir)?))
-}
-
-fn read_unsigned_policy(dir: &Path) -> Loaded<(WireNode, Vec<SignedRecord>)> {
-    let head: WireNode = read_cbor(dir, "policy_unsigned/governance.cbor")?;
-    let count = read_text(dir, "policy_unsigned/approvals")?
-        .parse::<usize>()
-        .map_err(|error| LoadError::new(format!("policy_unsigned/approvals: {error}")))?;
-    let mut records = Vec::with_capacity(count);
-    for index in 0..count {
-        records.push(read_cbor::<SignedRecord>(
-            dir,
-            &format!("policy_unsigned/record-{index:02}.cbor"),
+            &format!("{prefix}/record-{index:02}.cbor"),
         )?);
     }
     Ok((head, records))
+}
+
+fn read_policies(dir: &Path) -> Loaded<Policies> {
+    Ok((
+        read_policy_dir(dir, "policy_genesis")?,
+        read_policy_dir(dir, "policy_signed")?,
+        read_policy_dir(dir, "policy_unsigned")?,
+    ))
 }
 
 fn read_naming(dir: &Path) -> Loaded<Vec<SignedNamingOp>> {

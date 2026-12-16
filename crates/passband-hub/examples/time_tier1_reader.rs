@@ -90,7 +90,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let origin = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move { axum::serve(listener, hub::app(&store)).await });
     let client = reqwest::Client::builder().no_proxy().build()?;
-    let space = format!("/v1/spaces/{}", fixture::PUBLIC_SPACE.to_hex());
+    let space = format!("/v1/spaces/{}", fixture.space.to_hex());
     let board = format!("{space}/board");
     let mut heads = BTreeSet::new();
     for (label, expected_requests) in [("cold", 50), ("warm", 12)] {

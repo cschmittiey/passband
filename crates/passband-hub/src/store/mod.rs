@@ -46,6 +46,7 @@ pub use authority_load::{
     LoadedAuthority, LoadedDecision, StoredProposal, naming_capability, naming_scope,
 };
 pub use decision::{DecisionAck, DecisionCommit, DecisionEffect, opened_topics, plan_execution};
+pub use governance::GovernanceChainNode;
 pub use keylog::KeyLogDevices;
 pub use labels::{EntryBytes, StoredLabel, distinct_authors, labels_for, wire_node_cbor};
 pub use naming::{

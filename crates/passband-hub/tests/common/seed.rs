@@ -251,6 +251,131 @@ pub fn governance_seed(steward: &Identity) -> GovernanceSeed {
     }
 }
 
+/// A signed `GovernanceApproval` by `steward`'s device over `governance_node`
+/// (RFC 002 §4: an approval signs the exact `NodeId` under
+/// `passband:v1:governance`).
+pub fn approval_by(steward: &Identity, governance_node: NodeId) -> SignedRecord {
+    let mut approval = GovernanceApproval {
+        governance_node,
+        steward: steward.id(),
+        device_seq: super::DEVICE_SEQ,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    approval.signature = super::sign(&steward.device, &approval);
+    SignedRecord::GovernanceApproval { approval }
+}
+
+/// A genesis governance node over an arbitrary keyset (`stewards` at
+/// `threshold`), approved by every listed steward.
+///
+/// The single-steward [`governance_seed`] covers the common case; this one lets a
+/// test build a real steward rotation, where the successor's prior keyset is a
+/// 2-of-2 and the node after it is judged against the successor's 1-of-1 — the
+/// case that proves a guest actually *derives* each prior keyset rather than
+/// reusing the genesis one.
+pub fn governance_genesis(stewards: &[&Identity], threshold: u8) -> GovernanceSeed {
+    let author = stewards[0];
+    let payload = NodePayload::Governance(GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: threshold,
+        stewards: stewards.iter().map(|steward| steward.id()).collect(),
+        active_hubs: vec!["https://hub.example".to_owned()],
+        mirror_hubs: vec![],
+        forked_from: None,
+    });
+    let mut node = wire_node(
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id: SpaceId([0; 32]),
+            author: author.id(),
+            parents: vec![],
+            device_seq: super::DEVICE_SEQ,
+            authored_at_ms: super::T0 + 100,
+            kind: NodeKind::Governance,
+            target: None,
+            payload_digest: [0; 32],
+            payload_len: 0,
+            client_nonce: [0x77; 16],
+            signature: Signature::Ed25519([0; 64]),
+        },
+        &payload,
+    )
+    .expect("valid governance node");
+    node.envelope.signature = author.sign_node(&node.envelope);
+    let id = node_id(&node.envelope);
+    GovernanceSeed {
+        space: SpaceId(id.0),
+        genesis: id,
+        nodes: vec![node],
+        approvals: stewards
+            .iter()
+            .map(|steward| approval_by(steward, id))
+            .collect(),
+        head: None,
+    }
+}
+
+/// The inputs to one [`governance_link`].
+pub struct GovernanceLink<'a> {
+    /// The steward who authors (and signs) the node.
+    pub author: &'a Identity,
+    /// The Space the node is signed in.
+    pub space: SpaceId,
+    /// The node this one supersedes.
+    pub parent: NodeId,
+    /// The keyset the node's payload seats (the keyset its successor inherits).
+    pub stewards: &'a [&'a Identity],
+    /// The threshold the node's payload sets.
+    pub threshold: u8,
+    /// A per-link nonce so two links never collide.
+    pub nonce: u8,
+    /// The Active Hub URL the payload names.
+    pub active_hub: &'a str,
+    /// The stewards whose detached approvals consent to this node.
+    pub approvers: &'a [&'a Identity],
+}
+
+/// One governance node in `space` parented on `parent`, carrying `stewards` at
+/// `threshold` as the keyset it would hand to its successor, and approved by
+/// `approvers` (who must satisfy the **prior** keyset, RFC 002 §4).
+pub fn governance_link(link: GovernanceLink<'_>) -> (WireNode, Vec<SignedRecord>) {
+    let payload = NodePayload::Governance(GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: link.threshold,
+        stewards: link.stewards.iter().map(|steward| steward.id()).collect(),
+        active_hubs: vec![link.active_hub.to_owned()],
+        mirror_hubs: vec![],
+        forked_from: None,
+    });
+    let mut node = wire_node(
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id: link.space,
+            author: link.author.id(),
+            parents: vec![link.parent],
+            device_seq: super::DEVICE_SEQ,
+            authored_at_ms: super::T0 + 200,
+            kind: NodeKind::Governance,
+            target: None,
+            payload_digest: [0; 32],
+            payload_len: 0,
+            client_nonce: [link.nonce; 16],
+            signature: Signature::Ed25519([0; 64]),
+        },
+        &payload,
+    )
+    .expect("valid governance node");
+    node.envelope.signature = link.author.sign_node(&node.envelope);
+    let id = node_id(&node.envelope);
+    (
+        node,
+        link.approvers
+            .iter()
+            .map(|steward| approval_by(steward, id))
+            .collect(),
+    )
+}
+
 /// A successor governance node in `space`, parented on `genesis`, approved by the
 /// same steward.
 ///
@@ -261,42 +386,17 @@ pub fn governance_successor(
     steward: &Identity,
     genesis: &GovernanceSeed,
 ) -> (WireNode, SignedRecord) {
-    let payload = NodePayload::Governance(GovernancePayload {
-        visibility: SpaceVisibility::PublicSigned,
-        steward_threshold: 1,
-        stewards: vec![steward.id()],
-        active_hubs: vec!["https://hub2.example".to_owned()],
-        mirror_hubs: vec![],
-        forked_from: None,
+    let (node, mut approvals) = governance_link(GovernanceLink {
+        author: steward,
+        space: genesis.space,
+        parent: genesis.genesis,
+        stewards: &[steward],
+        threshold: 1,
+        nonce: 0x78,
+        active_hub: "https://hub2.example",
+        approvers: &[steward],
     });
-    let mut node = wire_node(
-        Node {
-            version: PROTOCOL_VERSION,
-            space_id: genesis.space,
-            author: steward.id(),
-            parents: vec![genesis.genesis],
-            device_seq: super::DEVICE_SEQ,
-            authored_at_ms: super::T0 + 200,
-            kind: NodeKind::Governance,
-            target: None,
-            payload_digest: [0; 32],
-            payload_len: 0,
-            client_nonce: [0x78; 16],
-            signature: Signature::Ed25519([0; 64]),
-        },
-        &payload,
-    )
-    .expect("valid governance node");
-    node.envelope.signature = steward.sign_node(&node.envelope);
-    let id = node_id(&node.envelope);
-    let mut approval = GovernanceApproval {
-        governance_node: id,
-        steward: steward.id(),
-        device_seq: super::DEVICE_SEQ,
-        signature: Signature::Ed25519([0; 64]),
-    };
-    approval.signature = super::sign(&steward.device, &approval);
-    (node, SignedRecord::GovernanceApproval { approval })
+    (node, approvals.remove(0))
 }
 
 /// A verifier whose device table is the union of these replayed key logs.

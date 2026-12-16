@@ -37,8 +37,8 @@ pub use node::{
 };
 pub use reader::{
     AuthorEvidence, BoardEntry, BoardPage, BoardPolicy, DEFAULT_PAGE_POSTS, EvidenceRef, LabelFeed,
-    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, PayloadState, PolicyAuthority, ReaderCursor, SequencedLabel,
-    ThreadView, TopicIndex,
+    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, PayloadState, PolicyAuthority, PolicyChainEntry,
+    ReaderCursor, SequencedLabel, ThreadView, TopicIndex,
 };
 pub use types::*;
 
@@ -185,6 +185,61 @@ mod tests {
             canonical_decode::<TopicId>(&invalid).is_err(),
             "original={id:?}, mutated={}",
             encode_hex(&invalid)
+        );
+    }
+
+    // r[verify req-rdr-06+2]
+    #[test]
+    fn board_policy_roundtrips_with_its_governance_chain() {
+        // The policy document carries its own chain evidence (`PolicyChainEntry`),
+        // so the wire shape has to round-trip exactly, including the exact signed
+        // `WireNode` bytes and the approver list.
+        let approval = GovernanceApproval {
+            governance_node: NodeId([7; 32]),
+            steward: PrincipalId([8; 32]),
+            device_seq: 3,
+            signature: Signature::Ed25519([9; 64]),
+        };
+        let policy = BoardPolicy {
+            space: SpaceId([1; 32]),
+            policy_seq: 42,
+            governance_head: NodeId([7; 32]),
+            labelers: vec![PrincipalId([8; 32])],
+            defaults: vec![("spoiler".to_owned(), crate::LabelSeverity::Blur)],
+            authority: PolicyAuthority::StewardSigned {
+                approvals: vec![approval.clone()],
+            },
+            governance_chain: vec![PolicyChainEntry {
+                wire_node: vec![0x82, 0xa0, 0xa0],
+                approvals: vec![approval],
+                evidence: vec![EvidenceRef {
+                    principal: PrincipalId([8; 32]),
+                    head_log_seq: 2,
+                }],
+            }],
+        };
+        let encoded = canonical_cbor(&policy);
+        assert_eq!(
+            canonical_decode::<BoardPolicy>(&encoded).expect("decode"),
+            policy,
+            "the policy and its chain evidence survive a canonical round trip"
+        );
+        assert_eq!(encoded[0], 0x87, "BoardPolicy is a 7-element array");
+        // The pre-#159 six-element shape (no `governance_chain`) is refused, not
+        // silently accepted with an empty chain: a reader must never be handed a
+        // policy whose authority cannot be checked.
+        let mut old_shape = Encoder::new(Vec::new());
+        old_shape.array(6).unwrap();
+        old_shape.encode(policy.space).unwrap();
+        old_shape.u64(policy.policy_seq).unwrap();
+        old_shape.encode(policy.governance_head).unwrap();
+        old_shape.encode(&policy.labelers).unwrap();
+        old_shape.array(0).unwrap();
+        old_shape.encode(&PolicyAuthority::Unverified).unwrap();
+        let old_shape = old_shape.into_writer();
+        assert!(
+            canonical_decode::<BoardPolicy>(&old_shape).is_err(),
+            "a policy without the chain must not decode"
         );
     }
 }

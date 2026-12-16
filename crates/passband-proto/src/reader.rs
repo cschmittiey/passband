@@ -539,11 +539,70 @@ impl<'b, C> Decode<'b, C> for PolicyAuthority {
     }
 }
 
+/// One governance node of a Space's chain plus the detached steward approvals
+/// consenting to it (RFC 008 §4.1.1 `PolicyChainEntry`).
+///
+/// A guest verifying `/policy`'s authority walks the chain from the genesis
+/// anchor forward: each node's approvals are counted against the **prior**
+/// keyset — the genesis payload's own keyset for the anchor, and the payload of
+/// the node it supersedes for every successor (RFC 002 §4). The prior keyset is
+/// therefore derived from the chain itself and never asserted by a caller.
+///
+/// `wire_node` is the exact signed `WireNode` CBOR (never re-encoded), and
+/// `approvals` are whole `GovernanceApproval` records; the reader counts them.
+/// `evidence` names the key-log head of every principal this entry needs to be
+/// checked — the node's author and each approval's steward — so a guest fetches
+/// `/v1/keylogs/{principal}/{head_log_seq}` exactly as it does for a board page,
+/// and no key log is inlined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyChainEntry {
+    /// The exact canonical `WireNode` CBOR as the steward signed it.
+    pub wire_node: Vec<u8>,
+    /// Detached steward approvals consenting to this node's `NodeId`.
+    pub approvals: Vec<GovernanceApproval>,
+    /// `(principal, head_log_seq)` for each signer this entry is checked against.
+    pub evidence: Vec<EvidenceRef>,
+}
+
+impl<C> Encode<C> for PolicyChainEntry {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(3)?;
+        e.bytes(&self.wire_node)?;
+        e.encode(&self.approvals)?;
+        e.encode(&self.evidence)?;
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for PolicyChainEntry {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        expect_array(d, 3)?;
+        let wire_node = d.bytes()?.to_vec();
+        let approvals = d.decode()?;
+        let evidence = d.decode()?;
+        Ok(Self {
+            wire_node,
+            approvals,
+            evidence,
+        })
+    }
+}
+
 /// The served moderation policy document (RFC 008 §4.1.1 `BoardPolicy`).
 ///
 /// `defaults` are community severity defaults keyed by label code. A reader
 /// applies them only under a verifiable authority, and the Hub must never serve a
 /// pre-resolved severity in place of the signed label records (`REQ-RDR-06`).
+///
+/// `governance_chain` is what makes `authority` independently checkable: it
+/// carries every node from the genesis anchor through `governance_head` with its
+/// detached approvals, so a guest can verify each prior-threshold quorum itself
+/// (RFC 002 §4). When the chain does not verify, `authority` is `[0]` and the
+/// chain is still served verbatim as the evidence a reader rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardPolicy {
     /// The Space this policy is for.
@@ -558,6 +617,9 @@ pub struct BoardPolicy {
     pub defaults: Vec<(String, crate::LabelSeverity)>,
     /// Whether the defaults carry verifiable authority.
     pub authority: PolicyAuthority,
+    /// The governance chain from its genesis anchor to `governance_head`,
+    /// genesis first, each node with its detached steward approvals.
+    pub governance_chain: Vec<PolicyChainEntry>,
 }
 
 impl<C> Encode<C> for BoardPolicy {
@@ -566,7 +628,7 @@ impl<C> Encode<C> for BoardPolicy {
         e: &mut Encoder<W>,
         _ctx: &mut C,
     ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        e.array(6)?;
+        e.array(7)?;
         e.encode(self.space)?;
         e.u64(self.policy_seq)?;
         e.encode(self.governance_head)?;
@@ -578,13 +640,14 @@ impl<C> Encode<C> for BoardPolicy {
             e.encode(*severity)?;
         }
         e.encode(&self.authority)?;
+        e.encode(&self.governance_chain)?;
         Ok(())
     }
 }
 
 impl<'b, C> Decode<'b, C> for BoardPolicy {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        expect_array(d, 6)?;
+        expect_array(d, 7)?;
         let space = d.decode()?;
         let policy_seq = d.u64()?;
         let governance_head = d.decode()?;
@@ -600,6 +663,7 @@ impl<'b, C> Decode<'b, C> for BoardPolicy {
             defaults.push((code, severity));
         }
         let authority = d.decode()?;
+        let governance_chain = d.decode()?;
         Ok(Self {
             space,
             policy_seq,
@@ -607,6 +671,7 @@ impl<'b, C> Decode<'b, C> for BoardPolicy {
             labelers,
             defaults,
             authority,
+            governance_chain,
         })
     }
 }

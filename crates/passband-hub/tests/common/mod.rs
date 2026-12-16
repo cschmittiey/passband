@@ -234,6 +234,7 @@ pub async fn wipe_space(pool: &PgPool) {
     for table in [
         "space_events",
         "dag_edges",
+        "governance_nodes",
         "topic_origins",
         "topic_leaves",
         "move_ledger",

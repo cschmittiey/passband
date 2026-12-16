@@ -176,7 +176,7 @@ async fn get_thread(
 /// Resume is on the **Space's own global `seq`**, the same counter a board page
 /// and its cursor use, so a label issued between two page reads is never skipped
 /// (`REQ-RDR-09`).
-// r[impl req-rdr-06]
+// r[impl req-rdr-06+2]
 // r[impl req-rdr-07]
 async fn get_labels(
     State(state): State<Arc<HttpState>>,
@@ -199,7 +199,7 @@ async fn get_labels(
 
 /// `/v1/spaces/{space}/policy`: the served moderation policy document
 /// (RFC 008 §4.1.1).
-// r[impl req-rdr-06]
+// r[impl req-rdr-06+2]
 // r[impl req-rdr-07]
 async fn get_policy(
     State(state): State<Arc<HttpState>>,
@@ -289,16 +289,17 @@ fn after_param(query: Option<&str>) -> Result<u64, ReaderError> {
     Ok(0)
 }
 
-/// A node response whose cache policy depends on whether a payload survives.
+/// A node response whose cache policy is the same whether the payload survives
+/// or was purged.
+///
+/// RFC 008 §4.1.1's endpoint table calls `/v1/nodes/{node}` "revalidating", and
+/// `REQ-RDR-09` allows only the header-only `/envelope` URL to be `immutable`.
+/// A purged payload can never come back, so an immutable purged response would
+/// have been safe, but serving it would silently diverge from the contract's
+/// stated row — so the full-node URL stays revalidating for both forms and the
+/// immutable copy lives at `/envelope`.
 fn node_response(headers: &HeaderMap, served: ServedNode) -> Response {
-    let policy = if served.purged {
-        // Only reachable for a genuinely purged payload: `/envelope` is its own
-        // route. A header-only node can never change again.
-        IMMUTABLE_CACHE_CONTROL
-    } else {
-        PURGEABLE_CACHE_CONTROL
-    };
-    cacheable(headers, served.wire_node, policy)
+    cacheable(headers, served.wire_node, PURGEABLE_CACHE_CONTROL)
 }
 
 /// The one `404` a non-public, absent, or unparsable read produces.
