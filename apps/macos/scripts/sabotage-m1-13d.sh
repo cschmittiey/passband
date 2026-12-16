@@ -193,12 +193,14 @@ cat > "$work/9.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-# `guard true else` does not compile (the body must not fall through), so the
-# mutation moves the bound instead: no ballot is ever judged after close.
-s = s.replace(
-    """            guard ballot.authored <= poll.closesAt else {""",
-    """            guard ballot.authored <= Date.distantFuture else {""",
-)
+# The defect: the shared gate ignores the close bound, and the reporting branch
+# is dropped with it, so a ballot authored after close walks into the tally.
+old = """            guard Self.counts(ballot, for: poll) else {
+                if ballot.authored > poll.closesAt { afterClose += 1 } else { malformed += 1 }
+                continue
+            }"""
+assert old in s
+s = s.replace(old, "            guard Self.wellFormed(ballot, poll: poll) else { malformed += 1; continue }", 1)
 p.write_text(s)
 PYEOF
 run 9 "a ballot cast after close does not count" "$GOV"
@@ -208,7 +210,7 @@ cat > "$work/10.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-s = s.replace("""            let voted = ballots.contains { $0.principal == viewer && $0.authored <= poll.closesAt }
+s = s.replace("""            let voted = ballots.contains { $0.principal == viewer && PollTally.counts($0, for: poll) }
             return voted ? .shown(tally) : .masked(count: tally.ballotsCounted)""", """            return .shown(tally)""")
 p.write_text(s)
 PYEOF
@@ -670,11 +672,11 @@ cat > "$work/41.py" <<'PYEOF'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
-start = s.index("            guard Self.wellFormed(ballot, poll: poll) else {")
+start = s.index("            guard Self.counts(ballot, for: poll) else {")
 end = s.index("            if kept[ballot.principal] != nil {", start)
 # The defect: a malformed ballot walks straight into the tally. The counter is
 # still touched, so the mutation compiles under warnings-as-errors.
-s = s[:start] + "            if !Self.wellFormed(ballot, poll: poll) { malformed += 0 }\n" + s[end:]
+s = s[:start] + "            if !Self.counts(ballot, for: poll) { malformed += 0 }\n" + s[end:]
 p.write_text(s)
 PYEOF
 run 41 "a malformed ballot counts for nothing" "$GOV"
