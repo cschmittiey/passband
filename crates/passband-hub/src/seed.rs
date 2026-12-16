@@ -36,11 +36,13 @@
 //!
 //! `SignedRecord`s other than key-log entries are verified (signature, identity,
 //! delegation window) and counted, but the membership tables that would hold
-//! them are #78's work: `capability_grants`, handles, operators, delegation
-//! certificates and governance approvals have no Home in this schema yet.
-//! Refusing to invent one is deliberate — a `CapabilityGrant` written into a
-//! table nothing reads is worse than an honest "verified, not stored", because
-//! the first looks like authorization and the second does not.
+//! them are #78's work: `capability_grants`, handles, operators and delegation
+//! certificates have no Home in this schema yet. (Governance approvals are the
+//! exception: they travel with an accepted governance-chain node into
+//! `governance_nodes`, because `/policy` must be able to count them.) Refusing
+//! to invent one is deliberate — a `CapabilityGrant` written into a table
+//! nothing reads is worse than an honest "verified, not stored", because the
+//! first looks like authorization and the second does not.
 
 use std::collections::{BTreeMap, BTreeSet};
 
