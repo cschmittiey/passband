@@ -2,14 +2,25 @@
 
 //! Shared PostgreSQL importer and guest HTTP router for the acceptance and timing harnesses.
 
+use std::sync::OnceLock;
+
 use passband_hub::http::{HttpState, router};
-use passband_hub::labels::admit_label_without_evidence;
 use passband_hub::store::{HubStore, PurgeReason};
 use passband_hub::version::BuildInfo;
 use passband_proto::{SpaceVisibility, canonical_cbor};
 use sqlx::PgPool;
 
 use super::fixture::{self, Tier1Fixture};
+
+/// Sealed fixture decoded and key-log-verified once per test binary.
+///
+/// The tests never mutate `Tier1Fixture`; decoding the 954 sealed files and
+/// replaying their 38 ML-DSA-65 key logs once instead of ten times keeps the
+/// exact same sealed bytes while removing redundant disk and crypto work.
+fn cached_fixture() -> &'static Tier1Fixture {
+    static FIXTURE: OnceLock<Tier1Fixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| fixture::load().expect("the sealed Tier 1 fixture loads"))
+}
 
 /// A verifier over the Hub's **own** certified-device table.
 ///
@@ -68,19 +79,27 @@ impl passband_hub::store::SignatureVerifier for StoreVerifier {
 /// not by a table of private keys handed to the test. That distinction is
 /// `REQ-RDR-10`'s point: the artifact holds signed bytes and public evidence, and
 /// nothing here can produce a signature the artifact did not already contain.
-pub async fn loaded(pool: &PgPool) -> (HubStore, Tier1Fixture) {
-    let (store, fixture) = before_rotation(pool).await;
-    finish_rotation(&store, &fixture).await;
+pub async fn loaded(pool: &PgPool) -> (HubStore, &'static Tier1Fixture) {
+    let (store, fixture, devices) = before_rotation_with_devices(pool).await;
+    finish_rotation_with_prior(&store, fixture, Some(&devices)).await;
     (store, fixture)
 }
 
 // r[impl req-rdr-10]
-pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
+#[allow(dead_code)] // used by tier1_reader tests; time_tier1_reader calls `loaded`
+pub async fn before_rotation(pool: &PgPool) -> (HubStore, &'static Tier1Fixture) {
+    let (store, fixture, _devices) = before_rotation_with_devices(pool).await;
+    (store, fixture)
+}
+
+async fn before_rotation_with_devices(
+    pool: &PgPool,
+) -> (HubStore, &'static Tier1Fixture, StoreVerifier) {
     let store = HubStore::new(pool.clone());
     store.migrate().await.unwrap();
     // The sealed artifact, read from `testdata/tier1/`. A failure here is a
     // missing fixture, not a reader defect — see `fixture::load`.
-    let fixture = fixture::load().expect("the sealed Tier 1 fixture loads");
+    let fixture = cached_fixture();
 
     for (space, visibility) in [
         (fixture::PUBLIC_SPACE, SpaceVisibility::PublicSigned),
@@ -107,11 +126,18 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
     // is what the pure engine derives rather than a hand-written row. The root
     // posts carry their signed `CreateTopic`; every later post's placement is
     // derived by `layer2::admit`, which is the same function a live write calls.
+    //
+    // After the three root posts land, the importer tracks `SpaceState` and the
+    // Space cursor incrementally instead of re-reading 8 tables per post (O(n^2)
+    // DB I/O), and asserts full state+cursor equality against PostgreSQL once
+    // the loop finishes.
+    let mut tracked_state: Option<passband_dag::SpaceState> = None;
+    let mut tracked_base: Option<passband_hub::StreamCursor> = None;
     for (index, post) in fixture.posts[..fixture.posts.len() - 1].iter().enumerate() {
         let bytes = fixture.node_bytes("space_public", post);
         let verified = passband_hub::store::VerifiedNode::verify(&bytes, &devices).unwrap();
-        let base = store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap();
         if index < 3 {
+            let base = store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap();
             let op = &fixture.naming[index];
             let op_bytes = canonical_cbor(op);
             let signed =
@@ -144,15 +170,35 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
                 .unwrap();
             continue;
         }
-        let state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+        if tracked_state.is_none() {
+            tracked_state = Some(store.space_state(fixture::PUBLIC_SPACE).await.unwrap());
+            tracked_base = Some(store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap());
+        }
+        let state = tracked_state.as_mut().expect("seeded after roots");
+        let base = tracked_base.expect("seeded after roots");
         let envelope = &post.envelope;
+        let header = if envelope.kind.is_annotation() {
+            passband_dag::NodeHeader::annotation(
+                verified.node_id(),
+                envelope.kind,
+                envelope.target.expect("annotation target"),
+                envelope.authored_at_ms,
+            )
+        } else {
+            passband_dag::NodeHeader::topology(
+                verified.node_id(),
+                envelope.parents.clone(),
+                envelope.kind,
+                envelope.authored_at_ms,
+            )
+        };
         let refs = if state.nodes.contains_key(&verified.node_id()) {
             passband_hub::store::RefChanges::default()
         } else if envelope.parents.len() > 1 {
-            merge_refs(&state, post)
+            merge_refs(state, post)
         } else {
             passband_hub::layer2::admit(
-                &state,
+                state,
                 verified.node_id(),
                 envelope.parents.clone(),
                 envelope.kind,
@@ -162,7 +208,7 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
             .unwrap_or_else(|denial| panic!("post {index} was refused: {denial:?}"))
             .refs
         };
-        store
+        let ack = store
             .append_post(
                 fixture::PUBLIC_SPACE,
                 &verified,
@@ -174,6 +220,25 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
             )
             .await
             .unwrap_or_else(|error| panic!("post {index} did not load: {error:?}"));
+        if !state.nodes.contains_key(&verified.node_id()) {
+            apply_post_to_state(state, header, &refs);
+        }
+        tracked_base = Some(passband_hub::StreamCursor {
+            epoch: base.epoch,
+            seq: ack.seq,
+        });
+    }
+    if let (Some(state), Some(base)) = (tracked_state, tracked_base) {
+        let db_state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+        assert_eq!(db_state.topics, state.topics);
+        assert_eq!(db_state.merge_homes, state.merge_homes);
+        assert_eq!(db_state.move_ledger, state.move_ledger);
+        assert_eq!(db_state.nodes.len(), state.nodes.len());
+        assert_eq!(
+            store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap(),
+            base,
+            "tracked Space cursor must match PostgreSQL after 499 posts"
+        );
     }
 
     // The fixture pins the prior threshold and steward independently of the head.
@@ -220,16 +285,19 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
         .await
         .unwrap();
 
-    // Labels: through the live admission path, so a forged one would be refused
-    // here rather than at read time.
+    // Labels: verified through the live production `LockedSpace::append_label`
+    // gate under one Space lock, reusing the store's device table instead of
+    // replaying all 38 ML-DSA-65 key logs 150 separate times.
+    let mut held = store
+        .lock_one(fixture::PUBLIC_SPACE, fixture::T0)
+        .await
+        .unwrap();
     for entry in &fixture.labels {
-        admit_label_without_evidence(&entry.label, device_table)
-            .unwrap_or_else(|error| panic!("fixture label rejected: {error:?}"));
-        store
-            .append_label(fixture::PUBLIC_SPACE, &entry.label)
+        held.append_label(device_table, &entry.label)
             .await
-            .unwrap();
+            .unwrap_or_else(|error| panic!("fixture label rejected: {error:?}"));
     }
+    held.commit().await.unwrap();
 
     // The unlisted Space's nodes: a guest must never read them, but they must
     // exist so "hidden" is distinguishable from "empty".
@@ -267,7 +335,7 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
             .unwrap();
     }
 
-    (store, fixture)
+    (store, fixture, devices)
 }
 
 /// Layer 2 changes for the fixture's cross-topic merge.
@@ -278,6 +346,38 @@ pub async fn before_rotation(pool: &PgPool) -> (HubStore, Tier1Fixture) {
 /// `passband_dag::ops::post` — a merge continues the first parent the target topic
 /// owns — and diffs the result. The served `home_topic` is then whatever
 /// `ownership::resolve` says, which is what `REQ-RDR-04` pins.
+fn apply_post_to_state(
+    state: &mut passband_dag::SpaceState,
+    header: passband_dag::NodeHeader,
+    refs: &passband_hub::store::RefChanges,
+) {
+    state.nodes.insert(header.node_id, header);
+    for (id, topic) in &refs.topics {
+        match topic {
+            Some(row) => {
+                state.topics.insert(*id, row.clone());
+            },
+            None => {
+                state.topics.remove(id);
+            },
+        }
+    }
+    for (node, parent) in &refs.merge_homes {
+        match parent {
+            Some(p) => {
+                state.merge_homes.insert(*node, *p);
+            },
+            None => {
+                state.merge_homes.remove(node);
+            },
+        }
+    }
+    assert!(
+        refs.move_ledger.is_empty(),
+        "plain posts never mutate the move ledger"
+    );
+}
+
 fn merge_refs(
     state: &passband_dag::SpaceState,
     post: &passband_proto::WireNode,
@@ -312,7 +412,16 @@ pub fn app(store: &HubStore) -> axum::Router {
 }
 
 /// Publish the final sealed post after appending its device certificate.
+#[allow(dead_code)] // used by tier1_reader tests; time_tier1_reader calls `loaded`
 pub async fn finish_rotation(store: &HubStore, fixture: &Tier1Fixture) {
+    finish_rotation_with_prior(store, fixture, None).await;
+}
+
+async fn finish_rotation_with_prior(
+    store: &HubStore,
+    fixture: &Tier1Fixture,
+    prior: Option<&StoreVerifier>,
+) {
     let author = fixture.rotating().expect("rotating author");
     assert_eq!(
         store.key_log_head(author.id).await.unwrap(),
@@ -320,9 +429,16 @@ pub async fn finish_rotation(store: &HubStore, fixture: &Tier1Fixture) {
     );
     let node = fixture.posts.last().expect("the final post");
     let bytes = fixture.node_bytes("space_public", node);
-    let prior = StoreVerifier::load(store).await;
+    let loaded_prior;
+    let prior = match prior {
+        Some(existing) => existing,
+        None => {
+            loaded_prior = StoreVerifier::load(store).await;
+            &loaded_prior
+        },
+    };
     assert!(matches!(
-        passband_hub::store::VerifiedNode::verify(&bytes, &prior),
+        passband_hub::store::VerifiedNode::verify(&bytes, prior),
         Err(passband_hub::store::StoreError::UnverifiedSignature)
     ));
     assert_eq!(

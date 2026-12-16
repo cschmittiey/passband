@@ -250,11 +250,37 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     // a board entry: it has no home and never joins a topic (RFC 001 §3.2).
     assert_eq!(count, 501);
 
-    let tampered = fixture::drift_probe(&fixture).expect("copy fixture and corrupt one post");
+    let tampered = fixture::drift_probe(fixture).expect("copy fixture and corrupt one post");
     let error = fixture::load_from(tampered.path())
         .err()
         .expect("corrupted post must not load");
     assert!(error.to_string().contains("not canonical CBOR"), "{error}");
+
+    // A missing artifact is a loud, named load failure, not a silent empty fixture.
+    let missing_root = tempfile::tempdir().expect("a scratch dir");
+    let missing = missing_root.path().join("tier1-does-not-exist");
+    let error = fixture::load_from(&missing)
+        .err()
+        .expect("an absent fixture directory must not load");
+    let message = error.to_string();
+    assert!(
+        message.contains("sealed Tier 1 fixture is absent"),
+        "{message}"
+    );
+    assert!(
+        message.contains("seal_tier1_fixture"),
+        "the error names the regeneration command: {message}"
+    );
+
+    // An existing but empty directory fails on the first expected artifact file.
+    let empty = tempfile::tempdir().expect("an empty scratch dir");
+    let error = fixture::load_from(empty.path())
+        .err()
+        .expect("an empty directory is not a sealed fixture");
+    assert!(
+        error.to_string().contains("space_public/space_id.hex"),
+        "{error}"
+    );
 
     // Every derived home equals `passband_dag::ownership::resolve` output: the
     // fixture test's whole point is that there is no second resolver.
@@ -723,7 +749,7 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
         get(&app, &future_uri, None).await.status(),
         StatusCode::NOT_FOUND
     );
-    finish_rotation(&store, &fixture).await;
+    finish_rotation(&store, fixture).await;
     assert_eq!(
         store.key_log_head(rotating.id).await.unwrap(),
         rotating.rotated_head()
@@ -1447,7 +1473,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
 
     // Two labelers on one target: the strongest surviving verified severity wins.
-    let layered = fixture::layered_labels(&fixture);
+    let layered = fixture::layered_labels(fixture);
     let outcome = passband_hub::moderation::resolve(&layered, &devices, now);
     assert_eq!(
         outcome.applied.len(),
@@ -2061,7 +2087,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     );
 
     // Advance the stored head for real, then read the new head's URL.
-    finish_rotation(&store, &fixture).await;
+    finish_rotation(&store, fixture).await;
     let head = store
         .key_log_head(rotating.id)
         .await
