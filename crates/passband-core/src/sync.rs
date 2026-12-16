@@ -46,16 +46,69 @@ pub struct FrameLog {
     pub frames: Vec<Frame>,
     /// Sender's cursor for the end of the log.
     pub cursor: Option<StreamCursor>,
+    /// Whether `frames` is the Space's `seq` order (RFC 001 §3.6).
+    ///
+    /// A delta batch is (`REQ-SYN-02`: exactly the missed sequence numbers, in
+    /// order). A `FrontierReply` is **not**: it hands over nodes and the naming
+    /// log as two lists with no interleaving, and `causal_order` re-sorts the
+    /// nodes topologically. Nor is an archive whose frame order is whatever the
+    /// exporter wrote. So the log says which it is instead of the cache assuming,
+    /// and a `false` log replays its ops under the seq-less recovery rule
+    /// (RFC 003 §1.4).
+    pub stream_ordered: bool,
+    /// The Hub `seq` of `frames[0]`, when the log is stream-ordered and the
+    /// transport knows where the batch started.
+    ///
+    /// A delta batch is exactly the missed sequence numbers in order, so frame `i`
+    /// sits at `start_seq + i` — one number per frame. A frontier reply is *not* a
+    /// contiguous run (it carries only what the client is missing), so it supplies
+    /// `frame_seqs` instead. Without either, the cache cannot record positions and
+    /// falls back to the op-log rule.
+    pub start_seq: Option<u64>,
+    /// One Hub `seq` per frame, for a stream-ordered log that is not contiguous.
+    ///
+    /// Must be the same length as `frames`. Takes precedence over `start_seq`.
+    pub frame_seqs: Vec<u64>,
+    /// `node -> the parent it continues`, for every merge the log's source had
+    /// recorded (RFC 001 §3.4).
+    ///
+    /// A multi-parent merge's continuing side is a client choice no signature
+    /// carries, so no `Frame` holds it (issue #69). Without these rows a merge
+    /// whose parents sit in two topics cannot be placed at all: `resolve`
+    /// answers `SplitWithoutMergeHome` and the node has no home. A log built
+    /// from a Hub therefore has to carry them.
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
 }
 
 impl FrameLog {
-    /// Creates an empty log for one Space.
+    /// Creates an empty log for one Space, in the sender's stream order.
+    ///
+    /// That is the shape a delta batch has. A caller assembling frames from
+    /// several sources, or re-sorting them itself, must clear
+    /// [`Self::stream_ordered`].
     #[must_use]
     pub fn new(space: SpaceId) -> Self {
         Self {
             space: Some(space),
             frames: Vec::new(),
             cursor: None,
+            stream_ordered: true,
+            start_seq: None,
+            frame_seqs: Vec::new(),
+            merge_anchors: Vec::new(),
+        }
+    }
+
+    /// The same log, declared **not** to be in the Hub's `seq` order.
+    ///
+    /// Use for a `FrontierReply` (two lists, re-sorted by `causal_order`) or an
+    /// archive: the ops must take the recovery order, because the position they
+    /// happen to sit at is not the Space's total order.
+    #[must_use]
+    pub fn unordered(self) -> Self {
+        Self {
+            stream_ordered: false,
+            ..self
         }
     }
 
@@ -75,11 +128,19 @@ impl FrameLog {
 /// Returns [`CoreError::UnknownSpace`], [`CoreError::ParentMissing`], or
 /// [`CoreError::Corrupt`] when the log cannot be applied as given.
 pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
+    // A stream-ordered log states each frame's Hub position: `frame_seqs` for a
+    // non-contiguous reply, or `start_seq` for a delta batch (one number per
+    // frame).
+    let order_for = |index: usize| match (log.stream_ordered, log.start_seq) {
+        (true, _) if !log.frame_seqs.is_empty() => log.frame_seqs.get(index).copied(),
+        (true, Some(start)) => Some(start.saturating_add(index as u64)),
+        _ => None,
+    };
     let mut outcome = SyncOutcome {
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
     };
-    for frame in &log.frames {
+    for (index, frame) in log.frames.iter().enumerate() {
         match frame {
             Frame::Node(wire) => {
                 // Same rule as for naming ops below: `ingest_node` writes into
@@ -92,7 +153,7 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "node belongs to another Space".to_owned(),
                     ));
                 }
-                count(cache.ingest_node(wire)?, &mut outcome);
+                count(cache.ingest_node_at(wire, order_for(index))?, &mut outcome);
             },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
@@ -102,7 +163,12 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                match cache.ingest_naming_op(op)? {
+                let order = if log.stream_ordered {
+                    crate::NamingOrder::Stream
+                } else {
+                    crate::NamingOrder::Recovery
+                };
+                match cache.ingest_naming_op_at(op, order, order_for(index))? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,
                     Ingest::Skipped => outcome.skipped_ops += 1,
@@ -136,7 +202,33 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
         outcome.naming_ops = outcome.naming_ops.saturating_add(applied);
         outcome.skipped_ops = outcome.skipped_ops.saturating_sub(applied);
     }
+    // The log's merge anchors, written **after** the frames: an anchor names a
+    // node, so it can only be recorded once that node is in the cache. A merge's
+    // home is not a function of the op order — no signature carries its
+    // continuing side (#69) — so this is the only way to restore it, and because
+    // the row changes the partition the naming log is replayed once more so the
+    // Layer 2 rows agree with the anchors that now exist.
+    if !log.merge_anchors.is_empty() {
+        let space = log
+            .space
+            .or_else(|| log.frames.iter().find_map(frame_space))
+            .ok_or(CoreError::Corrupt(
+                "a log with merge anchors must name its Space".to_owned(),
+            ))?;
+        if cache.record_merge_anchors(space, &log.merge_anchors)? > 0 {
+            cache.replay_naming_log(space)?;
+        }
+    }
     Ok(outcome)
+}
+
+/// The Space a frame belongs to, when it names one.
+fn frame_space(frame: &Frame) -> Option<SpaceId> {
+    match frame {
+        Frame::Node(wire) => Some(wire.envelope.space_id),
+        Frame::NamingOp(op) => Some(op.space_id),
+        _ => None,
+    }
 }
 
 fn count(ingest: Ingest, outcome: &mut SyncOutcome) {

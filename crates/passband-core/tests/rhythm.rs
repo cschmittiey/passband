@@ -69,7 +69,10 @@ fn room(core: &mut Core, byte: u8, times: &[i64]) -> (TopicId, Vec<NodeId>) {
         ids.push(node_id(&wire.envelope));
     }
     core.cache_mut()
-        .ingest_naming_op(&create_topic_op(topic_id, ids[0], times[0]))
+        .ingest_naming_op(
+            &create_topic_op(topic_id, ids[0], times[0]),
+            passband_core::NamingOrder::Recovery,
+        )
         .expect("create topic");
     (topic_id, ids)
 }

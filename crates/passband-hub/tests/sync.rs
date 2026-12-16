@@ -901,8 +901,10 @@ async fn three_partial_client_caches_reconstruct_the_original_hub(pool: PgPool) 
             ),
         );
     }
+    // The client appended every frame in the order the reply streamed them, which
+    // is the seq order (RFC 001 §3.6) — so it replays them as given.
     let ops = healed.naming_ops();
-    passband_dag::replay(&mut healed_state, &ops).unwrap();
+    passband_dag::replay_seq(&mut healed_state, &ops).unwrap();
     assert_eq!(
         healed_state.to_layer2(),
         replayed(&pool, SPACE).await.to_layer2(),

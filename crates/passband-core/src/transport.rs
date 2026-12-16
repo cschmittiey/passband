@@ -67,6 +67,87 @@ pub struct FrontierReply {
     pub naming_ops: Vec<SignedNamingOp>,
     /// Cursor the diff was taken at; the client resumes deltas from here.
     pub current: StreamCursor,
+    /// The Hub's **shared** `seq` for both halves, one entry per frame above.
+    ///
+    /// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
+    /// (RFC 001 §3.6), so a reply that hands over the two lists separately has
+    /// thrown away the only thing that says whether a node was posted before or
+    /// after a carve. This vector puts it back: `frames[i]` is the frame at
+    /// position `i` in the Space's stream, merging `missing_from_client` and
+    /// `naming_ops` into the order they actually had.
+    ///
+    /// Empty means the transport could not supply positions — the reply then
+    /// takes the seq-less recovery shape, which is honest but can place a node
+    /// in the wrong room (#131). Adapters that can read the Hub's `seq` MUST
+    /// fill it.
+    pub stream: Vec<FrontierFrame>,
+    /// `node -> the parent it continues`, for every merge the Hub has recorded
+    /// (RFC 001 §3.4).
+    ///
+    /// A multi-parent merge's continuing side is a client choice that no
+    /// signature carries, so `Frame` has no field for it (issue #69) and no
+    /// replay can invent it: without these rows a merge has parents in two
+    /// topics and `ownership::resolve` answers `SplitWithoutMergeHome`. They are
+    /// Layer 2 the Hub must deliver with the log (RFC 003 §2.3), not an
+    /// optimisation.
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
+}
+
+/// One position of the Hub's shared `seq` stream, as a frontier reply carries it.
+///
+/// The envelope is the frame at that position; `seq` is the value both
+/// `dag_nodes.seq` and `space_events.seq` draw from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontierFrame {
+    /// The Hub's per-Space sequence number for this frame.
+    pub seq: u64,
+    /// The frame. A `Node` carries the whole signed node; a `NamingOp` the
+    /// verified signed op.
+    pub frame: Frame,
+}
+
+/// The ordered frames a frontier exchange delivered, from either shape, plus each
+/// frame's Hub `seq` when the reply carried one.
+///
+/// A reply with [`FrontierReply::stream`] is already one interleaved order and
+/// is returned as given, with its positions. A reply without it is the legacy
+/// two-list shape: nodes first, then the naming log, which is the *recovery*
+/// order (RFC 003 §1.4) and carries no positions.
+///
+/// The returned flag says which one the caller got, so a caller cannot mistake
+/// a recovery-shaped reply for a stream.
+pub fn frontier_frames(reply: &FrontierReply) -> (Vec<Frame>, bool) {
+    let (frames, ordered, _) = frontier_frames_with_seqs(reply);
+    (frames, ordered)
+}
+
+/// [`frontier_frames`], also returning one Hub `seq` per frame.
+///
+/// Empty `seqs` means the frames carry no positions. A frontier reply is not a
+/// contiguous run — it holds only what the client is missing — so per-frame
+/// positions are the only way a client can record where each one sits, which is
+/// what makes its catch-up replay interleaved instead of nodes-first (#131).
+pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Vec<u64>) {
+    if reply.stream.is_empty()
+        && (!reply.missing_from_client.is_empty() || !reply.naming_ops.is_empty())
+    {
+        let mut frames: Vec<Frame> = reply
+            .missing_from_client
+            .iter()
+            .cloned()
+            .map(Frame::Node)
+            .collect();
+        frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
+        return (frames, false, Vec::new());
+    }
+    let mut ordered = reply.stream.clone();
+    ordered.sort_by_key(|entry| entry.seq);
+    let seqs = ordered.iter().map(|entry| entry.seq).collect();
+    (
+        ordered.into_iter().map(|entry| entry.frame).collect(),
+        true,
+        seqs,
+    )
 }
 
 /// The Hub's verdict on one submitted node.

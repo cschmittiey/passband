@@ -654,3 +654,30 @@ pub fn new_topic_id(now_ms: i64, entropy: [u8; 10]) -> TopicId {
     bytes[9..].copy_from_slice(&entropy[3..10]);
     TopicId::from_bytes(bytes)
 }
+
+/// The topic a non-root node belongs in, derived from its parents' homes
+/// (RFC 001 §3.2 rules 1–2).
+///
+/// This is the whole rule behind `PostTarget::Topic` for a reply, and it is here
+/// rather than in a caller because **it must not have two definitions**
+/// (AGENTS.md rule 2): a live Post derives the topic it seats its node in, and a
+/// replayed stream has to derive the same one at the same position, or a rebuild
+/// places the node somewhere the Hub never did.
+///
+/// # Errors
+/// `UnattachedReply` when the parents do not share exactly one home — a merge
+/// has to state the continuing side, which is a client choice no signature
+/// carries.
+pub fn placement_of(space: &SpaceState, parents: &[NodeId]) -> Result<TopicId, RefusalCode> {
+    let ownership = ownership::resolve(space);
+    let homes: BTreeSet<TopicId> = parents
+        .iter()
+        .filter_map(|parent| ownership.home.get(parent).copied())
+        .collect();
+    match homes.len() {
+        1 => Ok(homes.into_iter().next().expect("exactly one home")),
+        _ => Err(RefusalCode::UnattachedReply {
+            suggested_topic: None,
+        }),
+    }
+}

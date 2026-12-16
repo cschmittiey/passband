@@ -91,8 +91,56 @@ pub struct FrontierReply {
     /// Layer 2 as the verified `SignedNamingOp` log (RFC 003 §2.3: the
     /// frontier diff MUST deliver it). Replay is idempotent by `op_id`.
     pub naming_ops: Vec<SignedNamingOp>,
+    /// The two halves above, merged into the one order the Hub sequenced.
+    ///
+    /// `dag_nodes.seq` and `space_events.seq` share a per-Space counter
+    /// (`store/mod.rs` `next_seq`), so this is the live interleaving and not
+    /// two lists. A client that applies `missing_from_client` and then
+    /// `naming_ops` is applying the *recovery* shape and can place a node in
+    /// the wrong room (#131). This vector is what a transport must forward.
+    pub stream: Vec<FrontierFrame>,
+    /// `node -> the parent it continues`, for every multi-parent merge this
+    /// Space has recorded (RFC 001 §3.4).
+    ///
+    /// A merge's continuing side is a client choice no signature carries, so
+    /// `Frame` has no field for it (issue #69) and no replay can invent it. A
+    /// client that receives the nodes without it cannot place the merge at all
+    /// — `resolve` answers `SplitWithoutMergeHome` — so this is Layer 2 that
+    /// RFC 003 §2.3 has to deliver alongside the log, not an optimisation.
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
     /// Cursor the diff was taken at; the client resumes deltas from here.
     pub current: StreamCursor,
+}
+
+/// One position of the Hub's shared `seq` stream, as a frontier reply carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontierFrame {
+    /// A node the client is missing, at its `seq`.
+    Node {
+        /// The Hub's per-Space sequence number.
+        seq: i64,
+        /// The node's id; the body is fetched by content address.
+        node_id: NodeId,
+    },
+    /// A naming op, at its `seq`.
+    Naming {
+        /// The Hub's per-Space sequence number.
+        seq: i64,
+        /// The verified signed op. Boxed: a `SignedNamingOp` carries its
+        /// signature and payload inline, so an unboxed variant would make every
+        /// node frame pay for the largest op's footprint.
+        op: Box<SignedNamingOp>,
+    },
+}
+
+impl FrontierFrame {
+    /// The stream position of this frame.
+    #[must_use]
+    pub fn seq(&self) -> i64 {
+        match self {
+            Self::Node { seq, .. } | Self::Naming { seq, .. } => *seq,
+        }
+    }
 }
 
 /// Bidirectional frontier diff (RFC 003 §1.4, §2.3).
@@ -111,13 +159,34 @@ pub async fn frontier_diff(
         .into_iter()
         .collect();
     let snap = store.frontier_snapshot(space, &leaves).await?;
+    // One counter, so one sort: this is the interleaving the Hub sequenced, not
+    // two lists that happen to be individually ordered (RFC 001 §3.6, #131).
+    let mut stream: Vec<FrontierFrame> = snap
+        .outside_closure
+        .iter()
+        .map(|(node_id, seq)| FrontierFrame::Node {
+            seq: *seq,
+            node_id: *node_id,
+        })
+        .collect();
+    stream.extend(
+        snap.naming_log
+            .iter()
+            .map(|(op, seq)| FrontierFrame::Naming {
+                seq: *seq,
+                op: Box::new(op.clone()),
+            }),
+    );
+    stream.sort_by_key(FrontierFrame::seq);
     Ok(FrontierReply {
-        missing_from_client: snap.outside_closure,
+        missing_from_client: snap.outside_closure.into_iter().map(|(id, _)| id).collect(),
         missing_from_hub: leaves
             .into_iter()
             .filter(|id| !snap.known.contains(id))
             .collect(),
-        naming_ops: snap.naming_log,
+        naming_ops: snap.naming_log.into_iter().map(|(op, _)| op).collect(),
+        stream,
+        merge_anchors: snap.merge_anchors,
         current: snap.cursor,
     })
 }

@@ -198,12 +198,16 @@ fn layer2_replays_a_naming_op_and_matches_the_pure_resolver() {
     let topic_id = topic(0xab);
     let op = create_topic_op(topic_id, id(&root), 1_100);
     assert_eq!(
-        cache.ingest_naming_op(&op).expect("naming op"),
+        cache
+            .ingest_naming_op(&op, passband_core::NamingOrder::Recovery)
+            .expect("naming op"),
         Ingest::Inserted
     );
     // Replaying the same op is a no-op, which is what makes delta replay safe.
     assert_eq!(
-        cache.ingest_naming_op(&op).expect("replay"),
+        cache
+            .ingest_naming_op(&op, passband_core::NamingOrder::Recovery)
+            .expect("replay"),
         Ingest::AlreadyPresent
     );
 
@@ -255,7 +259,9 @@ fn layer2_survives_reopening_the_file() {
             })
             .expect("register");
         cache.ingest_node(&root).expect("root");
-        cache.ingest_naming_op(&op).expect("op");
+        cache
+            .ingest_naming_op(&op, passband_core::NamingOrder::Recovery)
+            .expect("op");
     }
 
     let cache = SpaceCache::open(&path).expect("reopen");

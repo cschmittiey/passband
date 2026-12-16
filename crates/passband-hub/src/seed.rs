@@ -22,8 +22,9 @@
 //!
 //! Layer 2 is never accepted from the client. A seeding upload carries signed
 //! nodes and signed naming ops; the Hub replays the ops through the pure engine
-//! ([`passband_dag::replay`]) and diffs the result. So a seeder cannot assert a
-//! topic partition, only the signed history that implies one — the whole reason
+//! (seq order over the stored stream, recovery order over the uploaded suffix —
+//! see [`HubStore::seed_naming`]) and diffs the result. So a seeder cannot assert
+//! a topic partition, only the signed history that implies one — the whole reason
 //! the resurrection is trustless.
 //!
 //! Everything the Hub cannot verify is refused rather than stored. That is why

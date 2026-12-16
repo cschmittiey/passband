@@ -111,7 +111,11 @@ impl Room<'_> {
         };
         op.op_id = ByteArray::from(op.compute_op_id());
         op.signature = signed(signer, &op.signing_message())?;
-        assert_eq!(self.cache.ingest_naming_op(&op)?, Ingest::Inserted);
+        assert_eq!(
+            self.cache
+                .ingest_naming_op(&op, passband_core::NamingOrder::Recovery)?,
+            Ingest::Inserted
+        );
         Ok(())
     }
 }

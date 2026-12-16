@@ -25,17 +25,20 @@ type TopicRow = (sqlx::types::Uuid, String, String, Vec<u8>);
 /// `(topic_id, node_id)` from `topic_origins` / `topic_leaves`.
 type RefRow = (sqlx::types::Uuid, Vec<u8>);
 
-const NAMING_LOG: &str =
-    "SELECT payload_cbor FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
+const NAMING_LOG: &str = "SELECT payload_cbor, seq FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
 
-/// Nodes of a Space outside the ancestor closure of the given leaves, in
-/// stream order.
-const OUTSIDE_CLOSURE: &str = "WITH RECURSIVE known(node_id) AS (
+/// The nodes a client is missing, each with its position in the Space's stream.
+///
+/// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
+/// (`store/mod.rs` `next_seq`), so the two together are the interleaving the
+/// Hub actually sequenced and not two lists that happen to be individually
+/// ordered (RFC 001 §3.6, #131).
+const OUTSIDE_CLOSURE_SEQ: &str = "WITH RECURSIVE known(node_id) AS (
          SELECT node_id FROM dag_nodes WHERE space_id = $1 AND node_id = ANY($2::bytea[])
          UNION
          SELECT e.parent_id FROM dag_edges e JOIN known k ON e.child_id = k.node_id
      )
-     SELECT n.node_id FROM dag_nodes n
+     SELECT n.node_id, n.seq FROM dag_nodes n
      WHERE n.space_id = $1 AND NOT EXISTS (SELECT 1 FROM known k WHERE k.node_id = n.node_id)
      ORDER BY n.seq";
 
@@ -45,8 +48,19 @@ pub struct FrontierSnapshot {
     pub cursor: StreamCursor,
     /// The requested leaves this Space has stored.
     pub known: BTreeSet<NodeId>,
-    pub outside_closure: Vec<NodeId>,
-    pub naming_log: Vec<SignedNamingOp>,
+    /// The nodes a client is missing, each with its position in the Space's stream.
+    ///
+    /// `dag_nodes.seq` and `space_events.seq` come from one per-Space counter
+    /// (`store/mod.rs` `next_seq`), so the two together are the interleaving the
+    /// Hub actually sequenced and not two lists that happen to be individually
+    /// ordered (RFC 001 §3.6, #131).
+    pub outside_closure: Vec<(NodeId, i64)>,
+    /// The naming log, each op with its stream position.
+    pub naming_log: Vec<(SignedNamingOp, i64)>,
+    /// `node -> the parent it continues`, for every recorded merge (RFC 001
+    /// §3.4). A multi-parent merge's continuing side is a client choice no
+    /// signature carries, so a rebuild cannot derive it (issue #69).
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
 }
 
 /// One topic row of a board index.
@@ -214,15 +228,23 @@ impl HubStore {
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
-        let outside: Vec<Vec<u8>> = sqlx::query_scalar(OUTSIDE_CLOSURE)
+        let outside: Vec<(Vec<u8>, i64)> = sqlx::query_as(OUTSIDE_CLOSURE_SEQ)
             .bind(space.0.as_slice())
             .bind(&ids)
             .fetch_all(&mut *tx)
             .await?;
-        let naming: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG)
+        let naming: Vec<(Vec<u8>, i64)> = sqlx::query_as(NAMING_LOG)
             .bind(space.0.as_slice())
             .fetch_all(&mut *tx)
             .await?;
+        // The continuing side of every merge. `Frame` carries no field for it
+        // (issue #69), so this table is the only record and has to travel with
+        // the nodes or the client cannot place them (RFC 001 §3.4).
+        let anchors: Vec<(Vec<u8>, Vec<u8>)> =
+            sqlx::query_as("SELECT node_id, continued_parent FROM merge_homes WHERE space_id = $1")
+                .bind(space.0.as_slice())
+                .fetch_all(&mut *tx)
+                .await?;
         tx.commit().await?;
         Ok(FrontierSnapshot {
             cursor: cursor_from_row(epoch, seq)?,
@@ -232,12 +254,16 @@ impl HubStore {
                 .collect::<Result<_, _>>()?,
             outside_closure: outside
                 .into_iter()
-                .map(id_from_row)
-                .collect::<Result<_, _>>()?,
+                .map(|(id, seq)| Ok((id_from_row(id)?, seq)))
+                .collect::<Result<_, StoreError>>()?,
             naming_log: naming
-                .iter()
-                .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
-                .collect::<Result<_, _>>()?,
+                .into_iter()
+                .map(|(bytes, seq)| Ok((canonical_decode(&bytes).map_err(StoreError::from)?, seq)))
+                .collect::<Result<_, StoreError>>()?,
+            merge_anchors: anchors
+                .into_iter()
+                .map(|(node, parent)| Ok((id_from_row(node)?, id_from_row(parent)?)))
+                .collect::<Result<_, StoreError>>()?,
         })
     }
 

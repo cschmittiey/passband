@@ -90,6 +90,8 @@ impl HubTransport for StubHub {
             missing_from_hub: Vec::new(),
             naming_ops: Vec::new(),
             current: StreamCursor { epoch: 1, seq: 0 },
+            stream: Vec::new(),
+            merge_anchors: Vec::new(),
         })
     }
 
@@ -270,7 +272,10 @@ pub fn seed(core: &mut Core, c_body: &str) -> Seeded {
     let cache = core.cache_mut();
     cache.ingest_node(&a).expect("a");
     cache
-        .ingest_naming_op(&create_topic(general, a_id, T0))
+        .ingest_naming_op(
+            &create_topic(general, a_id, T0),
+            passband_core::NamingOrder::Recovery,
+        )
         .expect("create general");
     cache.ingest_node(&b).expect("b");
     cache.ingest_node(&c).expect("c");

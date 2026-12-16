@@ -515,13 +515,40 @@ pub fn sign_op_as_after(
     signer: &SigningKey,
     prev: Option<[u8; 32]>,
 ) -> SignedNamingOp {
+    sign_op_full(space, op, actor, signer, prev, T0)
+}
+
+/// A naming op with an explicit client clock.
+///
+/// RFC 001 §2.5 accepts an old `authored_at_ms` and two actors' clocks need not
+/// agree, so the timestamp is the one part of a naming op that can contradict the
+/// order the Hub sequenced it in. Tests that exercise the space `seq` order
+/// (RFC 001 §3.6) need that disagreement on purpose.
+pub fn sign_op_at(
+    space: SpaceId,
+    op: NamingOpKind,
+    authored_at_ms: i64,
+    signer: &SigningKey,
+) -> SignedNamingOp {
+    sign_op_full(space, op, AUTHOR, signer, None, authored_at_ms)
+}
+
+/// The one constructor every fixture naming op goes through.
+pub fn sign_op_full(
+    space: SpaceId,
+    op: NamingOpKind,
+    actor: PrincipalId,
+    signer: &SigningKey,
+    prev: Option<[u8; 32]>,
+    authored_at_ms: i64,
+) -> SignedNamingOp {
     let mut record = SignedNamingOp {
         op_id: [0; 32].into(),
         space_id: space,
         actor,
         device_seq: DEVICE_SEQ,
         prev_op_id: prev.map(Into::into),
-        authored_at_ms: T0,
+        authored_at_ms,
         op,
         proposal_ref: None,
         signature: Signature::Ed25519([0; 64]),
@@ -612,10 +639,27 @@ pub async fn post_root(
     topic_id: TopicId,
     slug: &str,
 ) -> SignedNamingOp {
+    post_root_at(store, space, root, topic_id, slug, T0).await
+}
+
+/// The same, with an explicit client clock on the `CreateTopic`.
+///
+/// A test that puts a dependent `Name` *before* its subject in client-clock order
+/// has to move the `CreateTopic`'s `authored_at_ms` forward, or the recovery order
+/// sorts the `CreateTopic` first anyway and the test proves nothing. That failure
+/// mode is silent — the assertion still passes — so the clock is stated here.
+pub async fn post_root_at(
+    store: &HubStore,
+    space: SpaceId,
+    root: &WireNode,
+    topic_id: TopicId,
+    slug: &str,
+    authored_at_ms: i64,
+) -> SignedNamingOp {
     let root_bytes = canonical_cbor(root);
     let verified = VerifiedNode::verify(&root_bytes, &FixtureVerifier).unwrap();
     let a = verified.node_id();
-    let create = sign_op(
+    let create = sign_op_at(
         space,
         NamingOpKind::CreateTopic {
             topic_id,
@@ -623,6 +667,7 @@ pub async fn post_root(
             slug: slug.into(),
             default_lens: LensKind::Stream,
         },
+        authored_at_ms,
         &key(),
     );
     let op_bytes = canonical_cbor(&create);
