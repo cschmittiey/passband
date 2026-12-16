@@ -140,16 +140,27 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
         .filter(|id| !home.contains_key(id))
         .copied()
         .collect();
-    let mut ready: BTreeSet<NodeId> = pending
-        .iter()
-        .filter(|id| {
-            topology[*id]
-                .parents
-                .iter()
-                .all(|parent| home.contains_key(parent) || !topology.contains_key(parent))
-        })
-        .copied()
-        .collect();
+    let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    let mut remaining: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut ready: BTreeSet<NodeId> = BTreeSet::new();
+    for &node_id in &pending {
+        let mut unresolved = 0usize;
+        let parents = &topology[&node_id].parents;
+        for (idx, parent) in parents.iter().enumerate() {
+            if parents[..idx].contains(parent) {
+                continue;
+            }
+            if topology.contains_key(parent) && !home.contains_key(parent) {
+                dependents.entry(*parent).or_default().push(node_id);
+                unresolved += 1;
+            }
+        }
+        if unresolved == 0 {
+            ready.insert(node_id);
+        } else {
+            remaining.insert(node_id, unresolved);
+        }
+    }
 
     while let Some(node_id) = ready.pop_first() {
         pending.remove(&node_id);
@@ -157,18 +168,18 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
         match choose_home(space, node_id, &header.parents, &home) {
             Ok(topic) => {
                 home.insert(node_id, topic);
+                if let Some(children) = dependents.remove(&node_id) {
+                    for child in children {
+                        if let Some(count) = remaining.get_mut(&child) {
+                            *count -= 1;
+                            if *count == 0 {
+                                ready.insert(child);
+                            }
+                        }
+                    }
+                }
             },
             Err(defect) => defects.push(defect),
-        }
-        // Children that are now fully resolvable.
-        for candidate in pending.iter().copied().collect::<Vec<_>>() {
-            if topology[&candidate]
-                .parents
-                .iter()
-                .all(|parent| home.contains_key(parent) || !topology.contains_key(parent))
-            {
-                ready.insert(candidate);
-            }
         }
     }
 

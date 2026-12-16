@@ -1558,3 +1558,44 @@ fn create_topic_refuses_a_taken_id_an_unknown_root_and_a_duplicate_slug() {
     assert_eq!(created.origins, BTreeSet::from([nid(7)]));
     assert_eq!(created.leaves, BTreeSet::from([nid(7)]));
 }
+
+#[test]
+fn resolve_with_defects_handles_duplicate_parents_and_unreachable_cycles() {
+    let mut space = SpaceState::new();
+    let root = nid(1);
+    let dup_child = nid(2);
+    let cyc_a = nid(3);
+    let cyc_b = nid(4);
+    space.nodes.insert(
+        root,
+        NodeHeader::topology(root, vec![], NodeKind::Message, 1),
+    );
+    create_topic(&mut space, tid(1), root, "general", LensKind::Stream).expect("topic");
+
+    // Duplicate parent reference must still resolve cleanly once the parent resolves.
+    space.nodes.insert(
+        dup_child,
+        NodeHeader::topology(dup_child, vec![root, root], NodeKind::Message, 2),
+    );
+    // Mutual cycle stays unreachable and produces deterministic Unreachable defects.
+    space.nodes.insert(
+        cyc_a,
+        NodeHeader::topology(cyc_a, vec![cyc_b], NodeKind::Message, 3),
+    );
+    space.nodes.insert(
+        cyc_b,
+        NodeHeader::topology(cyc_b, vec![cyc_a], NodeKind::Message, 4),
+    );
+
+    let res = passband_dag::ownership::resolve_with_defects(&space);
+    assert_eq!(res.ownership.home_of(&dup_child), Some(tid(1)));
+    assert_eq!(res.ownership.home_of(&cyc_a), None);
+    assert_eq!(res.ownership.home_of(&cyc_b), None);
+    assert_eq!(
+        res.defects,
+        vec![
+            passband_dag::ownership::OwnershipDefect::Unreachable { node_id: cyc_a },
+            passband_dag::ownership::OwnershipDefect::Unreachable { node_id: cyc_b },
+        ]
+    );
+}

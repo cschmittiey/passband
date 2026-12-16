@@ -402,6 +402,9 @@ impl Sweeper {
                     kind: raw.kind,
                     target: raw.target,
                     authored_at_ms: raw.authored_at_ms,
+                    // A sweep has no receipt clock: it partitions, and never asks
+                    // for rhythm, so the clamp basis is not exercised here.
+                    received_at_ms: None,
                 };
                 ops::post(space, header, raw.topic.clone())?;
                 Ok(Outcome::Posted)

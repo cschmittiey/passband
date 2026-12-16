@@ -1,0 +1,5 @@
+# Sealed test fixtures (RFC 008 §4.1.1). These are canonical CBOR and binary
+# ciphertext rows, not text: a diff or a merge of them is meaningless, and the
+# loader re-hashes each file, so any textual normalization would be corruption.
+crates/passband-hub/testdata/tier1/**/*.cbor binary
+crates/passband-hub/testdata/tier1/**/*.bin binary

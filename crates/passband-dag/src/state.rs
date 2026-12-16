@@ -28,6 +28,15 @@ pub struct NodeHeader {
     pub target: Option<NodeId>,
     /// Client-asserted authoring time, used only by [`crate::rhythm`].
     pub authored_at_ms: i64,
+    /// When the holder of this state received the node, when it knows.
+    ///
+    /// This is the `receipt` term of RFC 001 §4.1's `min(authored_at_ms, receipt)`.
+    /// It is `None` for a state assembled without one (a pure replay of headers
+    /// from a test, a sweep), and [`crate::rhythm`] then bounds the receipt by the
+    /// observation instant instead of inventing one. It never influences
+    /// ownership, so a storage layer that lacks the column still partitions
+    /// identically.
+    pub received_at_ms: Option<i64>,
 }
 
 impl NodeHeader {
@@ -36,6 +45,9 @@ impl NodeHeader {
     ///
     /// `SystemEvent` takes this path deliberately: it has real parents and
     /// carves exactly like a `Message` (`REQ-DAG-14`).
+    ///
+    /// The receipt time starts unknown; a layer that stores one attaches it with
+    /// [`Self::with_receipt`].
     #[must_use]
     pub fn topology(
         node_id: NodeId,
@@ -49,6 +61,7 @@ impl NodeHeader {
             kind,
             target: None,
             authored_at_ms,
+            received_at_ms: None,
         }
     }
 
@@ -67,7 +80,21 @@ impl NodeHeader {
             kind,
             target: Some(target),
             authored_at_ms,
+            received_at_ms: None,
         }
+    }
+
+    /// Attaches the instant this node was received, which is the `receipt` term
+    /// of RFC 001 §4.1's clamp.
+    ///
+    /// A no-op when the header already knows one, so a replayed header cannot be
+    /// given a different receipt by a later reader.
+    #[must_use]
+    pub fn with_receipt(mut self, received_at_ms: i64) -> Self {
+        if self.received_at_ms.is_none() {
+            self.received_at_ms = Some(received_at_ms);
+        }
+        self
     }
 
     /// Returns `true` for `Edit`, `Redact`, `Reaction`, and `Vote`.

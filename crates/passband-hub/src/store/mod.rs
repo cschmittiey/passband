@@ -22,10 +22,12 @@ mod authority_load;
 mod decision;
 mod governance;
 mod keylog;
+mod labels;
 mod modlog;
 mod naming;
 mod private;
 mod public;
+mod reader;
 mod records;
 mod sync;
 
@@ -45,15 +47,17 @@ pub use authority_load::{
 };
 pub use decision::{DecisionAck, DecisionCommit, DecisionEffect, opened_topics, plan_execution};
 pub use keylog::KeyLogDevices;
+pub use labels::{EntryBytes, StoredLabel, distinct_authors, labels_for, wire_node_cbor};
 pub use naming::{
     Layer2Allowance, NamingPlan, PostPlan, RefChanges, SeededNaming, VerifiedNamingOp,
 };
 pub use private::{EncryptedBlob, MlsAppendAck, MlsCommit, MlsEnvelope};
 pub use public::{AppendAck, PurgeReason, StoredNode, VerifiedNode};
+pub use reader::{KeyLogHeads, StoredWire};
 pub use sync::{BoardTopic, FrontierSnapshot};
 
 /// PostgreSQL-backed Hub store.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HubStore {
     pool: PgPool,
     /// This Hub's own public URL, as a governance head names it. `None` on a
@@ -135,6 +139,10 @@ pub enum StoreError {
         principal: PrincipalId,
         log_seq: u64,
     },
+    /// A label does not verify against the labeler's key log, so storing it would
+    /// serve a record no reader could accept (`REQ-RDR-06`).
+    #[error("label rejected: {0:?}")]
+    LabelRejected(crate::labels::LabelDenial),
 }
 
 impl HubStore {
@@ -163,6 +171,16 @@ impl HubStore {
     #[must_use]
     pub fn self_url(&self) -> Option<&str> {
         self.self_url.as_deref()
+    }
+
+    /// The connection pool, for a read that is a single statement over the
+    /// stored stream and needs no lock — e.g. the label join a board page does.
+    ///
+    /// Deliberately `pub(crate)`: handing a pool to callers outside this crate
+    /// would let them write around the Space lock and the visibility fence.
+    #[must_use]
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     /// Installs pending schema versions. Use a direct connection pool for
@@ -423,6 +441,10 @@ pub(super) enum EventKind {
     /// A signed authority record — a `CapabilityGrant`, `DelegationCert` or
     /// `DelegationRevoke` — carrying no Layer 1 node (RFC 002 §2.5.4, §2.5.8).
     Record = 4,
+    /// A signed `SignedLabel` (RFC 004 §3.3). Never a DAG node, so it needs its
+    /// own stream position — and specifically a *Space* one, which is the counter
+    /// `/labels?after=` filters on (RFC 008 §4.1.1).
+    Label = 5,
 }
 
 impl SpaceWrite {
