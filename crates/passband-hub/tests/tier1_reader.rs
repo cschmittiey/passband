@@ -16,6 +16,7 @@
 //! here reads a private API a client could not reach, because the contract is
 //! about what a guest can see.
 
+mod common;
 mod tier1;
 
 use std::collections::BTreeSet;
@@ -83,6 +84,10 @@ fn header_of(response: &axum::response::Response, name: header::HeaderName) -> S
 struct Counting<'a> {
     app: &'a axum::Router,
     requests: std::cell::Cell<usize>,
+    /// Evidence the client already holds, keyed by `(principal, head_log_seq)`.
+    /// A client seeded with a non-empty set is the **warm** reader: it fetches
+    /// only the key logs it does not already have, so an oracle that silently
+    /// skipped evidence fetching altogether would be caught by the count.
     evidence: std::cell::RefCell<BTreeSet<(passband_proto::PrincipalId, u64)>>,
 }
 
@@ -92,6 +97,18 @@ impl<'a> Counting<'a> {
             app,
             requests: std::cell::Cell::new(0),
             evidence: std::cell::RefCell::new(BTreeSet::new()),
+        }
+    }
+
+    /// A client that already holds `evidence` (the warm cache).
+    fn with_evidence(
+        app: &'a axum::Router,
+        evidence: impl IntoIterator<Item = (passband_proto::PrincipalId, u64)>,
+    ) -> Self {
+        Self {
+            app,
+            requests: std::cell::Cell::new(0),
+            evidence: std::cell::RefCell::new(evidence.into_iter().collect()),
         }
     }
 
@@ -114,8 +131,8 @@ impl<'a> Counting<'a> {
         self.evidence.borrow()
     }
 
-    /// Pages the whole board, recording each page's evidence and the authors it
-    /// named. Returns `(pages, distinct authors)`.
+    /// Pages the whole board, fetching each evidence reference the reader does
+    /// not already hold. Returns `(pages, distinct authors named)`.
     async fn walk_board(&self, board: &str) -> (usize, BTreeSet<passband_proto::PrincipalId>) {
         let mut authors = BTreeSet::new();
         let mut pages = 0;
@@ -128,10 +145,24 @@ impl<'a> Counting<'a> {
             let page: BoardPage = self.body(&uri).await;
             pages += 1;
             for reference in &page.evidence {
-                self.evidence
-                    .borrow_mut()
-                    .insert((reference.principal, reference.head_log_seq));
+                let key = (reference.principal, reference.head_log_seq);
                 authors.insert(reference.principal);
+                let already_held = self.evidence.borrow().contains(&key);
+                if already_held {
+                    continue;
+                }
+                // A cold reader fetches the key log; a warm one already has it.
+                let evidence_uri = format!(
+                    "/v1/keylogs/{}/{}",
+                    reference.principal.to_hex(),
+                    reference.head_log_seq
+                );
+                let response = self.get(&evidence_uri, None).await;
+                assert_eq!(response.status(), StatusCode::OK, "{evidence_uri}");
+                let served: AuthorEvidence = body(response).await;
+                assert_eq!(served.principal, reference.principal);
+                assert_eq!(served.head_log_seq, reference.head_log_seq);
+                self.evidence.borrow_mut().insert(key);
             }
             match page.next {
                 Some(next) => cursor = Some(next),
@@ -222,6 +253,35 @@ async fn page_entries(reader: &Reader, space: SpaceId) -> Vec<BoardEntry> {
     out
 }
 
+/// A reader's device table built **only** from evidence fetched over HTTP:
+/// for each principal, request `/v1/keylogs/{principal}/{head}` for its stored
+/// head, decode the served `AuthorEvidence`, and replay the key log into an
+/// `IdentityState`. The store is used for nothing here except the head number
+/// to ask for — the bytes and the identity they establish come from the route.
+async fn fetch_evidence(
+    app: &axum::Router,
+    store: &passband_hub::store::HubStore,
+    principals: &BTreeSet<passband_proto::PrincipalId>,
+) -> passband_hub::store::KeyLogDevices {
+    let mut states = Vec::new();
+    for principal in principals {
+        let Some(head) = store.key_log_head(*principal).await.unwrap() else {
+            continue;
+        };
+        let uri = format!("/v1/keylogs/{}/{head}", principal.to_hex());
+        let response = get(app, &uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let evidence: AuthorEvidence = body(response).await;
+        assert_eq!(evidence.principal, *principal);
+        let log = passband_proto::PrincipalKeyLog::new(evidence.entries)
+            .expect("the served key log is well-formed");
+        let state = passband_crypto::replay_key_log(&log).expect("the served log replays");
+        assert_eq!(state.principal_id(), *principal);
+        states.push(state);
+    }
+    passband_hub::store::KeyLogDevices::new(states)
+}
+
 // r[verify req-rdr-10]
 #[sqlx::test(migrations = false)]
 async fn tier1_fixture_imports_cleanly(pool: PgPool) {
@@ -242,13 +302,14 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         "content addressing gives 500 distinct nodes"
     );
     let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM dag_nodes WHERE space_id = $1")
-        .bind(fixture::PUBLIC_SPACE.0.as_slice())
+        .bind(fixture.space.0.as_slice())
         .fetch_one(&pool)
         .await
         .unwrap();
-    // The 500 posts plus the governance head recorded for `/policy`. The head is not
-    // a board entry: it has no home and never joins a topic (RFC 001 §3.2).
-    assert_eq!(count, 501);
+    // The 500 posts only: the governance chain is kept apart from `dag_nodes`
+    // (its genesis lives in the all-zero sentinel Space, so neither its `space_id`
+    // column nor a `dag_edges` row can hold it).
+    assert_eq!(count, 500);
 
     let tampered = fixture::drift_probe(fixture).expect("copy fixture and corrupt one post");
     let error = fixture::load_from(tampered.path())
@@ -284,10 +345,10 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
 
     // Every derived home equals `passband_dag::ownership::resolve` output: the
     // fixture test's whole point is that there is no second resolver.
-    let state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+    let state = store.space_state(fixture.space).await.unwrap();
     let ownership = passband_dag::ownership::resolve(&state);
     let reader = Reader::new(store.clone());
-    let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
+    let entries = page_entries(&reader, fixture.space).await;
     assert_eq!(entries.len(), 500, "every post is reachable through pages");
     for entry in &entries {
         assert_eq!(
@@ -408,26 +469,34 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
         "a hybrid label carries the 3,309-byte signature ({hybrid_bytes} vs {ed25519_bytes})"
     );
 
-    // The policy: the genesis (the Space's identity anchor), the in-Space head, and
-    // the approval that reaches quorum. The head is signed **for the public Space**,
-    // so no loader had to move a `space_id` or re-sign it — the defect finding 5 was
-    // about.
+    // The policy: the genesis anchor (the Space's identity, `REQ-CRY-12`), the
+    // in-Space head parented on it, and the approval that reaches quorum.
+    let (genesis, genesis_approvals) = &fixture.policy_genesis;
+    assert_eq!(genesis.envelope.kind, passband_proto::NodeKind::Governance);
+    assert_eq!(
+        genesis.envelope.space_id,
+        SpaceId([0; 32]),
+        "the genesis anchor is signed in the all-zero sentinel Space"
+    );
+    assert!(genesis.envelope.parents.is_empty());
+    assert_eq!(
+        SpaceId(passband_proto::node_id(&genesis.envelope).0),
+        fixture.space,
+        "the genesis anchor's NodeId derives the public Space identity"
+    );
+    assert_eq!(genesis_approvals.len(), 1);
     let (head, approvals) = &fixture.policy_signed;
     assert_eq!(head.envelope.kind, passband_proto::NodeKind::Governance);
     assert_eq!(
-        head.envelope.space_id,
-        fixture::PUBLIC_SPACE,
+        head.envelope.space_id, fixture.space,
         "the head is already signed for the Space it is the policy of"
     );
+    assert_eq!(
+        head.envelope.parents,
+        vec![passband_proto::node_id(&genesis.envelope)],
+        "the head is parented on the genesis anchor"
+    );
     assert_eq!(approvals.len(), 1);
-    let records: Vec<_> = store
-        .records(fixture::PUBLIC_SPACE)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(_, record)| record)
-        .collect();
-    assert_eq!(&records, approvals);
     let reader = app(&store);
     let response = get(
         &reader,
@@ -448,6 +517,26 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
             .to_bytes()
             .as_ref(),
         fixture.governance_bytes()
+    );
+    let genesis_response = get(
+        &reader,
+        &format!(
+            "/v1/nodes/{}",
+            passband_proto::node_id(&genesis.envelope).to_hex()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(genesis_response.status(), StatusCode::OK);
+    assert_eq!(
+        genesis_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        fixture.genesis_bytes()
     );
     let approval = fixture::approvals(approvals)[0];
     assert_eq!(
@@ -475,7 +564,7 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
 async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
     let app = app(&store);
-    let board = format!("/v1/spaces/{}/board", fixture::PUBLIC_SPACE.to_hex());
+    let board = format!("/v1/spaces/{}/board", fixture.space.to_hex());
     let client = Counting::new(&app);
 
     // `limit > MAX_PAGE_POSTS` is refused, never silently clamped.
@@ -535,7 +624,7 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
             assert!(
                 (
                     store
-                        .cursor_of(fixture::PUBLIC_SPACE, first.node)
+                        .cursor_of(fixture.space, first.node)
                         .await
                         .unwrap()
                         .seq,
@@ -634,17 +723,10 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     let (cold_pages, authors) = cold.walk_board(&board).await;
     // The policy read `REQ-RDR-01` counts as one of the `+ 2`, taken once.
     let _: BoardPolicy = cold
-        .body(&format!(
-            "/v1/spaces/{}/policy",
-            fixture::PUBLIC_SPACE.to_hex()
-        ))
+        .body(&format!("/v1/spaces/{}/policy", fixture.space.to_hex()))
         .await;
     let evidence: Vec<(passband_proto::PrincipalId, u64)> =
         cold.known_evidence().iter().copied().collect();
-    for (principal, head) in &evidence {
-        let uri = format!("/v1/keylogs/{}/{head}", principal.to_hex());
-        assert_eq!(cold.get(&uri, None).await.status(), StatusCode::OK, "{uri}");
-    }
     assert_eq!(cold_pages, expected_pages);
     assert_eq!(authors.len(), 38, "every author appears on the board");
     assert_eq!(
@@ -667,16 +749,15 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
         "the counted total is the budget the contract states"
     );
 
-    // Warm: the same board with evidence already held. The index, the pages and the
-    // policy are the only requests; nothing is re-fetched per author.
-    let warm = Counting::new(&app);
+    // Warm: a second client that **already holds the cold evidence** — the same
+    // `(principal, head)` set the cold walk fetched, not an empty cache. The
+    // index, the pages and the policy are the only requests; nothing is
+    // re-fetched per author.
+    let warm = Counting::with_evidence(&app, evidence.iter().copied());
     let _: BoardPage = warm.body(&board).await;
     let (warm_pages, warm_authors) = warm.walk_board(&board).await;
     let _: BoardPolicy = warm
-        .body(&format!(
-            "/v1/spaces/{}/policy",
-            fixture::PUBLIC_SPACE.to_hex()
-        ))
+        .body(&format!("/v1/spaces/{}/policy", fixture.space.to_hex()))
         .await;
     assert_eq!(warm_pages, expected_pages);
     assert_eq!(warm_authors.len(), 38);
@@ -689,6 +770,11 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     assert_eq!(
         fixture::warm_request_budget(fixture.posts.len()),
         warm.count()
+    );
+    assert_eq!(
+        warm.known_evidence().len(),
+        evidence.len(),
+        "warm reused the cold evidence set instead of fetching anything new"
     );
     assert!(
         warm.count() < cold.count(),
@@ -715,10 +801,7 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
     let (store, fixture) = before_rotation(&pool).await;
     let app = app(&store);
 
-    let board = format!(
-        "/v1/spaces/{}/board?limit=50",
-        fixture::PUBLIC_SPACE.to_hex()
-    );
+    let board = format!("/v1/spaces/{}/board?limit=50", fixture.space.to_hex());
     let rotating = fixture.rotating().unwrap();
     let old: BoardPage = body(get(&app, &board, None).await).await;
     assert!(
@@ -926,7 +1009,7 @@ async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
 // r[verify req-rdr-03]
 #[sqlx::test(migrations = false)]
 async fn advisory_fields_are_not_verified(pool: PgPool) {
-    let (store, _fixture) = loaded(&pool).await;
+    let (store, fixture) = loaded(&pool).await;
     let reader = Reader::new(store.clone());
 
     // A `BoardEntry` has `advisory_reply_count` and nothing that claims a
@@ -934,7 +1017,7 @@ async fn advisory_fields_are_not_verified(pool: PgPool) {
     // field to set.
     let page = reader
         .board_page(
-            fixture::PUBLIC_SPACE,
+            fixture.space,
             &PageQuery {
                 topic: None,
                 after: None,
@@ -994,13 +1077,13 @@ async fn merge_and_causal_order(pool: PgPool) {
     let reader = Reader::new(store.clone());
 
     // The merge entry carries both parents and its served home topic.
-    let state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+    let state = store.space_state(fixture.space).await.unwrap();
     let ownership = passband_dag::ownership::resolve(&state);
     let served_home = ownership
         .home_of(&fixture.merge)
         .expect("the merge is placed");
 
-    let entries = page_entries(&reader, fixture::PUBLIC_SPACE).await;
+    let entries = page_entries(&reader, fixture.space).await;
     let merge = entries
         .iter()
         .find(|entry| entry.node == fixture.merge)
@@ -1025,7 +1108,7 @@ async fn merge_and_causal_order(pool: PgPool) {
             &app,
             &format!(
                 "/v1/spaces/{}/threads/{}",
-                fixture::PUBLIC_SPACE.to_hex(),
+                fixture.space.to_hex(),
                 fixture.merge.to_hex()
             ),
             None,
@@ -1108,7 +1191,7 @@ async fn merge_and_causal_order(pool: PgPool) {
             &app,
             &format!(
                 "/v1/spaces/{}/threads/{}",
-                fixture::PUBLIC_SPACE.to_hex(),
+                fixture.space.to_hex(),
                 topic_root.to_hex()
             ),
             None,
@@ -1179,7 +1262,7 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
     let reader = Reader::new(store.clone());
 
     // The purged entry serves `payload: null`, verifies, and keeps its position.
-    let entry = page_entries(&reader, fixture::PUBLIC_SPACE)
+    let entry = page_entries(&reader, fixture.space)
         .await
         .into_iter()
         .find(|entry| entry.node == fixture.purged)
@@ -1206,7 +1289,7 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
             &app,
             &format!(
                 "/v1/spaces/{}/threads/{}",
-                fixture::PUBLIC_SPACE.to_hex(),
+                fixture.space.to_hex(),
                 fixture.purged.to_hex()
             ),
             None,
@@ -1260,8 +1343,8 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
     );
     assert_eq!(
         after.headers()[header::CACHE_CONTROL],
-        IMMUTABLE_CACHE_CONTROL,
-        "a purged node can never change again"
+        PURGEABLE_CACHE_CONTROL,
+        "the full-node URL stays revalidating after a purge (RFC 008 §4.1.1, REQ-RDR-09); only /envelope is immutable"
     );
     let purged: passband_proto::WireNode = body(after).await;
     assert!(purged.payload.is_none());
@@ -1278,14 +1361,11 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
 async fn labels_honor_and_fail_closed(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
     let app = app(&store);
-    let labels_uri = format!(
-        "/v1/spaces/{}/labels?after=0",
-        fixture::PUBLIC_SPACE.to_hex()
-    );
+    let labels_uri = format!("/v1/spaces/{}/labels?after=0", fixture.space.to_hex());
 
     // The feed serves whole signed records, not resolved severities.
     let feed: LabelFeed = body(get(&app, &labels_uri, None).await).await;
-    assert_eq!(feed.space, fixture::PUBLIC_SPACE);
+    assert_eq!(feed.space, fixture.space);
     assert_eq!(
         feed.entries.len(),
         fixture::LABELS,
@@ -1315,10 +1395,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     let resumed: LabelFeed = body(
         get(
             &app,
-            &format!(
-                "/v1/spaces/{}/labels?after={last}",
-                fixture::PUBLIC_SPACE.to_hex()
-            ),
+            &format!("/v1/spaces/{}/labels?after={last}", fixture.space.to_hex()),
             None,
         )
         .await,
@@ -1336,7 +1413,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
             &app,
             &format!(
                 "/v1/spaces/{}/labels?after={middle}",
-                fixture::PUBLIC_SPACE.to_hex()
+                fixture.space.to_hex()
             ),
             None,
         )
@@ -1353,25 +1430,51 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         "and nothing at or below the resume point"
     );
 
-    // ---- Real verification from public evidence, and a resolved outcome ----
+    // ---- Real verification from the *served* records and served evidence ----
     //
-    // A reader holds only what it fetched: the served label records and the key
-    // logs it fetched for their labelers. It verifies each record itself and then
-    // layers them. This is the thing the previous round's
-    // `assert_eq!(x.label_digest(), x.label_digest())` never did.
-    let devices = store.device_table().await.unwrap();
+    // A reader holds only what it fetched over HTTP: the `LabelFeed` bytes and
+    // the key logs for the labelers. It replays each served key log into a
+    // device table, verifies each served label against it, then layers the
+    // verified records. Nothing below touches `store.device_table()` or
+    // `fixture.labels_for(...)` — every outcome comes from the served bytes.
     let now = fixture::T0 + 1_000_000;
+    let labelers: BTreeSet<_> = feed
+        .entries
+        .iter()
+        .filter_map(|entry| match &entry.label.target {
+            LabelTarget::Node { .. } => Some(entry.label.labeler),
+            _ => None,
+        })
+        .collect();
+    let served_devices = fetch_evidence(&app, &store, &labelers).await;
 
-    // The evidence for the labelers is exactly the key log a reader would fetch.
+    // Every label on the served feed verifies from served evidence.
+    for entry in &feed.entries {
+        passband_hub::moderation::verify_from_evidence(&entry.label, &served_devices)
+            .unwrap_or_else(|denial| {
+                panic!(
+                    "served label {} failed verification: {denial:?}",
+                    entry.label.code
+                )
+            });
+    }
+
+    // Labels the HTTP feed served for `node`.
+    let served_labels_for = |node: NodeId| -> Vec<passband_proto::SignedLabel> {
+        feed.entries
+            .iter()
+            .filter(|entry| matches!(entry.label.target, LabelTarget::Node { id } if id == node))
+            .map(|entry| entry.label.clone())
+            .collect()
+    };
+
     let hidden_target = fixture.merge;
-    let served_labels = fixture.labels_for(hidden_target);
+    let served_labels: Vec<passband_proto::SignedLabel> = served_labels_for(hidden_target);
     assert!(
         !served_labels.is_empty(),
-        "the fixture labels the merge, so hiding it is exercisable"
+        "the served feed labels the merge, so hiding it is exercisable"
     );
-    let served_labels: Vec<passband_proto::SignedLabel> =
-        served_labels.into_iter().cloned().collect();
-    let moderation = passband_hub::moderation::resolve(&served_labels, &devices, now);
+    let moderation = passband_hub::moderation::resolve(&served_labels, &served_devices, now);
     assert_eq!(
         moderation.outcome,
         passband_hub::moderation::RenderOutcome::Hidden,
@@ -1382,41 +1485,43 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         Some(passband_proto::LabelSeverity::Hide),
         "and the outcome names the severity that produced it"
     );
-    // Each applied record is one the reader verified itself, so it can re-check it.
     for label in &moderation.applied {
-        passband_hub::moderation::verify_from_evidence(label, &devices)
-            .expect("every applied label verifies from public evidence");
+        passband_hub::moderation::verify_from_evidence(label, &served_devices)
+            .expect("every applied label verifies from served evidence");
     }
 
-    // `Blur` and `Collapse` surface as their severities, not as a Hide.
-    let blurred = fixture
-        .labels
+    // `Blur` and `Collapse` surface as their severities, not as a Hide. The
+    // targets are read off the *served* feed, not the fixture.
+    let blurred = feed
+        .entries
         .iter()
-        .find(|entry| entry.label.severity == passband_proto::LabelSeverity::Blur && !entry.expired)
-        .expect("a live Blur exists");
+        .find(|entry| {
+            entry.label.severity == passband_proto::LabelSeverity::Blur
+                && entry.label.expires_at_ms.is_none()
+                && !entry.label.neg
+        })
+        .expect("a live Blur is served");
     let target = match blurred.label.target {
         LabelTarget::Node { id } => id,
-        _ => panic!("the fixture labels nodes"),
+        _ => panic!("the feed labels nodes"),
     };
-    let labels: Vec<passband_proto::SignedLabel> =
-        fixture.labels_for(target).into_iter().cloned().collect();
-    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    let outcome =
+        passband_hub::moderation::resolve(&served_labels_for(target), &served_devices, now);
     assert_eq!(
         outcome.outcome,
         passband_hub::moderation::RenderOutcome::Blurred
     );
-    let collapsed = fixture
-        .labels
+    let collapsed = feed
+        .entries
         .iter()
         .find(|entry| entry.label.severity == passband_proto::LabelSeverity::Collapse)
-        .expect("a Collapse exists");
+        .expect("a Collapse is served");
     let target = match collapsed.label.target {
         LabelTarget::Node { id } => id,
-        _ => panic!("the fixture labels nodes"),
+        _ => panic!("the feed labels nodes"),
     };
-    let labels: Vec<passband_proto::SignedLabel> =
-        fixture.labels_for(target).into_iter().cloned().collect();
-    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    let outcome =
+        passband_hub::moderation::resolve(&served_labels_for(target), &served_devices, now);
     assert_eq!(
         outcome.outcome,
         passband_hub::moderation::RenderOutcome::Collapsed
@@ -1424,18 +1529,20 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
 
     // Layering: newest `issued_at_ms` per `(labeler, target, code)` wins; `neg`
     // withdraws; expiry drops. The fixture's withdrawn `Warn` must not apply.
-    let retracted = fixture
-        .labels
+    let retracted = feed
+        .entries
         .iter()
-        .find(|entry| entry.retracted)
-        .expect("a retracted label exists");
+        .find(|entry| entry.label.neg)
+        .expect("a retracted label is served");
     let target = match retracted.label.target.clone() {
         LabelTarget::Node { id } => id,
-        _ => panic!("the fixture labels nodes"),
+        _ => panic!("the feed labels nodes"),
     };
-    let labels: Vec<passband_proto::SignedLabel> =
-        fixture.labels_for(target).into_iter().cloned().collect();
-    let (outcome, dropped) = passband_hub::moderation::resolve_with_denials(&labels, &devices, now);
+    let (outcome, dropped) = passband_hub::moderation::resolve_with_denials(
+        &served_labels_for(target),
+        &served_devices,
+        now,
+    );
     assert!(
         outcome.applied.is_empty(),
         "a withdrawn label applies nothing: the `neg` superseded it"
@@ -1451,18 +1558,23 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
 
     // An expired `Blur` drops rather than downgrading to something weaker.
-    let expired = fixture
-        .labels
+    let expired = feed
+        .entries
         .iter()
-        .find(|entry| entry.expired)
-        .expect("an expired label exists");
+        .find(|entry| {
+            entry.label.severity == passband_proto::LabelSeverity::Blur
+                && entry
+                    .label
+                    .expires_at_ms
+                    .is_some_and(|expires| expires <= now)
+        })
+        .expect("an expired label is served");
     let target = match expired.label.target.clone() {
         LabelTarget::Node { id } => id,
-        _ => panic!("the fixture labels nodes"),
+        _ => panic!("the feed labels nodes"),
     };
-    let labels: Vec<passband_proto::SignedLabel> =
-        fixture.labels_for(target).into_iter().cloned().collect();
-    let outcome = passband_hub::moderation::resolve(&labels, &devices, now);
+    let outcome =
+        passband_hub::moderation::resolve(&served_labels_for(target), &served_devices, now);
     assert!(
         outcome.applied.is_empty(),
         "expiry drops the record rather than keeping a weaker severity"
@@ -1473,8 +1585,52 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     );
 
     // Two labelers on one target: the strongest surviving verified severity wins.
-    let layered = fixture::layered_labels(fixture);
-    let outcome = passband_hub::moderation::resolve(&layered, &devices, now);
+    // Append the sealed layering pair through the live write boundary, then read
+    // them back off the served feed so the resolution works from served records.
+    for entry in &fixture.layering.1 {
+        store
+            .append_label(fixture.space, &entry.label)
+            .await
+            .expect("the sealed layering record is admitted");
+    }
+    let after_last: LabelFeed = body(
+        get(
+            &app,
+            &format!("/v1/spaces/{}/labels?after={last}", fixture.space.to_hex()),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let layered_target = fixture.layering.0;
+    let layered: Vec<passband_proto::SignedLabel> = after_last
+        .entries
+        .iter()
+        .filter(
+            |entry| matches!(entry.label.target, LabelTarget::Node { id } if id == layered_target),
+        )
+        .map(|entry| entry.label.clone())
+        .collect();
+    assert_eq!(layered.len(), 2, "both layering records are served");
+    assert!(
+        layered
+            .iter()
+            .any(|label| label.severity == passband_proto::LabelSeverity::Hide)
+            && layered
+                .iter()
+                .any(|label| label.severity == passband_proto::LabelSeverity::Blur),
+        "the layered pair is a Hide and a Blur from different labelers"
+    );
+    assert_eq!(
+        layered
+            .iter()
+            .map(|label| label.labeler)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        2,
+        "the pair comes from two distinct labelers"
+    );
+    let outcome = passband_hub::moderation::resolve(&layered, &served_devices, now);
     assert_eq!(
         outcome.applied.len(),
         2,
@@ -1486,31 +1642,72 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
         "a verified Hide from one labeler hides the entry a second labeler blurred"
     );
 
-    // A policy with `authority: [0]` applies no defaults, and is what this Hub
-    // serves while OQ-RDR-1 is open.
-    let policy: BoardPolicy = body(
-        get(
-            &app,
-            &format!("/v1/spaces/{}/policy", fixture::PUBLIC_SPACE.to_hex()),
-            None,
-        )
-        .await,
-    )
-    .await;
+    // ---- The policy authority, both ways, through `/policy` ----
+    //
+    // With the sealed genesis-anchored chain stored, the head's approvals reach
+    // the prior threshold (the genesis keyset, RFC 002 §4), so `/policy` serves
+    // `[1, approvals]`. A reader applies community defaults only under `[1]`.
+    let policy_uri = format!("/v1/spaces/{}/policy", fixture.space.to_hex());
+    let policy: BoardPolicy = body(get(&app, &policy_uri, None).await).await;
+    assert_eq!(policy.space, fixture.space);
     assert_eq!(
-        policy.authority,
-        passband_proto::PolicyAuthority::Unverified,
-        "no verifiable authority means no community defaults"
+        policy.governance_head,
+        passband_proto::node_id(&fixture.policy_signed.0.envelope)
     );
+    match &policy.authority {
+        passband_proto::PolicyAuthority::StewardSigned { approvals } => {
+            assert_eq!(approvals.len(), 1, "the head's quorum approvals are served");
+            let sealed: Vec<_> = fixture::approvals(&fixture.policy_signed.1)
+                .into_iter()
+                .cloned()
+                .collect();
+            assert_eq!(
+                approvals, &sealed,
+                "the served approvals are the sealed ones consenting to the head"
+            );
+            for approval in approvals {
+                assert_eq!(
+                    approval.governance_node, policy.governance_head,
+                    "each approval consents to the served head's exact NodeId"
+                );
+            }
+        },
+        passband_proto::PolicyAuthority::Unverified => {
+            panic!("a genesis-anchored chain with a quorate head must serve StewardSigned")
+        },
+    }
+    // OQ-RDR-1 is still open: `GovernancePayload` has no default-labeler list, so
+    // the document carries none even when it is steward-signed.
+    assert!(policy.labelers.is_empty());
     assert!(policy.defaults.is_empty());
-    assert_eq!(policy.space, fixture::PUBLIC_SPACE);
-    // The fail-closed reading: with no authority the reader applies nothing of its
-    // own, and an entry with no verified label against it still renders.
+
+    // Fail closed: with the same head but no approvals on the chain, quorum does
+    // not verify, so `/policy` serves `[0]` — and a reader applies no community
+    // defaults.
+    let signed_chain = store.governance_chain(fixture.space).await.unwrap();
+    let mut bare_chain = signed_chain.clone();
+    bare_chain.last_mut().expect("a head").approvals.clear();
+    store
+        .store_governance_chain(fixture.space, &bare_chain)
+        .await
+        .unwrap();
+    let unsigned: BoardPolicy = body(get(&app, &policy_uri, None).await).await;
     assert_eq!(
-        passband_hub::moderation::resolve(&[], &devices, now).outcome,
+        unsigned.authority,
+        passband_proto::PolicyAuthority::Unverified,
+        "no verifiable approvals means no community defaults"
+    );
+    assert!(unsigned.defaults.is_empty());
+    assert_eq!(
+        passband_hub::moderation::resolve(&[], &served_devices, now).outcome,
         passband_hub::moderation::RenderOutcome::Visible,
         "a policy with authority [0] contributes no severity"
     );
+    // Restore the signed chain for anything that follows.
+    store
+        .store_governance_chain(fixture.space, &signed_chain)
+        .await
+        .unwrap();
 
     // ---- A forged label is dropped by the reader, and refused by the Hub ----
     let devices = store.device_table().await.unwrap();
@@ -1559,7 +1756,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     // forged-label protection is not reachable only from a test helper.
     assert!(
         matches!(
-            store.append_label(fixture::PUBLIC_SPACE, &forged).await,
+            store.append_label(fixture.space, &forged).await,
             Err(passband_hub::store::StoreError::LabelRejected(_))
         ),
         "the Hub's own append boundary refuses a label that does not verify"
@@ -1570,7 +1767,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     // about — protection that exists only on one call site is not protection.
     let devices = store.device_table().await.expect("the device table loads");
     let mut held = store
-        .lock_one(fixture::PUBLIC_SPACE, fixture::T0 + 60)
+        .lock_one(fixture.space, fixture::T0 + 60)
         .await
         .expect("the lock opens");
     assert!(
@@ -1592,10 +1789,7 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     // and a signature this test just produced would only prove the test can sign.
     let extra = fixture.extra_label.label.clone();
     assert!(
-        store
-            .append_label(fixture::PUBLIC_SPACE, &extra)
-            .await
-            .is_ok(),
+        store.append_label(fixture.space, &extra).await.is_ok(),
         "a genuine label still appends through the same boundary"
     );
 }
@@ -1695,10 +1889,7 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
         "/v1/spaces/nothex/policy".to_owned(),
         "/v1/nodes/nothex".to_owned(),
         "/v1/keylogs/nothex/1".to_owned(),
-        format!(
-            "/v1/spaces/{}/threads/nothex",
-            fixture::PUBLIC_SPACE.to_hex()
-        ),
+        format!("/v1/spaces/{}/threads/nothex", fixture.space.to_hex()),
     ] {
         let response = get(&app, &uri, None).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
@@ -1720,7 +1911,7 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
     ]);
     let missing_uri = format!(
         "/v1/spaces/{}/board?topic={}",
-        fixture::PUBLIC_SPACE.to_hex(),
+        fixture.space.to_hex(),
         missing_topic.to_hex()
     );
     let missing = observe(get(&app, &missing_uri, None).await).await;
@@ -1738,7 +1929,7 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
     ] {
         let uri = format!(
             "/v1/spaces/{}/board?topic={malformed}",
-            fixture::PUBLIC_SPACE.to_hex()
+            fixture.space.to_hex()
         );
         let observed_malformed = observe(get(&app, &uri, None).await).await;
         assert_eq!(
@@ -1749,7 +1940,7 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
     // The thread path has the same rule for its query.
     let thread_uri = format!(
         "/v1/spaces/{}/threads/{}?topic=nothex",
-        fixture::PUBLIC_SPACE.to_hex(),
+        fixture.space.to_hex(),
         public_node.to_hex()
     );
     let observed_thread = observe(get(&app, &thread_uri, None).await).await;
@@ -1813,12 +2004,12 @@ async fn non_public_reads_are_indistinguishable(pool: PgPool) {
 // r[verify req-rdr-08]
 #[sqlx::test(migrations = false)]
 async fn rhythm_is_advisory_and_typed(pool: PgPool) {
-    let (store, _fixture) = loaded(&pool).await;
+    let (store, fixture) = loaded(&pool).await;
     let reader = Reader::new(store.clone());
 
     let index = reader
         .board_page(
-            fixture::PUBLIC_SPACE,
+            fixture.space,
             &PageQuery {
                 topic: None,
                 after: None,
@@ -1925,7 +2116,7 @@ async fn rhythm_is_advisory_and_typed(pool: PgPool) {
 
     // A reader never treats it as evidence about a node it verifies: the rhythm
     // block rides on `TopicIndex`, and no `BoardEntry` carries one.
-    for entry in page_entries(&reader, fixture::PUBLIC_SPACE).await {
+    for entry in page_entries(&reader, fixture.space).await {
         let wire: passband_proto::WireNode = canonical_decode(&entry.wire_node).unwrap();
         let signed = canonical_cbor(&wire);
         for topic in &index.topics {
@@ -1946,7 +2137,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     let (store, fixture) = before_rotation(&pool).await;
     let app = app(&store);
 
-    let board = format!("/v1/spaces/{}/board", fixture::PUBLIC_SPACE.to_hex());
+    let board = format!("/v1/spaces/{}/board", fixture.space.to_hex());
     let page = get(&app, &board, None).await;
     assert_eq!(page.status(), StatusCode::OK);
     assert_eq!(page.headers()[header::CACHE_CONTROL], BOARD_CACHE_CONTROL);
@@ -1964,7 +2155,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     // A thread is short-live too, and 304s.
     let thread_uri = format!(
         "/v1/spaces/{}/threads/{}",
-        fixture::PUBLIC_SPACE.to_hex(),
+        fixture.space.to_hex(),
         fixture.merge.to_hex()
     );
     let thread = get(&app, &thread_uri, None).await;
@@ -2022,16 +2213,14 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     assert_ne!(purged_etag, live_etag);
     assert_eq!(
         purged.headers()[header::CACHE_CONTROL],
-        IMMUTABLE_CACHE_CONTROL
+        PURGEABLE_CACHE_CONTROL,
+        "RFC 008 §4.1.1 calls /v1/nodes/{{node}} revalidating; the immutable copy is /envelope"
     );
     let body_wire: passband_proto::WireNode = body(purged).await;
     assert!(body_wire.payload.is_none());
 
     // Label TTL is 60 s, and `/labels` 304s.
-    let labels_uri = format!(
-        "/v1/spaces/{}/labels?after=0",
-        fixture::PUBLIC_SPACE.to_hex()
-    );
+    let labels_uri = format!("/v1/spaces/{}/labels?after=0", fixture.space.to_hex());
     let labels = get(&app, &labels_uri, None).await;
     assert_eq!(labels.headers()[header::CACHE_CONTROL], LABEL_CACHE_CONTROL);
     assert_eq!(
@@ -2045,7 +2234,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     );
 
     // Policy TTL is the same 60 s, and `/policy` 304s.
-    let policy_uri = format!("/v1/spaces/{}/policy", fixture::PUBLIC_SPACE.to_hex());
+    let policy_uri = format!("/v1/spaces/{}/policy", fixture.space.to_hex());
     let policy = get(&app, &policy_uri, None).await;
     assert_eq!(policy.headers()[header::CACHE_CONTROL], LABEL_CACHE_CONTROL);
     let policy_etag = header_of(&policy, header::ETAG);
@@ -2166,4 +2355,396 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
         before_etag,
         "the purged entry changed the page's bytes"
     );
+}
+
+// r[verify req-rdr-01]
+#[sqlx::test(migrations = false)]
+async fn page_evidence_names_only_the_served_rows(pool: PgPool) {
+    // A board whose 51st row (in descending page order) is by a new author:
+    // page 1 serves 50 entries all by author A, while the over-fetched 51st row
+    // is by author B. `evidence` must name only A — an entry the reader never
+    // receives must not cost it a key-log request.
+    //
+    // Built on a tiny fresh Space so the row composition is exact rather than
+    // mined out of the 500-post fixture.
+    use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp, VerifiedNode};
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+
+    let author_a = tier1::generator::Author::new(0x41, false, false, false);
+    let author_b = tier1::generator::Author::new(0x42, false, false, false);
+    let space = SpaceId([0xC7; 32]);
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    for author in [&author_a, &author_b] {
+        store
+            .store_key_log(&author.state, &author.log)
+            .await
+            .unwrap();
+    }
+    let devices = tier1::hub::StoreVerifier::load(&store).await;
+
+    // A helper that admits one `WireNode` through the live Post path.
+    async fn admit_post(
+        store: &passband_hub::store::HubStore,
+        devices: &tier1::hub::StoreVerifier,
+        space: SpaceId,
+        wire: &passband_proto::WireNode,
+    ) -> NodeId {
+        let bytes = canonical_cbor(wire);
+        let verified = VerifiedNode::verify(&bytes, devices).unwrap();
+        let state = store.space_state(space).await.unwrap();
+        let admission = passband_hub::layer2::admit(
+            &state,
+            verified.node_id(),
+            wire.envelope.parents.clone(),
+            wire.envelope.kind,
+            None,
+            wire.envelope.authored_at_ms,
+        )
+        .unwrap();
+        let base = store.space_cursor(space).await.unwrap();
+        store
+            .append_post(
+                space,
+                &verified,
+                PostPlan {
+                    base,
+                    refs: &admission.refs,
+                    create_topic: None,
+                },
+            )
+            .await
+            .unwrap();
+        verified.node_id()
+    }
+
+    // Root post opens the topic (author A).
+    let root = author_a.post(
+        space,
+        0,
+        vec![],
+        fixture::DEVICE_SEQ,
+        fixture::T0,
+        "root",
+        "root",
+    );
+    let bytes = canonical_cbor(&root);
+    let verified = VerifiedNode::verify(&bytes, &devices).unwrap();
+    let root_id = verified.node_id();
+    let topic_id = passband_proto::TopicId::from_bytes([
+        0x01, 0x9A, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x77,
+    ]);
+    let create = tier1::generator::create_topic(space, topic_id, root_id, "general", &author_a);
+    let create_bytes = canonical_cbor(&create);
+    let signed = VerifiedNamingOp::verify(&create_bytes, &devices).unwrap();
+    let refs = RefChanges {
+        topics: [(
+            topic_id,
+            Some(passband_proto::Topic {
+                topic_id,
+                slug: "general".into(),
+                default_lens: passband_proto::LensKind::Board,
+                original_origin: root_id,
+                origins: [root_id].into(),
+                leaves: [root_id].into(),
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let base = store.space_cursor(space).await.unwrap();
+    store
+        .append_post(
+            space,
+            &verified,
+            PostPlan {
+                base,
+                refs: &refs,
+                create_topic: Some(&signed),
+            },
+        )
+        .await
+        .unwrap();
+
+    // B's reply is **older** (created before the 50 A replies) so descending
+    // page order puts the 50 A replies on page 1 and B on the over-fetched
+    // 51st row. Ascending seqs: root(1), B(2), A(3..52).
+    let b_wire = author_b.post(
+        space,
+        1,
+        vec![root_id],
+        fixture::DEVICE_SEQ,
+        fixture::T0 + 1,
+        "b reply",
+        "body",
+    );
+    let mut parent = admit_post(&store, &devices, space, &b_wire).await;
+    for nonce in 2..=51u32 {
+        let wire = author_a.post(
+            space,
+            nonce,
+            vec![parent],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + i64::from(nonce),
+            &format!("a {nonce}"),
+            "body",
+        );
+        parent = admit_post(&store, &devices, space, &wire).await;
+    }
+
+    let reader = Reader::new(store.clone());
+    let first = reader
+        .board_page(
+            space,
+            &PageQuery {
+                topic: None,
+                after: None,
+                limit: 50,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.entries.len(), 50);
+    assert!(first.next.is_some(), "there is an over-fetched 51st row");
+    let served_authors: BTreeSet<_> = first
+        .entries
+        .iter()
+        .map(|entry| {
+            let wire: passband_proto::WireNode = canonical_decode(&entry.wire_node).unwrap();
+            wire.envelope.author
+        })
+        .collect();
+    let evidence_authors: BTreeSet<_> = first
+        .evidence
+        .iter()
+        .map(|reference| reference.principal)
+        .collect();
+    assert_eq!(
+        evidence_authors, served_authors,
+        "evidence names exactly the authors of the returned entries"
+    );
+    assert_eq!(served_authors, BTreeSet::from([author_a.id]));
+    assert!(
+        !evidence_authors.contains(&author_b.id),
+        "the over-fetched 51st row's author must not appear in evidence"
+    );
+
+    // The next page holds B; now B is among the served entries and its evidence
+    // must be present (the root's author A too).
+    let second = reader
+        .board_page(
+            space,
+            &PageQuery {
+                topic: None,
+                after: first.next,
+                limit: 50,
+            },
+        )
+        .await
+        .unwrap();
+    let served_authors: BTreeSet<_> = second
+        .entries
+        .iter()
+        .map(|entry| {
+            let wire: passband_proto::WireNode = canonical_decode(&entry.wire_node).unwrap();
+            wire.envelope.author
+        })
+        .collect();
+    assert!(
+        served_authors.contains(&author_b.id),
+        "the 51st row (author B) is now served"
+    );
+    let evidence_authors: BTreeSet<_> = second
+        .evidence
+        .iter()
+        .map(|reference| reference.principal)
+        .collect();
+    assert_eq!(
+        evidence_authors, served_authors,
+        "the second page's evidence names exactly its served authors"
+    );
+}
+
+// r[verify req-rdr-07]
+#[sqlx::test(migrations = false)]
+async fn storage_outage_is_503_not_a_cacheable_404(pool: PgPool) {
+    // A storage failure must not collapse into the fail-closed `404` refusal:
+    // the refusal is a *hiding decision* and is deliberately cacheable, while an
+    // outage is neither. Both node paths must surface `503` + `no-store` and
+    // never the constant absence ETag.
+    let (store, _fixture) = loaded(&pool).await;
+    let app = app(&store);
+    let node = passband_proto::node_id(&_fixture.posts[5].envelope);
+    let node_uri = format!("/v1/nodes/{}", node.to_hex());
+    let envelope_uri = format!("{node_uri}/envelope");
+
+    // Healthy baseline: the node serves 200 with a payload-bearing cache policy.
+    let baseline = get(&app, &node_uri, None).await;
+    assert_eq!(baseline.status(), StatusCode::OK);
+    let absence_etag = {
+        let missing = get(&app, &format!("/v1/nodes/{}", "ab".repeat(32)), None).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        header_of(&missing, header::ETAG)
+    };
+
+    // Inject an outage: make the visibility lookup fail by renaming the table
+    // the reader reads (`spaces`), leaving `dag_nodes` (the node's stored bytes)
+    // reachable so the failure is specifically the visibility read.
+    sqlx::query("ALTER TABLE spaces RENAME TO spaces_unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for uri in [&node_uri, &envelope_uri] {
+        let response = get(&app, uri, None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must answer 503 during a storage outage"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "{uri} must not be cached during an outage"
+        );
+        assert_eq!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .len(),
+            0,
+            "{uri} 503 carries no body"
+        );
+        // Not the absence ETag: the cache cannot mistake the outage for absence.
+        assert_eq!(
+            get(&app, uri, Some(&absence_etag)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must not 304 against the absence ETag during an outage"
+        );
+    }
+
+    // Restore so the pool's teardown has a clean schema.
+    sqlx::query("ALTER TABLE spaces_unavailable RENAME TO spaces")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&app, &node_uri, None).await.status(),
+        StatusCode::OK,
+        "the same read succeeds once the outage clears"
+    );
+}
+
+// r[verify req-rdr-06]
+#[sqlx::test(migrations = false)]
+async fn imported_governance_chain_is_what_policy_serves(pool: PgPool) {
+    // End to end through the production seeding path: a surviving client's
+    // `ImportSeed` carries the genesis anchor and a successor, `accept_import`
+    // verifies and stores them, and `/policy` serves `[1, approvals]` derived
+    // from that stored chain — not from a fixture loader or a test-built keyset.
+    // A seed that fails to reach quorum on the successor leaves `[0]`.
+    use common::seed::{Identity, LogVerifier, governance_seed, governance_successor};
+    use passband_hub::agents::GrantBook;
+    use passband_hub::http::{HttpState, router};
+    use passband_hub::seed::{GrantAdmission, NoBlobs, accept_import};
+    use passband_hub::version::BuildInfo;
+    use passband_proto::{Capability, ImportSeed};
+
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    store.migrate().await.unwrap();
+    let identity = Identity::new(11);
+    let verifier = LogVerifier::new(vec![identity.state.clone()]);
+    let genesis = governance_seed(&identity);
+    let space = genesis.space;
+    store
+        .create_space(space, passband_proto::SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let (successor, approval) = governance_successor(&identity, &genesis);
+    let successor_id = passband_proto::node_id(&successor.envelope);
+
+    let mut book = GrantBook::new(space, [identity.id()]);
+    book.admit(
+        common::capability_grant(
+            identity.id(),
+            &identity.device,
+            identity.id(),
+            space,
+            &[Capability::Post, Capability::ManageCapabilities],
+        ),
+        &common::seed::device_resolver(&identity.state),
+        &passband_crypto::NoAdmissionEvidence,
+        common::T0 + 10,
+    )
+    .unwrap();
+    let authors = common::Authors(Default::default());
+    let admission = GrantAdmission::new(&book, &authors, common::T0 + 1_000);
+
+    // Unquorate successor first: the genesis anchor is stored, but no in-space
+    // governance node reaches quorum, so no head installs and `/policy` has
+    // nothing verified to serve — the fail-closed 404.
+    let unquorate = ImportSeed {
+        nodes: vec![],
+        naming_ops: vec![],
+        key_logs: vec![identity.log().clone()],
+        records: vec![genesis.approvals[0].clone()],
+        governance_nodes: vec![genesis.nodes[0].clone(), successor.clone()],
+        blobs: vec![],
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &unquorate, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(outcome.governance_chain, vec![genesis.genesis]);
+    assert_eq!(
+        outcome.governance_head, None,
+        "no in-space governance node reached quorum"
+    );
+    let http = router(HttpState {
+        store: store.clone(),
+        build: BuildInfo {
+            version: "test",
+            commit: "0".repeat(40),
+        },
+        source: None,
+    });
+    let policy_uri = format!("/v1/spaces/{}/policy", space.to_hex());
+    assert_eq!(
+        get(&http, &policy_uri, None).await.status(),
+        StatusCode::NOT_FOUND,
+        "no verified head means no policy document"
+    );
+
+    // Now the same successor with its approval reaches quorum against the
+    // genesis keyset, and the stored chain is served as [1, approvals].
+    let quorate = ImportSeed {
+        records: vec![genesis.approvals[0].clone(), approval],
+        ..unquorate
+    };
+    let outcome = accept_import(&store, space, &verifier, &admission, &quorate, &NoBlobs)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.governance_head,
+        Some(successor_id),
+        "the quorate successor installs as head: {outcome:?}"
+    );
+    let policy: BoardPolicy = body(get(&http, &policy_uri, None).await).await;
+    assert_eq!(policy.governance_head, successor_id);
+    match policy.authority {
+        passband_proto::PolicyAuthority::StewardSigned { approvals } => {
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0].governance_node, successor_id);
+            assert_eq!(approvals[0].steward, identity.id());
+        },
+        passband_proto::PolicyAuthority::Unverified => {
+            panic!("a genesis-anchored, quorate stored chain must serve StewardSigned")
+        },
+    }
 }

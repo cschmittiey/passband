@@ -29,10 +29,10 @@ fn cached_fixture() -> &'static Tier1Fixture {
 /// from `store.device_table()`, not from the fixture generator's private keys, so a
 /// node only verifies if the artifact's *public* evidence really certifies its
 /// signer. The artifact does not ship private keys at all, which is the point.
-struct StoreVerifier(passband_hub::store::KeyLogDevices);
+pub struct StoreVerifier(passband_hub::store::KeyLogDevices);
 
 impl StoreVerifier {
-    async fn load(store: &HubStore) -> Self {
+    pub async fn load(store: &HubStore) -> Self {
         Self(store.device_table().await.expect("the device table loads"))
     }
 }
@@ -102,7 +102,7 @@ async fn before_rotation_with_devices(
     let fixture = cached_fixture();
 
     for (space, visibility) in [
-        (fixture::PUBLIC_SPACE, SpaceVisibility::PublicSigned),
+        (fixture.space, SpaceVisibility::PublicSigned),
         (fixture::UNLISTED_SPACE, SpaceVisibility::UnlistedAuthGated),
         (fixture::E2EE_SPACE, SpaceVisibility::E2eePrivate),
     ] {
@@ -137,7 +137,7 @@ async fn before_rotation_with_devices(
         let bytes = fixture.node_bytes("space_public", post);
         let verified = passband_hub::store::VerifiedNode::verify(&bytes, &devices).unwrap();
         if index < 3 {
-            let base = store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap();
+            let base = store.space_cursor(fixture.space).await.unwrap();
             let op = &fixture.naming[index];
             let op_bytes = canonical_cbor(op);
             let signed =
@@ -158,7 +158,7 @@ async fn before_rotation_with_devices(
             );
             store
                 .append_post(
-                    fixture::PUBLIC_SPACE,
+                    fixture.space,
                     &verified,
                     passband_hub::store::PostPlan {
                         base,
@@ -171,8 +171,8 @@ async fn before_rotation_with_devices(
             continue;
         }
         if tracked_state.is_none() {
-            tracked_state = Some(store.space_state(fixture::PUBLIC_SPACE).await.unwrap());
-            tracked_base = Some(store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap());
+            tracked_state = Some(store.space_state(fixture.space).await.unwrap());
+            tracked_base = Some(store.space_cursor(fixture.space).await.unwrap());
         }
         let state = tracked_state.as_mut().expect("seeded after roots");
         let base = tracked_base.expect("seeded after roots");
@@ -210,7 +210,7 @@ async fn before_rotation_with_devices(
         };
         let ack = store
             .append_post(
-                fixture::PUBLIC_SPACE,
+                fixture.space,
                 &verified,
                 passband_hub::store::PostPlan {
                     base,
@@ -229,53 +229,53 @@ async fn before_rotation_with_devices(
         });
     }
     if let (Some(state), Some(base)) = (tracked_state, tracked_base) {
-        let db_state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+        let db_state = store.space_state(fixture.space).await.unwrap();
         assert_eq!(db_state.topics, state.topics);
         assert_eq!(db_state.merge_homes, state.merge_homes);
         assert_eq!(db_state.move_ledger, state.move_ledger);
         assert_eq!(db_state.nodes.len(), state.nodes.len());
         assert_eq!(
-            store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap(),
+            store.space_cursor(fixture.space).await.unwrap(),
             base,
             "tracked Space cursor must match PostgreSQL after 499 posts"
         );
     }
 
-    // The fixture pins the prior threshold and steward independently of the head.
-    // The seed store cannot materialize the cross-Space genesis edge (#69), so
-    // this test snapshot installs the in-Space head and its verified approval.
+    // The governance chain: the genesis anchor (whose `NodeId` derives the Space
+    // identity) and the in-Space head parented on it, each with its detached
+    // steward approvals (RFC 002 §4). The chain is stored apart from `dag_nodes`
+    // because the genesis lives in the all-zero sentinel Space and no
+    // `dag_edges` row can join two Spaces; `/policy` derives the prior keyset
+    // from the stored chain instead of from a test-constructed payload.
+    let (genesis, genesis_records) = &fixture.policy_genesis;
     let (governance, records) = &fixture.policy_signed;
+    let genesis_approvals = fixture::approvals(genesis_records)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
     let approvals: Vec<_> = fixture::approvals(records).into_iter().cloned().collect();
-    let bytes = fixture.governance_bytes();
-    let verified = passband_hub::store::VerifiedNode::verify(&bytes, &devices).unwrap();
-    let prior = passband_proto::GovernancePayload {
-        visibility: SpaceVisibility::PublicSigned,
-        steward_threshold: 1,
-        stewards: vec![fixture.posts[0].envelope.author],
-        active_hubs: vec![],
-        mirror_hubs: vec![],
-        forked_from: None,
-    };
-    passband_crypto::verify_governance(
-        &governance.envelope,
-        &approvals,
-        passband_crypto::PriorKeyset::of(&prior),
-        device_table,
-        &passband_crypto::NoAdmissionEvidence,
-    )
-    .expect("sealed policy reaches the fixture's steward threshold");
+    // Derive the Space identity from the genesis anchor, as a reader will.
+    assert_eq!(
+        passband_proto::node_id(&genesis.envelope),
+        passband_proto::NodeId(fixture.space.0),
+        "the genesis anchor's NodeId is the Space identity (REQ-CRY-12)"
+    );
+    let chain = vec![
+        passband_hub::store::GovernanceChainNode {
+            wire: genesis.clone(),
+            approvals: genesis_approvals,
+        },
+        passband_hub::store::GovernanceChainNode {
+            wire: governance.clone(),
+            approvals: approvals.clone(),
+        },
+    ];
     store
-        .append_node(fixture::PUBLIC_SPACE, &verified)
+        .store_governance_chain(fixture.space, &chain)
         .await
         .unwrap();
-    for record in records {
-        store
-            .append_record(fixture::PUBLIC_SPACE, record)
-            .await
-            .unwrap();
-    }
     store
-        .set_governance_head(fixture::PUBLIC_SPACE, verified.node_id())
+        .set_governance_head(fixture.space, passband_proto::node_id(&governance.envelope))
         .await
         .unwrap();
 
@@ -288,10 +288,7 @@ async fn before_rotation_with_devices(
     // Labels: verified through the live production `LockedSpace::append_label`
     // gate under one Space lock, reusing the store's device table instead of
     // replaying all 38 ML-DSA-65 key logs 150 separate times.
-    let mut held = store
-        .lock_one(fixture::PUBLIC_SPACE, fixture::T0)
-        .await
-        .unwrap();
+    let mut held = store.lock_one(fixture.space, fixture::T0).await.unwrap();
     for entry in &fixture.labels {
         held.append_label(device_table, &entry.label)
             .await
@@ -453,8 +450,8 @@ async fn finish_rotation_with_prior(
     );
     let devices = StoreVerifier::load(store).await;
     let verified = passband_hub::store::VerifiedNode::verify(&bytes, &devices).unwrap();
-    let base = store.space_cursor(fixture::PUBLIC_SPACE).await.unwrap();
-    let state = store.space_state(fixture::PUBLIC_SPACE).await.unwrap();
+    let base = store.space_cursor(fixture.space).await.unwrap();
+    let state = store.space_state(fixture.space).await.unwrap();
     let envelope = &node.envelope;
     let refs = passband_hub::layer2::admit(
         &state,
@@ -468,7 +465,7 @@ async fn finish_rotation_with_prior(
     .refs;
     store
         .append_post(
-            fixture::PUBLIC_SPACE,
+            fixture.space,
             &verified,
             passband_hub::store::PostPlan {
                 base,

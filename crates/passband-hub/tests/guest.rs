@@ -13,9 +13,7 @@ use passband_hub::fanout::{
     Delivery, EphemeralFrame, Fanout, GuestConfig, GuestGate, GuestRefusal, LaneConfig,
     PresenceState, SessionRole, admit_guest_stream, authorize_inbound,
 };
-use passband_hub::http::{
-    BOARD_CACHE_CONTROL, HttpState, IMMUTABLE_CACHE_CONTROL, PURGEABLE_CACHE_CONTROL, router,
-};
+use passband_hub::http::{BOARD_CACHE_CONTROL, HttpState, PURGEABLE_CACHE_CONTROL, router};
 use passband_hub::source_git::{SourceMirror, SourceMirrorError};
 use passband_hub::store::{HubStore, PurgeReason};
 use passband_hub::version::BuildInfo;
@@ -210,7 +208,8 @@ async fn guest_tier1_is_cacheable_and_tier2_sheds_to_it(pool: PgPool) {
     );
     assert_eq!(
         purged.headers()[header::CACHE_CONTROL],
-        IMMUTABLE_CACHE_CONTROL
+        PURGEABLE_CACHE_CONTROL,
+        "the full-node URL stays revalidating; /envelope is the immutable form"
     );
 
     // Tier 2: admitted up to the cap, then shed with retry_after_s.

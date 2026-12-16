@@ -20,7 +20,10 @@
 //! * Labels — `Inform`, `Warn`, `Blur`, `Collapse`, `Hide`, one retracted, one
 //!   expired, and one hybrid-signed; the scheme of each is recorded, because that
 //!   one input moves the board by ~485 KiB (RFC 008 §4.1.1).
-//! * A signed policy: a governance node plus the approval that reaches its quorum.
+//! * A signed policy: a genesis governance anchor (all-zero sentinel `SpaceId`,
+//!   `REQ-CRY-12`) whose `NodeId` derives the public Space identity, plus an
+//!   in-Space head parented on it and the steward approval reaching quorum
+//!   (RFC 002 §4, RFC 008 `REQ-RDR-06`).
 //!
 //! # Regeneration
 //!
@@ -55,9 +58,7 @@ pub const DEVICE_SEQ: u32 = 1;
 pub const SECOND_DEVICE_SEQ: u32 = 2;
 /// The device issued **mid-fixture** to the rotating principal.
 pub const THIRD_DEVICE_SEQ: u32 = 3;
-/// The fixture's public Space.
-pub const PUBLIC_SPACE: SpaceId = SpaceId([0xA1; 32]);
-/// The unlisted Space, reusing `PUBLIC_SPACE`'s slugs and one node body.
+/// The unlisted Space, reusing the public Space's slugs and one node body.
 pub const UNLISTED_SPACE: SpaceId = SpaceId([0xA2; 32]);
 /// The E2EE Space: ciphertext only, never a plaintext DAG.
 pub const E2EE_SPACE: SpaceId = SpaceId([0xA3; 32]);
@@ -521,6 +522,9 @@ pub struct FixtureLabel {
 pub struct Tier1Fixture {
     /// 38 principals, in stable order.
     pub authors: Vec<Author>,
+    /// The public Space's identity, **derived** from its genesis governance node
+    /// (`SpaceId := SpaceId(NodeId(genesis).0)`, RFC 002 §4 / `REQ-CRY-12`).
+    pub space: SpaceId,
     /// The public Space's 500 posts in stream order.
     pub posts: Vec<WireNode>,
     /// The post index that carries two parents.
@@ -539,8 +543,11 @@ pub struct Tier1Fixture {
     pub ciphertext: Vec<Vec<u8>>,
     /// Every label, with its scheme and state.
     pub labels: Vec<FixtureLabel>,
-    /// The signed policy: the in-Space governance head and the approval that
-    /// reaches its quorum.
+    /// The governance chain's genesis anchor (RFC 002 §4, `REQ-CRY-12`): signed
+    /// in the all-zero sentinel Space, and its `NodeId` derives [`Self::space`].
+    pub policy_genesis: (WireNode, Vec<SignedRecord>),
+    /// The signed policy: the in-Space governance head (parented on the genesis)
+    /// and the approvals that reach its quorum.
     pub policy_signed: (WireNode, Vec<SignedRecord>),
     /// The same head with `authority: [0]`: the policy document exists but
     /// nothing proves its defaults, so a reader must apply no community defaults.
@@ -624,7 +631,7 @@ impl Tier1Fixture {
         // Every directory gets an entry even when empty, so the tree a reader sees
         // is the tree the RFC describes.
         for (space, name, nodes) in [
-            (PUBLIC_SPACE, "space_public", &self.posts),
+            (self.space, "space_public", &self.posts),
             (UNLISTED_SPACE, "space_unlisted", &self.unlisted),
         ] {
             put(
@@ -707,24 +714,29 @@ impl Tier1Fixture {
                 passband_proto::canonical_cbor(&entry.label),
             );
         }
-        // Both policies. The head is already signed **for the public Space**, so a
-        // loader never has to move its Space id and re-sign: the bytes a reader
-        // verifies are the bytes in the file (`REQ-RDR-06`). The genesis ships
-        // beside it because a head whose chain is not present is a head whose
-        // authority is merely asserted.
-        put(
-            "policy_signed/governance.cbor".to_owned(),
-            passband_proto::canonical_cbor(&self.policy_signed.0),
-        );
-        put(
-            "policy_signed/approvals".to_owned(),
-            self.policy_signed.1.len().to_string().into_bytes(),
-        );
-        for (index, record) in self.policy_signed.1.iter().enumerate() {
+        // The governance chain, genesis first: the genesis anchor (signed in the
+        // all-zero sentinel Space, its `NodeId` deriving the Space identity
+        // `REQ-CRY-12`), then the in-Space head parented on it. Each node ships
+        // with its own detached steward approvals (RFC 002 §4). A head whose
+        // chain is not present is a head whose authority is merely asserted.
+        for (prefix, (node, records)) in [
+            ("policy_genesis", &self.policy_genesis),
+            ("policy_signed", &self.policy_signed),
+        ] {
             put(
-                format!("policy_signed/record-{index:02}.cbor"),
-                passband_proto::canonical_cbor(record),
+                format!("{prefix}/governance.cbor"),
+                passband_proto::canonical_cbor(node),
             );
+            put(
+                format!("{prefix}/approvals"),
+                records.len().to_string().into_bytes(),
+            );
+            for (index, record) in records.iter().enumerate() {
+                put(
+                    format!("{prefix}/record-{index:02}.cbor"),
+                    passband_proto::canonical_cbor(record),
+                );
+            }
         }
         put(
             "policy_unsigned/governance.cbor".to_owned(),
@@ -834,6 +846,16 @@ pub fn build() -> Tier1Fixture {
         .collect();
 
     let mut posts: Vec<WireNode> = Vec::with_capacity(POSTS);
+    // The governance chain first: its genesis anchor's `NodeId` *is* the public
+    // Space's identity (RFC 002 §4, REQ-CRY-12), so the Space cannot be named
+    // before its genesis exists.
+    let built_policy = build_policy(&authors[0]);
+    let space = built_policy.space;
+    let policy_genesis = (built_policy.genesis, built_policy.genesis_approvals);
+    let policy_signed = (built_policy.head, built_policy.head_approvals);
+    // The same signed head, served with no approvals at all: what a Hub that can
+    // prove no authority must answer with, so a reader applies no defaults.
+    let policy_unsigned = (policy_signed.0.clone(), Vec::new());
     // The three root posts open the three topics; every later post chains on the
     // last post of *its own* topic, so the partition is unambiguous and each
     // reply's parent shares its home.
@@ -842,7 +864,7 @@ pub fn build() -> Tier1Fixture {
     for index in 0..3usize {
         let author = &authors[index];
         let post = author.post(
-            PUBLIC_SPACE,
+            space,
             u32::try_from(index).expect("small index"),
             vec![],
             DEVICE_SEQ,
@@ -869,7 +891,7 @@ pub fn build() -> Tier1Fixture {
             let left = last_in_topic[0].expect("topic 0 has a post by now");
             let right = last_in_topic[1].expect("topic 1 has a post by now");
             let post = author.post(
-                PUBLIC_SPACE,
+                space,
                 u32::try_from(index).expect("small index"),
                 vec![left, right],
                 DEVICE_SEQ,
@@ -894,7 +916,7 @@ pub fn build() -> Tier1Fixture {
             )
         };
         let post = author.post(
-            PUBLIC_SPACE,
+            space,
             u32::try_from(index).expect("small index"),
             vec![parent],
             DEVICE_SEQ,
@@ -925,7 +947,7 @@ pub fn build() -> Tier1Fixture {
             .envelope,
     );
     let rotation_post = rotating.post(
-        PUBLIC_SPACE,
+        space,
         20_002,
         vec![last_in_topic[(POSTS - 1) % 3].expect("topic has a leaf")],
         THIRD_DEVICE_SEQ,
@@ -1021,15 +1043,10 @@ pub fn build() -> Tier1Fixture {
             false,
         ),
     };
-    let (governance, approvals, unsigned_head) = build_policy(&authors[0]);
-    let policy_signed = (governance, approvals);
-    // The same signed head, served with no approvals at all: what a Hub that can
-    // prove no authority must answer with, so a reader applies no defaults.
-    let policy_unsigned = (unsigned_head, Vec::new());
     let naming: Vec<SignedNamingOp> = (0..3usize)
         .map(|index| {
             create_topic(
-                PUBLIC_SPACE,
+                space,
                 topic(index),
                 node_id(&posts[index].envelope),
                 slug(index),
@@ -1040,6 +1057,7 @@ pub fn build() -> Tier1Fixture {
 
     Tier1Fixture {
         authors,
+        space,
         posts,
         merge,
         merge_parents,
@@ -1049,6 +1067,7 @@ pub fn build() -> Tier1Fixture {
         unlisted,
         ciphertext,
         labels,
+        policy_genesis,
         policy_signed,
         policy_unsigned,
         layering,
@@ -1058,7 +1077,7 @@ pub fn build() -> Tier1Fixture {
 }
 
 /// Signs a `CreateTopic` op with a fixture author's first device.
-fn create_topic(
+pub fn create_topic(
     space: SpaceId,
     topic_id: TopicId,
     root: NodeId,
@@ -1321,27 +1340,42 @@ fn build_labels(
     out
 }
 
-/// A one-node governance head authored and approved by `steward` at a threshold
-/// of one (RFC 002 §4 / `REQ-CRY-12`), plus the shape with no approvals.
+/// The governance chain: a genesis anchor in the all-zero sentinel Space
+/// (RFC 002 §4, `REQ-CRY-12`), its derived `SpaceId`, and the in-Space head
+/// parented on the genesis.
 ///
-/// **One node, signed for the public Space.** RFC 008 §4.1.1's fixture asks for a
-/// "governance head + threshold approvals", not a full chain: `/policy` names a
-/// head and lists the approvals consenting to it. So the head is a single
-/// parentless governance node whose `space_id` is already the public Space.
+/// A governance node is checked against the **authenticated prior keyset**, the
+/// keyset of the node it supersedes (RFC 002 §4). For the genesis the prior
+/// keyset is its own payload's keyset; a successor's is the genesis's. The
+/// chain therefore has to start at a genesis signed in the sentinel Space whose
+/// `NodeId` *is* the Space's permanent identity — a bare head with no anchor
+/// proves only signature arithmetic over a keyset the caller asserted, which is
+/// what the previous single-node fixture did.
 ///
-/// That detail is round 2's finding 5. The earlier version signed the node over
-/// the all-zero sentinel (which is what makes a *genesis* a Space's identity) and
-/// then had the loader move its `space_id` and re-sign it. That meant the bytes a
-/// reader verified were never the bytes in the artifact, and it left the loader
-/// holding the fixture's private keys. Signing the head for the Space once, at seal
-/// time, removes both: the artifact holds a node a guest can verify, and nothing at
-/// load time can produce a signature.
+/// Both nodes are authored and approved by the same steward at a threshold of
+/// one. The genesis's approvals are its own founding consent; the head's
+/// approvals are the steward's consent to the successor, counted against the
+/// **genesis** keyset by whoever verifies the chain.
 ///
 /// The unsigned counterpart is the *same signed head* with an **empty** approval
 /// list: that is what `authority: [0]` means on the wire — the policy document
 /// exists but nothing proves its defaults — so a reader's fail-closed path is
-/// exercised against bytes a Hub could really serve, not against a missing policy.
-fn build_policy(steward: &Author) -> (WireNode, Vec<SignedRecord>, WireNode) {
+/// exercised against bytes a Hub could really serve, not against a missing
+/// policy.
+struct BuiltPolicy {
+    /// The genesis governance node (signed in the all-zero sentinel Space).
+    genesis: WireNode,
+    /// The genesis node's founding approvals.
+    genesis_approvals: Vec<SignedRecord>,
+    /// The derived Space identity: `SpaceId(NodeId(genesis).0)`.
+    space: SpaceId,
+    /// The in-Space head, parented on the genesis.
+    head: WireNode,
+    /// The head's approvals reaching the steward threshold.
+    head_approvals: Vec<SignedRecord>,
+}
+
+fn build_policy(steward: &Author) -> BuiltPolicy {
     let payload = NodePayload::Governance(GovernancePayload {
         visibility: SpaceVisibility::PublicSigned,
         steward_threshold: 1,
@@ -1350,16 +1384,41 @@ fn build_policy(steward: &Author) -> (WireNode, Vec<SignedRecord>, WireNode) {
         mirror_hubs: vec![],
         forked_from: None,
     });
+    // The genesis anchor: signed in the all-zero sentinel Space (RFC 002 §4).
+    let mut genesis = wire_node(
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id: SpaceId([0; 32]),
+            author: steward.id,
+            parents: vec![],
+            device_seq: DEVICE_SEQ,
+            authored_at_ms: T0 + 150,
+            kind: NodeKind::Governance,
+            target: None,
+            payload_digest: [0; 32],
+            payload_len: 0,
+            client_nonce: [0x20; 16],
+            signature: Signature::Ed25519([0; 64]),
+        },
+        &payload,
+    )
+    .expect("valid governance genesis");
+    genesis.envelope.signature = steward.sign_node(&genesis.envelope, DEVICE_SEQ);
+    let genesis_id = node_id(&genesis.envelope);
+    // RFC 002 §4 / REQ-CRY-12: `SpaceId := SpaceId(NodeId(genesis).0)`.
+    let space = SpaceId(genesis_id.0);
+    let genesis_approvals = vec![SignedRecord::GovernanceApproval {
+        approval: sign_approval(steward, genesis_id),
+    }];
+
+    // The in-Space head: parented on the genesis, so a verifier walks the chain
+    // from the anchor forward and knows the prior keyset is the genesis's.
     let mut head = wire_node(
         Node {
             version: PROTOCOL_VERSION,
-            // Signed **for the public Space**, not the all-zero sentinel: this is a
-            // Space's current head, which `/policy` names, not a genesis anchor. A
-            // sentinel node here would be unaddressable in the Space it governs, and
-            // a loader would have to move `space_id` and re-sign to serve it.
-            space_id: PUBLIC_SPACE,
+            space_id: space,
             author: steward.id,
-            parents: vec![],
+            parents: vec![genesis_id],
             device_seq: DEVICE_SEQ,
             authored_at_ms: T0 + 200,
             kind: NodeKind::Governance,
@@ -1374,8 +1433,24 @@ fn build_policy(steward: &Author) -> (WireNode, Vec<SignedRecord>, WireNode) {
     .expect("valid governance head");
     head.envelope.signature = steward.sign_node(&head.envelope, DEVICE_SEQ);
     let id = node_id(&head.envelope);
+    let head_approvals = vec![SignedRecord::GovernanceApproval {
+        approval: sign_approval(steward, id),
+    }];
+    BuiltPolicy {
+        genesis,
+        genesis_approvals,
+        space,
+        head,
+        head_approvals,
+    }
+}
+
+/// Signs one `GovernanceApproval` over `governance_node` with `steward`'s
+/// first device (RFC 002 §4: an approval signs the exact `NodeId` under
+/// `passband:v1:governance`).
+fn sign_approval(steward: &Author, governance_node: NodeId) -> GovernanceApproval {
     let mut approval = GovernanceApproval {
-        governance_node: id,
+        governance_node,
         steward: steward.id,
         device_seq: DEVICE_SEQ,
         signature: Signature::Ed25519([0; 64]),
@@ -1388,11 +1463,7 @@ fn build_policy(steward: &Author) -> (WireNode, Vec<SignedRecord>, WireNode) {
             ))
             .to_bytes(),
     );
-    (
-        head.clone(),
-        vec![SignedRecord::GovernanceApproval { approval }],
-        head,
-    )
+    approval
 }
 
 /// A signed `Message` reply, for the thread tests.

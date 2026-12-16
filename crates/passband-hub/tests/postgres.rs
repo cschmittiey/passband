@@ -1323,8 +1323,11 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     // own Space `seq`, which is what `/labels?after=` filters on), and 0008 the
     // Hub's own receipt instant per node (RFC 001 §4.1 — every rhythm value is
     // `min(authored_at_ms, receipt)`, so the clamp needs a receipt the Hub recorded
-    // rather than a client assertion it believed).
-    assert_eq!(first.len(), 8);
+    // rather than a client assertion it believed), and 0009 the Space's stored
+    // governance chain (RFC 002 §4, RFC 008 §4.1.1 `/policy` — the genesis anchor
+    // lives in the all-zero sentinel Space and successors parent on it, so the
+    // chain is kept apart from `dag_nodes`).
+    assert_eq!(first.len(), 9);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 
@@ -1342,6 +1345,7 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
             "blobs",
             "dag_edges",
             "dag_nodes",
+            "governance_nodes",
             "merge_homes",
             "mls_commits",
             "mls_history_blobs",

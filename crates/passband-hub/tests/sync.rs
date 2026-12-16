@@ -1597,7 +1597,17 @@ async fn import_seed_refuses_a_governance_node_without_its_quorum(pool: PgPool) 
         .await
         .unwrap();
     assert!(outcome.rejected_governance.is_empty(), "{outcome:?}");
-    assert_eq!(outcome.governance_head, approved.head);
+    assert_eq!(
+        outcome.governance_head, approved.head,
+        "the genesis anchor is stored, and no in-space head exists yet"
+    );
+    let stored = store.governance_chain(space).await.unwrap();
+    assert_eq!(
+        stored.len(),
+        1,
+        "the quorate genesis anchor is stored for readers"
+    );
+    assert_eq!(node_id(&stored[0].wire.envelope), approved.genesis);
 }
 
 // r[verify req-syn-10]
@@ -1742,23 +1752,42 @@ async fn governance_chain_is_anchored_and_the_head_only_advances(pool: PgPool) {
             .any(|(id, reason)| *id == successor_id && *reason == ImportRejection::Tampered),
         "the tampered copy is named, not silently ignored: {outcome:?}"
     );
-    // The chain verifies, but a governance node cannot be persisted yet: its parent
-    // is the space-0 genesis and `dag_edges` cannot join two Spaces. Refusing to
-    // invent that edge is the honest outcome, and it must not be mistaken for the
-    // quorum failing.
+    // The chain verifies from its genesis anchor and is stored in
+    // `governance_nodes` (migration 0009): genesis first, then the in-Space
+    // successor that reached quorum. The successor becomes the installed head.
     assert_eq!(
-        outcome.governance_head, None,
-        "no head is installed for a chain this schema cannot store: {outcome:?}"
+        outcome.governance_head,
+        Some(successor_id),
+        "the verified in-space successor is installed as head: {outcome:?}"
     );
     assert_eq!(
-        store.governance_head(space).await.unwrap(),
-        None,
-        "the head row is untouched"
+        store
+            .governance_head(space)
+            .await
+            .unwrap()
+            .map(|h| h.node_id),
+        Some(successor_id),
+        "the head row names the successor"
+    );
+    let stored = store.governance_chain(space).await.unwrap();
+    let stored_ids: Vec<_> = stored
+        .iter()
+        .map(|node| node_id(&node.wire.envelope))
+        .collect();
+    assert_eq!(
+        stored_ids,
+        vec![genesis.genesis, successor_id],
+        "the stored chain is genesis first, then the accepted successor"
+    );
+    assert_eq!(
+        node_id(&stored[1].wire.envelope),
+        successor_id,
+        "the stored successor is the genuine copy, not the tampered one"
     );
     assert_eq!(
         counts(&pool).await,
         (0, 0),
-        "nothing is stored for a governance chain the schema cannot hold"
+        "governance nodes stay out of dag_nodes and the Space stream"
     );
 
     // Replaying an older prefix is a no-op, never a rollback (REQ-SYN-09).
@@ -1770,8 +1799,24 @@ async fn governance_chain_is_anchored_and_the_head_only_advances(pool: PgPool) {
     let outcome = accept_import(&store, space, &verifier, &admission, &stale, &NoBlobs)
         .await
         .unwrap();
-    assert_eq!(outcome.governance_head, None);
-    assert_eq!(store.governance_head(space).await.unwrap(), None);
+    assert_eq!(
+        outcome.governance_head,
+        Some(successor_id),
+        "a stale seed does not roll the head back"
+    );
+    assert_eq!(
+        store
+            .governance_head(space)
+            .await
+            .unwrap()
+            .map(|h| h.node_id),
+        Some(successor_id)
+    );
+    assert_eq!(
+        store.governance_chain(space).await.unwrap().len(),
+        2,
+        "a stale prefix does not truncate the stored chain"
+    );
     assert_eq!(counts(&pool).await, (0, 0));
 }
 

@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::StreamCursor;
 use crate::agents::GrantBook;
-use crate::store::{HubStore, SignatureVerifier, StoreError};
+use crate::store::{GovernanceChainNode, HubStore, SignatureVerifier, StoreError};
 use crate::sync::{HealAck, HealRejection, NodeAdmission, accept_heal_push};
 use passband_crypto::{
     CryptoError, DeviceResolver, IdentityState, NoAdmissionEvidence, PriorKeyset, replay_key_log,
@@ -463,25 +463,39 @@ pub async fn accept_import(
     )
     .await?;
 
-    // 3. Governance chain: verified from its anchor, and *reported*, not stored.
+    // 3. Governance chain: verified from its anchor, then stored (RFC 002 §4).
     //
     // A successor names its predecessor as a parent (RFC 002 §4), and the chain
     // starts at the genesis node, which lives in the all-zero sentinel space. A
     // `dag_edges` row cannot join two Spaces (AGENTS.md rule 5 / `REQ-DAG-09`),
-    // so this Hub can check the chain but has nowhere to put it: the governance
-    // node tables and the space-0 anchor are a schema gap (#69). Validating and
-    // reporting the chain — rather than inventing an edge or silently dropping
-    // the check — is what this slice can do honestly.
+    // so the chain gets its own table (`governance_nodes`, migration 0009) holding
+    // the signed `WireNode` bytes and the detached approvals. Only the accepted
+    // chain is stored: an unquorate or tampered node never reaches a reader.
     let approvals = governance_approvals(&seed.records);
     let (chain, head, rejected) =
         verify_governance_chain(space, genesis, &successors, &approvals, &identities);
+    let accepted: Vec<GovernanceChainNode> = chain
+        .iter()
+        .map(|id| governance_chain_node(&seed.governance_nodes, &approvals, *id))
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    // Replaying an older prefix is a no-op, never a rollback (REQ-SYN-09): the
+    // stored chain and head only move when the verified chain extends what the
+    // Hub already holds. A seed that stops early (or predates the stored head)
+    // leaves both untouched, exactly like re-uploading the same seed.
+    let stored = store.governance_chain(space).await?;
+    let stored_ids: Vec<NodeId> = stored.iter().map(|n| node_id(&n.wire.envelope)).collect();
+    let accepted_ids: Vec<NodeId> = accepted.iter().map(|n| node_id(&n.wire.envelope)).collect();
+    let extends = accepted_ids.len() > stored_ids.len()
+        && accepted_ids.get(..stored_ids.len()) == Some(stored_ids.as_slice());
+    if extends {
+        store.store_governance_chain(space, &accepted).await?;
+        if let Some(head) = head {
+            store.set_governance_head(space, head).await?;
+        }
+    }
     outcome.governance_chain = chain;
     outcome.rejected_governance = rejected;
-    // `head` is the newest in-space governance node the chain verified. It is
-    // reported, not installed: see the step-3 note above. `is_clean` therefore
-    // stays about *object* verdicts — a clean seed is not refused because the
-    // schema has nowhere to put a verified chain.
-    let _ = head;
     outcome.governance_head = store.governance_head(space).await?.map(|head| head.node_id);
 
     // 4. Signed records with no table yet (#78). Verified, counted, never
@@ -579,6 +593,26 @@ fn split_governance(nodes: &[WireNode]) -> (Option<&WireNode>, Vec<&WireNode>) {
         }
     }
     (genesis, successors)
+}
+
+/// One accepted chain node paired with its detached approvals, for storage.
+///
+/// The wire bytes are picked from the seed by `NodeId` **and** payload
+/// commitment: a tampered copy shares the genuine `NodeId`, and storing the
+/// tampered one would leave the chain unverifiable for readers.
+fn governance_chain_node(
+    nodes: &[WireNode],
+    approvals: &BTreeMap<NodeId, Vec<GovernanceApproval>>,
+    id: NodeId,
+) -> Option<GovernanceChainNode> {
+    let wire = nodes
+        .iter()
+        .find(|node| node_id(&node.envelope) == id && verified_governance_payload(node).is_some())?
+        .clone();
+    Some(GovernanceChainNode {
+        wire,
+        approvals: approvals.get(&id).cloned().unwrap_or_default(),
+    })
 }
 
 /// Detached approvals indexed by the governance node they consent to.

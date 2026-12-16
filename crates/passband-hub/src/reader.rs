@@ -23,13 +23,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use passband_dag::SpaceState;
 use passband_proto::{
-    BoardEntry, BoardPage, BoardPolicy, EvidenceRef, LabelTarget, MAX_PAGE_POSTS, MAX_THREAD_DEPTH,
-    NodeId, PayloadState, PolicyAuthority, ReaderCursor, SignedLabel, SpaceId, SpaceVisibility,
-    ThreadView, TopicId, TopicIndex, canonical_decode,
+    BoardEntry, BoardPage, BoardPolicy, EvidenceRef, GovernanceApproval, LabelTarget,
+    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, NodeId, PayloadState, PolicyAuthority, ReaderCursor,
+    SignedLabel, SpaceId, SpaceVisibility, ThreadView, TopicId, TopicIndex, canonical_decode,
 };
 
 use crate::store::{
-    EntryBytes, HubStore, StoreError, distinct_authors, labels_for, wire_node_cbor,
+    EntryBytes, GovernanceChainNode, HubStore, KeyLogDevices, StoreError, distinct_authors,
+    labels_for, wire_node_cbor,
 };
 
 /// How a reader request failed.
@@ -240,10 +241,15 @@ impl Reader {
             }
             chain.push(parent);
         }
-        let ordered: Vec<NodeId> = causal_chain(&state, &chain)
-            .into_iter()
-            .take(MAX_THREAD_DEPTH)
-            .collect();
+        let ordered: Vec<NodeId> = {
+            let chain = causal_chain(&state, &chain);
+            // Cap at `MAX_THREAD_DEPTH`, keeping the **nearest** ancestors (the
+            // tail of causal order) so a deep permalink still carries the
+            // parents the root hangs off; dropping the tail instead would leave
+            // a deep node with a chain that never reaches its own parents.
+            let skip = chain.len().saturating_sub(MAX_THREAD_DEPTH);
+            chain.into_iter().skip(skip).collect()
+        };
         // One statement for the whole chain, never one per ancestor
         // (REQ-RDR-01).
         let entries = self.by_ids(space, &ordered).await?;
@@ -264,14 +270,11 @@ impl Reader {
             )
             .await?;
         // The ancestors are not a page, so their own authors need evidence too.
-        let mut authorship = self.authorship(&entries).await?;
-        for evidence in self.authorship(&replies).await? {
-            if !authorship.contains(&evidence) {
-                authorship.push(evidence);
-            }
-        }
+        // `build_page` truncates the over-fetched reply rows first and computes
+        // their evidence from the rows it actually serves (REQ-RDR-01: one
+        // reference per distinct author among `entries`), then adds these.
         let reply_page = self
-            .build_page(space, &state, query, replies, authorship)
+            .build_page(space, &state, query, replies, &entries)
             .await?;
         Ok(ThreadView {
             root: node,
@@ -291,10 +294,31 @@ impl Reader {
     // r[impl req-rdr-03]
     pub async fn node_bytes(&self, node: NodeId) -> Result<Option<ServedNode>, ReaderError> {
         let Some((space, envelope, payload)) = self.store.stored_wire(node).await? else {
-            return Ok(None);
+            // A governance-chain node is stored apart from `dag_nodes`; serve
+            // its exact bytes so a reader can verify the `/policy` chain.
+            let Some((space, wire)) = self.store.governance_node_wire(node).await? else {
+                return Ok(None);
+            };
+            match self.public_space(space).await {
+                Ok(()) => {},
+                Err(ReaderError::NotFound) => return Ok(None),
+                Err(other) => return Err(other),
+            }
+            return Ok(Some(ServedNode {
+                space,
+                wire_node: wire,
+                purged: false,
+            }));
         };
-        if self.public_space(space).await.is_err() {
-            return Ok(None);
+        // Only a non-public / unknown Space means absence. An outage while
+        // reading the Space's visibility is a storage failure, not a hiding
+        // decision: propagating `Unavailable` is what keeps it from being
+        // cached as the constant 404 (`REQ-RDR-07` fail-closed must not turn
+        // into fail-cached-absent).
+        match self.public_space(space).await {
+            Ok(()) => {},
+            Err(ReaderError::NotFound) => return Ok(None),
+            Err(other) => return Err(other),
         }
         Ok(Some(ServedNode {
             space,
@@ -315,8 +339,10 @@ impl Reader {
         let Some((space, envelope, _)) = self.store.stored_wire(node).await? else {
             return Ok(None);
         };
-        if self.public_space(space).await.is_err() {
-            return Ok(None);
+        match self.public_space(space).await {
+            Ok(()) => {},
+            Err(ReaderError::NotFound) => return Ok(None),
+            Err(other) => return Err(other),
         }
         Ok(Some(ServedNode {
             space,
@@ -375,14 +401,21 @@ impl Reader {
 
     /// The served policy document (`REQ-RDR-06`).
     ///
-    /// `authority` is `[0]` unless this Hub holds steward approvals that reach the
-    /// governance head's prior threshold, because `GovernancePayload` carries no
-    /// default-labeler list (OQ-RDR-1). A reader applies no community defaults
-    /// under `[0]`, which is the fail-closed answer.
+    /// `authority` is `[1, approvals]` only when this Hub holds a governance
+    /// chain that verifies from its genesis anchor (RFC 002 §4) through the
+    /// stored head, and the head's approvals reach the prior threshold. The
+    /// prior keyset is **derived**: the genesis's own payload for the genesis,
+    /// and the payload of the node each successor supersedes. Otherwise the
+    /// answer is `[0]`, which is the fail-closed one: a reader applies no
+    /// community defaults, and still honors every label it can verify itself.
+    ///
+    /// `GovernancePayload` carries no default-labeler list (OQ-RDR-1), so
+    /// `labelers` and `defaults` are empty; the approvals alone carry authority.
     ///
     /// # Errors
     /// As [`Self::public_space`], or [`ReaderError::NotFound`] for a Space with no
     /// governance head.
+    // r[impl req-rdr-06]
     pub async fn policy(&self, space: SpaceId) -> Result<BoardPolicy, ReaderError> {
         self.public_space(space).await?;
         let head = self
@@ -390,6 +423,14 @@ impl Reader {
             .governance_head(space)
             .await?
             .ok_or(ReaderError::NotFound)?;
+        let chain = self.store.governance_chain(space).await?;
+        let authority = match self
+            .verified_policy_approvals(space, &chain, head.node_id)
+            .await?
+        {
+            Some(approvals) => PolicyAuthority::StewardSigned { approvals },
+            None => PolicyAuthority::Unverified,
+        };
         Ok(BoardPolicy {
             space,
             policy_seq: self.store.space_cursor(space).await?.seq,
@@ -398,8 +439,30 @@ impl Reader {
             // an empty list plus an authority a reader can check.
             labelers: Vec::new(),
             defaults: Vec::new(),
-            authority: PolicyAuthority::Unverified,
+            authority,
         })
+    }
+
+    /// The approvals consenting to `head` when the stored chain verifies from
+    /// genesis through `head` (RFC 002 §4), or `None` when it does not.
+    ///
+    /// The prior keyset is never taken from the caller: the genesis is checked
+    /// against its own payload's keyset, and each successor against the payload
+    /// of the node it supersedes. That is what makes `[1]` a proven quorum
+    /// rather than signature arithmetic over an asserted keyset.
+    ///
+    /// A storage failure reading the device table propagates as
+    /// [`ReaderError::Unavailable`] instead of being swallowed into `[0]`: an
+    /// outage is not a statement about the policy's authority, and a caller
+    /// should see `503` rather than a cacheable "unverified" answer.
+    async fn verified_policy_approvals(
+        &self,
+        space: SpaceId,
+        chain: &[GovernanceChainNode],
+        head: NodeId,
+    ) -> Result<Option<Vec<GovernanceApproval>>, ReaderError> {
+        let identities = self.store.device_table().await?;
+        Ok(verify_governance_chain(space, chain, head, &identities))
     }
 
     async fn space_state(&self, space: SpaceId) -> Result<SpaceState, ReaderError> {
@@ -441,22 +504,29 @@ impl Reader {
                 query.limit.saturating_add(1),
             )
             .await?;
-        let evidence = self.authorship(&rows).await?;
-        self.build_page(space, state, query, rows, evidence).await
+        self.build_page(space, state, query, rows, &[]).await
     }
 
-    /// Truncates an over-fetched row set into a page and decorates it.
+    /// Truncates an over-fetched row set into a page, computes the page's
+    /// authorship evidence from the rows it actually **serves**, and decorates
+    /// them.
     ///
     /// Split out because a thread's reply page is drawn from a descendant set
     /// rather than a topic's members but is otherwise an ordinary page: same
     /// cursor exactness, same evidence, same decoration (`REQ-RDR-01`).
+    ///
+    /// Evidence is computed **after** truncation. The extra row exists only to
+    /// answer "is there another page"; an author who appears solely on that
+    /// unserved row must not appear in `evidence`, because RFC 008 defines it as
+    /// one reference per distinct author among the returned `entries`, and a
+    /// reader would otherwise pay a key-log request for an author it never sees.
     async fn build_page(
         &self,
         space: SpaceId,
         state: &SpaceState,
         query: &PageQuery,
         mut rows: Vec<EntryBytes>,
-        evidence: Vec<EvidenceRef>,
+        extra_evidence_entries: &[EntryBytes],
     ) -> Result<BoardPage, ReaderError> {
         let more = rows.len() > query.limit as usize;
         rows.truncate(query.limit as usize);
@@ -466,6 +536,14 @@ impl Reader {
         } else {
             None
         };
+        // Served rows first, then any extra entries the caller needs evidence for
+        // (a thread's ancestors), deduplicated by `distinct_authors`.
+        let mut evidence = self.authorship(&rows).await?;
+        for reference in self.authorship(extra_evidence_entries).await? {
+            if !evidence.contains(&reference) {
+                evidence.push(reference);
+            }
+        }
         let cursor = self.store.space_cursor(space).await?;
         Ok(BoardPage {
             space,
@@ -597,6 +675,87 @@ impl Reader {
             });
         }
         Ok(out)
+    }
+}
+
+/// Verifies a stored governance chain from its genesis anchor through `head`
+/// and returns the head's approvals when quorum actually verifies (RFC 002 §4).
+///
+/// The prior keyset is **derived**, never asserted by a caller: the genesis is
+/// checked against its own payload's keyset and the requirement that its
+/// `NodeId` is the Space identity (`REQ-CRY-12`), and every successor against
+/// the payload of the node it supersedes. A chain that does not start at a
+/// sentinel-space genesis, does not link by parent, does not carry a payload
+/// matching its envelope's commitment, or does not reach `head` returns `None`
+/// — the caller then serves `authority: [0]`.
+fn verify_governance_chain(
+    space: SpaceId,
+    chain: &[GovernanceChainNode],
+    head: NodeId,
+    identities: &KeyLogDevices,
+) -> Option<Vec<GovernanceApproval>> {
+    let genesis = chain.first()?;
+    let genesis_id = passband_proto::node_id(&genesis.wire.envelope);
+    // RFC 002 §4 / REQ-CRY-12: the anchor is a parentless Governance node in
+    // the all-zero sentinel Space, and its NodeId *is* the Space's identity.
+    if genesis.wire.envelope.kind != passband_proto::NodeKind::Governance
+        || genesis.wire.envelope.space_id != SpaceId([0; 32])
+        || !genesis.wire.envelope.parents.is_empty()
+        || SpaceId(genesis_id.0) != space
+    {
+        return None;
+    }
+    let mut prior = verified_governance_payload(&genesis.wire)?;
+    passband_crypto::verify_governance(
+        &genesis.wire.envelope,
+        &genesis.approvals,
+        passband_crypto::PriorKeyset::of(&prior),
+        identities,
+        &passband_crypto::NoAdmissionEvidence,
+    )
+    .ok()?;
+    let mut previous_id = genesis_id;
+    let mut last_approvals = &genesis.approvals;
+    for node in chain.iter().skip(1) {
+        let id = passband_proto::node_id(&node.wire.envelope);
+        if node.wire.envelope.kind != passband_proto::NodeKind::Governance
+            || node.wire.envelope.space_id != space
+            || node.wire.envelope.parents != vec![previous_id]
+        {
+            return None;
+        }
+        let payload = verified_governance_payload(&node.wire)?;
+        passband_crypto::verify_governance(
+            &node.wire.envelope,
+            &node.approvals,
+            passband_crypto::PriorKeyset::of(&prior),
+            identities,
+            &passband_crypto::NoAdmissionEvidence,
+        )
+        .ok()?;
+        prior = payload;
+        previous_id = id;
+        last_approvals = &node.approvals;
+    }
+    // The chain must actually reach the head the policy names, and the head's
+    // own approvals are the ones a reader counts.
+    if previous_id != head {
+        return None;
+    }
+    Some(last_approvals.clone())
+}
+
+/// A governance node's payload only after it matches its envelope's
+/// commitment: a tampered copy shares the genuine `NodeId` and would otherwise
+/// let an uploader choose the next keyset (RFC 002 §4).
+fn verified_governance_payload(
+    wire: &passband_proto::WireNode,
+) -> Option<passband_proto::GovernancePayload> {
+    wire.verify_payload().ok()?;
+    let bytes = wire.payload.as_deref()?;
+    match canonical_decode::<passband_proto::NodePayload>(bytes).ok()? {
+        passband_proto::NodePayload::Governance(payload) => Some(payload),
+        _ => None,
     }
 }
 

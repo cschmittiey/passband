@@ -13,10 +13,29 @@
 //! connected still refuses the next write. Checking an earlier read would let a
 //! write slip through between the read and the commit.
 
-use passband_proto::{NodeId, NodeKind, NodePayload, SpaceId, canonical_decode};
+use passband_proto::{
+    GovernanceApproval, NodeId, NodeKind, NodePayload, SpaceId, WireNode, canonical_cbor,
+    canonical_decode, decode_wire_node, node_id,
+};
 
 use crate::governance::{FenceDenial, GovernanceHead};
 use crate::store::{HubStore, SpaceWrite, StoreError, id_from_row};
+
+/// One node of a Space's governance chain and the detached steward approvals
+/// consenting to it (RFC 002 §4).
+///
+/// The chain starts at the genesis governance node — which lives in the
+/// all-zero sentinel Space and whose `NodeId` *is* the Space's identity
+/// (`REQ-CRY-12`) — and walks forward through in-Space successors, each
+/// parented on the one it supersedes. `approvals` are the `GovernanceApproval`
+/// records that reached quorum for this node; the reader counts them itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GovernanceChainNode {
+    /// The exact signed `WireNode` bytes, as the steward signed them.
+    pub wire: WireNode,
+    /// Detached steward approvals consenting to [`Self::wire`]'s `NodeId`.
+    pub approvals: Vec<GovernanceApproval>,
+}
 
 impl HubStore {
     /// The governance head this Hub currently believes, with the Active Hub
@@ -41,16 +60,8 @@ impl HubStore {
             return Ok(None);
         };
         let node_id = id_from_row(head)?;
-        // A purged head is header-only, so the column may be NULL. Reading it as
-        // non-nullable would turn a legal purge into a decode error.
-        let payload: Option<Vec<u8>> = sqlx::query_scalar::<_, Option<Vec<u8>>>(
-            "SELECT payload_cbor FROM dag_nodes WHERE node_id = $1 AND space_id = $2",
-        )
-        .bind(node_id.0.as_slice())
-        .bind(space.0.as_slice())
-        .fetch_optional(&self.pool)
-        .await?
-        .flatten();
+        let mut conn = self.pool.acquire().await?;
+        let payload = head_payload(&mut conn, space, node_id).await?;
         Ok(Some(GovernanceHead::new(
             node_id,
             active_hubs(payload.as_deref())?,
@@ -91,7 +102,38 @@ impl HubStore {
                     "governance head is not a Governance node",
                 ));
             },
-            None => return Err(StoreError::UnknownNode(head)),
+            None => {
+                // A head that lives in the stored governance chain (the chain is
+                // kept apart from `dag_nodes` because its genesis is in the
+                // sentinel Space and successors parent on it) is a valid head
+                // too. Validate its payload the same way.
+                let wire: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT wire_cbor FROM governance_nodes WHERE node_id = $1 AND space_id = $2",
+                )
+                .bind(head.0.as_slice())
+                .bind(space.0.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+                let Some(wire) = wire else {
+                    return Err(StoreError::UnknownNode(head));
+                };
+                let node = decode_wire_node(&wire)?;
+                if node.envelope.kind != NodeKind::Governance {
+                    return Err(StoreError::InvalidRow(
+                        "governance head is not a Governance node",
+                    ));
+                }
+                match node.payload.as_deref() {
+                    Some(payload) => {
+                        active_hubs(Some(payload))?;
+                    },
+                    None => {
+                        return Err(StoreError::InvalidRow(
+                            "governance head carries no payload to read Active Hubs from",
+                        ));
+                    },
+                }
+            },
         }
         let mut write = self.write_space(space).await?;
         sqlx::query("UPDATE spaces SET governance_head = $2 WHERE space_id = $1")
@@ -101,6 +143,107 @@ impl HubStore {
             .await?;
         write.tx.commit().await?;
         Ok(())
+    }
+
+    /// Stores `nodes` as `space`'s governance chain, genesis first, with each
+    /// node's detached steward approvals.
+    ///
+    /// Storage only: the caller owns chain verification (RFC 002 §4). The
+    /// `WireNode` bytes are stored verbatim so a verifier reads exactly what
+    /// was signed (`REQ-WIRE-02`), and re-storing a node updates its approvals
+    /// in place — a seed that later collects more consents rewrites the same
+    /// chain position rather than appending a second copy.
+    ///
+    /// # Errors
+    /// Unknown Space, an E2EE Space, a deposed Hub, or a database failure.
+    pub async fn store_governance_chain(
+        &self,
+        space: SpaceId,
+        nodes: &[GovernanceChainNode],
+    ) -> Result<(), StoreError> {
+        let mut write = self.write_space(space).await?;
+        write.require_visibility(false)?;
+        write.require_active().await?;
+        for (index, node) in nodes.iter().enumerate() {
+            let id = node_id(&node.wire.envelope);
+            let seq = i64::try_from(index).map_err(|_| StoreError::InvalidRow("chain seq"))?;
+            let approvals = canonical_cbor(&node.approvals);
+            sqlx::query(
+                "INSERT INTO governance_nodes
+                    (space_id, node_id, seq, wire_cbor, approvals_cbor)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (space_id, node_id) DO UPDATE SET
+                    seq = EXCLUDED.seq,
+                    wire_cbor = EXCLUDED.wire_cbor,
+                    approvals_cbor = EXCLUDED.approvals_cbor",
+            )
+            .bind(space.0.as_slice())
+            .bind(id.0.as_slice())
+            .bind(seq)
+            .bind(canonical_cbor(&node.wire))
+            .bind(approvals)
+            .execute(&mut *write.tx)
+            .await?;
+        }
+        write.tx.commit().await?;
+        Ok(())
+    }
+
+    /// This Space's stored governance chain, genesis first. Empty when no chain
+    /// has been stored.
+    ///
+    /// # Errors
+    /// A stored atom that will not decode, or a database failure.
+    pub async fn governance_chain(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<GovernanceChainNode>, StoreError> {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT wire_cbor, approvals_cbor FROM governance_nodes
+             WHERE space_id = $1 ORDER BY seq",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(wire, approvals)| {
+                Ok(GovernanceChainNode {
+                    wire: decode_wire_node(&wire)?,
+                    approvals: canonical_decode(&approvals)?,
+                })
+            })
+            .collect()
+    }
+
+    /// A governance-chain node's exact stored `WireNode` bytes and the Space
+    /// whose chain it belongs to, or `None` when `node` is not a governance
+    /// node this Hub holds.
+    ///
+    /// Governance nodes are stored apart from `dag_nodes` (the genesis lives in
+    /// the sentinel Space and successors cannot link to it through `dag_edges`),
+    /// so a reader that wants to verify `/policy`'s chain needs this path to
+    /// fetch the signed bytes.
+    ///
+    /// # Errors
+    /// A database failure.
+    pub async fn governance_node_wire(
+        &self,
+        node: NodeId,
+    ) -> Result<Option<(SpaceId, Vec<u8>)>, StoreError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> =
+            sqlx::query_as("SELECT space_id, wire_cbor FROM governance_nodes WHERE node_id = $1")
+                .bind(node.0.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((space, wire)) = row else {
+            return Ok(None);
+        };
+        let space = SpaceId(
+            space
+                .try_into()
+                .map_err(|_| StoreError::InvalidRow("governance chain space ID"))?,
+        );
+        Ok(Some((space, wire)))
     }
 }
 
@@ -129,6 +272,13 @@ impl SpaceWrite {
         .fetch_optional(&mut *self.tx)
         .await?
         .flatten();
+        // A head living in the stored governance chain (migration 0009) is not in
+        // `dag_nodes`; read its payload from the chain table so the fence sees
+        // the Active Hub list the head actually names.
+        let payload = match payload {
+            Some(payload) => Some(payload),
+            None => head_payload(&mut self.tx, self.id, head).await?,
+        };
         let head = GovernanceHead::new(head, active_hubs(payload.as_deref())?);
         match crate::governance::check(Some(&head), Some(self_url)) {
             Ok(_) => Ok(()),
@@ -149,4 +299,37 @@ fn active_hubs(payload: Option<&[u8]>) -> Result<Vec<String>, StoreError> {
             "governance head payload is not a Governance payload",
         )),
     }
+}
+
+/// The stored payload bytes of a Space's governance head, whether the node
+/// lives in `dag_nodes` or in the separate `governance_nodes` chain table.
+///
+/// A purged (`dag_nodes.payload_cbor IS NULL`) head yields `None`, which is the
+/// legal header-only state. A chain node always carries its payload.
+async fn head_payload(
+    conn: &mut sqlx::PgConnection,
+    space: SpaceId,
+    head: NodeId,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let payload: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT payload_cbor FROM dag_nodes WHERE node_id = $1 AND space_id = $2",
+    )
+    .bind(head.0.as_slice())
+    .bind(space.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(payload) = payload {
+        return Ok(payload);
+    }
+    let wire: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT wire_cbor FROM governance_nodes WHERE node_id = $1 AND space_id = $2",
+    )
+    .bind(head.0.as_slice())
+    .bind(space.0.as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(wire
+        .map(|wire| decode_wire_node(&wire).map(|node| node.payload))
+        .transpose()?
+        .flatten())
 }
