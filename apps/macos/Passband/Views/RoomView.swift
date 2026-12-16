@@ -9,7 +9,36 @@ struct RoomView: View {
             if let room = model.selectedRoom {
                 if room.hasStream {
                     VStack(spacing: 0) {
-                        StreamView(model: model)
+                        // The Stream lens, plus the transient Duplex split when a
+                        // crystallization is open. The pane sits *beside* the
+                        // stream: `streamItems` still draws every row, so closing
+                        // it restores exactly what was there (ui-direction §2).
+                        // Widths are a budget, not two independent minimums, and
+                        // `HSplitView` hands each pane its *ideal* width — which
+                        // overflowed the pane's own text at a 1180pt window (the
+                        // first render clipped the headline, the citation and the
+                        // warning). This computes one width for the split and
+                        // gives the stream the rest, so the two panes always sum
+                        // to what the window has.
+                        GeometryReader { proxy in
+                            let splitWidth = proxy.size.width < Layout.streamMinWidth + Layout.duplexMinWidth
+                                ? proxy.size.width * 0.5
+                                : min(max(proxy.size.width * 0.5, Layout.duplexMinWidth),
+                                      proxy.size.width - Layout.streamMinWidth)
+                            HStack(spacing: 0) {
+                                StreamView(model: model)
+                                    .frame(width: max(0, proxy.size.width - (model.duplexSession == nil ? 0 : splitWidth + 1)))
+                                if let session = model.duplexSession {
+                                    Rectangle()
+                                        .fill(Roles.hairline)
+                                        .frame(width: 1)
+                                    DuplexPane(session: session, model: model) {
+                                        model.closeDuplex()
+                                    }
+                                    .frame(width: splitWidth)
+                                }
+                            }
+                        }
                         if let error = model.lastError {
                             ErrorStrip(message: error)
                         }

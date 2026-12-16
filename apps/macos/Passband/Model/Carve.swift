@@ -229,7 +229,7 @@ enum SlugCheck: Equatable {
         switch self {
         case .empty, .ok: nil
         case let .duplicate(slug):
-            "Another topic already uses “\(slug)”. RFC 001 §3.5 compares slugs exactly."
+            "Another topic already uses “\(slug)”. Names have to match exactly."
         }
     }
 

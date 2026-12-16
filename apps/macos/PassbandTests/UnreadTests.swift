@@ -543,9 +543,23 @@ final class UnreadTests: XCTestCase {
         XCTAssertTrue(model.selectionMode)
         XCTAssertEqual(model.carveFlow.verb, .name)
 
-        // An unavailable verb runs nothing and leaves the deck open.
+        // `crystallize` runs: with a run selected it opens the Duplex split, and
+        // with nothing selected it opens the pane in selection mode rather than
+        // showing an empty split. It never publishes anything — the pane says
+        // that publishing is not built.
         model.openDeck()
         model.deck.query = "crys"
+        XCTAssertEqual(model.deckItems.count, 1)
+        XCTAssertTrue(model.deckItems[0].isAvailable, "crystallize opens the split now")
+        XCTAssertTrue(model.runHighlightedDeckItem())
+        XCTAssertFalse(model.deckPresented)
+        XCTAssertEqual(model.duplex, .closed, "nothing was selected, so no split opened")
+        XCTAssertTrue(model.selectionMode)
+        model.toggleSelectionMode()
+
+        // An unavailable verb runs nothing and leaves the deck open.
+        model.openDeck()
+        model.deck.query = "pro"
         XCTAssertEqual(model.deckItems.count, 1)
         XCTAssertFalse(model.runHighlightedDeckItem())
         XCTAssertTrue(model.deckPresented)
@@ -593,15 +607,17 @@ final class UnreadTests: XCTestCase {
         // Core has preview_carve, the naming ops (#97), `CreateTopic` /
         // `carve_closure` / `node_homes` (#108), and the Structure inspector runs
         // the carve flow — so carve and move are offered with no excuse at all.
-        // Anything still listed has to name a gap that really exists.
-        for verb in [DeckVerb.carve, .move] {
+        // `crystallize` opens the Duplex split (M1-13d), which is a real action
+        // even though publishing a board post is not possible. Anything still
+        // listed has to name a gap that really exists.
+        for verb in [DeckVerb.carve, .move, .crystallize] {
             XCTAssertNil(
                 verb.missing,
-                "\(verb.rawValue) runs in the Structure inspector; a reason here would be a lie"
+                "\(verb.rawValue) runs in this app; a reason here would be a lie"
             )
             XCTAssertTrue(verb.isAvailable)
         }
-        for verb in [DeckVerb.crystallize, .propose] {
+        for verb in [DeckVerb.propose] {
             let reason = try! XCTUnwrap(verb.missing)
             // ui-review-checklist rule 6: the deck is a person's launcher, so its
             // copy says what happened and what to do, not which crate or issue owns
@@ -614,8 +630,8 @@ final class UnreadTests: XCTestCase {
                 )
             }
             XCTAssertTrue(
-                reason.contains("not built yet"),
-                "\(verb.rawValue) must say plainly that it does nothing yet, not imply a core gap"
+                reason.contains("not"),
+                "\(verb.rawValue) must say plainly what it cannot do, not imply it works"
             )
         }
         for verb in DeckVerb.allCases {

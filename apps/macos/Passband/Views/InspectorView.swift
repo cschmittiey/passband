@@ -78,6 +78,7 @@ private struct ContextPane: View {
                 Fact(label: "Authored", value: row.authoredAt.formatted(date: .abbreviated, time: .standard))
                 Fact(label: "Delivery", value: row.delivery.label)
             }
+            AgentCard(identity: model.agentIdentity(for: row.author), name: row.authorName)
         } else {
             Text("Select a message to see its node.")
                 .themeFont(Theme.TypeScale.bodySm)
@@ -149,6 +150,12 @@ private struct StructurePane: View {
         }
         InspectorSection(title: "Carve") {
             CarveFacts(model: model)
+        }
+        InspectorSection(title: "Crystallize") {
+            CrystallizeFacts(model: model)
+        }
+        InspectorSection(title: "Proposals") {
+            ProposalSection(model: model)
         }
         if let row = model.selectedRow, let context = model.replyContext(for: row) {
             InspectorSection(title: "This message answers") {
@@ -503,7 +510,9 @@ private struct InlineRefusal: View {
                 .foregroundStyle(Roles.warningOnChip)
             Text(explanation.detail)
                 .themeFont(Theme.TypeScale.bodySm)
-                .foregroundStyle(Roles.inkSecondary)
+                // The panel is the same cream in both appearances, so its body
+                // copy uses the fixed dark ink (HardeningTests pins it).
+                .foregroundStyle(Roles.inkOnWarning)
                 .fixedSize(horizontal: false, vertical: true)
             if let recovery = explanation.recovery {
                 Button(recovery.title) {
@@ -578,6 +587,45 @@ private struct AttentionPane: View {
         InspectorSection(title: "Read position") {
             ReadPositionFacts(model: model)
         }
+
+        InspectorSection(title: "People") {
+            InlineBadgeSetting(model: model)
+        }
+    }
+}
+
+/// The inline agent badge switch (ui-direction §1.4).
+///
+/// One sentence says where the badge always appears (the profile) and what this
+/// switch adds (a badge beside a name in the stream). The default is Off, and
+/// the setting lives on the model so the stream cannot read a different value.
+private struct InlineBadgeSetting: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Picker(
+                "Agent badges in the stream",
+                selection: Bindable(model).inlineAgentBadges
+            ) {
+                ForEach(InlineAgentBadges.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(model.inlineAgentBadges.explanation)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(
+                "A profile always shows the badge, and an operator only when this device can "
+                    + "verify one."
+            )
+            .themeFont(Theme.TypeScale.caption)
+            .foregroundStyle(Roles.inkTertiary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
@@ -650,5 +698,77 @@ private struct ReadPositionFacts: View {
                 : "Nothing read here yet"
         }
         return "\(row.authorName) · \(row.authoredAt.formatted(date: .abbreviated, time: .shortened))"
+    }
+}
+
+/// The Crystallize verb's home: the one entry point to the Duplex split.
+///
+/// ui-direction §2 makes crystallization a transient split opened from a run, so
+/// this offers it exactly when a resolved selection exists — the same gate
+/// `AppModel.beginDuplex` enforces, drawn where the person already is.
+private struct CrystallizeFacts: View {
+    let model: AppModel
+
+    private var canOpen: Bool {
+        model.selection.isResolved ? !model.selection.members.isEmpty : !model.selection.tops.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            if model.duplexSession != nil {
+                Text("The split is open in the room.")
+                    .themeFont(Theme.TypeScale.bodySm)
+                    .foregroundStyle(Roles.inkSecondary)
+                Button("Close the split") { model.closeDuplex() }
+                    .themeFont(Theme.TypeScale.bodySm)
+            } else {
+                Button("Crystallize this run") {
+                    model.beginDuplex()
+                }
+                .disabled(!canOpen)
+                .themeFont(Theme.TypeScale.bodySm)
+                Text(
+                    canOpen
+                        ? "Opens the sources and a board post side by side. The messages stay "
+                            + "immutable; the post cites them."
+                        : "Select the run to crystallize first (S), then open the split."
+                )
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            // Publishing is the one gap that does not clear by writing more.
+            Text(GovernanceSurface.crystallizingForReal.message)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// Every proposal in the room, with its gate explained on the card.
+private struct ProposalSection: View {
+    let model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text(GovernanceSurface.readingIsLive)
+                .themeFont(Theme.TypeScale.caption)
+                .foregroundStyle(Roles.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.proposalCards.isEmpty {
+                Text(
+                    "No proposals in this room. Proposing a change is not built yet, so nothing "
+                        + "here can create one from this app."
+                )
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(Roles.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(model.proposalCards) { card in
+                    ProposalCardView(card: card, model: model)
+                }
+            }
+        }
     }
 }

@@ -37,3 +37,11 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+
+# Full DWARF on macOS keeps every codegen unit's `.rcgu.o` beside each test
+# binary (unpacked split-debuginfo), and every worktree gets its own copy.
+# That was ~25 GiB of the shared target with three live worktrees. Line tables
+# keep file:line in panic backtraces at about a third of the object size.
+# For full locals in lldb, build with `CARGO_PROFILE_DEV_DEBUG=true`.
+[profile.dev]
+debug = "line-tables-only"

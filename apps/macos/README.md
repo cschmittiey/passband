@@ -32,7 +32,7 @@ is `tools/uniffi-bindgen`, a tiny crate pinned to the exact `uniffi` release
 The app stores its database in `~/Library/Application Support/Passband/Demo/`.
 Delete that folder to start over; set `PASSBAND_DATA_DIR` to use another one.
 
-## What this build is (M1-13a, M1-13b and M1-13c)
+## What this build is (M1-13a through M1-13d)
 
 The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 
@@ -116,19 +116,138 @@ The **Quiet Instrument** shell (`docs/ui-direction.md` §2):
 - **`⌘K` Command Deck.** A room navigator plus the typed verbs `carve`,
   `move`, `crystallize`, `propose`, the same vocabulary `passband-mcp` gives an
   agent (RFC 005 §5). `carve`/`move` open the Structure pane, where the flow
-  actually runs. `crystallize`/`propose` are listed with a plain reason and do
-  nothing when chosen; that reason is written for the person pressing ⌘K, and
-  the system that owns the gap is named in the table below (ui-review-checklist
-  rule 6). No fake action.
+  actually runs, and `crystallize` opens the Duplex split from the selected run.
+  `propose` is listed with a plain reason and does nothing when chosen; that
+  reason is written for the person pressing ⌘K, and the system that owns the gap
+  is named in the table below (ui-review-checklist rule 6). No fake action.
 - **Keyboard:** `j`/`k` move through rows, `r` replies (`⌥r` adds a parent),
   `s` toggles carve selection mode (`r` adds the selected row to the selection
   while it is on), `q` quotes the selected row, `⌥↑`/`⌥↓` cycle rooms, `⌘K`
   opens the Command Deck, `⌥⌘I` toggles the inspector, `Esc` pops the innermost
-  layer (deck, reply, inspector, then selection). `⇧Return` adds a newline at
-  the end of the draft, not at the caret, for now. In the stream, a click
-  selects a row's run in selection mode and `⇧`-click selects a range.
+  layer (deck, the Duplex split, reply, inspector, then selection).
+  `⇧Return` adds a newline at the end of the draft, not at the caret, for now.
+  In the stream, a click selects a row's run in selection mode and `⇧`-click
+  selects a range.
 - **One main window.** The model belongs to it; reopening the window keeps
   the draft and selection.
+
+### Proposals, agents and crystallization (M1-13d)
+
+- **Proposal cards** (`Views/ProposalCardView.swift`, `Model/Governance.swift`).
+  A card leads with what the proposal asks for, then who signed it — including
+  "on behalf of" when a delegation verified, and a claim rendered as a claim when
+  one did not. Unreadable or purged contents leave delegation unknown, not
+  absent. Then come the expiry, Preview, and decisions.
+  Approve is drawn disabled whenever the gate blocks it, with the gate's own
+  sentence beside it: never a bright button that fails on press, and never a
+  disabled button with no reason.
+- **The gate is a rule of the model, not view order.** `ProposalGate.gate` is the
+  only definition of "may approve": no preview → `previewRequired`; an action this
+  build has no plan for at all → `actionPlanUnavailable` in the action's own words;
+  a preview whose plan no longer matches the room → `planStale` with both counts; a
+  re-check that now *refuses* the same question → `planNoLongerApplies` in the
+  solver's words; a re-check that could not answer → `planUnchecked`; the author or
+  the represented delegator → `selfApproval` (`REQ-AGT-05`); half of the paired
+  authority → `missingDecideProposals` or `missingActionCapability`
+  (`REQ-AGT-08`); a closed proposal → `notOpen`. A card cannot offer a control the
+  model would refuse.
+- **The lifecycle is read from the clock, once.** `ProposalCard.effectivePhase(now:)`
+  is the single answer for "is this open", and the header chip, the closing line and
+  the gate all read it. A stored `.proposed` card whose `expiresAt` has passed is
+  `.expired`; a poll whose `closesAt` has passed is `.pollClosed`; both use the
+  Hub's own boundaries (a proposal expiry closes at `now >= expiresAt`, a poll at
+  `now > closesAt`). Before this the header said "Open for discussion" above a gate
+  that said Expired, and a closed poll printed its closing time in the future tense.
+  Dismiss is the one decision a clock closure leaves open, because the Hub's expiry
+  check is `closes` and a dismissal is not — and that exemption now applies to both
+  representations of expiry, which used to disagree.
+- **A proposal the device cannot attribute a decision to is not called open.** A
+  `ProposalDecision` names its proposal in payload data, which a shell cannot read,
+  so the projection cannot tell whether a proposal was already approved. It used to
+  project `.proposed` and render "Open for discussion"; it now projects
+  `.decisionUnreadable`, which says so and closes every decision in the gate.
+- **Preview is a real solver call, and its result is bound to the card.**
+  `AppModel.previewProposal` drives the same `carveClosure` + `preview_carve`
+  path the Structure pane runs, then records the plan on that proposal's
+  `ProposalReview` — so "Preview first" clears only because a preview really ran,
+  and the card shows what would move plus this device's reading of the plan. A
+  review also remembers the rows, the verb and the slug it was asked about: a
+  plan cannot answer a different run, and a refused Preview drops the plan rather
+  than leaving one beside a refusal. Staleness is *observed*, not assumed — after
+  a reload the model asks the same question again through the full Preview, and
+  the card reports both counts ("The preview is out of date"), the solver's
+  refusal when the action can no longer be previewed at all, or "needs checking"
+  when the re-check could not answer. All three close Approve; comparing closure
+  members alone would have missed the middle case, because a run that has since
+  become its whole carved topic keeps the same members while `Name` refuses it.
+  **Only `Name` is previewable**, and that is deliberate: a `Move` Preview has to
+  answer where the messages land *and* whether the source topic would be consumed
+  (the Hub folds both into its move dry run), and this build has no read-only move
+  solver ([#151](https://github.com/cschmittiey/passband/issues/151)) — only
+  `apply_naming_op`, which mutates. So a Move card draws no Preview
+  control, says why, and keeps Approve shut rather than approving half a plan.
+- **Advisory and Poll** are drawn as what they are. An advisory has nothing to
+  approve — a steward or an assignee closes it, and approving says so
+  (`REQ-AGT-09`). Being able to decide other proposals does not stand in for
+  either role, which is the rule the Hub applies before it looks at a grant at
+  all. A poll has no Approve, Dismiss or Mark enacted: ballots and its own closing
+  time decide it. Every card explains the controls it *actually offers* — an
+  advisory's reasons panel used to lead with "Nothing to approve" and the
+  approval's digest wall while Mark enacted and Dismiss were the controls on
+  screen. Neither card draws a Preview section; each says its own reason (no plan
+  exists for an advisory or a poll), and only a card whose contents this build
+  cannot read says that.
+- **A poll's tally is counted one way** (`PollTally`), matching the Hub's
+  `tally_votes` rule for rule: one valid ballot per principal, ordered by
+  `(authored_at_ms, NodeId)` so "the first ballot" is a fact rather than an array
+  position, latest-wins only when the poll allows changes, malformed ballots
+  counted for nothing at all rather than partly, and the close boundary at
+  `now > closes_at`. But no ballot reaches this device — a vote's target is
+  payload data — so the card does **not** draw a count at all. It says the count
+  is unavailable, because an empty list is not evidence that nobody voted and
+  "0 people have voted" would be a claim about ballots nothing here can see.
+  Masked-until-you-vote remains the policy where a count is known, with the
+  caption saying that is a courtesy rather than a secret ballot.
+- **Agent badges** (`Views/AgentBadge.swift`). The badge always appears on the
+  profile/identity card in Context, and inline beside a name only when the
+  Attention pane's switch is on — default **off** (ui-direction §1.4). An
+  operator is named only when an `OperatorAttestation` verified; an unverified
+  one cannot even be stored as a name (`REQ-AGT-06`).
+- **The Duplex split** (`Views/DuplexPane.swift`). Choosing `crystallize`, or
+  **Crystallize this run** in Structure, opens immutable sources on the left and
+  a living board post with exact citations on the right. It opens only from a
+  resolved run, `Esc` closes it first, and it is *not* a stream row — so closing
+  it restores the stream unchanged, which a test asserts. The sources column
+  reads in the stream's order, not core's id-sorted closure
+  (`DuplexSession.sources(in:)`), because `NodeId`s are per-install random and
+  drawing them as they come would show a different order on every machine.
+- **Agent prose on the card.** The card names a verified operator (`Run by …`)
+  beside the badge when an attestation verified, exactly as the profile card
+  does; an unverified claim has nowhere to be stored, so it cannot appear.
+- **Governance refusals** (`Model/ProposalRefusal.swift`) go through one mapping
+  beside `Refusal.swift`: each `ProposalRefusal` gets a sentence, and the two
+  whose fix the card can run (`AlreadyApproved`/`AlreadyDismissed`/`Expired` →
+  reload, `GraphStale` → preview again) offer it. A refusal attaches to the card
+  that caused it, never the page-wide strip.
+
+#### What governance cannot do in this build, and why
+
+Three separate facts, each shown in the UI and named here:
+
+| Not available | Why |
+| --- | --- |
+| Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says what cannot be read, including delegation and decision state. Typed proposal decoding is tracked in [#152](https://github.com/cschmittiey/passband/issues/152). Separately, a `Proposal` enqueue does not exist on the FFI. |
+| An approval that means anything | RFC 005 §4 has an approval carry the `plan_digest` the approver was shown, and how that digest is encoded is still being settled for every client. A fingerprint computed here could not be checked elsewhere, so the card says exactly that rather than signing one. |
+| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically. The Hub side now takes proposals, decisions and grants through its live write path (#78, merged), but this app has no live Hub session client yet, so nothing it signs here would reach one. A ballot is a `Vote` whose target is payload data, which cannot be read here either. Execution of approved proposals is #79; the digest encoding is #80. |
+
+`DeckVerb.propose` therefore stays listed-and-unavailable with a person's words,
+and `crystallize` is available because it really opens the split (what it cannot
+do — publish — is said in the pane).
+
+An unknown `ProposalRefusal` discriminant is not mapped onto a known one:
+`FfiRefusal.proposal(reason:)` carries the number, `ProposalRefusalExplanation`
+answers `nil` for one it does not know, and the app says so instead of inventing
+an explanation.
 
 ### The demo hub
 
@@ -166,14 +285,14 @@ for the visit only, so nothing is badged for a room you are looking at.
 
 | Feature | Waits on |
 | --- | --- |
-| A carve's signed op reaching the Hub | the Hub has no live naming-op admission yet (#78). `apply_naming_op` is a local apply, so a commit is this device's derived partition until the signed op syncs; the pane does not claim otherwise. |
+| A carve's signed op reaching the Hub | this app has no live Hub session client, so a signed op has no route out of the device. The Hub's admission side landed in #78; `apply_naming_op` is still a local apply, so a commit is this device's derived partition until a session client can sync it. The pane does not claim otherwise. |
 | Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces and MLS is not on the FFI yet (#92 item 11, M1-13e) |
 | Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
 | Rhythm sparkline | the numbers are on the FFI now (`topic_rhythm`, #113); the sparkline that draws them is M1-13b's remaining half, and the app will not compute liveness from timestamps |
 | Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
 | DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
-| Running `crystallize` / `propose` from the deck | this app has no proposal or crystallization surface yet (M1-13d); core can enqueue neither a Crystallize node nor a Proposal over the FFI (#92) |
+| Publishing a board post, and authoring a proposal | core cannot enqueue a Crystallize node or a Proposal over the FFI yet (#92). The Duplex draft and the proposal card are in this build; submitting either is not. |
 | `move` and `crystallize` as MCP tools | RFC 005 §5's tool list has `preview_carve` and `submit_proposal` but neither of these; the deck keeps ui-direction §2's names |
 | Shared, multi-device read cursors | RFC 008 §5 Saved Vault cursors (M2); this build's are device-local |
 
@@ -247,9 +366,11 @@ would come out black.
 
 Committed review sets live under `docs/screenshots/<letter>/`: `m1-13a/` is the
 shell, `m1-13b/` is the arrival boundary, the Catch-up card, the Attention
-inspector and the Command Deck, and `m1-13c/` is the Structure pane: selection
+inspector and the Command Deck, `m1-13c/` is the Structure pane: selection
 resolved by core, Preview, the departure stub with its Undo, Rename/Dissolve,
-and the typed refusals inline. `93-dark-tokens/` is not a letter: it is the #93
+and the typed refusals inline, and `m1-13d/` is a proposal card (before and after
+a real Preview, and with that preview gone stale), the gate's disabled state, the
+agent badge and the Duplex split. `93-dark-tokens/` is not a letter: it is the #93
 design-token evidence — every type scale and a warning chip, in both
 appearances, rendered from the theme sources by
 `scripts/render-theme-samples.swift` (no cargo, no Xcode, so it reproduces at a
@@ -263,6 +384,11 @@ swiftc -o /tmp/render-theme-samples \
   apps/macos/scripts/render-theme-samples.swift
 /tmp/render-theme-samples /tmp/theme-samples
 ```
+
+The `m1-13d/4z-duplex-alone-560.png` frame is the Duplex pane on its own at a
+narrow width. It is not the window: it exists to tell a pane that overflows from
+a split that mis-sizes it, which is a question the whole-window frames cannot
+answer.
 
 The `m1-13c/14-refusals-inline.png` frame is a card sheet rather than the whole
 window: it draws all the refusals ui-direction §3.5 names by hand, at a fixed
@@ -281,8 +407,8 @@ see `../../docs/ui-review-checklist.md` rule 13.
 - **Stream, Board, and DAG rail.** Linear chat, asymmetric board feed, and the
   `mux`-style graph rail that makes after-the-fact carving legible.
 - **Carving over a real connection.** The four verbs and their Preview run
-  against this device's DAG today; what is missing is the signed naming op
-  reaching a Hub, which needs live naming-op admission (#78).
+  against this device's DAG today; what is missing is a live Hub session client
+  to carry the signed naming op out (the Hub's admission side landed in #78).
 - **Saved Vault and DMs.** OpenMLS X-Wing groups hosted locally, keys in the
   Secure Enclave / Keychain rather than in app storage.
 - **Lens and handler host.** Renders `passband_sdk_lens` `LensNode` trees with

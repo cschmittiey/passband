@@ -58,6 +58,12 @@ enum Roles {
     /// not redesign it. `accentSoft` is therefore unchanged in dark.
     static let accentSoft = Color.appearance(light: P.primarySoft, dark: P.surfaceDarkElevated)
 
+    /// Copy on a warning/refusal panel. That panel is the cream
+    /// `warningSoft` in **both** appearances, so its ink is the light `ink`
+    /// token in both as well: `ink`/`inkSecondary` each switch to a near-white or
+    /// separator gray in dark appearance and land at ~1:1 on the cream.
+    static let inkOnWarning = P.ink.color
+
     /// Healthy / signed state, e.g. the toolbar's hub dot. Dark uses
     /// `signed-ok-dark` (8.2:1 on the canvas; the light green was 3.1:1).
     static let healthy = Color.appearance(light: P.signedOk, dark: P.signedOkDark)
@@ -104,6 +110,15 @@ enum Layout {
     /// scrolls (a sheet wants a fixed frame; `.fixedSize` would follow content).
     static let deckWidth: CGFloat = 560
     static let deckMaxListHeight: CGFloat = 420
+
+    /// The Stream lens's floor, and the Duplex split's: a pane narrower than
+    /// this clips its own content, so the two together are the smallest window
+    /// that can show a split (`streamMinWidth + duplexMinWidth`).
+    static let streamMinWidth: CGFloat = 360
+    static let duplexMinWidth: CGFloat = 460
+    /// The Duplex split's two columns inside its own width.
+    static let duplexSourcesMinWidth: CGFloat = 200
+    static let duplexPostMinWidth: CGFloat = 240
 
     /// Component dimensions that are not spacing: an unread dot, and the slot
     /// the Rhythm mark reserves so the rail does not reflow between modes.
