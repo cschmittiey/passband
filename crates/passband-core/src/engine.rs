@@ -762,10 +762,18 @@ impl Core {
     /// removed (a whole-topic `Move` consuming a carved source, or an `Unname`
     /// dissolving one) as a captured restoration request (#134-7, #134-10).
     ///
-    /// The check runs inside the same lock as the apply, against the state the
-    /// cache holds right now — never against a shell's cached view — so a reply
-    /// or naming op that landed after Preview is seen and the commit is refused
-    /// with [`CoreError::Stale`] before anything is written.
+    /// The check, the foreign signer callback, the ingest, and the resulting
+    /// postcondition all run inside one IMMEDIATE database transaction, against
+    /// the state that transaction holds — never against a shell's cached view,
+    /// and never against a snapshot another handle can rewrite mid-commit. A
+    /// reply or naming op that landed after Preview makes the commit refuse
+    /// with [`CoreError::Stale`] before anything is written; a failure of any
+    /// later step rolls the whole transaction back instead of leaving a
+    /// committed op that does not match its own check (#134-5).
+    ///
+    /// The replay this commits through is the verifiable whole-log replay from
+    /// a nodes-only baseline, inside that same transaction, so the partition
+    /// persisted is exactly the one the check simulated (`REQ-DAG-13`).
     ///
     /// # Errors
     /// As [`Self::apply_naming_op`], plus [`CoreError::Stale`] when `expected`
@@ -777,81 +785,93 @@ impl Core {
         expected: Option<&ApplyExpectation>,
     ) -> Result<AppliedNaming, CoreError> {
         let ctx = passband_dag::OpContext::new(self.signer.author(), self.env.now_ms());
-        // Check first, on a copy: a refusal must leave the cache untouched, and
-        // the same pure function decides what `Name` would do, so the preview a
-        // shell showed and the outcome here cannot disagree (`REQ-DAG-07`).
-        // `ingest_naming_op` below replays the signed op through this same path,
-        // so there is exactly one implementation of each operation.
-        let before = self.cache.space_state(space)?;
-        // `predicted` is the partition the checked op would produce. It is kept
-        // so the effect of the *signed* op can be compared with it below.
-        let (touched, predicted) = {
-            let mut probe = before.clone();
-            let touched = apply_naming(&mut probe, &op, ctx)?;
-            (touched, probe)
-        };
-        // #134-5: the commit boundary is here, against the live state. If the
-        // effect the Preview promised no longer matches what this op would do
-        // to the graph core actually holds, nothing is signed or stored.
-        if let Some(expected) = expected
-            && !expected.matches(&before, &predicted)
-        {
-            return Err(CoreError::Stale(
-                "the live graph no longer matches the previewed effect".to_owned(),
-            ));
-        }
+        let signer = Arc::clone(&self.signer);
+        let device_seq = signer.device_seq();
+        let cache = &mut self.cache;
+        cache.immediately(|cache| {
+            // The transaction holds the database write lock from here through
+            // commit: no other handle can commit a write while this check,
+            // the signer callback, the ingest and the postcondition run.
+            let before = cache.space_state(space)?;
+            // Check first, on a copy: a refusal must leave the cache untouched,
+            // and the same pure function decides what `Name` would do, so the
+            // preview a shell showed and the outcome here cannot disagree
+            // (`REQ-DAG-07`).
+            let (touched, predicted) = {
+                let mut probe = before.clone();
+                let touched = apply_naming(&mut probe, &op, ctx)?;
+                (touched, probe)
+            };
+            // #134-5: the commit boundary is here, against the live state. If
+            // the effect the Preview promised no longer matches what this op
+            // would do to the graph core actually holds, nothing is signed or
+            // stored.
+            if let Some(expected) = expected
+                && !expected.matches(&before, &predicted)
+            {
+                return Err(CoreError::Stale(
+                    "the live graph no longer matches the previewed effect".to_owned(),
+                ));
+            }
 
-        let prev_op_id = self
-            .cache
-            .last_applied_naming_op_id(space)?
-            .map(minicbor::bytes::ByteArray::from);
-        let mut record = passband_proto::SignedNamingOp {
-            op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
-            space_id: space,
-            actor: ctx.actor,
-            device_seq: self.signer.device_seq(),
-            prev_op_id,
-            authored_at_ms: ctx.at_ms,
-            op,
-            proposal_ref: None,
-            signature: Signature::Ed25519([0; 64]),
-        };
-        record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
-        record.signature = self
-            .signer
-            .sign(&record.signing_message())
-            .map_err(CoreError::Signer)?;
-        // Stored, verified-by-construction, and applied through the cache's
-        // replay. `AlreadyPresent`/`Skipped` both mean the partition already
-        // reflects it, which is still the success the probe predicted.
-        let _ = self.cache.ingest_naming_op(&record)?;
-        // `ingest_naming_op` only says the op was stored: an op the replay
-        // skipped reports `Skipped`, and replying `Applied` to one would be the
-        // silent divergence this path exists to prevent. So the resulting
-        // partition is compared with the one the check predicted, exactly
-        // (REQ-DAG-13). A legitimately effect-free op — renaming a topic to the
-        // slug it already has — predicts no change and stays a success.
-        let after = self.cache.space_state(space)?;
-        if after.topics != predicted.topics
-            || after.move_ledger != predicted.move_ledger
-            || after.merge_homes != predicted.merge_homes
-        {
-            return Err(CoreError::Corrupt(
-                "the signed naming op does not reproduce the partition it was checked against"
-                    .to_owned(),
-            ));
-        }
-        // A topic the op removed is captured from the state the op actually
-        // changed, so Undo hands core back the exact topic identity, lens,
-        // origins, merge homes and move provenance it had.
-        let removed = before
-            .topics
-            .keys()
-            .find(|topic_id| !after.topics.contains_key(topic_id))
-            .and_then(|topic_id| passband_dag::capture_removed(&before, &after, *topic_id));
-        Ok(AppliedNaming {
-            topic: touched,
-            removed,
+            let prev_op_id = cache
+                .last_applied_naming_op_id(space)?
+                .map(minicbor::bytes::ByteArray::from);
+            let mut record = passband_proto::SignedNamingOp {
+                op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
+                space_id: space,
+                actor: ctx.actor,
+                device_seq,
+                prev_op_id,
+                authored_at_ms: ctx.at_ms,
+                op,
+                proposal_ref: None,
+                signature: Signature::Ed25519([0; 64]),
+            };
+            record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
+            // The foreign callback runs inside this transaction, with the
+            // write lock held. Only a callback that re-enters this SAME handle
+            // is forbidden (it would deadlock or fail to lock); another handle
+            // on the same database simply blocks until this transaction ends.
+            record.signature = signer
+                .sign(&record.signing_message())
+                .map_err(CoreError::Signer)?;
+            // Stored, verified-by-construction, and applied through whole-log
+            // replay from the nodes baseline inside this transaction. A replay
+            // refusal or a postcondition mismatch returns an error, so the
+            // caller's `immediately` rolls every write here back.
+            // `ingest_naming_op` reads and replays inside this same
+            // transaction, so it sees exactly `before`.
+            let _ = cache.ingest_naming_op(&record)?;
+            // `ingest_naming_op` only says the op was stored: an op the replay
+            // skipped reports `Skipped`, and replying `Applied` to one would be
+            // the silent divergence this path exists to prevent. So the
+            // resulting partition is compared with the one the check predicted,
+            // exactly (REQ-DAG-13). A legitimately effect-free op — renaming a
+            // topic to the slug it already has — predicts no change and stays a
+            // success.
+            let after = cache.space_state(space)?;
+            if after.topics != predicted.topics
+                || after.move_ledger != predicted.move_ledger
+                || after.merge_homes != predicted.merge_homes
+            {
+                return Err(CoreError::Corrupt(
+                    "the signed naming op does not reproduce the partition it was checked against"
+                        .to_owned(),
+                ));
+            }
+            // A topic the op removed is captured from the state the op actually
+            // changed, so Undo hands core back the exact topic identity, lens,
+            // origins, merge homes and move provenance it had.
+            let removed = before
+                .topics
+                .keys()
+                .find(|topic_id| !after.topics.contains_key(topic_id))
+                .and_then(|topic_id| passband_dag::capture_removed(&before, &after, *topic_id));
+            Ok(AppliedNaming {
+                topic: touched,
+                removed,
+            })
         })
     }
 
@@ -879,19 +899,30 @@ impl Core {
         if self.cache.visibility(space)?.is_none() {
             return Err(CoreError::UnknownSpace(space));
         }
-        let before = self.cache.space_state(space)?;
-        let plan = match passband_dag::plan_restore(&before, request) {
-            Ok(plan) => plan,
-            Err(passband_dag::RestorePlanError::Refused(code)) => {
-                return Ok(RestoreOutcome::Refused(code));
-            },
-            Err(passband_dag::RestorePlanError::Drift) => return Ok(RestoreOutcome::Changed),
-            Err(passband_dag::RestorePlanError::Unsupported) => {
-                return Ok(RestoreOutcome::Unsupported);
-            },
-        };
-        self.apply_restore_plan(space, request, &plan)?;
-        Ok(RestoreOutcome::Restored(request.topic_id))
+        let request = request.clone();
+        let signer = Arc::clone(&self.signer);
+        let at_ms = self.env.now_ms();
+        let cache = &mut self.cache;
+        // Planning and applying happen inside ONE IMMEDIATE transaction: the
+        // plan is computed against the state this transaction holds, and no
+        // other handle can commit between the plan's check and its writes.
+        cache.immediately(move |cache| {
+            let before = cache.space_state(space)?;
+            let plan = match passband_dag::plan_restore(&before, &request) {
+                Ok(plan) => plan,
+                Err(passband_dag::RestorePlanError::Refused(code)) => {
+                    return Ok(RestoreOutcome::Refused(code));
+                },
+                Err(passband_dag::RestorePlanError::Drift) => {
+                    return Ok(RestoreOutcome::Changed);
+                },
+                Err(passband_dag::RestorePlanError::Unsupported) => {
+                    return Ok(RestoreOutcome::Unsupported);
+                },
+            };
+            apply_restore_plan(cache, signer.as_ref(), at_ms, space, &request, &plan)?;
+            Ok(RestoreOutcome::Restored(request.topic_id))
+        })
     }
 
     /// Signs and applies a verified restoration plan inside one savepoint.
@@ -899,6 +930,7 @@ impl Core {
     /// Any step that does not apply, or a postcondition that does not hold,
     /// returns an error out of the closure so the savepoint rolls back every
     /// earlier step: a failed restoration never partially mutates the store.
+    #[cfg(test)]
     fn apply_restore_plan(
         &mut self,
         space: SpaceId,
@@ -906,58 +938,10 @@ impl Core {
         plan: &passband_dag::RestorePlan,
     ) -> Result<(), CoreError> {
         let at_ms = self.env.now_ms();
-        let author = self.signer.author();
-        let device_seq = self.signer.device_seq();
-        let mut prev_op_id = self
-            .cache
-            .last_applied_naming_op_id(space)?
-            .map(minicbor::bytes::ByteArray::from);
-        let mut records = Vec::with_capacity(plan.ops.len());
-        for op in &plan.ops {
-            let mut record = passband_proto::SignedNamingOp {
-                op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
-                space_id: space,
-                actor: author,
-                device_seq,
-                prev_op_id,
-                authored_at_ms: at_ms,
-                op: op.clone(),
-                proposal_ref: None,
-                signature: Signature::Ed25519([0; 64]),
-            };
-            record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
-            record.signature = self
-                .signer
-                .sign(&record.signing_message())
-                .map_err(CoreError::Signer)?;
-            prev_op_id = Some(record.op_id);
-            records.push(record);
-        }
-        let expected_homes = plan.expected_homes.clone();
-        let topic_id = request.topic_id;
-        self.cache.atomically(|cache| {
-            for record in &records {
-                match cache.ingest_naming_op(record)? {
-                    Ingest::Inserted => {},
-                    other => {
-                        return Err(CoreError::Corrupt(format!(
-                            "restore step was not applied by replay: {other:?}"
-                        )));
-                    },
-                }
-            }
-            let after = cache.space_state(space)?;
-            if !passband_dag::verify_restored(&after, request, plan) {
-                return Err(CoreError::Corrupt(
-                    "restored state does not match the verified plan".to_owned(),
-                ));
-            }
-            if resolve(&after).home != expected_homes || !after.topics.contains_key(&topic_id) {
-                return Err(CoreError::Corrupt(
-                    "restored partition does not match the verified plan".to_owned(),
-                ));
-            }
-            Ok(())
+        let signer = Arc::clone(&self.signer);
+        let cache = &mut self.cache;
+        cache.immediately(|cache| {
+            apply_restore_plan(cache, signer.as_ref(), at_ms, space, request, plan)
         })
     }
 
@@ -1519,6 +1503,70 @@ fn apply_naming(
     }
 }
 
+/// Signs and applies a verified restoration plan against `cache`, assuming
+/// the caller already holds the database transaction (`SpaceCache::immediately`).
+///
+/// Every write goes through `ingest_naming_op` inside that transaction, so the
+/// replay baseline is the same one the plan was computed on, and any failure
+/// rolls every earlier step back.
+fn apply_restore_plan(
+    cache: &mut SpaceCache,
+    signer: &dyn NodeSigner,
+    at_ms: i64,
+    space: SpaceId,
+    request: &passband_dag::RestoreRequest,
+    plan: &passband_dag::RestorePlan,
+) -> Result<(), CoreError> {
+    let author = signer.author();
+    let device_seq = signer.device_seq();
+    let mut prev_op_id = cache
+        .last_applied_naming_op_id(space)?
+        .map(minicbor::bytes::ByteArray::from);
+    let mut records = Vec::with_capacity(plan.ops.len());
+    for op in &plan.ops {
+        let mut record = passband_proto::SignedNamingOp {
+            op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
+            space_id: space,
+            actor: author,
+            device_seq,
+            prev_op_id,
+            authored_at_ms: at_ms,
+            op: op.clone(),
+            proposal_ref: None,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
+        record.signature = signer
+            .sign(&record.signing_message())
+            .map_err(CoreError::Signer)?;
+        prev_op_id = Some(record.op_id);
+        records.push(record);
+    }
+    for record in &records {
+        match cache.ingest_naming_op(record)? {
+            Ingest::Inserted => {},
+            other => {
+                return Err(CoreError::Corrupt(format!(
+                    "restore step was not applied by replay: {other:?}"
+                )));
+            },
+        }
+    }
+    let after = cache.space_state(space)?;
+    if !passband_dag::verify_restored(&after, request, plan) {
+        return Err(CoreError::Corrupt(
+            "restored state does not match the verified plan".to_owned(),
+        ));
+    }
+    if resolve(&after).home != plan.expected_homes || !after.topics.contains_key(&request.topic_id)
+    {
+        return Err(CoreError::Corrupt(
+            "restored partition does not match the verified plan".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn entry(node_id: NodeId, wire: WireNode, status: EntryStatus) -> TimelineEntry {
     let quotes = wire.payload.as_deref().map(quotes_of).unwrap_or_default();
     TimelineEntry {
@@ -1954,15 +2002,18 @@ mod tests {
     }
 
     /// #134-5 (Move source consumption): Preview of Move A -> T said A is
-    /// consumed (A owns exactly the run).  Before commit, an unseen reply
-    /// joins A, so the live move would leave A alive.  The expectation must
-    /// refuse with Stale before signing.
+    /// consumed (A owns exactly the run).  Before commit, an UNRELATED run
+    /// (its own root, outside the previewed moved-node set) enters A from
+    /// another topic.  The previewed moved-node set is unchanged — only A's
+    /// consumption disposition flips from consumed to surviving — so the
+    /// dedicated source_consumed clause is what must refuse with Stale.
     #[test]
     fn move_expectation_refuses_a_changed_source_consumption_disposition() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let general = topic(0x10);
+        let outside = topic(0x18);
         let a = topic(0x20);
         let target = topic(0x30);
         let root = node(Vec::new(), 1, 1_000);
@@ -1971,9 +2022,12 @@ mod tests {
         let r1_id = node_id(&r1.envelope);
         let t_root = node(Vec::new(), 3, 1_200);
         let t_root_id = node_id(&t_root.envelope);
+        let o_root = node(Vec::new(), 4, 1_250);
+        let o_root_id = node_id(&o_root.envelope);
         core.cache_mut().ingest_node(&root).expect("root");
         core.cache_mut().ingest_node(&r1).expect("r1");
         core.cache_mut().ingest_node(&t_root).expect("t root");
+        core.cache_mut().ingest_node(&o_root).expect("outside root");
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -1984,6 +2038,16 @@ mod tests {
             },
         )
         .expect("general");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: outside,
+                root: o_root_id,
+                slug: "outside".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("outside");
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2011,10 +2075,23 @@ mod tests {
             nodes: [r1_id].into_iter().collect(),
             source_consumed: true,
         };
-        // An unseen reply lands in A after Preview.
-        let late = node(vec![r1_id], 4, 1_300);
-        let late_id = node_id(&late.envelope);
-        core.cache_mut().ingest_node(&late).expect("late reply");
+        // An unrelated existing run enters A: A now owns r1 AND o_root, so the
+        // move of {r1} leaves A alive. The previewed moved-node set is still
+        // exactly {r1}; only the source's consumption disposition changed.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![o_root_id],
+                dest_topic: a,
+            },
+        )
+        .expect("unrelated run enters a");
+        let live_homes = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            live_homes.members(a),
+            [r1_id, o_root_id].into_iter().collect(),
+            "A owns the previewed run plus the unrelated entrant"
+        );
         let before = core.cache().snapshot(SPACE).expect("snapshot");
         let outcome = core.apply_naming_op_expecting(
             SPACE,
@@ -2036,15 +2113,277 @@ mod tests {
         let after = resolve(&core.cache().space_state(SPACE).expect("state"));
         assert_eq!(after.home.get(&r1_id), Some(&a), "nothing moved");
         assert_eq!(
-            after.home.get(&late_id),
+            after.home.get(&o_root_id),
             Some(&a),
-            "the unseen reply stayed home"
+            "the unrelated entrant stayed home"
         );
         assert!(
             core.topics(SPACE)
                 .expect("topics")
                 .iter()
                 .any(|(t, _)| *t == a)
+        );
+    }
+
+    /// #134-5 whole-log replay (review item 2): a plain ingest replays the
+    /// complete historical naming log from a nodes-only baseline, not on top
+    /// of the current Layer 2 rows.  Replaying the historical `Move a -> H`
+    /// against an already-partitioned state would take `a` back out of X and
+    /// persist a different partition from the one the checked op simulated.
+    #[test]
+    fn checked_move_commits_the_simulated_partition_when_history_contains_moves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        // G with g -> a, another top-level H, and empty-carved X elsewhere.
+        let g = topic(0x10);
+        let h = topic(0x20);
+        let x = topic(0x30);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        let a = node(vec![g_root_id], 2, 1_100);
+        let a_id = node_id(&a.envelope);
+        let h_root = node(Vec::new(), 3, 1_200);
+        let h_root_id = node_id(&h_root.envelope);
+        for wire in [&g_root, &a, &h_root] {
+            core.cache_mut().ingest_node(wire).expect("node");
+        }
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: g,
+                root: g_root_id,
+                slug: "g".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("g");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: h,
+                root: h_root_id,
+                slug: "h".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("h");
+        // Historical: Move a -> H, then Name X from a, then Move g -> X.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![a_id],
+                dest_topic: h,
+            },
+        )
+        .expect("move a to h");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: x,
+                tops: vec![a_id],
+                slug: "x".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name x");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![g_root_id],
+                dest_topic: x,
+            },
+        )
+        .expect("move g to x");
+        let before = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(before.members(x), [g_root_id, a_id].into_iter().collect());
+        assert!(before.members(g).is_empty());
+
+        // Previewed: Move g -> G takes {g,a} and consumes X.
+        let expected = crate::ApplyExpectation::Move {
+            destination: g,
+            source: x,
+            nodes: [g_root_id, a_id].into_iter().collect(),
+            source_consumed: true,
+        };
+        let applied = core
+            .apply_naming_op_expecting(
+                SPACE,
+                NamingOpKind::Move {
+                    tops: vec![g_root_id],
+                    dest_topic: g,
+                },
+                Some(&expected),
+            )
+            .expect("checked move commits");
+        assert_eq!(applied.topic, Some(g));
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            after.members(g),
+            [g_root_id, a_id].into_iter().collect(),
+            "both g and a are in G, not a left in H by replaying history"
+        );
+        assert_eq!(
+            after.members(h),
+            [h_root_id].into_iter().collect(),
+            "a must not be taken back out into H; H keeps only its own root"
+        );
+        assert!(
+            !core
+                .topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(t, _)| *t == x),
+            "X was consumed"
+        );
+    }
+
+    /// #134-5 (review item 1): the expectation check, signer callback, ingest
+    /// and postcondition all run inside ONE IMMEDIATE database transaction.
+    /// A second handle opened on the same database during the signer callback
+    /// cannot commit a write until this transaction ends, so the redirected
+    /// graph can never be committed before the postcondition notices.
+    #[test]
+    fn a_second_handle_cannot_commit_during_the_guarded_call() {
+        use std::sync::Mutex;
+
+        type HookSlot = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+        type SecondOutcome = Result<Option<TopicId>, CoreError>;
+        type OutcomeSlot = Arc<Mutex<Option<SecondOutcome>>>;
+
+        struct HookSigner {
+            hook: HookSlot,
+        }
+        impl NodeSigner for HookSigner {
+            fn author(&self) -> PrincipalId {
+                PrincipalId([0x44; 32])
+            }
+            fn device_seq(&self) -> u32 {
+                1
+            }
+            fn sign(&self, _message: &[u8]) -> Result<Signature, String> {
+                if let Some(hook) = self.hook.lock().expect("hook lock").take() {
+                    hook();
+                }
+                Ok(Signature::Ed25519([0xAB; 64]))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let hook_slot: HookSlot = Arc::new(Mutex::new(None));
+        let mut core = Core::open(
+            &db,
+            Arc::new(HookSigner {
+                hook: Arc::clone(&hook_slot),
+            }),
+            Arc::new(FixedEnv),
+        )
+        .expect("open");
+        core.register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+
+        let g = topic(0x10);
+        let h = topic(0x20);
+        let t = topic(0x30);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        let h_root = node(vec![g_root_id], 2, 1_100);
+        let h_root_id = node_id(&h_root.envelope);
+        let t_root = node(vec![h_root_id], 3, 1_200);
+        let t_root_id = node_id(&t_root.envelope);
+        for wire in [&g_root, &h_root, &t_root] {
+            core.cache_mut().ingest_node(wire).expect("node");
+        }
+        for (topic_id, root_id, slug) in [(g, g_root_id, "g"), (t, t_root_id, "t")] {
+            core.apply_naming_op(
+                SPACE,
+                NamingOpKind::CreateTopic {
+                    topic_id,
+                    root: root_id,
+                    slug: slug.to_owned(),
+                    default_lens: LensKind::Stream,
+                },
+            )
+            .expect("create");
+        }
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: h,
+                tops: vec![h_root_id],
+                slug: "h".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name h");
+        // Previewed Dissolve T promised t_root -> H.
+        let expected = crate::ApplyExpectation::Unname {
+            topic_id: t,
+            homes: [(t_root_id, h)].into_iter().collect(),
+        };
+        // Arm the hook ONLY for the guarded call, so it fires during the signer
+        // callback of that call and not during setup.
+        let second_result: OutcomeSlot = Arc::new(Mutex::new(None));
+        let second_clone = Arc::clone(&second_result);
+        let db_for_hook = db.clone();
+        *hook_slot.lock().expect("hook lock") = Some(Box::new(move || {
+            // A REAL second handle on the same database, opened during the
+            // signer callback of core1's guarded apply.
+            let mut second =
+                Core::open(&db_for_hook, Arc::new(FixedSigner), Arc::new(FixedEnv)).expect("open");
+            let outcome = second.apply_naming_op(
+                SPACE,
+                NamingOpKind::Unname {
+                    topic_id: topic(0x20),
+                },
+            );
+            *second_clone.lock().expect("slot") = Some(outcome);
+        }));
+        let outcome = core.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Unname { topic_id: t },
+            Some(&expected),
+        );
+        assert!(
+            outcome.is_ok(),
+            "the live graph still matched the preview at the commit boundary: {outcome:?}"
+        );
+        let observed = second_result
+            .lock()
+            .expect("slot")
+            .take()
+            .expect("hook fired");
+        assert!(
+            observed.is_err(),
+            "a second handle must not commit while the guarded transaction is open: {observed:?}"
+        );
+        // The committed partition is the one the expectation was checked on:
+        // t_root landed in H, and H still exists with its root.
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(after.home.get(&t_root_id), Some(&h));
+        assert_eq!(after.home.get(&h_root_id), Some(&h));
+        assert!(
+            core.topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(topic_id, _)| *topic_id == h),
+            "H survived the guarded undissolve"
+        );
+        // Once the guarded call has returned, the second handle's own write
+        // succeeds normally (the lock was released by commit, not leaked).
+        let mut second = Core::open(&db, Arc::new(FixedSigner), Arc::new(FixedEnv)).expect("open");
+        second
+            .apply_naming_op(SPACE, NamingOpKind::Unname { topic_id: h })
+            .expect("the second handle commits after the transaction ends");
+        let after_second = resolve(&second.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            after_second.home.get(&t_root_id),
+            Some(&g),
+            "now H is dissolved, so t_root falls back to G through its parent"
         );
     }
 }

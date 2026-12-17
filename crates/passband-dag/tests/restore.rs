@@ -600,6 +600,87 @@ fn nested_legal_origins_plan_an_exact_immediate_inverse() {
     );
 }
 
+// #134-10 three nested legal origins: G has g -> a -> b -> c plus a -> s.
+// Name T from c; Move b into T; Move a into T; Dissolve T.  Capture produces
+// disjoint runs {a,s}, {b}, {c}.  The exact inverse is Name T [c], Move b -> T,
+// Move a -> T: ordering by topology, not run size (the outer run is the
+// largest, and moving it first would sweep the inner runs and lose their
+// origins and ledger rows).
+#[test]
+fn three_nested_legal_origins_plan_an_exact_immediate_inverse() {
+    let (mut space, general, _b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100); // a
+    reply(&mut space, 3, &[2], general, 1_200); // b, child of a
+    reply(&mut space, 4, &[3], general, 1_300); // c, child of b
+    reply(&mut space, 5, &[2], general, 1_400); // s, side reply under a
+    let t = tid(9);
+    name(&mut space, &[nid(4)], "t", LensKind::Stream, opctx(), t).expect("name t from c");
+    move_run(&mut space, &[nid(3)], t, opctx()).expect("move b into t");
+    move_run(&mut space, &[nid(2)], t, opctx()).expect("move a into t");
+    assert_eq!(
+        space.topics[&t].origins.iter().copied().collect::<Vec<_>>(),
+        vec![nid(2), nid(3), nid(4)],
+        "T legally lists three nested origins"
+    );
+    let before_topics = space.topics.clone();
+    let before_ledger = space.move_ledger.clone();
+    let before = space.clone();
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved nested T");
+    assert_eq!(request.runs.len(), 3, "three disjoint nested runs captured");
+    let mut run_sets: Vec<std::collections::BTreeSet<NodeId>> = request
+        .runs
+        .iter()
+        .map(|run| run.expected_nodes.clone())
+        .collect();
+    run_sets.sort_by_key(|set| set.iter().next().copied());
+    assert_eq!(
+        run_sets,
+        vec![
+            [nid(2), nid(5)].into_iter().collect(),
+            [nid(3)].into_iter().collect(),
+            [nid(4)].into_iter().collect(),
+        ]
+    );
+
+    let plan = plan_restore(&space, &request).expect("three-level inverse exists");
+    assert_legal_ops(&plan.ops);
+    // The smallest (deepest) run is Named first so that only the anchor's run
+    // returns through a Move; the inner runs are lifted out in depth order.
+    assert!(
+        matches!(plan.ops.first(), Some(NamingOpKind::Name { topic_id, tops, .. })
+            if *topic_id == t && tops == &vec![nid(4)]),
+        "Name T takes the deepest run first: {:?}",
+        plan.ops
+    );
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert!(after.topics.contains_key(&t));
+    assert_eq!(after.topics, before_topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    assert_eq!(
+        after.move_ledger.len(),
+        before_ledger.len(),
+        "exact ledger rows restored: {:?}",
+        after.move_ledger
+    );
+    for row in &before_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .expect("restored ledger row");
+        assert_eq!(got.from_topic, row.from_topic);
+        assert_eq!(got.to_topic, row.to_topic);
+        assert_eq!(got.from_seat, row.from_seat);
+        assert_eq!(got.to_seat, row.to_seat);
+    }
+    assert_eq!(after.merge_homes, before.merge_homes);
+}
+
 // #134-10 outgoing ledger: siblings 2/3/4 under G; Name A from 2; Move 3 to A;
 // Name X from 4; Move 3 to X (recording A -> X); Dissolve A; Undo A must restore
 // the outgoing `A -> X` ledger row, so a later Dissolve of X sends 3 back to A.

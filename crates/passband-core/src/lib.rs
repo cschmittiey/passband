@@ -224,6 +224,42 @@ impl SpaceCache {
         }
     }
 
+    /// Runs `f` in one IMMEDIATE database transaction: the write lock is
+    /// taken before the first statement, every write inside commits together,
+    /// and any error rolls the whole unit back.
+    ///
+    /// Unlike [`Self::atomically`], a deferred savepoint cannot stop another
+    /// handle on the same database from committing between a check and the
+    /// write that follows it. `BEGIN IMMEDIATE` takes the write lock up front,
+    /// so another handle's write blocks (or fails `SQLITE_BUSY`) until this
+    /// transaction ends. When a transaction/savepoint is already open, this
+    /// nests as one instead of failing to start a transaction.
+    ///
+    /// # Errors
+    /// Whatever `f` returns (after rolling back), or [`CoreError::Sqlite`].
+    pub fn immediately<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if !self.conn.is_autocommit() {
+            return self.atomically(f);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(error.into())
+                },
+            },
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            },
+        }
+    }
+
     /// Every registered Space, in id order.
     ///
     /// # Errors
@@ -537,11 +573,21 @@ impl SpaceCache {
                 Ingest::Skipped
             });
         }
+        let waiting = self.unapplied_ops(op.space_id)?;
         let mut log = self.naming_ops(op.space_id)?;
-        let mut state = self.space_state(op.space_id)?;
+        // Replay the COMPLETE log from a nodes-only baseline, never on top of
+        // the current Layer 2 rows: replaying historical `Move`s against an
+        // already-partitioned state can take nodes out of where later ops put
+        // them and persist a partition different from the one the caller
+        // simulated (#134-5, REQ-DAG-13).
+        let mut state = self.baseline_state(op.space_id)?;
         log.push(op.clone());
         let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
         let applied = report.applied.contains(&op.op_id);
+        let newly_applied: Vec<[u8; 32]> = waiting
+            .into_iter()
+            .filter(|id| report.applied.contains(id))
+            .collect();
 
         let tx = self.conn.savepoint()?;
         tx.execute(
@@ -553,7 +599,13 @@ impl SpaceCache {
                 i64::from(applied),
             ],
         )?;
-        if applied {
+        for op_id in &newly_applied {
+            tx.execute(
+                "UPDATE naming_ops SET applied = 1 WHERE space_id = ?1 AND op_id = ?2",
+                params![op.space_id.0.as_slice(), op_id.as_slice()],
+            )?;
+        }
+        if applied || !newly_applied.is_empty() {
             write_layer2(&tx, op.space_id, &state)?;
         }
         tx.commit()?;
@@ -653,10 +705,7 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
-        let mut state = SpaceState::new();
-        for header in self.headers(space)? {
-            state.nodes.insert(header.node_id, header);
-        }
+        let mut state = self.baseline_state(space)?;
         state.topics = read_topics(&self.conn, space)?;
         state.merge_homes = read_merge_homes(&self.conn, space)?;
         state.move_ledger = read_move_ledger(&self.conn, space)?;
@@ -677,6 +726,23 @@ impl SpaceCache {
             if let Some(topic) = state.topics.get_mut(&id) {
                 topic.leaves = set.into();
             }
+        }
+        Ok(state)
+    }
+
+    /// Layer 1 only: every cached header of a Space with no Layer 2 rows.
+    ///
+    /// This is the baseline a verifiable whole-log replay starts from
+    /// (`REQ-DAG-13`): Layer 2 is a pure function of the headers and the
+    /// signed naming log, so replaying must never be seeded with the stored
+    /// partition it is meant to derive.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
+    fn baseline_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = SpaceState::new();
+        for header in self.headers(space)? {
+            state.nodes.insert(header.node_id, header);
         }
         Ok(state)
     }
@@ -913,7 +979,9 @@ impl SpaceCache {
     fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
         let log = self.naming_ops(space)?;
         let waiting = self.unapplied_ops(space)?;
-        let mut state = self.space_state(space)?;
+        // Same nodes-only baseline as `ingest_naming_op`: the verifiable log
+        // is replayed from Layer 1 alone (REQ-DAG-13).
+        let mut state = self.baseline_state(space)?;
         let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
         let applied: Vec<[u8; 32]> = waiting
             .iter()

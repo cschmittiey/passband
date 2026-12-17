@@ -1811,4 +1811,83 @@ final class StructureTests: XCTestCase {
         )
     }
 
+    /// #134-10 three nested legal origins: G holds g -> a -> b -> c plus a side
+    /// reply s under a. Name T from c, Move b into T, Move a into T, then
+    /// Dissolve T. Immediate Undo (no intervening edit) must restore T with
+    /// exact topic rows, membership and partition — the planner must order the
+    /// runs by closure topology, not run size.
+    func testDissolveUndoRestoresThreeNestedOriginsImmediately() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        // A fresh top-level G: g -> a -> b -> c, plus side reply s under a.
+        let g = TopicID.make()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "nested g root",
+            targetTopic: .newTopic(topic: g, slug: "nested-g")
+        )
+        _ = try await raw.flush(via: hub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "nested-g")
+        )
+        let a = try await raw.enqueueText(
+            space: room, parents: [gRoot.nodeId], body: "nested a", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [a.nodeId])
+        let b = try await raw.enqueueText(
+            space: room, parents: [a.nodeId], body: "nested b", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [b.nodeId])
+        let c = try await raw.enqueueText(
+            space: room, parents: [b.nodeId], body: "nested c", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [c.nodeId])
+        let s = try await raw.enqueueText(
+            space: room, parents: [a.nodeId], body: "nested s", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [s.nodeId])
+
+        let t = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: t, tops: [c.nodeId], slug: "nested-t")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .move(tops: [b.nodeId], destination: t)
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .move(tops: [a.nodeId], destination: t)
+        )
+        await model.reloadAll()
+        let expectedMembers = Set(model.rows.filter { $0.home == t }.map(\.id))
+        XCTAssertEqual(
+            expectedMembers, Set([a.nodeId, b.nodeId, c.nodeId, s.nodeId]),
+            "T owns the nested run and the side reply"
+        )
+
+        // Dissolve T, then immediately Undo with no intervening edit.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving the three-origin topic must land")
+        }
+        XCTAssertEqual(model.rows.first { $0.id == c.nodeId }?.home, g)
+        XCTAssertEqual(model.rows.first { $0.id == s.nodeId }?.home, g)
+
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "immediate Undo must restore a three-origin dissolved topic")
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(
+            topicsAfter.contains { $0.topicId == t && $0.slug == "nested-t" },
+            "exact TopicId and slug restored"
+        )
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == t }.map(\.id)), expectedMembers,
+            "exact membership restored"
+        )
+    }
+
 }

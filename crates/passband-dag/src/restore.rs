@@ -755,15 +755,58 @@ pub fn plan_restore(
         expected_ledger: expected_ledger.clone(),
     };
 
-    // Primary order: a run whose root already equals the recorded original
-    // origin first, so a plain `Name` keeps that anchor when it can.
+    // Order the runs by topology, not by size: a run that lies inside another
+    // run's current Move closure must be lifted out first.  With three nested
+    // origins (g -> a -> b -> c plus a side reply under a) the run sizes alone
+    // put the outer run first, whose Move then sweeps the inner runs and loses
+    // their origins and ledger rows.  `preds` records those constraints from
+    // the same closure solver a Move runs, then a deterministic Kahn pass
+    // orders inner-before-outer with the original anchor as tie-break.
     let mut order: Vec<usize> = (0..request.runs.len()).collect();
-    if let Some(origin) = request.original_origin {
-        order.sort_by_key(|index| run_roots[*index] != origin);
+    let mut preds: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); request.runs.len()];
+    for (outer, outer_run) in request.runs.iter().enumerate() {
+        if let Ok(closure) = carve::closure(space, &outer_run.tops) {
+            for (inner, inner_run) in request.runs.iter().enumerate() {
+                if inner != outer
+                    && inner_run
+                        .expected_nodes
+                        .iter()
+                        .any(|node| closure.nodes.contains(node))
+                {
+                    // `outer`'s Move would carry `inner` by inheritance, so
+                    // `inner` has to leave before `outer`.
+                    preds[outer].insert(inner);
+                }
+            }
+        }
     }
-    // For nested runs, take the deepest run first: once an inner run has been
-    // Named out, the outer run's `Move`/`Name` closure is disjoint and legal.
-    order.sort_by_key(|index| std::cmp::Reverse(request.runs[*index].expected_nodes.len()));
+    let mut placed: BTreeSet<usize> = BTreeSet::new();
+    let mut ordered: Vec<usize> = Vec::with_capacity(order.len());
+    while ordered.len() < order.len() {
+        let Some(&next) = order
+            .iter()
+            .filter(|index| !placed.contains(index) && preds[**index].is_subset(&placed))
+            .min_by_key(|index| {
+                (
+                    request
+                        .original_origin
+                        .is_some_and(|origin| run_roots[**index] != origin),
+                    **index,
+                )
+            })
+        else {
+            break;
+        };
+        placed.insert(next);
+        ordered.push(next);
+    }
+    if ordered.len() != order.len() {
+        // A closure cycle cannot be ordered by inheritance; fall back to the
+        // original id order and let `is_exact` reject anything that does not
+        // reproduce the recorded state.
+        ordered = (0..order.len()).collect();
+    }
+    order = ordered;
     // A direct `Name` of a run whose whole closure equals the whole of its
     // home topic is `WholeTopic`; only `Move` can lift such a run.
     let run_is_whole_home: Vec<bool> = request

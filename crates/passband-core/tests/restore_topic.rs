@@ -528,6 +528,95 @@ fn restore_topic_failures_leave_the_persisted_snapshot_byte_identical() {
     );
 }
 
+// #134-5 whole-log replay through the FFI: after history containing Move ops,
+// a checked Move consumes a carved topic and commits its predicted partition
+// (the historical Move is not re-executed against the current Layer 2 rows),
+// and returns the removed-topic capture.
+#[test]
+fn apply_naming_op_expecting_commits_predictable_partition_after_move_history() {
+    let f = open("expect_history_moves");
+    let g = v7(0x17);
+    let h = v7(0x27);
+    let x = v7(0x37);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let a = f.post(
+        vec![g_root.clone()],
+        "a",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let h_root = f.post(
+        Vec::new(),
+        "h root",
+        FfiPostTarget::NewTopic {
+            topic: h.clone(),
+            slug: "h".into(),
+        },
+    );
+    f.open_topic(&h, &h_root, "h");
+    // History with moves: Move a -> H, Name X from a, then Move g -> X.
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![a.clone()],
+        destination: h.clone(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![a.clone()],
+        slug: "x".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![g_root.clone()],
+        destination: x.clone(),
+    });
+    assert_eq!(f.homes().get(&a), Some(&x));
+    assert_eq!(f.homes().get(&g_root), Some(&x));
+
+    // Checked Move g -> G moves {g,a} and consumes X.
+    let expected = FfiApplyExpectation::Move {
+        destination: g.clone(),
+        source: x.clone(),
+        nodes: vec![g_root.clone(), a.clone()],
+        source_consumed: true,
+    };
+    let outcome = f
+        .core
+        .apply_naming_op_expecting(
+            f.space.clone(),
+            FfiNamingOp::Move {
+                tops: vec![g_root.clone()],
+                destination: g.clone(),
+            },
+            expected,
+        )
+        .expect("checked move commits");
+    match outcome {
+        FfiNamingOutcome::Applied {
+            topic,
+            removed_topic,
+        } => {
+            assert_eq!(topic, Some(g.clone()));
+            let removed = removed_topic.expect("consuming move captures X");
+            assert_eq!(removed.topic_id, x);
+        },
+        other => panic!("expected Applied, got {other:?}"),
+    }
+    let homes = f.homes();
+    assert_eq!(homes.get(&g_root), Some(&g), "g is in G");
+    assert_eq!(homes.get(&a), Some(&g), "a went with g, not back to H");
+    assert_eq!(homes.get(&h_root), Some(&h), "H keeps its root");
+    assert!(
+        !f.topics().iter().any(|t| t.topic_id == x),
+        "X was consumed"
+    );
+}
+
 // #134-5: a commit whose previewed effect no longer matches the live graph is
 // refused with `Stale` and nothing moves.
 #[test]
@@ -695,6 +784,122 @@ fn restore_topic_handles_nested_origins_with_an_exact_immediate_inverse() {
         after.nodes.len(),
         snapshot_before_dissolve.nodes.len(),
         "no timeline row added or removed"
+    );
+}
+
+// #134-10 three nested origins through the FFI: G has g -> a -> b -> c and a
+// side reply s under a; Name T from c; Move b into T; Move a into T; Dissolve
+// T; immediate Undo must be Restored with exact topic rows, partition and
+// ledger — the run order must follow closure topology, not run size.
+#[test]
+fn restore_topic_handles_three_nested_origins_with_an_exact_immediate_inverse() {
+    let f = open("restore_nested_three");
+    let general = v7(0x19);
+    let t = v7(0x39);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".into(),
+        },
+    );
+    f.open_topic(&general, &g_root, "general");
+    let a = f.post(
+        vec![g_root.clone()],
+        "a",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let b = f.post(
+        vec![a.clone()],
+        "b",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let c = f.post(
+        vec![b.clone()],
+        "c",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let _s = f.post(
+        vec![a.clone()],
+        "s",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![c.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![b.clone()],
+        destination: t.clone(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![a.clone()],
+        destination: t.clone(),
+    });
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let snapshot_before_dissolve = f.persisted();
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures three-origin T");
+    assert_eq!(request.runs.len(), 3, "three disjoint nested runs captured");
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "three-level nested-origin immediate Undo must restore, not report Unsupported"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let after = f.persisted();
+    assert!(
+        after.naming_ops.len() > snapshot_before_dissolve.naming_ops.len(),
+        "restoration is signed history"
+    );
+    assert_eq!(
+        after.nodes.len(),
+        snapshot_before_dissolve.nodes.len(),
+        "no timeline row added or removed"
+    );
+    // The provenance fields are exact; actor/timestamp of a re-recorded row
+    // legitimately differ.
+    let provenance = |rows: &[passband_proto::MoveEntry]| -> Vec<_> {
+        rows.iter()
+            .map(|row| {
+                (
+                    row.run_root,
+                    row.from_topic,
+                    row.to_topic,
+                    row.from_seat,
+                    row.to_seat,
+                    row.node_ids.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        provenance(&after.layer2.move_ledger),
+        provenance(&snapshot_before_dissolve.layer2.move_ledger),
+        "exact ledger provenance restored"
+    );
+    assert_eq!(
+        after.layer2.merge_homes, snapshot_before_dissolve.layer2.merge_homes,
+        "exact merge homes restored"
     );
 }
 
