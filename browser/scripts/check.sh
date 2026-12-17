@@ -39,6 +39,16 @@ python3 "$BROWSER/scripts/check-manifest-drift.py" "$ROOT"
 step "cargo fmt --check (browser workspace)"
 ( cd "$BROWSER" && cargo fmt --all -- --check )
 
+# A fresh CI runner has an empty cargo registry cache, so the locked dependency
+# graph must be fetched before any `--offline --locked` command. Set
+# BROWSER_OFFLINE=1 on a machine with a warm cache to skip the fetch.
+if [ "${BROWSER_OFFLINE:-0}" = "1" ]; then
+  echo "skipped cargo fetch (BROWSER_OFFLINE=1)"
+else
+  step "cargo fetch --locked (browser workspace)"
+  ( cd "$BROWSER" && cargo fetch --locked )
+fi
+
 step "cargo clippy (read-only default build)"
 ( cd "$BROWSER" && cargo clippy --offline --locked --target wasm32-unknown-unknown \
     --workspace --all-targets -- -D warnings )

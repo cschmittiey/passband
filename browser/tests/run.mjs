@@ -155,9 +155,11 @@ function resolveChromium(playwright, explicit) {
   // Match the chromium revision this Playwright expects under the default
   // browser cache, so a machine with several cached revisions uses the right
   // one. Falls back to any cached revision, then to Playwright's default.
-  const cache =
-    process.env.PLAYWRIGHT_BROWSERS_PATH ||
-    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
+  const defaultCache =
+    process.platform === 'darwin'
+      ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
+      : path.join(os.homedir(), '.cache', 'ms-playwright');
+  const cache = process.env.PLAYWRIGHT_BROWSERS_PATH || defaultCache;
   let revision = null;
   try {
     const data = JSON.parse(
@@ -186,6 +188,8 @@ function resolveChromium(playwright, explicit) {
         const candidate = path.join(cache, dir, arch, 'Chromium.app/Contents/MacOS/Chromium');
         if (fs.existsSync(candidate)) return candidate;
       }
+      const linuxCandidate = path.join(cache, dir, 'chrome-linux', 'chrome');
+      if (fs.existsSync(linuxCandidate)) return linuxCandidate;
     }
   }
   return undefined;

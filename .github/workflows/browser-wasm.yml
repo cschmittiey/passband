@@ -68,7 +68,8 @@ jobs:
           npm install --no-audit --no-fund playwright@1.61.1
           npx playwright install chromium
       - name: Install Chrome shared libraries (Ubuntu)
-        run: npx --prefix browser/tests playwright install-deps chromium
+        working-directory: browser/tests
+        run: sudo npx playwright install-deps chromium
       - name: Browser workspace gates + Chromium harness
         env:
           PASSBAND_PLAYWRIGHT: ${{ github.workspace }}/browser/tests/node_modules/playwright
