@@ -1142,3 +1142,74 @@ fn twelve_level_consumed_child_chain_restores_exactly() {
     );
     assert_eq!(after.merge_homes, before_merges);
 }
+
+// #134-10 (review round 9 item 2): a legal exact inverse when recreating a
+// consumed carved child deletes that child's outgoing row into an independent
+// topic.  G holds `g -> a -> b -> c`; D is an independent top-level topic.
+// Apply `Name T [a]`, `Name X [b]`, `Move c -> D`, `Unname T`, then Undo.
+// Restoring the `T -> X` row for `b` requires `Move b -> T; Name X [b]`, which
+// consumes single-node X and deletes the collateral `X -> D` row for `c`.
+// The exact inverse routes back through the recorded sources: after
+// `Name T [a]; Move b -> T; Name X [b]`, `Move c -> G`, `Move c -> X`,
+// `Move c -> D` recreates the `X -> D` row with `from_seat = b`.
+#[test]
+fn consumed_carved_child_with_an_outgoing_row_into_a_top_level_topic_restores_exactly() {
+    let (mut space, general, d) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    reply(&mut space, 4, &[3], general, 1_300);
+    let t = tid(9);
+    let x = tid(10);
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    name(&mut space, &[nid(3)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    move_run(&mut space, &[nid(4)], d, opctx()).expect("move c to d");
+    let before = space.clone();
+    let before_ledger = before.move_ledger.clone();
+    let before_merges = before.merge_homes.clone();
+    assert!(
+        before_ledger
+            .iter()
+            .any(|e| e.run_root == nid(4) && e.from_topic == x && e.to_topic == d),
+        "X -> D provenance recorded before the dissolve: {before_ledger:?}"
+    );
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    assert_eq!(request.runs.len(), 1);
+    assert_eq!(request.runs[0].destination, general);
+
+    let plan = plan_restore(&space, &request)
+        .expect("immediate Undo must find the route back through the recorded sources");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(after.topics, before.topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    for row in &before_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .unwrap_or_else(|| panic!("missing restored ledger row {:?}", row.run_root));
+        assert_eq!(
+            got.from_topic, row.from_topic,
+            "from_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(
+            got.to_topic, row.to_topic,
+            "to_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(
+            got.from_seat, row.from_seat,
+            "from_seat for {:?}",
+            row.run_root
+        );
+        assert_eq!(got.to_seat, row.to_seat, "to_seat for {:?}", row.run_root);
+    }
+    assert_eq!(after.move_ledger.len(), before_ledger.len());
+    assert_eq!(after.merge_homes, before_merges);
+}

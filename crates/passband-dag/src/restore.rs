@@ -539,6 +539,91 @@ fn repair_candidates(
             },
         ]);
     }
+    // General route through the recorded source: when `from_topic` still
+    // exists and `to_topic` exists, moving the run into `from_topic` and then
+    // into `to_topic` records exactly `from_topic -> to_topic` with the
+    // in-source parent as its seat.  When the run currently sits in
+    // `to_topic` and has no live row (a collateral repair consumed it), that
+    // two-step sequence records `to_topic -> from_topic` and then a reverse
+    // move cancels it back to nothing — so the route needs intermediate hops
+    // that rewrite the row's `from_topic` away from `to_topic` before entering
+    // the recorded source.  The search tries the shortest route first and
+    // keeps any whose simulated end state matches the recorded row exactly.
+    if state.topics.contains_key(&from_topic) && state.topics.contains_key(&to_topic) {
+        let home = owns.home.get(&root).copied();
+        if home == Some(from_topic) {
+            candidates.push(vec![NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: to_topic,
+            }]);
+        } else {
+            candidates.push(vec![
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: from_topic,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: to_topic,
+                },
+            ]);
+            // Any two distinct topics that are neither the recorded source nor
+            // the destination can serve as intermediate hops: the first move
+            // rewrites the row's `from_topic` away from `to_topic` so the final
+            // move is not cancelled as a reverse, and the second breaks the
+            // chain the source would otherwise inherit.  The search tries every
+            // three-move route first, then the four-move ones, and keeps any
+            // whose simulated end state matches the recorded row exactly.
+            let hops: Vec<TopicId> = state
+                .topics
+                .keys()
+                .copied()
+                .filter(|topic| *topic != from_topic && *topic != to_topic)
+                .take(6)
+                .collect();
+            for first in &hops {
+                candidates.push(vec![
+                    NamingOpKind::Move {
+                        tops: tops.to_vec(),
+                        dest_topic: *first,
+                    },
+                    NamingOpKind::Move {
+                        tops: tops.to_vec(),
+                        dest_topic: from_topic,
+                    },
+                    NamingOpKind::Move {
+                        tops: tops.to_vec(),
+                        dest_topic: to_topic,
+                    },
+                ]);
+            }
+            for first in &hops {
+                for second in &hops {
+                    if second == first {
+                        continue;
+                    }
+                    candidates.push(vec![
+                        NamingOpKind::Move {
+                            tops: tops.to_vec(),
+                            dest_topic: *first,
+                        },
+                        NamingOpKind::Move {
+                            tops: tops.to_vec(),
+                            dest_topic: *second,
+                        },
+                        NamingOpKind::Move {
+                            tops: tops.to_vec(),
+                            dest_topic: from_topic,
+                        },
+                        NamingOpKind::Move {
+                            tops: tops.to_vec(),
+                            dest_topic: to_topic,
+                        },
+                    ]);
+                }
+            }
+        }
+    }
     // A bridge topic is cheaper than carving a temporary one, but it only
     // works when the final Move is recorded from the topic being restored:
     // when the destination owns a parent of the run, the inheritance branch

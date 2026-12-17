@@ -1692,3 +1692,142 @@ fn restore_topic_handles_twelve_level_consumed_child_chain() {
         );
     }
 }
+
+// #134-10 (review round 9 item 2) through the FFI: immediate Dissolve Undo
+// when recreating a consumed carved child X deletes X's own outgoing row into
+// an independent top-level topic D.  G holds `g -> a -> b -> c`; D is an
+// independent top-level topic; apply Name T [a], Name X [b], Move c -> D,
+// Unname T, then immediately Undo.  The exact inverse has to route c back
+// through the recorded sources (G, then T, then X, then D) and must restore
+// every topic row, the partition, the merge homes and all three ledger rows
+// with their exact seats.
+#[test]
+fn restore_topic_restores_consumed_child_with_outgoing_row_into_top_level_topic() {
+    let f = open("restore_child_outgoing_top_level");
+    let g = v7(0x18);
+    let d = v7(0x28);
+    let t = v7(0x38);
+    let x = v7(0x48);
+
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let d_root = f.post(
+        Vec::new(),
+        "d root",
+        FfiPostTarget::NewTopic {
+            topic: d.clone(),
+            slug: "d".into(),
+        },
+    );
+    f.open_topic(&d, &d_root, "d");
+    let a = f.post(
+        vec![g_root.clone()],
+        "a",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let b = f.post(
+        vec![a.clone()],
+        "b",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let c = f.post(
+        vec![b.clone()],
+        "c",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![a.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![b.clone()],
+        slug: "x".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![c.clone()],
+        destination: d.clone(),
+    });
+
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let persisted_before = f.persisted();
+    let ledger_before = persisted_before.layer2.move_ledger.clone();
+    let merges_before = persisted_before.layer2.merge_homes.clone();
+    assert!(
+        ledger_before
+            .iter()
+            .any(|e| e.run_root == nid(&c) && e.from_topic == tid(&x) && e.to_topic == tid(&d)),
+        "X -> D provenance recorded before the dissolve: {ledger_before:?}"
+    );
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures T");
+    assert!(
+        request.runs.iter().any(|run| run.tops == vec![a.clone()]),
+        "the returned run is captured: {:?}",
+        request.runs
+    );
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "immediate Undo must restore T and X and the X -> D provenance row"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let restored = f.persisted();
+    assert_eq!(
+        restored.layer2.merge_homes, merges_before,
+        "exact merge homes restored"
+    );
+    assert_eq!(
+        restored.layer2.move_ledger.len(),
+        ledger_before.len(),
+        "no extra or missing ledger rows: {:?}",
+        restored.layer2.move_ledger
+    );
+    for row in &ledger_before {
+        let got = restored
+            .layer2
+            .move_ledger
+            .iter()
+            .find(|e| e.run_root == row.run_root)
+            .unwrap_or_else(|| panic!("missing restored row for {:?}", row.run_root));
+        assert_eq!(
+            got.from_topic, row.from_topic,
+            "from_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(
+            got.to_topic, row.to_topic,
+            "to_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(
+            got.from_seat, row.from_seat,
+            "from_seat for {:?}",
+            row.run_root
+        );
+        assert_eq!(got.to_seat, row.to_seat, "to_seat for {:?}", row.run_root);
+    }
+    assert_eq!(
+        restored.nodes.len(),
+        persisted_before.nodes.len(),
+        "no timeline row added or removed"
+    );
+}

@@ -604,14 +604,16 @@ impl SpaceCache {
     /// caches without a `seq` stream) lives in [`passband_dag::replay`], not
     /// here. A row's status is one of:
     ///
-    /// * `0` — **waiting** for a prerequisite (`UnknownNode`/`UnknownTopic`), so
-    ///   it is retried, in stored order, when more nodes or ops arrive;
+    /// * `0` — **waiting** for a prerequisite node (`UnknownNode`), so it is
+    ///   retried, in stored order, when more nodes arrive;
     /// * `1` — **applied** and reflected in Layer 2;
     /// * `2` — **settled**: either legitimately effect-free (`Ok(false)`, e.g.
-    ///   renaming a topic to the slug it already has) or permanently skipped
-    ///   (a refusal that later arrivals cannot undo). Settled rows are never
-    ///   retried, so an old effect-free op can never time-travel past later
-    ///   history and rewrite the partition.
+    ///   renaming a topic to the slug it already has) or permanently skipped (a
+    ///   refusal later arrivals cannot undo — every refusal but `UnknownNode`,
+    ///   including `UnknownTopic`, which the Hub's recovery replay skips and no
+    ///   later node can resolve). Settled rows are never retried, so an old
+    ///   effect-free op can never time-travel past later history and rewrite the
+    ///   partition.
     ///
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
@@ -649,15 +651,19 @@ impl SpaceCache {
             return Ok(Ingest::Skipped);
         }
         let mut state = self.space_state(op.space_id)?;
+        // `has_waiting_ops` is false here, so no stored op can still create a
+        // topic for this one: a missing *node* is a temporary archive gap and
+        // waits, a missing *topic* is a refusal nothing in the stream can undo
+        // (the Hub's recovery replay skips such an op, RFC 001 §3.6) and
+        // settles rather than wedging every op behind it.
         let status = match passband_dag::apply_one(&mut state, op) {
             Ok(true) => NamingStatus::Applied,
             // Legitimately effect-free (`Ok(false)`), or a refusal later
             // arrivals cannot undo: settled, never retried.
             Ok(false) => NamingStatus::Settled,
-            // Waiting for a prerequisite node/topic: stored so a later arrival
-            // can give it a retry, but Layer 2 is untouched.
-            Err(passband_proto::RefusalCode::UnknownNode { .. })
-            | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => NamingStatus::Waiting,
+            // Waiting for a prerequisite node: stored so a later arrival can
+            // give it a retry, but Layer 2 is untouched.
+            Err(passband_proto::RefusalCode::UnknownNode { .. }) => NamingStatus::Waiting,
             Err(_) => NamingStatus::Settled,
         };
         // One savepoint covers the op row and the Layer 2 rows it produced: a
@@ -1074,10 +1080,13 @@ impl SpaceCache {
     /// can never time-travel past a later one, and applied history is never
     /// re-executed over replies that arrived after it.
     ///
-    /// Strict seq barrier: the walk stops at the first op still waiting for a
-    /// prerequisite. Every later op in the stream stays `Waiting` behind it,
-    /// because evaluating it now would be evaluating it against a Layer 2 the
-    /// Hub had already advanced past.
+    /// Strict seq barrier: the walk stops at the first op still waiting for
+    /// its prerequisite node. Every later op in the stream stays `Waiting`
+    /// behind it, because evaluating it now would be evaluating it against a
+    /// Layer 2 the Hub had already advanced past. A refusal other than
+    /// `UnknownNode` (including `UnknownTopic`) has no arriving node that can
+    /// resolve it — the Hub's recovery replay skips it — so it settles and the
+    /// walk continues rather than wedging the stream behind it.
     fn retry_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
         let ops = self.naming_ops_with_status(space)?;
         let waiting: Vec<&SignedNamingOp> = ops
@@ -1095,13 +1104,17 @@ impl SpaceCache {
             let next = match passband_dag::apply_one(&mut state, op) {
                 Ok(true) => NamingStatus::Applied,
                 Ok(false) => NamingStatus::Settled,
-                Err(passband_proto::RefusalCode::UnknownNode { .. })
-                | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => {
-                    // Barrier: this op is unresolved, so every later op must
-                    // wait behind it rather than run against a Layer 2 the Hub
-                    // had already moved past.
+                Err(passband_proto::RefusalCode::UnknownNode { .. }) => {
+                    // Barrier: this op is still missing its prerequisite node,
+                    // so every later op must wait behind it rather than run
+                    // against a Layer 2 the Hub had already moved past.
                     break;
                 },
+                // A missing topic has no node that can arrive to resolve it:
+                // the Hub's recovery replay skips such an op (RFC 001 §3.6),
+                // and holding the barrier here would wedge every later op in
+                // the stream behind a refusal that can never clear. Settle it
+                // and continue so the client converges on the Hub's log.
                 Err(_) => NamingStatus::Settled,
             };
             if next == NamingStatus::Applied {

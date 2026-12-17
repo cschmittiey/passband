@@ -499,3 +499,111 @@ fn a_waiting_op_barriers_later_ops_in_apply_log() {
         "nothing is left waiting"
     );
 }
+
+/// #134-5 (review round 9 item 1): a strict barrier must not permanently wedge
+/// on an op the Hub's recovery replay skipped.  Two caches share top-level G
+/// and carved C.  After failover the Hub's log carries `Unname C`, then
+/// `Rename C -> c2` (which the Hub's recovery replay skips as `UnknownTopic`),
+/// then `Rename G -> g2` (which the Hub applies).  The client must settle the
+/// unresolvable `Rename C` and keep going, reaching the Hub's state; holding
+/// the barrier forever leaves G at `g` and blocks every later local action.
+#[test]
+fn a_skipped_unknown_topic_op_does_not_wedge_later_ops_in_the_stream() {
+    use passband_proto::{LensKind, NamingOpKind};
+
+    let g_root = node(vec![], NodeKind::Message, 1, "g root", 1_000);
+    let g_root_id = common::id(&g_root);
+    let r2 = node(vec![g_root_id], NodeKind::Message, 2, "r2", 1_100);
+    let r2_id = common::id(&r2);
+    let g = topic(0x61);
+    let c = topic(0x62);
+
+    let create_g = common::naming_op(
+        None,
+        1_200,
+        NamingOpKind::CreateTopic {
+            topic_id: g,
+            root: g_root_id,
+            slug: "g".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let name_c = common::naming_op(
+        Some(*create_g.op_id),
+        1_300,
+        NamingOpKind::Name {
+            topic_id: c,
+            tops: vec![r2_id],
+            slug: "c".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+
+    let unname_c = common::naming_op(
+        Some(*name_c.op_id),
+        1_400,
+        NamingOpKind::Unname { topic_id: c },
+    );
+    let rename_c = common::naming_op(
+        Some(*unname_c.op_id),
+        1_500,
+        NamingOpKind::Rename {
+            topic_id: c,
+            slug: "c2".to_owned(),
+        },
+    );
+    let rename_g = common::naming_op(
+        Some(*rename_c.op_id),
+        1_600,
+        NamingOpKind::Rename {
+            topic_id: g,
+            slug: "g2".to_owned(),
+        },
+    );
+
+    // Continuous: the recovered Hub's log, in seq order, all in one batch.
+    let mut continuous = cache();
+    let mut all = FrameLog::new(SPACE);
+    all.push(Frame::Node(g_root.clone()));
+    all.push(Frame::Node(r2.clone()));
+    all.push(Frame::NamingOp(create_g.clone()));
+    all.push(Frame::NamingOp(name_c.clone()));
+    all.push(Frame::NamingOp(unname_c.clone()));
+    all.push(Frame::NamingOp(rename_c.clone()));
+    all.push(Frame::NamingOp(rename_g.clone()));
+    apply_log(&mut continuous, &all).expect("continuous");
+    let hub_state = continuous.layer2(SPACE).expect("layer2");
+    assert_eq!(hub_state.topics[&g].slug, "g2");
+    assert!(!hub_state.topics.contains_key(&c), "C was dissolved");
+    assert_eq!(
+        continuous.unapplied_op_count(SPACE).expect("count"),
+        0,
+        "no op may be left waiting: nothing can resolve a missing topic"
+    );
+
+    // Delta client: syncs the setup, then receives the three skipped-history
+    // ops in one later batch.
+    let mut live = cache();
+    let mut setup = FrameLog::new(SPACE);
+    setup.push(Frame::Node(g_root.clone()));
+    setup.push(Frame::Node(r2.clone()));
+    setup.push(Frame::NamingOp(create_g.clone()));
+    setup.push(Frame::NamingOp(name_c.clone()));
+    apply_log(&mut live, &setup).expect("setup");
+
+    let mut tail = FrameLog::new(SPACE);
+    tail.push(Frame::NamingOp(unname_c.clone()));
+    tail.push(Frame::NamingOp(rename_c.clone()));
+    tail.push(Frame::NamingOp(rename_g.clone()));
+    apply_log(&mut live, &tail).expect("tail");
+    assert_eq!(
+        live.layer2(SPACE).expect("layer2"),
+        hub_state,
+        "the client reaches the Hub state after a skipped UnknownTopic op"
+    );
+    assert_eq!(
+        live.unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the unresolvable Rename C settles so nothing stays wedged waiting"
+    );
+}

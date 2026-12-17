@@ -2877,6 +2877,7 @@ dependencies = [
  "object_store",
  "openmls",
  "openmls_basic_credential",
+ "passband-core",
  "passband-crypto",
  "passband-dag",
  "passband-proto",
