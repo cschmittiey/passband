@@ -12,6 +12,10 @@ This is a local demo with sample conversations. The people in them are not onlin
 
 After you [run the app](#build-and-run), open `general`. Imagine a reply has grown into a club of its own. Open the Command Deck with Command-K, choose `carve`, select a reply rather than the opening message, and give the topic a name. Choose Preview. Which other replies would go with it? Stop there if you only want to look. Approving changes the local demo.
 
+### Find your way back
+
+Before you carve, right-click a reply and choose **Copy Node ID**. After you approve the carve, rename the topic and switch rooms. Press Command-K, paste the ID, and check the current topic in the result. Press Return to select the original reply. This searches only messages already loaded on this Mac. It does not fetch missing history or give anyone access to a room.
+
 ## Build and run
 
 Needs Xcode 27.2+, macOS 26+, Apple silicon, and a Rust toolchain with the

@@ -14,7 +14,7 @@ struct CommandDeckView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Roles.inkTertiary)
                     .accessibilityHidden(true)
-                TextField("Go to a room, or type carve, move, crystallize, propose", text: $model.deck.query)
+                TextField("Go to a room, paste a Node ID, or type a command", text: $model.deck.query)
                     .textFieldStyle(.plain)
                     .themeFont(Theme.TypeScale.bodyMd)
                     .focused($queryFocused)
@@ -139,6 +139,7 @@ private struct DeckRow: View {
     private var symbol: String {
         switch item.kind {
         case .room: "number"
+        case .message: "text.bubble"
         case let .verb(verb):
             switch verb {
             case .carve: "scissors"

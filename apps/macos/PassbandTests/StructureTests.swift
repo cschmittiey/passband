@@ -544,6 +544,42 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(model.departureStubs(for: room).isEmpty, "the stub is dismissed by its own undo")
     }
 
+    func testCopiedNodeFindsItsCurrentTopic() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let reply = model.rows[1]
+        let copied = reply.id.hex
+        model.toggleSelectionMode()
+        _ = await model.select(reply)
+        model.carveFlow.slug = "clouds"
+        _ = await model.previewCarve()
+        guard case let .applied(topic, _)? = await model.apply(.name, slug: "clouds") else {
+            return XCTFail("expected a new topic")
+        }
+        model.carveFlow.verb = .rename
+        model.carveFlow.topic = topic
+        model.carveFlow.slug = "photography"
+        guard case .applied? = await model.apply(.rename, slug: "photography") else {
+            return XCTFail("expected the rename to land")
+        }
+        model.cycleRoom(by: 1)
+        XCTAssertNotEqual(model.selectedRoomID, room)
+        model.openDeck()
+        model.deck.query = String(copied.dropLast())
+        XCTAssertTrue(model.deckItems.isEmpty)
+        model.deck.query = String(repeating: "0", count: 64)
+        XCTAssertFalse(model.runHighlightedDeckItem())
+        XCTAssertTrue(model.deckPresented)
+        model.deck.query = "  \(copied.uppercased())\n"
+        let result = try XCTUnwrap(model.deckItems.first)
+        XCTAssertTrue(result.detail.contains("#photography"))
+        XCTAssertTrue(model.runHighlightedDeckItem())
+        model.roomSelectionDidChange() // The rail observes the programmatic switch too.
+        XCTAssertEqual(model.selectedRoomID, room)
+        XCTAssertEqual(model.selectedRow?.id, reply.id)
+        XCTAssertFalse(model.deckPresented)
+    }
+
     /// `Rename` needs no Preview (RFC 001 §3.3 — it cannot alter extent) but does
     /// need a live slug check, and keeping the topic's own name is not a collision.
     func testRenameChangesOnlyTheSlugAndCanBeUndone() async throws {

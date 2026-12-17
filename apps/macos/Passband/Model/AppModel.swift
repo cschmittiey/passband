@@ -2133,6 +2133,19 @@ final class AppModel {
     // MARK: Command Deck (⌘K, ui-direction §2)
 
     var deckItems: [CommandItem] {
+        // Only look through loaded streams, never fetch a pasted ID or infer a home.
+        if let node = Data(idHex: deck.query.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return rooms.compactMap { room in
+                guard room.hasStream,
+                      let row = rowsByRoom[room.id]?.first(where: { $0.id == node }) else { return nil }
+                let topic = topicsByRoom[room.id]?.first { $0.topicId == row.home }
+                return CommandItem(
+                    kind: .message(room: room.id, node: node), title: "Go to message in \(room.name)",
+                    detail: topic.map { "Current topic: #\($0.slug)" } ?? "Topic unavailable",
+                    isAvailable: true
+                )
+            }
+        }
         let unreadByRoom = self.unreadByRoom
         return deck.items(rooms: rooms) { unreadByRoom[$0]?.unread ?? 0 }
     }
@@ -2161,6 +2174,11 @@ final class AppModel {
         let index = deck.clampedHighlight(count: items.count)
         guard items.indices.contains(index) else { return false }
         switch items[index].kind {
+        case let .message(room, node):
+            if selectedRoomID != room { selectRoom(room) }
+            selectedRowID = node
+            closeDeck()
+            return true
         case let .room(id):
             selectRoom(id)
             closeDeck()
@@ -2221,13 +2239,13 @@ final class AppModel {
     /// different room's stream, which reads as a bug. Closing it here is the one
     /// place that decides.
     func roomSelectionDidChange() {
-        closeDuplex()
-        selectedRowID = nil
-        replies.clear()
         // A room is "arrived in" once per visit. The rail's selection binding
         // and `selectRoom` both land here, so without this the second call
         // would mark the room read again and drop the boundary it just drew.
         guard selectedRoomID != arrivedRoom else { return }
+        closeDuplex()
+        selectedRowID = nil
+        replies.clear()
         // Carve selections and previews belong strictly to one room: switching
         // rooms drops selection mode, selection tops, and any bound preview
         // (#134 finding 4).
