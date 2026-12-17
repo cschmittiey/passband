@@ -1625,6 +1625,7 @@ mod tests {
     use super::*;
     use passband_dag::ownership::resolve;
     use passband_proto::{LensKind, SpaceVisibility};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     struct FixedSigner;
@@ -1653,6 +1654,37 @@ mod tests {
     }
 
     const SPACE: SpaceId = SpaceId([0x11; 32]);
+
+    /// A unique temp directory for a SQLite file, without the `tempfile` crate:
+    /// `browser/core` compiles this file for wasm with no dev-dependencies, so
+    /// the unit tests must not name a crate that workspace does not link.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let serial = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "passband-engine-{tag}-{}-{nanos}-{serial}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("tempdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn fresh_core(path: &Path) -> Core {
         let core = Core::open(path, Arc::new(FixedSigner), Arc::new(FixedEnv)).expect("open");
@@ -1776,7 +1808,7 @@ mod tests {
     // byte-identical to before.
     #[test]
     fn restore_topic_returns_changed_when_a_run_drifted_and_leaves_store_untouched() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let (a, r1, request) = consumed_move_fixture(&mut core);
@@ -1807,7 +1839,7 @@ mod tests {
 
     #[test]
     fn restore_plan_rolls_back_all_steps_when_the_postcondition_fails() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let (a, r1, request) = consumed_move_fixture(&mut core);
@@ -1843,7 +1875,7 @@ mod tests {
     /// making the run bigger is refused with `Stale`, and nothing moves.
     #[test]
     fn expecting_the_previewed_effect_refuses_an_unseen_reply_added_after_preview() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let (a, r1, request) = consumed_move_fixture(&mut core);
@@ -1906,7 +1938,7 @@ mod tests {
     /// the stored partition, leaving historical move effects intact.
     #[test]
     fn a_later_reply_does_not_brick_a_subsequent_naming_op() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         // G with root g and reply a.
@@ -2002,7 +2034,7 @@ mod tests {
     /// #134-5: an expectation that matches the live graph commits normally.
     #[test]
     fn expecting_the_previewed_effect_commits_when_the_graph_matches() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let (a, r1, request) = consumed_move_fixture(&mut core);
@@ -2047,7 +2079,7 @@ mod tests {
     /// that with Stale before anything is signed.
     #[test]
     fn dissolve_expectation_refuses_a_redirected_destination() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let g = topic(0x10);
@@ -2132,7 +2164,7 @@ mod tests {
     /// dedicated source_consumed clause is what must refuse with Stale.
     #[test]
     fn move_expectation_refuses_a_changed_source_consumption_disposition() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let general = topic(0x10);
@@ -2255,7 +2287,7 @@ mod tests {
     /// node set (that would rewrite the recorded `node_ids`).
     #[test]
     fn checked_move_commits_the_simulated_partition_when_history_contains_moves() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         // G with g -> a, another top-level H, and empty-carved X elsewhere.
@@ -2392,7 +2424,7 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let hook_slot: HookSlot = Arc::new(Mutex::new(None));
         let mut core = Core::open(
@@ -2516,7 +2548,7 @@ mod tests {
     /// new slug and flip it back.
     #[test]
     fn a_same_slug_rename_settles_and_cannot_time_travel_on_retry() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let g = topic(0x10);
@@ -2603,7 +2635,7 @@ mod tests {
     fn live_seq_order_is_preserved_for_racing_skew_timestamped_moves() {
         use passband_dag::SpaceState;
         use passband_proto::SignedNamingOp;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let g = topic(0x10);
@@ -2730,7 +2762,7 @@ mod tests {
     /// original Layer 2 and the historical `MoveEntry.node_ids = [a]` intact.
     #[test]
     fn upgraded_legacy_cache_does_not_rerun_history_over_later_replies() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = TempDir::new("core");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let g = topic(0x10);
