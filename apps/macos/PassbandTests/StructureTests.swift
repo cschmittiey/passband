@@ -2170,6 +2170,80 @@ final class StructureTests: XCTestCase {
         )
     }
 
+    /// #134-10 (review round 8 item 2): a legal 12-level consumed-child chain
+    /// through the app's Undo path.  G holds `gRoot -> r0 -> ... -> r11`;
+    /// Name T0 [r0], T1 [r1], ..., T11 [r11]; Unname T0; immediately Undo.  The
+    /// capture only carries the two T0-touching ledger rows, but the exact
+    /// inverse cascades through 11 collateral repairs — the planner's depth
+    /// bound must cover the full expected state, not the captured row count.
+    func testDissolveUndoRestoresTwelveLevelConsumedChildChain() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        let g = TopicID.make()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "chain g root",
+            targetTopic: .newTopic(topic: g, slug: "ch-g")
+        )
+        _ = try await raw.flush(via: hub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "ch-g")
+        )
+
+        var parent = gRoot.nodeId
+        var nodes: [Data] = []
+        for index in 0..<12 {
+            let node = try await raw.enqueueText(
+                space: room, parents: [parent], body: "chain level \(index)",
+                targetTopic: .topic(topic: g)
+            )
+            _ = try await raw.flush(via: hub, expecting: [node.nodeId])
+            parent = node.nodeId
+            nodes.append(node.nodeId)
+        }
+        var topics: [Data] = []
+        for index in 0..<12 {
+            let topic = TopicID.make()
+            _ = try await raw.applyNamingOp(
+                space: room, op: .name(topic: topic, tops: [nodes[index]], slug: "ch-t\(index)")
+            )
+            topics.append(topic)
+        }
+        await model.reloadAll()
+        let membersBefore = Set(model.rows.filter { row in row.home.map(topics.contains) ?? false }.map(\.id))
+
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = topics[0]
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving T0 must land")
+        }
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(
+            undone,
+            "immediate Undo must restore T0 through the 12-level consumed-child chain"
+        )
+        let topicsAfter = try await client(of: model).topics(space: room)
+        for (index, topic) in topics.enumerated() {
+            XCTAssertTrue(
+                topicsAfter.contains { $0.topicId == topic && $0.slug == "ch-t\(index)" },
+                "T\(index) restored with exact id and slug"
+            )
+            XCTAssertEqual(
+                model.rows.first { $0.id == nodes[index] }?.home, topic,
+                "level \(index) sits in its restored topic"
+            )
+        }
+        XCTAssertEqual(
+            Set(model.rows.filter { row in row.home.map(topics.contains) ?? false }.map(\.id)),
+            membersBefore,
+            "exact membership restored"
+        )
+    }
+
     /// #134-4 (review round 5 item 3): Dissolve Preview is single-flight and
     /// bound to its verb. Switching to Rename while `preview_unname` is
     /// suspended must discard the Dissolve answer rather than record a

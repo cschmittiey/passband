@@ -392,3 +392,110 @@ fn a_sync_batch_keeps_hub_seq_order_for_racing_skew_timestamped_moves() {
         "the batch's seq order (A then B) leaves `a` in T2; timestamp order would wrongly leave it in T1"
     );
 }
+
+/// #134-5 (review round 8 item 1): a strict seq barrier in `SpaceCache`. A
+/// supported two-log archive: Y(`y`) exists first; the first log carries Create
+/// X(`x`) rooted at the withheld `r`, Rename X->`z`, Rename Y->`x`. On the
+/// Hub's `seq` stream all three apply in that order, leaving X(`z`) + Y(`x`).
+/// If the client lets Rename Y->`x` run before the waiting Create X, it takes
+/// `x` early and Create X permanently settles `DuplicateSlug` once `r` lands.
+/// The barrier holds the two trailing ops until Create X resolves, and
+/// `apply_log` produces the same Layer 2 as the continuous stream.
+#[test]
+fn a_waiting_op_barriers_later_ops_in_apply_log() {
+    use passband_proto::{LensKind, NamingOpKind};
+
+    let y_root = node(vec![], NodeKind::Message, 1, "y root", 1_000);
+    let y_root_id = common::id(&y_root);
+    let withheld = node(vec![], NodeKind::Message, 2, "withheld r", 1_100);
+    let withheld_id = common::id(&withheld);
+    let y = topic(0x51);
+    let x = topic(0x52);
+
+    let create_y = common::naming_op(
+        None,
+        1_200,
+        NamingOpKind::CreateTopic {
+            topic_id: y,
+            root: y_root_id,
+            slug: "y".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let create_x = common::naming_op(
+        Some(*create_y.op_id),
+        1_300,
+        NamingOpKind::CreateTopic {
+            topic_id: x,
+            root: withheld_id,
+            slug: "x".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let rename_x = common::naming_op(
+        Some(*create_x.op_id),
+        1_400,
+        NamingOpKind::Rename {
+            topic_id: x,
+            slug: "z".to_owned(),
+        },
+    );
+    let rename_y = common::naming_op(
+        Some(*rename_x.op_id),
+        1_500,
+        NamingOpKind::Rename {
+            topic_id: y,
+            slug: "x".to_owned(),
+        },
+    );
+
+    // Continuous: every node and op in Hub seq order in one log.
+    let mut continuous = cache();
+    let mut all = FrameLog::new(SPACE);
+    all.push(Frame::Node(y_root.clone()));
+    all.push(Frame::Node(withheld.clone()));
+    all.push(Frame::NamingOp(create_y.clone()));
+    all.push(Frame::NamingOp(create_x.clone()));
+    all.push(Frame::NamingOp(rename_x.clone()));
+    all.push(Frame::NamingOp(rename_y.clone()));
+    apply_log(&mut continuous, &all).expect("continuous");
+    let hub_state = continuous.layer2(SPACE).expect("layer2");
+    assert_eq!(hub_state.topics[&x].slug, "z");
+    assert_eq!(hub_state.topics[&y].slug, "x");
+
+    // Two-log client: batch 1 establishes Y; the first archive log has the
+    // three trailing ops but is missing `r`; the second supplies `r`.
+    let mut split = cache();
+    let mut seed = FrameLog::new(SPACE);
+    seed.push(Frame::Node(y_root.clone()));
+    seed.push(Frame::NamingOp(create_y.clone()));
+    apply_log(&mut split, &seed).expect("seed Y");
+    let mut first = FrameLog::new(SPACE);
+    first.push(Frame::NamingOp(create_x.clone()));
+    first.push(Frame::NamingOp(rename_x.clone()));
+    first.push(Frame::NamingOp(rename_y.clone()));
+    apply_log(&mut split, &first).expect("first log");
+    assert_eq!(
+        split.unapplied_op_count(SPACE).expect("count"),
+        3,
+        "all three wait behind the unresolved Create X"
+    );
+    assert_eq!(
+        split.layer2(SPACE).expect("layer2").topics[&y].slug,
+        "y",
+        "Rename Y->x must NOT run before the earlier waiting Create X"
+    );
+    let mut second = FrameLog::new(SPACE);
+    second.push(Frame::Node(withheld.clone()));
+    apply_log(&mut split, &second).expect("second log");
+    let split_state = split.layer2(SPACE).expect("layer2");
+    assert_eq!(
+        split_state, hub_state,
+        "the two-log replay matches the continuous Hub seq state"
+    );
+    assert_eq!(
+        split.unapplied_op_count(SPACE).expect("count"),
+        0,
+        "nothing is left waiting"
+    );
+}

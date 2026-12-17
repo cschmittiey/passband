@@ -1055,3 +1055,90 @@ fn dissolved_topic_with_a_two_level_consumed_carved_child_restores_immediately()
     assert_eq!(resolve(&dissolved).home.get(&nid(3)), Some(&x));
     assert_eq!(resolve(&dissolved).home.get(&nid(4)), Some(&z));
 }
+
+// #134-10 (review round 8 item 2): a legal 12-level consumed-child chain.
+// G holds a linear chain 1 -> 2 -> ... -> 13; Name T0 [2], T1 [3], ...,
+// T11 [13]; dissolve T0; immediately Undo.  The capture only carries the two
+// T0-touching rows (G -> T0 for 2 and T0 -> T1 for 3), but the exact inverse
+// cascades through T1..T11: recreating T1 consumes T1 itself (deleting the
+// T1 -> T2 row as collateral), so each level is another repair.  The search
+// depth bound must cover the full expected ledger, not just the captured rows.
+#[test]
+fn twelve_level_consumed_child_chain_restores_exactly() {
+    let (mut space, general) = seeded();
+    for id in 2..=13_u8 {
+        reply(
+            &mut space,
+            id,
+            &[id - 1],
+            general,
+            1_000 + i64::from(id) * 100,
+        );
+    }
+    let topic_of = |index: u8| tid(20 + index);
+    for index in 0..12_u8 {
+        let node = 2 + index;
+        name(
+            &mut space,
+            &[nid(node)],
+            &format!("t{index}"),
+            LensKind::Stream,
+            opctx(),
+            topic_of(index),
+        )
+        .expect("name level");
+    }
+    let before = space.clone();
+    let before_ledger = before.move_ledger.clone();
+    let before_merges = before.merge_homes.clone();
+    assert_eq!(before_ledger.len(), 12, "one incoming row per level");
+
+    unname(&mut space, topic_of(0)).expect("dissolve T0");
+    let request = capture_removed(&before, &space, topic_of(0)).expect("capture dissolved T0");
+    assert_eq!(
+        request.ledger.len(),
+        2,
+        "capture holds only the two T0-touching rows: {:?}",
+        request.ledger
+    );
+
+    let plan = plan_restore(&space, &request)
+        .expect("a 12-level consumed-child chain has an exact legal inverse");
+    assert_legal_ops(&plan.ops);
+    assert_eq!(
+        plan.ops.len(),
+        23,
+        "Name T0 then 11 x (Move + Name) repairs for levels 3..13"
+    );
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(after.topics, before.topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    for row in &before_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .unwrap_or_else(|| panic!("missing restored ledger row {:?}", row.run_root));
+        assert_eq!(
+            got.from_topic, row.from_topic,
+            "from_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(
+            got.to_topic, row.to_topic,
+            "to_topic for {:?}",
+            row.run_root
+        );
+        assert_eq!(got.from_seat, row.from_seat);
+        assert_eq!(got.to_seat, row.to_seat);
+    }
+    assert_eq!(
+        after.move_ledger.len(),
+        before_ledger.len(),
+        "no extra or missing ledger rows"
+    );
+    assert_eq!(after.merge_homes, before_merges);
+}

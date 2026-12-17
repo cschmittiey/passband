@@ -794,6 +794,19 @@ impl Core {
             // The transaction holds the database write lock from here through
             // commit: no other handle can commit a write while this check,
             // the signer callback, the ingest and the postcondition run.
+            //
+            // A local op is sequenced after everything already in the Space's
+            // naming log, so if an earlier stored op is still `Waiting` for a
+            // prerequisite node the live Layer 2 is incomplete and a prediction
+            // made on it is not the Hub's state (the strict seq barrier in
+            // `ingest_naming_op` would hold this op too, and the postcondition
+            // would then report `Corrupt`). Refuse honestly, before signing.
+            if cache.has_waiting_ops(space)? {
+                return Err(CoreError::Stale(
+                    "an earlier naming op is still waiting for a node; sync before applying"
+                        .to_owned(),
+                ));
+            }
             let before = cache.space_state(space)?;
             // Check first, on a copy: a refusal must leave the cache untouched,
             // and the same pure function decides what `Name` would do, so the
@@ -909,6 +922,12 @@ impl Core {
         // plan is computed against the state this transaction holds, and no
         // other handle can commit between the plan's check and its writes.
         cache.immediately(move |cache| {
+            // A waiting earlier op means Layer 2 is incomplete (strict seq
+            // barrier); any plan computed against it would not survive the
+            // apply, and the honest answer is that the graph changed.
+            if cache.has_waiting_ops(space)? {
+                return Ok(RestoreOutcome::Changed);
+            }
             let before = cache.space_state(space)?;
             let plan = match passband_dag::plan_restore(&before, &request) {
                 Ok(plan) => plan,

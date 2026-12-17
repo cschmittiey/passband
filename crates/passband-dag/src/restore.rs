@@ -330,7 +330,23 @@ fn verified_with_provenance(
         },
     );
     let mut visited: BTreeSet<LedgerSignature> = BTreeSet::new();
-    repair_provenance(before, request, expected, &meta, end, base, &mut visited, 0)
+    // Bound the search by the expected *full* ledger, not by the captured
+    // request: a removal captures only the ledger rows that mention the removed
+    // topic, while repairing those rows can cascade through consumed carved
+    // children whose rows never touched it (a 12-level chain needs 11 repairs
+    // for a 2-row capture). The cap is a stack safety net, not a working set.
+    let depth_limit = 2 * expected.ledger.len() + 8;
+    repair_provenance(
+        before,
+        request,
+        expected,
+        &meta,
+        end,
+        base,
+        &mut visited,
+        0,
+        depth_limit,
+    )
 }
 
 /// Identity a recreated carved topic must keep (`Name` only carries slug/lens
@@ -374,8 +390,9 @@ fn repair_provenance(
     ops: Vec<NamingOpKind>,
     visited: &mut BTreeSet<LedgerSignature>,
     depth: usize,
+    depth_limit: usize,
 ) -> Option<Vec<NamingOpKind>> {
-    if depth > 2 * request.ledger.len() + 6 {
+    if depth > depth_limit {
         return None;
     }
     if !visited.insert(search_signature(&state)) {
@@ -417,6 +434,7 @@ fn repair_provenance(
             next_ops,
             visited,
             depth + 1,
+            depth_limit,
         ) {
             return Some(found);
         }

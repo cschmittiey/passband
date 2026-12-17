@@ -2503,3 +2503,129 @@ fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() 
     replayer.replay(&log).expect("replay");
     assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
 }
+
+#[test]
+fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
+    // #134-5 (review round 8 item 1): a supported two-log archive shape.
+    // Start with Y(`y`). First log: Create X(`x`) rooted at the withheld node
+    // `r`, Rename X->`z`, Rename Y->`x`. On the Hub's `seq` stream the order
+    // is Create X, Rename X->`z`, Rename Y->`x`, leaving X(`z`) + Y(`x`).
+    // A client that evaluates Rename Y->`x` before Create X can run takes `x`
+    // early, and when `r` finally arrives Create X permanently refuses with
+    // `DuplicateSlug`. The strict seq barrier holds every later op behind the
+    // first unresolved one, so the second log converges on the Hub's state.
+    let y_root = foreign(vec![], 1, "y root");
+    let y_root_id = node_id(&y_root.envelope);
+    let y = topic(0x81);
+    let x = topic(0x82);
+    let withheld_root = foreign(vec![], 2, "withheld r");
+    let withheld_id = node_id(&withheld_root.envelope);
+
+    // Continuous client: the full stream in Hub `seq` order.
+    let create_x = naming_op(
+        None,
+        1_700_000_100_000,
+        NamingOpKind::CreateTopic {
+            topic_id: x,
+            root: withheld_id,
+            slug: "x".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let rename_x = naming_op(
+        Some(*create_x.op_id),
+        1_700_000_101_000,
+        NamingOpKind::Rename {
+            topic_id: x,
+            slug: "z".to_owned(),
+        },
+    );
+    let rename_y = naming_op(
+        Some(*rename_x.op_id),
+        1_700_000_102_000,
+        NamingOpKind::Rename {
+            topic_id: y,
+            slug: "x".to_owned(),
+        },
+    );
+    let create_y = naming_op(
+        None,
+        1_700_000_000_000,
+        NamingOpKind::CreateTopic {
+            topic_id: y,
+            root: y_root_id,
+            slug: "y".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+
+    let mut continuous = core_with(91);
+    continuous.cache_mut().ingest_node(&y_root).expect("y root");
+    continuous
+        .cache_mut()
+        .ingest_node(&withheld_root)
+        .expect("withheld root");
+    for op in [&create_y, &create_x, &rename_x, &rename_y] {
+        continuous
+            .cache_mut()
+            .ingest_naming_op(op)
+            .expect("hub seq order");
+    }
+
+    // Two-log client: the first log has the three later ops but none of the
+    // nodes they need; the second log supplies `r` and `y`'s root.
+    let mut split = core_with(92);
+    let first = FrameLog {
+        space: Some(SPACE),
+        frames: vec![
+            Frame::Node(y_root.clone()),
+            Frame::NamingOp(create_y.clone()),
+            Frame::NamingOp(create_x.clone()),
+            Frame::NamingOp(rename_x.clone()),
+            Frame::NamingOp(rename_y.clone()),
+        ],
+        cursor: None,
+    };
+    let outcome = split.replay(&first).expect("first log");
+    assert_eq!(
+        outcome.naming_ops, 1,
+        "Create Y applies; the three ops behind the unresolved Create X wait"
+    );
+    assert_eq!(
+        split.cache().unapplied_op_count(SPACE).expect("count"),
+        3,
+        "Create X, Rename X and Rename Y all wait behind the barrier"
+    );
+    let state = split.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.topics.get(&y).map(|row| row.slug.as_str()),
+        Some("y"),
+        "Rename Y->x must NOT run before the earlier waiting Create X"
+    );
+
+    let second = FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::Node(withheld_root.clone())],
+        cursor: None,
+    };
+    split.replay(&second).expect("second log");
+    let state = split.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.topics.get(&x).map(|row| row.slug.as_str()),
+        Some("z"),
+        "Create X then Rename X->z apply once r arrives"
+    );
+    assert_eq!(
+        state.topics.get(&y).map(|row| row.slug.as_str()),
+        Some("x"),
+        "Rename Y->x then applies against a slug Create X no longer holds"
+    );
+    assert_eq!(
+        split.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "nothing is left waiting"
+    );
+
+    // The split replay is byte-identical to the continuous client.
+    assert_same_state(&continuous, &split, &[x, y], "two-log replay");
+}

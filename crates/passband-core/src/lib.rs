@@ -633,6 +633,21 @@ impl SpaceCache {
                 }),
             };
         }
+        // Strict seq barrier (#134-5, review round 8): the log is one
+        // Hub-sequenced stream, so an op can only be evaluated once every
+        // earlier stored op has resolved. Evaluating it against an incomplete
+        // Layer 2 takes it down a path the Hub never took — e.g. taking a slug
+        // an earlier waiting CreateTopic would have held first — and turns a
+        // temporary prerequisite gap into a permanently settled refusal that no
+        // later arrival can correct. Store it `Waiting`; `retry_waiting_ops`
+        // walks the stream in stored order and stops at the first op still
+        // missing a prerequisite.
+        if self.has_waiting_ops(op.space_id)? {
+            let tx = self.conn.savepoint()?;
+            Self::store_naming_op(&tx, op, NamingStatus::Waiting)?;
+            tx.commit()?;
+            return Ok(Ingest::Skipped);
+        }
         let mut state = self.space_state(op.space_id)?;
         let status = match passband_dag::apply_one(&mut state, op) {
             Ok(true) => NamingStatus::Applied,
@@ -1036,7 +1051,21 @@ impl SpaceCache {
         u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
     }
 
-    /// Retries every `Waiting` op in stored (Hub `seq`) order against the live
+    /// Whether this Space's stored naming log has an op still `Waiting` for a
+    /// prerequisite. When it does, the strict seq barrier holds later ops too.
+    pub(crate) fn has_waiting_ops(&self, space: SpaceId) -> Result<bool, CoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM naming_ops WHERE space_id = ?1 AND status = 0 LIMIT 1",
+                params![space.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Retries `Waiting` ops in stored (Hub `seq`) order against the live
     /// Layer 2 state, returning how many newly applied.
     ///
     /// Only ops that have never taken effect are retried, and each runs
@@ -1044,6 +1073,11 @@ impl SpaceCache {
     /// permanently refused) is never revisited, so an old same-slug `Rename`
     /// can never time-travel past a later one, and applied history is never
     /// re-executed over replies that arrived after it.
+    ///
+    /// Strict seq barrier: the walk stops at the first op still waiting for a
+    /// prerequisite. Every later op in the stream stays `Waiting` behind it,
+    /// because evaluating it now would be evaluating it against a Layer 2 the
+    /// Hub had already advanced past.
     fn retry_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
         let ops = self.naming_ops_with_status(space)?;
         let waiting: Vec<&SignedNamingOp> = ops
@@ -1062,15 +1096,18 @@ impl SpaceCache {
                 Ok(true) => NamingStatus::Applied,
                 Ok(false) => NamingStatus::Settled,
                 Err(passband_proto::RefusalCode::UnknownNode { .. })
-                | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => NamingStatus::Waiting,
+                | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => {
+                    // Barrier: this op is unresolved, so every later op must
+                    // wait behind it rather than run against a Layer 2 the Hub
+                    // had already moved past.
+                    break;
+                },
                 Err(_) => NamingStatus::Settled,
             };
             if next == NamingStatus::Applied {
                 applied += 1;
             }
-            if next != NamingStatus::Waiting {
-                outcomes.push((op, next));
-            }
+            outcomes.push((op, next));
         }
         if outcomes.is_empty() {
             return Ok(0);

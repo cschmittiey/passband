@@ -1583,3 +1583,112 @@ fn restore_topic_handles_two_level_consumed_carved_child() {
         );
     }
 }
+
+// #134-10 (review round 8 item 2): a legal 12-level consumed-child chain
+// through the FFI.  G holds a linear chain; Name T0..T11 from successive
+// replies; Unname T0; immediate Undo must plan and apply the exact inverse even
+// though the captured request only carries the two T0-touching rows and the
+// inverse cascades through 11 collateral repairs.
+#[test]
+fn restore_topic_handles_twelve_level_consumed_child_chain() {
+    let f = open("restore_twelve_level_consumed_chain");
+    let g = v7(0x17);
+    let g_root = f.post(
+        Vec::new(),
+        "chain g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+
+    let mut parent = g_root.clone();
+    let mut nodes = Vec::new();
+    for index in 0..12_u8 {
+        let node = f.post(
+            vec![parent.clone()],
+            &format!("level {index}"),
+            FfiPostTarget::Topic { topic: g.clone() },
+        );
+        parent = node.clone();
+        nodes.push(node);
+    }
+    let topics: Vec<Vec<u8>> = (0..12_u8).map(|index| v7(0x30 + index)).collect();
+    for (index, topic) in topics.iter().enumerate() {
+        let _ = f.apply(FfiNamingOp::Name {
+            topic: topic.clone(),
+            tops: vec![nodes[index].clone()],
+            slug: format!("t{index}"),
+        });
+    }
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let merges_before = f.persisted().layer2.merge_homes;
+    let ledger_before: Vec<(
+        passband_proto::NodeId,
+        passband_proto::TopicId,
+        passband_proto::TopicId,
+    )> = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .iter()
+        .map(|e| (e.run_root, e.from_topic, e.to_topic))
+        .collect();
+    assert_eq!(ledger_before.len(), 12, "one incoming row per level");
+
+    let request = f
+        .apply(FfiNamingOp::Unname {
+            topic: topics[0].clone(),
+        })
+        .expect("dissolve captures T0");
+    assert_eq!(
+        request.ledger.len(),
+        2,
+        "capture holds only the two T0-touching rows: {:?}",
+        request.ledger
+    );
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored {
+            topic: topics[0].clone()
+        },
+        "immediate Undo must restore T0 through the 12-level consumed-child chain"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let restored = f.persisted().layer2.move_ledger;
+    let restored_rows: Vec<(
+        passband_proto::NodeId,
+        passband_proto::TopicId,
+        passband_proto::TopicId,
+    )> = restored
+        .iter()
+        .map(|e| (e.run_root, e.from_topic, e.to_topic))
+        .collect();
+    for row in &ledger_before {
+        assert!(
+            restored_rows.contains(row),
+            "provenance row {row:?} restored: {restored_rows:?}"
+        );
+    }
+    assert_eq!(restored.len(), ledger_before.len(), "no extra ledger rows");
+    assert_eq!(
+        f.persisted().layer2.merge_homes,
+        merges_before,
+        "exact merge homes restored"
+    );
+    for (index, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            f.homes().get(node),
+            Some(&topics[index]),
+            "level {index} sits in its restored topic"
+        );
+    }
+}
