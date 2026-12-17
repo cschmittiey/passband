@@ -27,7 +27,10 @@ pub struct SyncOutcome {
     pub naming_ops: usize,
     /// Objects that were already present (replayed or duplicated).
     pub duplicates: usize,
-    /// Naming ops that verified but no longer applied (RFC 001 §3.6).
+    /// Naming ops newly stored that did not change Layer 2 (waiting on a
+    /// prerequisite, or effect-free / permanently refused) — see
+    /// [`crate::Ingest::Skipped`]. A re-delivered row counts as a duplicate,
+    /// not a skip.
     pub skipped_ops: usize,
     /// Cursor after the last applied frame, when the log carried one.
     pub cursor: Option<StreamCursor>,
@@ -129,10 +132,22 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
     // An op that arrived ahead of the node it names was stored but not
     // applied. The batch is fully in now, so give those ops their second
     // chance rather than leaving a topic missing until the next op shows up.
+    //
+    // A log that carries the sender's cursor is a complete Hub-sequenced
+    // stream: the client holds every node the Hub had up to it, so an op that
+    // still cannot see its node is one the Hub skipped in recovery replay
+    // (round 10). Settle it and keep walking so later ops converge on the
+    // Hub's state; a cursorless archive log keeps the strict barrier because
+    // a later log can still supply the node.
     if let Some(space) = log.space
         && cache.unapplied_op_count(space)? > 0
     {
-        let applied = usize::try_from(cache.retry_unapplied_ops(space)?).unwrap_or(usize::MAX);
+        let applied = usize::try_from(if log.cursor.is_some() {
+            cache.settle_terminal_waiting_ops(space)?
+        } else {
+            cache.retry_unapplied_ops(space)?
+        })
+        .unwrap_or(usize::MAX);
         outcome.naming_ops = outcome.naming_ops.saturating_add(applied);
         outcome.skipped_ops = outcome.skipped_ops.saturating_sub(applied);
     }

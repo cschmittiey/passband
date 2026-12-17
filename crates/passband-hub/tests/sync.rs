@@ -1885,3 +1885,495 @@ async fn a_heal_push_cannot_merge_a_governance_node_on_its_own(pool: PgPool) {
     assert!(ack.accepted.is_empty());
     assert_eq!(counts(&pool).await, (0, 0));
 }
+
+/// A `HubTransport` serving the Hub's stored event frames in `seq` order.  The
+/// test reads them from the real `HubStore` (delta stream and naming log) and
+/// hands them here, so `Core::sync` runs its real delta/frontier code against
+/// what the Hub actually sequenced.
+struct FramesTransport {
+    frames: Vec<(u64, Frame)>,
+    epoch: u64,
+    current: passband_proto::StreamCursor,
+}
+
+impl passband_core::HubTransport for FramesTransport {
+    fn plan_sync(
+        &self,
+        _space: SpaceId,
+        cursor: Option<passband_proto::StreamCursor>,
+    ) -> Result<passband_core::transport::SyncReply, passband_core::transport::TransportError> {
+        use passband_core::transport::SyncReply;
+        let Some(cursor) = cursor else {
+            return Ok(SyncReply::FrontierDiff {
+                current: self.current.clone(),
+            });
+        };
+        if cursor.epoch != self.epoch || cursor.seq > self.current.seq {
+            return Ok(SyncReply::FrontierDiff {
+                current: self.current.clone(),
+            });
+        }
+        if cursor.seq == self.current.seq {
+            return Ok(SyncReply::UpToDate);
+        }
+        let frames = self
+            .frames
+            .iter()
+            .filter(|(seq, _)| *seq > cursor.seq)
+            .map(|(_, frame)| frame.clone())
+            .collect();
+        Ok(SyncReply::Deltas {
+            frames,
+            current: self.current.clone(),
+        })
+    }
+
+    fn frontier(
+        &self,
+        _space: SpaceId,
+        _request: &passband_core::transport::FrontierRequest,
+    ) -> Result<passband_core::transport::FrontierReply, passband_core::transport::TransportError>
+    {
+        Ok(passband_core::transport::FrontierReply {
+            missing_from_client: self
+                .frames
+                .iter()
+                .filter_map(|(_, frame)| match frame {
+                    Frame::Node(wire) => Some(wire.clone()),
+                    _ => None,
+                })
+                .collect(),
+            missing_from_hub: Vec::new(),
+            naming_ops: self
+                .frames
+                .iter()
+                .filter_map(|(_, frame)| match frame {
+                    Frame::NamingOp(op) => Some(op.clone()),
+                    _ => None,
+                })
+                .collect(),
+            current: self.current.clone(),
+        })
+    }
+
+    fn submit(
+        &self,
+        _post: &passband_core::transport::SignedPost,
+    ) -> Result<passband_core::transport::SubmitOutcome, passband_core::transport::TransportError>
+    {
+        Err(passband_core::transport::TransportError::Unavailable(
+            "test transport never submits".to_owned(),
+        ))
+    }
+}
+
+/// Reads the Space's sequenced frames from the real store as a transport.
+async fn frames_transport(store: &HubStore, space: SpaceId) -> FramesTransport {
+    let cursor = store.space_cursor(space).await.unwrap();
+    let frames = store.frames_between(space, 0, cursor.seq).await.unwrap();
+    FramesTransport {
+        frames,
+        epoch: cursor.epoch,
+        current: passband_proto::StreamCursor {
+            epoch: cursor.epoch,
+            seq: cursor.seq,
+        },
+    }
+}
+
+struct ClientSigner(passband_proto::PrincipalId);
+
+impl passband_core::NodeSigner for ClientSigner {
+    fn author(&self) -> passband_proto::PrincipalId {
+        self.0
+    }
+    fn device_seq(&self) -> u32 {
+        1
+    }
+    fn sign(&self, message: &[u8]) -> Result<passband_proto::Signature, String> {
+        let mut sig = [0x42_u8; 64];
+        for (slot, byte) in sig.iter_mut().zip(message.iter()) {
+            *slot ^= *byte;
+        }
+        Ok(passband_proto::Signature::Ed25519(sig))
+    }
+}
+
+struct FixedEnv;
+
+impl passband_core::Environment for FixedEnv {
+    fn now_ms(&self) -> i64 {
+        1_700_000_100_000
+    }
+    fn nonce(&self) -> [u8; 16] {
+        [0x77; 16]
+    }
+}
+
+/// #134-5 (review round 9 item 1): the strict seq barrier must not wedge on an
+/// op the Hub's recovery replay skipped.  The Hub's recovery replay processes
+/// `Unname C`, `Rename C -> c2` (skipped as UnknownTopic), `Rename G -> g2`
+/// (applied) and sequences all three.  A real `passband-core` client syncing
+/// that stream must reach the Hub's state (G = `g2`) with nothing waiting, so a
+/// later local rename is accepted instead of refused `Stale` by the barrier.
+#[sqlx::test(migrations = false)]
+async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    // Top-level G with one reply, and carved C from that reply.
+    let root = message(SPACE, 0, vec![], "g root");
+    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
+    let g_root = node_id(&root.envelope);
+    let r2 = message(SPACE, 1, vec![g_root], "r2");
+    submit_post(&store, SPACE, &r2).await.unwrap();
+    let r2_id = node_id(&r2.envelope);
+    let name_c = sign_op_after(
+        SPACE,
+        NamingOpKind::Name {
+            topic_id: topic(2),
+            tops: vec![r2_id],
+            slug: "c".into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+        &key(),
+        Some(*create_g.op_id),
+    );
+    let seeded_setup = store
+        .seed_naming(
+            SPACE,
+            &[VerifiedNamingOp::verified(&name_c, &FixtureVerifier).unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(seeded_setup.appended.len(), 1);
+
+    // A real client syncs the setup (nodes + Create G + Name C) through the
+    // frontier path (it has no cursor yet).
+    let transport = frames_transport(&store, SPACE).await;
+    let mut client = passband_core::Core::open_in_memory(
+        std::sync::Arc::new(ClientSigner(AUTHOR)),
+        std::sync::Arc::new(FixedEnv),
+    )
+    .expect("core");
+    client
+        .register_space(passband_core::SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+    let first = client.sync(&transport).expect("setup sync");
+    assert!(first.failures.is_empty(), "{:?}", first.failures);
+    assert_eq!(
+        client
+            .cache()
+            .layer2(SPACE)
+            .unwrap()
+            .topics
+            .get(&topic(2))
+            .map(|t| t.slug.as_str()),
+        Some("c"),
+        "the carved topic exists before the failover history lands"
+    );
+
+    // Failover history: Unname C, then Rename C -> c2 (skipped by recovery
+    // replay), then Rename G -> g2 (applied).
+    let unname_c = sign_op_after(
+        SPACE,
+        NamingOpKind::Unname { topic_id: topic(2) },
+        &key(),
+        Some(*name_c.op_id),
+    );
+    let rename_c = sign_op_after(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(2),
+            slug: "c2".into(),
+        },
+        &key(),
+        Some(*unname_c.op_id),
+    );
+    let rename_g = sign_op_after(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "g2".into(),
+        },
+        &key(),
+        Some(*rename_c.op_id),
+    );
+    let seeded_tail = store
+        .seed_naming(
+            SPACE,
+            &[
+                VerifiedNamingOp::verified(&unname_c, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&rename_c, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        seeded_tail.appended.len(),
+        3,
+        "the Hub sequences all three ops, including the one replay skipped"
+    );
+    let hub = store.space_state(SPACE).await.unwrap();
+    assert_eq!(
+        hub.topics.get(&topic(1)).map(|t| t.slug.as_str()),
+        Some("g2")
+    );
+    assert!(
+        !hub.topics.contains_key(&topic(2)),
+        "C was dissolved on the Hub"
+    );
+
+    // The client syncs the delta; it must reach the Hub's state.
+    let transport = frames_transport(&store, SPACE).await;
+    let second = client.sync(&transport).expect("tail sync");
+    assert!(second.failures.is_empty(), "{:?}", second.failures);
+    let client_state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&client_state).home,
+        passband_dag::ownership::resolve(&hub).home,
+        "the client's partition matches the Hub's after the skipped-op history"
+    );
+    assert_eq!(
+        client_state.topics.get(&topic(1)).map(|t| t.slug.as_str()),
+        Some("g2"),
+        "the client applied Rename G -> g2 behind the skipped Rename C"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "no op stays wedged waiting for a topic that cannot return"
+    );
+
+    // A later local naming action must be accepted, not refused `Stale`.
+    let applied = client
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: topic(1),
+                slug: "g3".into(),
+            },
+        )
+        .expect("a local rename must unblock after the skipped history");
+    assert_eq!(applied, Some(topic(1)));
+}
+
+/// #134-5 (review round 10): a permanently missing node must not wedge every
+/// later Hub-seq op and all local naming actions.  The Hub's recovery replay
+/// skips any op whose `root` is not in its DAG (`UnknownNode`) but still
+/// sequences it; a client that holds the complete stream up to the Hub's
+/// cursor must settle that op rather than hold the strict barrier forever.
+/// History: top-level G synced to a real client; failover seeding adds
+/// `CreateTopic X` rooted at `r` (a signed node id present nowhere) and
+/// `Rename G -> g2`.  The Hub has G=`g2` and no X; the client must reach that
+/// state with nothing waiting and accept a later local Rename.
+#[sqlx::test(migrations = false)]
+async fn a_seeded_skipped_unknown_node_op_does_not_wedge_a_real_client(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    let root = message(SPACE, 0, vec![], "g root");
+    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
+
+    // A signed node id that exists in no DAG: the tests' `message` helper signs
+    // with the same AUTHOR key, so take a real node's id and never submit it.
+    let phantom = message(SPACE, 99, vec![], "never submitted");
+    let phantom_id = node_id(&phantom.envelope);
+
+    let transport = frames_transport(&store, SPACE).await;
+    let mut client = passband_core::Core::open_in_memory(
+        std::sync::Arc::new(ClientSigner(AUTHOR)),
+        std::sync::Arc::new(FixedEnv),
+    )
+    .expect("core");
+    client
+        .register_space(passband_core::SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+    let first = client.sync(&transport).expect("setup sync");
+    assert!(first.failures.is_empty(), "{:?}", first.failures);
+    assert_eq!(
+        client
+            .cache()
+            .layer2(SPACE)
+            .unwrap()
+            .topics
+            .get(&topic(1))
+            .map(|t| t.slug.as_str()),
+        Some("g")
+    );
+
+    // Failover history: CreateTopic X rooted at the absent node r, then
+    // Rename G -> g2. The Hub's recovery replay skips Create X as UnknownNode
+    // and applies Rename G, and sequences both.
+    let create_x = sign_op_after(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(2),
+            root: phantom_id,
+            slug: "x".into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+        &key(),
+        Some(*create_g.op_id),
+    );
+    let rename_g = sign_op_after(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "g2".into(),
+        },
+        &key(),
+        Some(*create_x.op_id),
+    );
+    let seeded = store
+        .seed_naming(
+            SPACE,
+            &[
+                VerifiedNamingOp::verified(&create_x, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        seeded.appended.len(),
+        2,
+        "the Hub sequences both ops, including the one replay skipped"
+    );
+    let hub = store.space_state(SPACE).await.unwrap();
+    assert_eq!(
+        hub.topics.get(&topic(1)).map(|t| t.slug.as_str()),
+        Some("g2"),
+        "the Hub applied Rename G behind the skipped Create X"
+    );
+    assert!(
+        !hub.topics.contains_key(&topic(2)),
+        "X never existed on the Hub: its root is absent"
+    );
+
+    // The client syncs the delta (it has a cursor from the setup sync), which
+    // carries the absent node's op and Rename G in seq order.
+    let transport = frames_transport(&store, SPACE).await;
+    let second = client.sync(&transport).expect("tail sync");
+    assert!(second.failures.is_empty(), "{:?}", second.failures);
+    let client_state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        client_state.topics.get(&topic(1)).map(|t| t.slug.as_str()),
+        Some("g2"),
+        "the client applied Rename G -> g2 behind the permanently missing node"
+    );
+    assert_eq!(
+        passband_dag::ownership::resolve(&client_state).home,
+        passband_dag::ownership::resolve(&hub).home,
+        "the client's partition matches the Hub's after the skipped UnknownNode history"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the unresolvable Create X settles so nothing stays wedged waiting"
+    );
+
+    // A later local naming action must be accepted, not refused `Stale`.
+    let applied = client
+        .apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: topic(1),
+                slug: "g3".into(),
+            },
+        )
+        .expect("a local rename must unblock after the skipped history");
+    assert_eq!(applied, Some(topic(1)));
+}
+
+/// The same permanent-`UnknownNode` history through the cursor-less frontier
+/// path: a cold client has no cursor, so sync takes the frontier diff, and the
+/// op that names the absent node is applied in the very same batch as the ops
+/// behind it. The converged frontier exchange must settle it too.
+#[sqlx::test(migrations = false)]
+async fn a_frontier_sync_settles_a_skipped_unknown_node_op(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+
+    let root = message(SPACE, 0, vec![], "g root");
+    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
+    let phantom = message(SPACE, 99, vec![], "never submitted");
+    let phantom_id = node_id(&phantom.envelope);
+    let create_x = sign_op_after(
+        SPACE,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(2),
+            root: phantom_id,
+            slug: "x".into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+        &key(),
+        Some(*create_g.op_id),
+    );
+    let rename_g = sign_op_after(
+        SPACE,
+        NamingOpKind::Rename {
+            topic_id: topic(1),
+            slug: "g2".into(),
+        },
+        &key(),
+        Some(*create_x.op_id),
+    );
+    store
+        .seed_naming(
+            SPACE,
+            &[
+                VerifiedNamingOp::verified(&create_x, &FixtureVerifier).unwrap(),
+                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+    let hub = store.space_state(SPACE).await.unwrap();
+
+    let transport = frames_transport(&store, SPACE).await;
+    let mut cold = passband_core::Core::open_in_memory(
+        std::sync::Arc::new(ClientSigner(AUTHOR)),
+        std::sync::Arc::new(FixedEnv),
+    )
+    .expect("core");
+    cold.register_space(passband_core::SpaceConfig {
+        space_id: SPACE,
+        visibility: SpaceVisibility::PublicSigned,
+    })
+    .expect("register");
+    let result = cold.sync(&transport).expect("frontier sync");
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    let state = cold.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.topics.get(&topic(1)).map(|t| t.slug.as_str()),
+        Some("g2"),
+        "a frontier sync settles the UnknownNode op and applies Rename G behind it"
+    );
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home,
+        passband_dag::ownership::resolve(&hub).home,
+        "the cold client's partition matches the Hub's"
+    );
+    assert_eq!(
+        cold.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "nothing stays waiting after the converged frontier sync"
+    );
+}

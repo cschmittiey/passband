@@ -249,7 +249,7 @@ final class SnapshotTests: XCTestCase {
         _ = await dissolving.select(dissolving.rows[1])
         dissolving.carveFlow.slug = "tangent"
         _ = await dissolving.previewCarve()
-        if case let .applied(carvedTopic)? = await dissolving.apply(.name, slug: "tangent") {
+        if case let .applied(carvedTopic, _)? = await dissolving.apply(.name, slug: "tangent") {
             dissolving.carveFlow.verb = .unname
             dissolving.carveFlow.topic = carvedTopic
             _ = await dissolving.previewCarve()

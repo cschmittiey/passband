@@ -393,3 +393,93 @@ fn replay_skips_ops_whose_invariants_no_longer_hold() {
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(replayed.to_layer2(), start.to_layer2(), "state untouched");
 }
+
+// r[verify req-dag-13]
+// #134-5 review round 5 item 1: out-of-order arrival must apply in RFC 001
+// §3.6 deterministic order, and an effect-free op must be reported `unchanged`
+// rather than `skipped` so a storage layer can settle it permanently instead of
+// retrying it after later history.
+#[test]
+fn replay_reports_effect_free_ops_as_unchanged_and_orders_arrivals_deterministically() {
+    let (_space, general, _other) = two_topics();
+    let start = _space;
+
+    // Two racing renames from the same head: `early` authored first, `late`
+    // second. Both are valid; deterministic order is (authored_at_ms, op_id), so
+    // `late` must be the final slug regardless of arrival order.
+    let early = signed(
+        None,
+        4_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "early".to_owned(),
+        },
+    );
+    let late = signed(
+        None,
+        5_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "late".to_owned(),
+        },
+    );
+
+    for arrival in [
+        vec![early.clone(), late.clone()],
+        vec![late.clone(), early.clone()],
+    ] {
+        let mut replayed = start.clone();
+        let report = replay(&mut replayed, &arrival).expect("replay");
+        assert_eq!(
+            report.skipped.len(),
+            0,
+            "both renames are valid: {report:?}"
+        );
+        assert_eq!(
+            replayed.topics[&general].slug, "late",
+            "the later-authored rename wins independent of arrival order"
+        );
+    }
+
+    // A same-slug Rename is effect-free: `applied` must not claim it changed
+    // the state, and it must be reported in `unchanged` (settled), never
+    // `skipped` (which means a missing prerequisite worth retrying).
+    let noop = signed(
+        None,
+        6_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "general".to_owned(),
+        },
+    );
+    let mut replayed = start.clone();
+    let report = replay(&mut replayed, std::slice::from_ref(&noop)).expect("replay");
+    assert!(
+        report.applied.is_empty(),
+        "effect-free op is not `applied`: {report:?}"
+    );
+    assert!(
+        report.skipped.is_empty(),
+        "effect-free op is not `skipped`: {report:?}"
+    );
+    assert_eq!(
+        report.unchanged,
+        vec![*noop.op_id],
+        "effect-free op is `unchanged`"
+    );
+    assert_eq!(replayed.to_layer2(), start.to_layer2(), "state untouched");
+
+    // Running the same settled op again after a later valid rename must not
+    // flip the slug back.
+    let rename = signed(
+        None,
+        7_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "renamed".to_owned(),
+        },
+    );
+    let mut replayed = start.clone();
+    replay(&mut replayed, &[noop.clone(), rename.clone()]).expect("replay");
+    assert_eq!(replayed.topics[&general].slug, "renamed");
+}

@@ -793,6 +793,176 @@ fn a_short_frontier_reply_never_advances_the_cursor_past_what_it_delivered() {
     );
 }
 
+/// A transport that fails a chosen `frontier` call, so a test can stop a
+/// multi-round frontier exchange after round one and inspect what the client
+/// persisted between rounds.
+struct FailOnFrontier<'a> {
+    inner: &'a FakeHub,
+    calls: Cell<usize>,
+    fail_on: usize,
+}
+
+impl HubTransport for FailOnFrontier<'_> {
+    fn plan_sync(
+        &self,
+        space: SpaceId,
+        cursor: Option<StreamCursor>,
+    ) -> Result<SyncReply, TransportError> {
+        self.inner.plan_sync(space, cursor)
+    }
+
+    fn frontier(
+        &self,
+        space: SpaceId,
+        request: &FrontierRequest,
+    ) -> Result<FrontierReply, TransportError> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call == self.fail_on {
+            return Err(TransportError::Unavailable(
+                "the exchange was cut between frontier replies".to_owned(),
+            ));
+        }
+        self.inner.frontier(space, request)
+    }
+
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+        self.inner.submit(post)
+    }
+}
+
+/// #134-5 (review round 11): a short frontier reply whose only new row is an
+/// op waiting on its root must NOT be treated as the "nothing new" round that
+/// ends the exchange. The reply carried a brand-new `Waiting` row; its root
+/// can be in the very next reply. Ending the loop there and running the
+/// terminal settle would discard the temporary gap permanently and advance
+/// the cursor, diverging from a continuous client.
+///
+/// Cold client, first frontier reply trimmed to zero nodes (full naming log
+/// only). CreateTopic waits for its root. The first reply must leave the op
+/// `Waiting` and the cursor unset; the untrimmed retry supplies the root and
+/// reconstructs the continuous client's state.
+#[test]
+fn a_short_frontier_reply_with_a_newly_waiting_op_is_not_a_confirmation_round() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x71);
+    let root = hub.publish(&foreign(vec![], 40_000, "the root"));
+    hub.publish_op(create_topic(general, root, "general", 1_700_005_000_000));
+
+    // Continuous client: gets the root and the op in one stream.
+    let mut continuous = core_with(20);
+    continuous.sync(&hub).expect("continuous");
+    assert_eq!(
+        continuous
+            .linear_stream(SPACE, general)
+            .expect("stream")
+            .len(),
+        1,
+        "the continuous client has the topic"
+    );
+
+    // Cold client: the first frontier reply carries no nodes, only the log.
+    hub.state.borrow_mut().trim_frontier = Some(0);
+    let mut client = core_with(21);
+    let cut = FailOnFrontier {
+        inner: &hub,
+        calls: Cell::new(0),
+        fail_on: 2,
+    };
+    let error = client
+        .sync_space(&cut, SPACE)
+        .expect_err("the second reply was cut");
+    assert!(matches!(
+        error,
+        CoreError::Transport(TransportError::Unavailable(_))
+    ));
+
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor"),
+        None,
+        "a partial frontier round must not advance the cursor"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        1,
+        "the newly waiting op must stay Waiting, not be settled as permanent"
+    );
+    assert!(
+        !client
+            .cache()
+            .layer2(SPACE)
+            .expect("layer2")
+            .topics
+            .contains_key(&general),
+        "the topic cannot exist until its root arrives"
+    );
+
+    // The retry supplies the root (the trim seam fires once) and converges.
+    let result = client.sync(&hub).expect("retry");
+    assert!(
+        result.failures.is_empty(),
+        "the retry must converge: {:?}",
+        result.failures
+    );
+    assert_same_state(
+        &continuous,
+        &client,
+        &[general],
+        "short frontier waiting op",
+    );
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the cursor advances only once the exchange is complete"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the op applies once its root lands"
+    );
+    assert_eq!(
+        client.linear_stream(SPACE, general).expect("stream").len(),
+        1,
+        "the topic exists after convergence"
+    );
+}
+
+/// The reviewer's exact repro shape: no artificial cut, a single `sync()` on a
+/// cold client with a frontier reply trimmed to zero nodes. The trimmed round
+/// carries the naming log only; the next reply supplies the root. One call
+/// must converge on the continuous client's state and leave nothing waiting.
+#[test]
+fn a_single_short_frontier_sync_converges_when_the_root_is_in_the_next_reply() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x72);
+    let root = hub.publish(&foreign(vec![], 41_000, "the root"));
+    hub.publish_op(create_topic(general, root, "general", 1_700_005_100_000));
+
+    let mut continuous = core_with(22);
+    continuous.sync(&hub).expect("continuous");
+
+    hub.state.borrow_mut().trim_frontier = Some(0);
+    let mut cold = core_with(23);
+    let result = cold.sync(&hub).expect("frontier");
+    assert!(
+        result.failures.is_empty(),
+        "the short frontier must converge: {:?}",
+        result.failures
+    );
+    assert_eq!(result.spaces[0].path, SyncPath::FrontierDiff);
+    assert_same_state(&continuous, &cold, &[general], "cold short frontier");
+    assert_eq!(
+        cold.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the cursor advances once the exchange converged"
+    );
+    assert_eq!(
+        cold.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the op applied when its root arrived in the next reply"
+    );
+}
+
 #[test]
 fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
     let hub = FakeHub::new(5_000);
@@ -2395,4 +2565,237 @@ fn opening_a_topic_over_an_already_homed_root_reports_a_defect_rather_than_guess
         2,
         "both topics exist; the report is the defect, not a missing row"
     );
+}
+
+#[test]
+// r[verify req-dag-13]
+fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() {
+    // #134-5 (review round 6 item 1): two peers both Move reply `a` home,
+    // chaining on the same `prev_op_id`. A's clock is 60s fast so its
+    // `authored_at_ms` is LATER, but the Hub admitted A first (seq N) and B
+    // second (seq N+1) and its live graph ends with `a` in T2. A client that
+    // syncs the `seq` stream must derive the Hub's partition, not a
+    // timestamp-reordered one.
+    let hub = FakeHub::new(5_000);
+    let g = topic(0x71);
+    let t1 = topic(0x72);
+    let t2 = topic(0x73);
+    let g_root = hub.publish(&foreign(vec![], 1, "g root"));
+    hub.publish_op(create_topic(g, g_root, "g", 1_700_000_000_000));
+    let t1_root = hub.publish(&foreign(vec![], 2, "t1 root"));
+    hub.publish_op(create_topic(t1, t1_root, "t1", 1_700_000_001_000));
+    let t2_root = hub.publish(&foreign(vec![], 3, "t2 root"));
+    hub.publish_op(create_topic(t2, t2_root, "t2", 1_700_000_002_000));
+    let a = hub.publish(&foreign(vec![g_root], 4, "a reply"));
+    let head = hub
+        .frames()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::NamingOp(op) => Some(*op.op_id),
+            _ => None,
+        })
+        .next_back()
+        .expect("the t2 create op");
+    // A: fast clock (LATER authored_at_ms), admitted FIRST by the Hub.
+    let a_move = naming_op(
+        Some(head),
+        1_700_000_070_000,
+        NamingOpKind::Move {
+            tops: vec![a],
+            dest_topic: t1,
+        },
+    );
+    // B: honest clock (EARLIER authored_at_ms), admitted SECOND.
+    let b_move = naming_op(
+        Some(head),
+        1_700_000_010_000,
+        NamingOpKind::Move {
+            tops: vec![a],
+            dest_topic: t2,
+        },
+    );
+    hub.publish_op(a_move.clone());
+    hub.publish_op(b_move.clone());
+
+    // The active Hub's live graph: A applied at seq N, B at seq N+1.
+    let mut active = passband_dag::SpaceState::new();
+    for frame in hub.frames() {
+        match frame {
+            Frame::Node(wire) => {
+                let id = node_id(&wire.envelope);
+                active.nodes.insert(
+                    id,
+                    passband_dag::NodeHeader::topology(
+                        id,
+                        wire.envelope.parents.clone(),
+                        wire.envelope.kind,
+                        wire.envelope.authored_at_ms,
+                    ),
+                );
+            },
+            Frame::NamingOp(op) => {
+                passband_dag::apply_one(&mut active, &op).expect("hub seq order applies");
+            },
+            _ => {},
+        }
+    }
+    let hub_home = passband_dag::ownership::resolve(&active)
+        .home
+        .get(&a)
+        .copied()
+        .expect("a has a home");
+    assert_eq!(hub_home, t2, "the active Hub ended with `a` in T2");
+
+    // A fresh client syncs the Hub's ordered stream.
+    let mut client = core_with(77);
+    client.sync(&hub).expect("sync");
+    let client_home = client
+        .cache()
+        .ownership(SPACE)
+        .expect("ownership")
+        .home
+        .get(&a)
+        .copied();
+    assert_eq!(
+        client_home,
+        Some(hub_home),
+        "a client must derive the active Hub's partition from the ordered stream"
+    );
+
+    // A second client that missed the whole stream and replays it as one
+    // recorded FrameLog byte-matches the first.
+    let mut replayer = core_with(78);
+    let log = FrameLog {
+        space: Some(SPACE),
+        frames: hub.frames(),
+        cursor: Some(hub.cursor()),
+    };
+    replayer.replay(&log).expect("replay");
+    assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
+}
+
+#[test]
+fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
+    // #134-5 (review round 8 item 1): a supported two-log archive shape.
+    // Start with Y(`y`). First log: Create X(`x`) rooted at the withheld node
+    // `r`, Rename X->`z`, Rename Y->`x`. On the Hub's `seq` stream the order
+    // is Create X, Rename X->`z`, Rename Y->`x`, leaving X(`z`) + Y(`x`).
+    // A client that evaluates Rename Y->`x` before Create X can run takes `x`
+    // early, and when `r` finally arrives Create X permanently refuses with
+    // `DuplicateSlug`. The strict seq barrier holds every later op behind the
+    // first unresolved one, so the second log converges on the Hub's state.
+    let y_root = foreign(vec![], 1, "y root");
+    let y_root_id = node_id(&y_root.envelope);
+    let y = topic(0x81);
+    let x = topic(0x82);
+    let withheld_root = foreign(vec![], 2, "withheld r");
+    let withheld_id = node_id(&withheld_root.envelope);
+
+    // Continuous client: the full stream in Hub `seq` order.
+    let create_x = naming_op(
+        None,
+        1_700_000_100_000,
+        NamingOpKind::CreateTopic {
+            topic_id: x,
+            root: withheld_id,
+            slug: "x".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let rename_x = naming_op(
+        Some(*create_x.op_id),
+        1_700_000_101_000,
+        NamingOpKind::Rename {
+            topic_id: x,
+            slug: "z".to_owned(),
+        },
+    );
+    let rename_y = naming_op(
+        Some(*rename_x.op_id),
+        1_700_000_102_000,
+        NamingOpKind::Rename {
+            topic_id: y,
+            slug: "x".to_owned(),
+        },
+    );
+    let create_y = naming_op(
+        None,
+        1_700_000_000_000,
+        NamingOpKind::CreateTopic {
+            topic_id: y,
+            root: y_root_id,
+            slug: "y".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+
+    let mut continuous = core_with(91);
+    continuous.cache_mut().ingest_node(&y_root).expect("y root");
+    continuous
+        .cache_mut()
+        .ingest_node(&withheld_root)
+        .expect("withheld root");
+    for op in [&create_y, &create_x, &rename_x, &rename_y] {
+        continuous
+            .cache_mut()
+            .ingest_naming_op(op)
+            .expect("hub seq order");
+    }
+
+    // Two-log client: the first log has the three later ops but none of the
+    // nodes they need; the second log supplies `r` and `y`'s root.
+    let mut split = core_with(92);
+    let first = FrameLog {
+        space: Some(SPACE),
+        frames: vec![
+            Frame::Node(y_root.clone()),
+            Frame::NamingOp(create_y.clone()),
+            Frame::NamingOp(create_x.clone()),
+            Frame::NamingOp(rename_x.clone()),
+            Frame::NamingOp(rename_y.clone()),
+        ],
+        cursor: None,
+    };
+    let outcome = split.replay(&first).expect("first log");
+    assert_eq!(
+        outcome.naming_ops, 1,
+        "Create Y applies; the three ops behind the unresolved Create X wait"
+    );
+    assert_eq!(
+        split.cache().unapplied_op_count(SPACE).expect("count"),
+        3,
+        "Create X, Rename X and Rename Y all wait behind the barrier"
+    );
+    let state = split.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.topics.get(&y).map(|row| row.slug.as_str()),
+        Some("y"),
+        "Rename Y->x must NOT run before the earlier waiting Create X"
+    );
+
+    let second = FrameLog {
+        space: Some(SPACE),
+        frames: vec![Frame::Node(withheld_root.clone())],
+        cursor: None,
+    };
+    split.replay(&second).expect("second log");
+    let state = split.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.topics.get(&x).map(|row| row.slug.as_str()),
+        Some("z"),
+        "Create X then Rename X->z apply once r arrives"
+    );
+    assert_eq!(
+        state.topics.get(&y).map(|row| row.slug.as_str()),
+        Some("x"),
+        "Rename Y->x then applies against a slug Create X no longer holds"
+    );
+    assert_eq!(
+        split.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "nothing is left waiting"
+    );
+
+    // The split replay is byte-identical to the continuous client.
+    assert_same_state(&continuous, &split, &[x, y], "two-log replay");
 }

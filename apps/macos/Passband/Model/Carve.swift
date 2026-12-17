@@ -160,6 +160,41 @@ struct CarvePlan: Equatable {
             return false
         }
     }
+
+    /// The exact effect this plan promises, for core's commit-boundary check
+    /// (#134-5). Built from the previewed plan only; core compares it against
+    /// the live graph in the same locked step as the apply, so a node the
+    /// Preview never showed cannot be swept along.
+    func expectation(
+        verb: NamingVerb, topic: Data, destination: Data?
+    ) -> FfiApplyExpectation? {
+        switch verb {
+        case .name:
+            guard !wholeTopic else { return nil }
+            return .name(topic: topic, source: home, nodes: nodes)
+        case .move:
+            guard let destination else { return nil }
+            return .move(
+                destination: destination, source: home, nodes: nodes,
+                sourceConsumed: sourceConsumed
+            )
+        case .rename:
+            return .rename(topic: topic)
+        case .unname:
+            return nil
+        }
+    }
+
+    /// The commit expectation for a dissolve whose `DissolvePreview` showed
+    /// each leaving node's exact destination (#134-5).
+    static func dissolveExpectation(
+        topic: Data, homes: [Data: Data]
+    ) -> FfiApplyExpectation {
+        .unname(
+            topic: topic,
+            homes: homes.map { FfiNodeHomeTarget(node: $0.key, topic: $0.value) }
+        )
+    }
 }
 
 /// What a Preview answered, bound to the inputs it described.
@@ -292,17 +327,38 @@ struct DissolvePreview: Equatable {
     let destinations: [Data]
     /// Destination topic slugs, sorted, for human-readable display.
     let destinationSlugs: [String]
+    /// Exact destination Preview promised for every leaving node (#134-5), so
+    /// the commit expectation requires the live dissolve to land each node
+    /// where Preview showed.
+    let homes: [Data: Data]
 
     init(
         topic: Data, slug: String, members: [Data],
-        destinations: [Data] = [], destinationSlugs: [String] = []
+        destinations: [Data] = [], destinationSlugs: [String] = [],
+        homes: [Data: Data] = [:]
     ) {
         self.topic = topic
         self.slug = slug
         self.members = members
         self.destinations = destinations
         self.destinationSlugs = destinationSlugs
+        self.homes = homes
     }
+}
+
+/// The exact inputs a Preview was requested for (#134-4/#134-5).
+///
+/// Captured before the first `await`, compared after every await, and recorded
+/// onto the flow together — so a response for inputs the person has since
+/// changed is discarded instead of being recorded as though it described the
+/// new state.
+struct CarveRequest: Equatable {
+    let room: Data
+    let verb: NamingVerb
+    let tops: [Data]
+    let slug: String
+    let destination: Data?
+    let basis: RoomGraphBasis
 }
 
 /// Preview-before-Approve, as state rather than as view order.
@@ -354,6 +410,25 @@ struct CarveFlow: Equatable {
 
     /// Records a carve or move preview, binding it to the inputs, room, and
     /// graph revision it was computed for.
+    ///
+    /// The request is passed in whole (`CarveRequest`) rather than read from
+    /// `self`: the answer must describe the inputs the async call *started*
+    /// with, not whatever the person has since typed (#134-4).
+    mutating func record(
+        _ answer: CarvePreviewAnswer, request: CarveRequest
+    ) {
+        self.answer = answer
+        previewedTops = request.tops
+        previewedSlug = request.slug
+        previewedDestination = request.destination
+        previewedVerb = request.verb
+        previewedRoom = request.room
+        previewedBasis = request.basis
+        dissolve = nil
+    }
+
+    /// Records a carve or move preview for the flow's current state. Kept for
+    /// the pure-value tests that have no async request to race.
     mutating func record(
         _ answer: CarvePreviewAnswer, tops: [Data],
         room: Data? = nil, basis: RoomGraphBasis? = nil
@@ -475,6 +550,9 @@ struct CarveFlow: Equatable {
             return true
         case .move:
             guard let dest = destination, dest != plan.home else { return false }
+            // #134-4/#134-5: the plan must be for *this* destination, not just
+            // any destination — a response for X must never unlock a commit to Y.
+            guard plan.destination == dest else { return false }
             if let availableDestinations { return availableDestinations.contains(dest) }
             return true
         case .rename, .unname:
@@ -560,6 +638,12 @@ struct DepartureStub: Identifiable, Equatable {
 
 /// One run that left a dissolved topic, captured so Undo can verify each run's
 /// home and exact membership before restoring the topic (#134 finding 10).
+///
+/// The restoration request itself is no longer assembled in Swift: core
+/// captures it from the live state at the commit that removes the topic
+/// (`FfiNamingOutcome.applied.removedTopic`), so slug, lens, `original_origin`,
+/// `origins`, `merge_homes` and `move_ledger` provenance all come from the
+/// engine rather than a reconstruction here.
 struct DissolveRunPlan: Equatable {
     /// Topic this run returned to when the carved topic was dissolved.
     let destination: Data
@@ -575,25 +659,23 @@ struct DissolveRunPlan: Equatable {
 /// Every verb carries a verified inverse:
 /// - `Name` → `Unname` of the created topic.
 /// - `Move` (source survived) → `Move` back to the source topic.
-/// - `Move` (emptied carved source deleted) → `Name` recreating that exact
-///   source `TopicId` and slug after verifying the run has not changed (#134 #7).
+/// - `Move` (emptied carved source deleted) → verified restoration of that
+///   exact topic, using the `FfiRestoreRequest` core captured when the
+///   consuming op ran (#134 #7).
 /// - `Rename` → `Rename` back to the previous slug.
-/// - `Unname` → verified restoration of the exact `TopicId`, slug, and every
-///   run (including multi-source runs), refused with zero mutation if any
-///   intervening edit changed a run's membership or home (#134 #10).
+/// - `Unname` → verified restoration from the `FfiRestoreRequest` core
+///   captured when the dissolve ran (#134 #10).
 enum UndoPlan: Equatable {
     case unname(topic: Data)
     case move(tops: [Data], destination: Data)
-    case recreateMovedTopic(topic: Data, tops: [Data], slug: String, expectedNodes: [Data])
-    case restoreDissolved(topic: Data, slug: String, runs: [DissolveRunPlan], expectedNodes: [Data])
+    case restore(removed: FfiRestoreRequest, slug: String)
     case rename(topic: Data, slug: String)
 
     var title: String {
         switch self {
         case .unname: "Undo dissolves the new topic"
         case .move: "Undo moves the run back"
-        case let .recreateMovedTopic(_, _, slug, _): "Undo restores #\(slug)"
-        case let .restoreDissolved(_, slug, _, _): "Undo restores #\(slug)"
+        case let .restore(_, slug): "Undo restores #\(slug)"
         case .rename: "Undo restores the old name"
         }
     }

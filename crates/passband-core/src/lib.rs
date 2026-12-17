@@ -27,9 +27,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use passband_dag::Dag;
 use passband_dag::ownership::{Ownership, resolve};
 use passband_dag::state::{NodeHeader, SpaceState};
-use passband_dag::{Dag, replay};
 use passband_proto::{
     LensKind, MoveEntry, Node, NodeId, SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor,
     Topic, TopicId,
@@ -52,8 +52,8 @@ pub mod wire;
 uniffi::setup_scaffolding!("passband_core");
 
 pub use engine::{
-    Ack, Core, Draft, EntryStatus, Environment, FlushReport, NodeSigner, SpaceSync, SyncPath,
-    SyncResult, SystemEnvironment, TimelineEntry,
+    Ack, AppliedNaming, ApplyExpectation, Core, Draft, EntryStatus, Environment, FlushReport,
+    NodeSigner, RestoreOutcome, SpaceSync, SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
 };
 pub use error::CoreError;
 pub use outbox::PendingWrite;
@@ -84,8 +84,10 @@ pub enum Ingest {
     Inserted,
     /// The object was already stored; nothing changed (idempotent replay).
     AlreadyPresent,
-    /// A naming op verified but no longer applies to the current state
-    /// (RFC 001 §3.6), so the partition is unchanged.
+    /// A naming op was newly stored but did not (yet) change Layer 2: it is
+    /// waiting for a prerequisite node, or it verified and no longer applies
+    /// to the current state (RFC 001 §3.6). Never returned for a row the cache
+    /// already held — that is [`Ingest::AlreadyPresent`].
     Skipped,
 }
 
@@ -98,6 +100,42 @@ pub struct Layer2Snapshot {
     pub merge_homes: BTreeMap<NodeId, NodeId>,
     /// Move ledger rows, oldest first.
     pub move_ledger: Vec<MoveEntry>,
+}
+
+/// One stored naming op with its persisted status: `(op_id, body, status)`.
+type StoredOp = ([u8; 32], SignedNamingOp, NamingStatus);
+
+/// Whether a stored naming op is reflected in Layer 2.
+///
+/// The old two-state `applied` column could not tell "waiting for a node"
+/// apart from "deterministically effect-free / permanently skipped", so a
+/// retry could time-travel an old same-slug `Rename` past later history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamingStatus {
+    /// Stored but its prerequisite (a node or topic) is missing; retried.
+    Waiting = 0,
+    /// Applied and reflected in Layer 2.
+    Applied = 1,
+    /// Legitimately effect-free (`Ok(false)`) or permanently skipped; never
+    /// retried.
+    Settled = 2,
+}
+
+impl NamingStatus {
+    fn from_code(code: i64) -> Result<Self, CoreError> {
+        match code {
+            0 => Ok(Self::Waiting),
+            1 => Ok(Self::Applied),
+            2 => Ok(Self::Settled),
+            _ => Err(CoreError::Corrupt(
+                "naming op status out of range".to_owned(),
+            )),
+        }
+    }
+
+    fn code(self) -> i64 {
+        self as i64
+    }
 }
 
 /// Everything the cache holds for one Space, as stored bytes.
@@ -219,6 +257,42 @@ impl SpaceCache {
             Err(error) => {
                 self.conn
                     .execute_batch("ROLLBACK TO passband_batch; RELEASE passband_batch")?;
+                Err(error)
+            },
+        }
+    }
+
+    /// Runs `f` in one IMMEDIATE database transaction: the write lock is
+    /// taken before the first statement, every write inside commits together,
+    /// and any error rolls the whole unit back.
+    ///
+    /// Unlike [`Self::atomically`], a deferred savepoint cannot stop another
+    /// handle on the same database from committing between a check and the
+    /// write that follows it. `BEGIN IMMEDIATE` takes the write lock up front,
+    /// so another handle's write blocks (or fails `SQLITE_BUSY`) until this
+    /// transaction ends. When a transaction/savepoint is already open, this
+    /// nests as one instead of failing to start a transaction.
+    ///
+    /// # Errors
+    /// Whatever `f` returns (after rolling back), or [`CoreError::Sqlite`].
+    pub fn immediately<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if !self.conn.is_autocommit() {
+            return self.atomically(f);
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(error.into())
+                },
+            },
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             },
         }
@@ -514,9 +588,38 @@ impl SpaceCache {
     /// Applies one already-verified naming op and persists the resulting Layer 2
     /// rows.
     ///
-    /// The op is replayed through [`passband_dag::replay`], so one whose
-    /// preconditions are gone is *skipped* rather than corrupting the partition
-    /// (RFC 001 §3.6). Applying the same op twice is a no-op.
+    /// The op is applied through the single pure transition
+    /// [`passband_dag::apply_one`] — the same code path a live write and a
+    /// post-hoc whole-log replay run (`REQ-DAG-13`) — against the *current*
+    /// stored Layer 2 rows, in the order the Hub's `seq` stream delivered it
+    /// (RFC 001 §3.6: "total order is fixed by space seq"). No stored op is
+    /// re-run, so:
+    ///
+    /// * a client never reorders a live, Hub-sequenced stream by timestamp
+    ///   (a racing `Move` whose author's clock is skewed still applies in the
+    ///   Hub's order, matching the active Hub's partition), and
+    /// * a historical `Move` keeps the `MoveEntry.node_ids` it recorded at the
+    ///   time: replies that arrived later never join an old move's ledger row,
+    ///   even on a cache upgraded from a schema with no watermarks.
+    ///
+    /// Post-hoc recovery ordering (topological/timestamp, for a union of
+    /// caches without a `seq` stream) lives in [`passband_dag::replay`], not
+    /// here. A row's status is one of:
+    ///
+    /// * `0` — **waiting** for a prerequisite node (`UnknownNode`), so it is
+    ///   retried, in stored order, when more nodes arrive;
+    /// * `1` — **applied** and reflected in Layer 2;
+    /// * `2` — **settled**: either legitimately effect-free (`Ok(false)`, e.g.
+    ///   renaming a topic to the slug it already has) or permanently skipped (a
+    ///   refusal later arrivals cannot undo — every refusal but `UnknownNode`,
+    ///   including `UnknownTopic`, which the Hub's recovery replay skips and no
+    ///   later node can resolve). A waiting `UnknownNode` op in a **complete**
+    ///   Hub-sequenced stream is settled too (see
+    ///   [`SpaceCache::settle_terminal_waiting_ops`]): the client already holds
+    ///   every node the Hub has up to that cursor, so a node it still cannot
+    ///   see is one the Hub skipped the op for, not one still in flight.
+    ///   Settled rows are never retried, so an old effect-free op can never
+    ///   time-travel past later history and rewrite the partition.
     ///
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
@@ -525,43 +628,90 @@ impl SpaceCache {
         if self.visibility(op.space_id)?.is_none() {
             return Err(CoreError::UnknownSpace(op.space_id));
         }
-        if let Some(applied) = self.naming_op_applied(op.space_id, *op.op_id)? {
-            // Stored: already applied is a duplicate; stored-but-not-applied
-            // is an op that arrived before its node and gets another chance.
-            if applied {
-                return Ok(Ingest::AlreadyPresent);
-            }
-            return Ok(if self.replay_naming_log(op.space_id)? > 0 {
-                Ingest::Inserted
-            } else {
-                Ingest::Skipped
-            });
+        if let Some(status) = self.naming_op_status(op.space_id, *op.op_id)? {
+            return match status {
+                NamingStatus::Applied | NamingStatus::Settled => Ok(Ingest::AlreadyPresent),
+                // Stored but waiting for a prerequisite: a new node may have
+                // made it applicable, so retry the waiting set in stored order
+                // rather than dropping the arrival. Nothing newly stored means
+                // this re-delivery is a duplicate, not new information — the
+                // frontier loop relies on that to tell a confirmation round
+                // from a round that carried a row it had never seen.
+                NamingStatus::Waiting => Ok(if self.retry_waiting_ops(op.space_id, false)? > 0 {
+                    Ingest::Inserted
+                } else {
+                    Ingest::AlreadyPresent
+                }),
+            };
         }
-        let mut log = self.naming_ops(op.space_id)?;
+        // Strict seq barrier (#134-5, review round 8): the log is one
+        // Hub-sequenced stream, so an op can only be evaluated once every
+        // earlier stored op has resolved. Evaluating it against an incomplete
+        // Layer 2 takes it down a path the Hub never took — e.g. taking a slug
+        // an earlier waiting CreateTopic would have held first — and turns a
+        // temporary prerequisite gap into a permanently settled refusal that no
+        // later arrival can correct. Store it `Waiting`; `retry_waiting_ops`
+        // walks the stream in stored order and stops at the first op still
+        // missing a prerequisite.
+        if self.has_waiting_ops(op.space_id)? {
+            let tx = self.conn.savepoint()?;
+            Self::store_naming_op(&tx, op, NamingStatus::Waiting)?;
+            tx.commit()?;
+            return Ok(Ingest::Skipped);
+        }
         let mut state = self.space_state(op.space_id)?;
-        log.push(op.clone());
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
-        let applied = report.applied.contains(&op.op_id);
-
+        // `has_waiting_ops` is false here, so no stored op can still create a
+        // topic for this one: a missing *node* is a temporary archive gap and
+        // waits, a missing *topic* is a refusal nothing in the stream can undo
+        // (the Hub's recovery replay skips such an op, RFC 001 §3.6) and
+        // settles rather than wedging every op behind it.
+        let status = match passband_dag::apply_one(&mut state, op) {
+            Ok(true) => NamingStatus::Applied,
+            // Legitimately effect-free (`Ok(false)`), or a refusal later
+            // arrivals cannot undo: settled, never retried.
+            Ok(false) => NamingStatus::Settled,
+            // Waiting for a prerequisite node: stored so a later arrival can
+            // give it a retry, but Layer 2 is untouched.
+            Err(passband_proto::RefusalCode::UnknownNode { .. }) => NamingStatus::Waiting,
+            Err(_) => NamingStatus::Settled,
+        };
+        // One savepoint covers the op row and the Layer 2 rows it produced: a
+        // crash leaves either both or neither, never an Applied row whose
+        // partition is stale.
         let tx = self.conn.savepoint()?;
-        tx.execute(
-            "INSERT INTO naming_ops (space_id, op_id, body, applied) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                op.space_id.0.as_slice(),
-                op.op_id.as_slice(),
-                passband_proto::canonical_cbor(op),
-                i64::from(applied),
-            ],
-        )?;
-        if applied {
+        Self::store_naming_op(&tx, op, status)?;
+        if status == NamingStatus::Applied {
             write_layer2(&tx, op.space_id, &state)?;
         }
         tx.commit()?;
-        Ok(if applied {
+        Ok(if status == NamingStatus::Applied {
             Ingest::Inserted
         } else {
             Ingest::Skipped
         })
+    }
+
+    /// Writes (or updates) `op`'s row with `status`, mirroring it into the
+    /// legacy `applied` column. Does not touch Layer 2.
+    fn store_naming_op(
+        tx: &rusqlite::Savepoint<'_>,
+        op: &SignedNamingOp,
+        status: NamingStatus,
+    ) -> Result<(), CoreError> {
+        tx.execute(
+            "INSERT INTO naming_ops (space_id, op_id, body, applied, status)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(space_id, op_id) DO UPDATE SET status = excluded.status,
+                 applied = excluded.applied",
+            params![
+                op.space_id.0.as_slice(),
+                op.op_id.as_slice(),
+                passband_proto::canonical_cbor(op),
+                i64::from(status != NamingStatus::Waiting),
+                status.code(),
+            ],
+        )?;
+        Ok(())
     }
 
     /// The Layer 2 rows for a Space, with every topic's `leaves` derived from
@@ -653,10 +803,7 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
-        let mut state = SpaceState::new();
-        for header in self.headers(space)? {
-            state.nodes.insert(header.node_id, header);
-        }
+        let mut state = self.baseline_state(space)?;
         state.topics = read_topics(&self.conn, space)?;
         state.merge_homes = read_merge_homes(&self.conn, space)?;
         state.move_ledger = read_move_ledger(&self.conn, space)?;
@@ -677,6 +824,23 @@ impl SpaceCache {
             if let Some(topic) = state.topics.get_mut(&id) {
                 topic.leaves = set.into();
             }
+        }
+        Ok(state)
+    }
+
+    /// Layer 1 only: every cached header of a Space with no Layer 2 rows.
+    ///
+    /// This is the baseline a post-hoc whole-log replay starts from
+    /// (`REQ-DAG-13`, [`passband_dag::replay`]): a union of caches without an
+    /// unbroken `seq` stream rebuilds Layer 2 from headers plus the verified
+    /// naming log, never from the stored partition it is meant to derive.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
+    fn baseline_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = SpaceState::new();
+        for header in self.headers(space)? {
+            state.nodes.insert(header.node_id, header);
         }
         Ok(state)
     }
@@ -769,9 +933,32 @@ impl SpaceCache {
     /// `true` when anything changed.
     ///
     /// # Errors
-    /// Returns [`CoreError`] on a failed replay or write.
+    /// Returns [`CoreError`] on a failed read or write.
     pub fn retry_unapplied_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        self.replay_naming_log(space)
+        self.retry_waiting_ops(space, false)
+    }
+
+    /// Settles `Waiting` ops whose prerequisite node is provably absent, after
+    /// the client has ingested a **complete** Hub-sequenced stream (a delta
+    /// batch up to a cursor, or a converged frontier diff).
+    ///
+    /// A client that has applied every frame the Hub had up to the cursor
+    /// holds every node the Hub holds. So an op that still refuses
+    /// `UnknownNode` at that point references a node the Hub does not have
+    /// either — the Hub's recovery replay skipped that op too (RFC 001 §3.6),
+    /// yet still sequenced it. Settling it and walking on (rather than
+    /// holding the strict barrier forever) is what makes the client converge
+    /// on the Hub's state instead of wedging every later naming op and local
+    /// action behind a refusal nothing can clear.
+    ///
+    /// This is *not* the temporary two-log archive case: a cursorless archive
+    /// log keeps `UnknownNode` ops `Waiting` (`retry_unapplied_ops`) because a
+    /// later log can still supply the node.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on a failed read or write.
+    pub(crate) fn settle_terminal_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        self.retry_waiting_ops(space, true)
     }
 
     /// Drops an acknowledged draft, returning `true` when a row was removed.
@@ -871,88 +1058,160 @@ impl SpaceCache {
         Ok(out)
     }
 
-    /// `Some(true)` when the op is stored and applied, `Some(false)` when it is
-    /// stored but its node had not arrived yet, `None` when it is new.
-    fn naming_op_applied(
+    /// The stored status of one naming op, or `None` when it is new.
+    fn naming_op_status(
         &self,
         space: SpaceId,
         op_id: [u8; 32],
-    ) -> Result<Option<bool>, CoreError> {
+    ) -> Result<Option<NamingStatus>, CoreError> {
         let row: Option<i64> = self
             .conn
             .query_row(
-                "SELECT applied FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
+                "SELECT status FROM naming_ops WHERE space_id = ?1 AND op_id = ?2",
                 params![space.0.as_slice(), op_id.as_slice()],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(row.map(|applied| applied != 0))
+        row.map(NamingStatus::from_code).transpose()
     }
 
-    /// Replays the whole naming log and rewrites Layer 2 if any stored op can
-    /// now apply.
-    ///
-    /// An op is stored before its effect (a crash-free archive, a frontier
-    /// diff that sent the log first), so an op that arrived ahead of its node
-    /// must not be lost. Replay is idempotent by `op_id`, so re-running the
-    /// log costs one pass and converges.
-    ///
-    /// How many ops are stored but not yet reflected in Layer 2.
+    /// How many ops are stored but not yet reflected in Layer 2 (still
+    /// `Waiting` for a prerequisite node or topic).
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn unapplied_op_count(&self, space: SpaceId) -> Result<u64, CoreError> {
         let count: i64 = self.conn.query_row(
-            "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND applied = 0",
+            "SELECT count(*) FROM naming_ops WHERE space_id = ?1 AND status = 0",
             params![space.0.as_slice()],
             |row| row.get(0),
         )?;
         u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
     }
 
-    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        let log = self.naming_ops(space)?;
-        let waiting = self.unapplied_ops(space)?;
-        let mut state = self.space_state(space)?;
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
-        let applied: Vec<[u8; 32]> = waiting
+    /// Whether this Space's stored naming log has an op still `Waiting` for a
+    /// prerequisite. When it does, the strict seq barrier holds later ops too.
+    pub(crate) fn has_waiting_ops(&self, space: SpaceId) -> Result<bool, CoreError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM naming_ops WHERE space_id = ?1 AND status = 0 LIMIT 1",
+                params![space.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Retries `Waiting` ops in stored (Hub `seq`) order against the live
+    /// Layer 2 state, returning how many newly applied.
+    ///
+    /// Only ops that have never taken effect are retried, and each runs
+    /// exactly once against the current state — a settled op (effect-free or
+    /// permanently refused) is never revisited, so an old same-slug `Rename`
+    /// can never time-travel past a later one, and applied history is never
+    /// re-executed over replies that arrived after it.
+    ///
+    /// Strict seq barrier: the walk stops at the first op still waiting for
+    /// its prerequisite node. Every later op in the stream stays `Waiting`
+    /// behind it, because evaluating it now would be evaluating it against a
+    /// Layer 2 the Hub had already advanced past. A refusal other than
+    /// `UnknownNode` (including `UnknownTopic`) has no arriving node that can
+    /// resolve it — the Hub's recovery replay skips it — so it settles and the
+    /// walk continues rather than wedging the stream behind it.
+    ///
+    /// When `complete` is true the caller has ingested a complete Hub-sequenced
+    /// stream (see [`Self::settle_terminal_waiting_ops`]): a missing node is
+    /// then permanent, so an `UnknownNode` op settles and the walk continues
+    /// instead of stopping at the barrier. With `complete` false (a partial or
+    /// cursorless archive log) the missing node may still arrive, so the walk
+    /// stops at the first `UnknownNode` op.
+    fn retry_waiting_ops(&mut self, space: SpaceId, complete: bool) -> Result<u64, CoreError> {
+        let ops = self.naming_ops_with_status(space)?;
+        let waiting: Vec<&SignedNamingOp> = ops
             .iter()
-            .filter(|id| report.applied.contains(*id))
-            .copied()
+            .filter(|(_, _, status)| *status == NamingStatus::Waiting)
+            .map(|(_, op, _)| op)
             .collect();
-        if applied.is_empty() {
+        if waiting.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.space_state(space)?;
+        let mut applied = 0_u64;
+        let mut outcomes: Vec<(&SignedNamingOp, NamingStatus)> = Vec::new();
+        for op in waiting {
+            let next = match passband_dag::apply_one(&mut state, op) {
+                Ok(true) => NamingStatus::Applied,
+                Ok(false) => NamingStatus::Settled,
+                Err(passband_proto::RefusalCode::UnknownNode { .. }) if complete => {
+                    // The stream is complete up to the Hub's cursor: this node
+                    // is not on its way. The Hub skipped this op in recovery
+                    // replay and still sequenced it, so settle it and keep
+                    // walking so later ops converge on the Hub's state.
+                    NamingStatus::Settled
+                },
+                Err(passband_proto::RefusalCode::UnknownNode { .. }) => {
+                    // Barrier: this op is still missing its prerequisite node,
+                    // so every later op must wait behind it rather than run
+                    // against a Layer 2 the Hub had already moved past.
+                    break;
+                },
+                // A missing topic has no node that can arrive to resolve it:
+                // the Hub's recovery replay skips such an op (RFC 001 §3.6),
+                // and holding the barrier here would wedge every later op in
+                // the stream behind a refusal that can never clear. Settle it
+                // and continue so the client converges on the Hub's log.
+                Err(_) => NamingStatus::Settled,
+            };
+            if next == NamingStatus::Applied {
+                applied += 1;
+            }
+            outcomes.push((op, next));
+        }
+        if outcomes.is_empty() {
             return Ok(0);
         }
         let tx = self.conn.savepoint()?;
         write_layer2(&tx, space, &state)?;
-        for op_id in &applied {
-            tx.execute(
-                "UPDATE naming_ops SET applied = 1 WHERE space_id = ?1 AND op_id = ?2",
-                params![space.0.as_slice(), op_id.as_slice()],
-            )?;
+        for (op, status) in &outcomes {
+            Self::store_naming_op(&tx, op, *status)?;
         }
         tx.commit()?;
-        Ok(u64::try_from(applied.len()).unwrap_or(u64::MAX))
+        Ok(applied)
     }
 
-    /// Op ids stored but not yet reflected in the layer 2 tables.
-    fn unapplied_ops(&self, space: SpaceId) -> Result<Vec<[u8; 32]>, CoreError> {
+    /// Every stored naming op in stored (arrival / Hub `seq`) order with its
+    /// persisted status.
+    fn naming_ops_with_status(&self, space: SpaceId) -> Result<Vec<StoredOp>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT op_id FROM naming_ops WHERE space_id = ?1 AND applied = 0 ORDER BY rowid",
+            "SELECT op_id, body, status FROM naming_ops
+             WHERE space_id = ?1 ORDER BY rowid",
         )?;
-        let rows = stmt.query_map(params![space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let id: [u8; 32] = row?
+            let (id, body, status) = row?;
+            let id: [u8; 32] = id
                 .as_slice()
                 .try_into()
                 .map_err(|_| CoreError::Corrupt("op id is not 32 bytes".to_owned()))?;
-            out.push(id);
+            out.push((
+                id,
+                passband_proto::canonical_decode(&body)?,
+                NamingStatus::from_code(status)?,
+            ));
         }
         Ok(out)
     }
 
-    /// The `op_id` of the most recently applied naming op in `space`, if any.
+    /// The `op_id` of the most recently stored naming op that is not waiting
+    /// for a prerequisite, if any.
     ///
     /// Local naming ops chain `prev_op_id` onto this head so rapid sequences
     /// (including same-millisecond `Undo` that restores the same `TopicId` and
@@ -966,7 +1225,7 @@ impl SpaceCache {
             .conn
             .query_row(
                 "SELECT op_id FROM naming_ops
-                 WHERE space_id = ?1 AND applied = 1
+                 WHERE space_id = ?1 AND status != 0
                  ORDER BY rowid DESC LIMIT 1",
                 params![space.0.as_slice()],
                 |row| row.get(0),
@@ -982,18 +1241,6 @@ impl SpaceCache {
             },
             None => Ok(None),
         }
-    }
-
-    fn naming_ops(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, CoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT body FROM naming_ops WHERE space_id = ?1 ORDER BY rowid")?;
-        let rows = stmt.query_map(params![space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(passband_proto::canonical_decode(&row?)?);
-        }
-        Ok(out)
     }
 
     fn has_node(&self, space: SpaceId, node: NodeId) -> Result<bool, CoreError> {
@@ -1164,14 +1411,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             UNIQUE (space_id, author_id, client_nonce)
         );
 
-        -- `applied` is 0 while an op is stored but its effect is not in the
-        -- layer 2 tables: it arrived before the node it names. Such an op is
-        -- retried, never silently forgotten.
+        -- `status` is 0 while an op waits for its node, 1 once applied, and 2
+        -- once settled (effect-free or permanently refused, never retried).
         CREATE TABLE IF NOT EXISTS naming_ops (
-            space_id BLOB    NOT NULL REFERENCES spaces (space_id),
-            op_id    BLOB    NOT NULL CHECK (length(op_id) = 32),
-            body     BLOB    NOT NULL,
-            applied  INTEGER NOT NULL DEFAULT 1,
+            space_id       BLOB    NOT NULL REFERENCES spaces (space_id),
+            op_id          BLOB    NOT NULL CHECK (length(op_id) = 32),
+            body           BLOB    NOT NULL,
+            applied        INTEGER NOT NULL DEFAULT 1,
+            status         INTEGER NOT NULL DEFAULT 1,
             PRIMARY KEY (space_id, op_id)
         );
 
@@ -1220,6 +1467,20 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
     if !present {
         conn.execute_batch("ALTER TABLE naming_ops ADD COLUMN applied INTEGER NOT NULL DEFAULT 1")?;
     }
+    let has_status: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('naming_ops') WHERE name = 'status'")?
+        .exists([])?;
+    if !has_status {
+        conn.execute_batch(
+            "ALTER TABLE naming_ops ADD COLUMN status INTEGER NOT NULL DEFAULT 1;
+             UPDATE naming_ops SET status = 0 WHERE applied = 0;",
+        )?;
+    }
+    // A cache that briefly carried the retracted `node_watermark` column keeps
+    // it (SQLite cannot drop a column without rebuilding the table); no code
+    // reads or writes it. Every stored op is applied exactly once against the
+    // live partition, in Hub `seq` order, so no watermark is needed to keep a
+    // historical `Move` from sweeping later replies.
     Ok(())
 }
 
