@@ -84,8 +84,10 @@ pub enum Ingest {
     Inserted,
     /// The object was already stored; nothing changed (idempotent replay).
     AlreadyPresent,
-    /// A naming op verified but no longer applies to the current state
-    /// (RFC 001 §3.6), so the partition is unchanged.
+    /// A naming op was newly stored but did not (yet) change Layer 2: it is
+    /// waiting for a prerequisite node, or it verified and no longer applies
+    /// to the current state (RFC 001 §3.6). Never returned for a row the cache
+    /// already held — that is [`Ingest::AlreadyPresent`].
     Skipped,
 }
 
@@ -631,11 +633,14 @@ impl SpaceCache {
                 NamingStatus::Applied | NamingStatus::Settled => Ok(Ingest::AlreadyPresent),
                 // Stored but waiting for a prerequisite: a new node may have
                 // made it applicable, so retry the waiting set in stored order
-                // rather than dropping the arrival.
+                // rather than dropping the arrival. Nothing newly stored means
+                // this re-delivery is a duplicate, not new information — the
+                // frontier loop relies on that to tell a confirmation round
+                // from a round that carried a row it had never seen.
                 NamingStatus::Waiting => Ok(if self.retry_waiting_ops(op.space_id, false)? > 0 {
                     Ingest::Inserted
                 } else {
-                    Ingest::Skipped
+                    Ingest::AlreadyPresent
                 }),
             };
         }

@@ -793,6 +793,176 @@ fn a_short_frontier_reply_never_advances_the_cursor_past_what_it_delivered() {
     );
 }
 
+/// A transport that fails a chosen `frontier` call, so a test can stop a
+/// multi-round frontier exchange after round one and inspect what the client
+/// persisted between rounds.
+struct FailOnFrontier<'a> {
+    inner: &'a FakeHub,
+    calls: Cell<usize>,
+    fail_on: usize,
+}
+
+impl HubTransport for FailOnFrontier<'_> {
+    fn plan_sync(
+        &self,
+        space: SpaceId,
+        cursor: Option<StreamCursor>,
+    ) -> Result<SyncReply, TransportError> {
+        self.inner.plan_sync(space, cursor)
+    }
+
+    fn frontier(
+        &self,
+        space: SpaceId,
+        request: &FrontierRequest,
+    ) -> Result<FrontierReply, TransportError> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if call == self.fail_on {
+            return Err(TransportError::Unavailable(
+                "the exchange was cut between frontier replies".to_owned(),
+            ));
+        }
+        self.inner.frontier(space, request)
+    }
+
+    fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+        self.inner.submit(post)
+    }
+}
+
+/// #134-5 (review round 11): a short frontier reply whose only new row is an
+/// op waiting on its root must NOT be treated as the "nothing new" round that
+/// ends the exchange. The reply carried a brand-new `Waiting` row; its root
+/// can be in the very next reply. Ending the loop there and running the
+/// terminal settle would discard the temporary gap permanently and advance
+/// the cursor, diverging from a continuous client.
+///
+/// Cold client, first frontier reply trimmed to zero nodes (full naming log
+/// only). CreateTopic waits for its root. The first reply must leave the op
+/// `Waiting` and the cursor unset; the untrimmed retry supplies the root and
+/// reconstructs the continuous client's state.
+#[test]
+fn a_short_frontier_reply_with_a_newly_waiting_op_is_not_a_confirmation_round() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x71);
+    let root = hub.publish(&foreign(vec![], 40_000, "the root"));
+    hub.publish_op(create_topic(general, root, "general", 1_700_005_000_000));
+
+    // Continuous client: gets the root and the op in one stream.
+    let mut continuous = core_with(20);
+    continuous.sync(&hub).expect("continuous");
+    assert_eq!(
+        continuous
+            .linear_stream(SPACE, general)
+            .expect("stream")
+            .len(),
+        1,
+        "the continuous client has the topic"
+    );
+
+    // Cold client: the first frontier reply carries no nodes, only the log.
+    hub.state.borrow_mut().trim_frontier = Some(0);
+    let mut client = core_with(21);
+    let cut = FailOnFrontier {
+        inner: &hub,
+        calls: Cell::new(0),
+        fail_on: 2,
+    };
+    let error = client
+        .sync_space(&cut, SPACE)
+        .expect_err("the second reply was cut");
+    assert!(matches!(
+        error,
+        CoreError::Transport(TransportError::Unavailable(_))
+    ));
+
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor"),
+        None,
+        "a partial frontier round must not advance the cursor"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        1,
+        "the newly waiting op must stay Waiting, not be settled as permanent"
+    );
+    assert!(
+        !client
+            .cache()
+            .layer2(SPACE)
+            .expect("layer2")
+            .topics
+            .contains_key(&general),
+        "the topic cannot exist until its root arrives"
+    );
+
+    // The retry supplies the root (the trim seam fires once) and converges.
+    let result = client.sync(&hub).expect("retry");
+    assert!(
+        result.failures.is_empty(),
+        "the retry must converge: {:?}",
+        result.failures
+    );
+    assert_same_state(
+        &continuous,
+        &client,
+        &[general],
+        "short frontier waiting op",
+    );
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the cursor advances only once the exchange is complete"
+    );
+    assert_eq!(
+        client.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the op applies once its root lands"
+    );
+    assert_eq!(
+        client.linear_stream(SPACE, general).expect("stream").len(),
+        1,
+        "the topic exists after convergence"
+    );
+}
+
+/// The reviewer's exact repro shape: no artificial cut, a single `sync()` on a
+/// cold client with a frontier reply trimmed to zero nodes. The trimmed round
+/// carries the naming log only; the next reply supplies the root. One call
+/// must converge on the continuous client's state and leave nothing waiting.
+#[test]
+fn a_single_short_frontier_sync_converges_when_the_root_is_in_the_next_reply() {
+    let hub = FakeHub::new(5_000);
+    let general = topic(0x72);
+    let root = hub.publish(&foreign(vec![], 41_000, "the root"));
+    hub.publish_op(create_topic(general, root, "general", 1_700_005_100_000));
+
+    let mut continuous = core_with(22);
+    continuous.sync(&hub).expect("continuous");
+
+    hub.state.borrow_mut().trim_frontier = Some(0);
+    let mut cold = core_with(23);
+    let result = cold.sync(&hub).expect("frontier");
+    assert!(
+        result.failures.is_empty(),
+        "the short frontier must converge: {:?}",
+        result.failures
+    );
+    assert_eq!(result.spaces[0].path, SyncPath::FrontierDiff);
+    assert_same_state(&continuous, &cold, &[general], "cold short frontier");
+    assert_eq!(
+        cold.cache().cursor(SPACE).expect("cursor"),
+        Some(hub.cursor()),
+        "the cursor advances once the exchange converged"
+    );
+    assert_eq!(
+        cold.cache().unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the op applied when its root arrived in the next reply"
+    );
+}
+
 #[test]
 fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
     let hub = FakeHub::new(5_000);

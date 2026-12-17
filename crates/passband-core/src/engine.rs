@@ -1382,8 +1382,17 @@ impl Core {
                     // named into a topic) which we already mirror. "Nothing
                     // new" — not "nothing sent" — is what ends the exchange,
                     // otherwise the loop could never converge.
-                    let progress = applied.nodes + applied.naming_ops;
-                    let shrunk = applied.duplicates + applied.skipped_ops;
+                    //
+                    // "Nothing new" means *no row was newly stored*: a
+                    // `Skipped` op is a brand-new row this reply carried (an
+                    // `UnknownNode` op that waits for its root, round 11),
+                    // not a confirmation round. Its root may be in the next
+                    // reply of a partial frontier exchange, so treating it as
+                    // "nothing new" would break the loop early and settle a
+                    // temporary gap permanently. Only `duplicates` (rows
+                    // already mirrored) means the reply taught us nothing.
+                    let progress = applied.nodes + applied.naming_ops + applied.skipped_ops;
+                    let shrunk = applied.duplicates;
                     merge_outcome(&mut outcome, applied);
                     if progress == 0 && shrunk > 0 {
                         break;

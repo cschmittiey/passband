@@ -27,7 +27,10 @@ pub struct SyncOutcome {
     pub naming_ops: usize,
     /// Objects that were already present (replayed or duplicated).
     pub duplicates: usize,
-    /// Naming ops that verified but no longer applied (RFC 001 §3.6).
+    /// Naming ops newly stored that did not change Layer 2 (waiting on a
+    /// prerequisite, or effect-free / permanently refused) — see
+    /// [`crate::Ingest::Skipped`]. A re-delivered row counts as a duplicate,
+    /// not a skip.
     pub skipped_ops: usize,
     /// Cursor after the last applied frame, when the log carried one.
     pub cursor: Option<StreamCursor>,
