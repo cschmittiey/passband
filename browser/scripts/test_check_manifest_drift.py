@@ -739,6 +739,171 @@ fn uses_native_only_crates() {
             "other-widgets",
         )
 
+    def test_ordinary_browser_dependency_covers_native_dev_only_defaults_both_directions(self) -> None:
+        """Round-3: ordinary coverage must compare effective defaults for equality."""
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        native = NATIVE_MANIFEST.replace(
+            'getrandom = "0.3"',
+            'fake-widgets = { version = "1.0", default-features = false }\ngetrandom = "0.3"',
+        ).replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = { version = "1.0", default-features = false }\ntempfile = "3.27.0"',
+        )
+        browser_on = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = "1.0"\ngetrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_on,
+            },
+        )
+        # Native ordinary+dev unify defaults off; browser ordinary leaves them on.
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "default-features drift",
+            "native False vs browser True",
+        )
+        # Passing after: browser ordinary also disables default features.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = "1.0"',
+            'fake-widgets = { version = "1.0", default-features = false }',
+        )
+        self.assert_passes(self.root)
+        # Reverse direction: native enables defaults, browser disables them.
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'fake-widgets = { version = "1.0", default-features = false }\ngetrandom = "0.3"',
+            'fake-widgets = "1.0"\ngetrandom = "0.3"',
+        )
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'fake-widgets = { version = "1.0", default-features = false }\ntempfile = "3.27.0"',
+            'fake-widgets = "1.0"\ntempfile = "3.27.0"',
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "requires default features",
+            "native True vs browser False",
+        )
+
+    def test_ordinary_browser_dependency_covers_native_dev_only_crate(self) -> None:
+        """Round-3: a native dev-only crate covered by an ordinary browser dep passes."""
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = "1.0"\ntempfile = "3.27.0"',
+        )
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = "1.0"\ngetrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        self.assert_passes(self.root)
+        # The ordinary coverage must still name the same effective package.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = "1.0"',
+            'fake-widgets = { package = "other-widgets", version = "1.0" }',
+        )
+        self.assert_fails(self.root, "fake-widgets", "package drifts")
+        # A NATIVE_ONLY_DEV exception still may not appear as an ordinary dep.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = { package = "other-widgets", version = "1.0" }\n',
+            'tempfile = "3.27.0"\n',
+        )
+        self.assert_fails(
+            self.root,
+            "browser/core adds dependencies native core does not have",
+            "tempfile",
+        )
+
+    def test_ordinary_browser_dependency_may_enable_features_required_by_native_dev(self) -> None:
+        """Round-3: the documented remedy for dev-only features must pass."""
+        native = NATIVE_MANIFEST.replace(
+            'getrandom = "0.3"',
+            'fake-widgets = { version = "1.0", features = ["std"] }\ngetrandom = "0.3"',
+        ).replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = { version = "1.0", features = ["derive"] }\ntempfile = "3.27.0"',
+        )
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = { version = "1.0", features = ["std", "derive"] }\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        self.assert_passes(self.root)
+        # A feature with no native ordinary or dev requirement is still drift.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = { version = "1.0", features = ["std", "derive"] }',
+            'fake-widgets = { version = "1.0", features = ["std", "derive", "extra"] }',
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets features drift",
+            "native ['derive', 'std']",
+            "vs browser ['std', 'derive', 'extra']",
+        )
+        # Without a native dev entry there is no justification for the extra
+        # feature either.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = { version = "1.0", features = ["std", "derive", "extra"] }',
+            'fake-widgets = { version = "1.0", features = ["std", "extra"] }',
+        )
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'fake-widgets = { version = "1.0", features = ["derive"] }\ntempfile = "3.27.0"',
+            'tempfile = "3.27.0"',
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets features drift",
+            "native ['std']",
+            "vs browser ['std', 'extra']",
+        )
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 

@@ -134,7 +134,10 @@ split into two kinds:
   When an ordinary `browser/core` dependency covers a native dev-dependency,
   the browser spec must also enable every feature the dev entry requires and
   not disable default features it needs — native feature unification does not
-  reach the separate browser manifest.
+  reach the separate browser manifest. Effective `default-features` are
+  compared for equality on each side (including the ordinary-coverage path),
+  and a native dev-only crate may use that ordinary-coverage path instead of a
+  mirrored `[dev-dependencies]` entry.
 * **target-specific dependency tables** — the gate fails closed on any
   `[target.'cfg(...)'.dev-dependencies]` (or `.dependencies`) table in either
   manifest until `check-manifest-drift.py` learns to classify them, so a

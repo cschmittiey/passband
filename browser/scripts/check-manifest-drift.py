@@ -63,7 +63,10 @@ gates:
    ordinary `browser/core` dependency covers a native dev-dependency, that
    dependency must enable every feature (and default features) the dev entry
    requires, because native feature unification does not reach the separate
-   browser manifest. Dotted dependency fields (`name.package`,
+   browser manifest; the ordinary+dev unified default-features are compared for
+   equality in both directions, and a native dev-only crate may be covered by
+   an ordinary browser dependency instead of a mirrored dev entry. Dotted
+   dependency fields (`name.package`,
    `name.version`, `name.default-features`, `name.features`, ...) parse to the
    same per-dependency shape in both parser paths.
 4. **The lockfile is committed and pinned.** `browser/Cargo.lock` must exist
@@ -628,6 +631,8 @@ def main() -> int:
     browser_manifest = load_manifest(browser_core)
     native_dev = native_manifest["dev_dependencies"]
     browser_dev = browser_manifest["dev_dependencies"]
+    native_dev_names = set(native_dev)
+    browser_dev_names = set(browser_dev)
 
     # Target-specific dependency tables (`[target.'cfg(...)'.dev-dependencies]`,
     # `[...'.dependencies]`) are not classified yet, so fail closed: a
@@ -685,10 +690,29 @@ def main() -> int:
         native_by_package = {
             effective_package(key, spec): key for key, spec in native.items()
         }
+
+        def _covered_by_native_dev(name: str) -> bool:
+            """A native dev-only crate may be covered by an ordinary browser dep.
+
+            The dev-dependency loop below then checks its package, version,
+            features and unified default-features. NATIVE_ONLY_DEV entries are
+            excluded (they must not compile in the browser workspace at all) and
+            a browser dev entry is excluded (then it is mirrored, not covered).
+            """
+            if name in NATIVE_ONLY_DEV or name in browser_dev_names:
+                return False
+            dev_spec = native_dev.get(name)
+            if dev_spec is None:
+                return False
+            return effective_package(name, dev_spec) == effective_package(
+                name, browser[name]
+            )
+
         unexplained = [
             name
             for name in sorted(extra)
             if native_by_package.get(effective_package(name, browser[name])) is None
+            and not _covered_by_native_dev(name)
         ]
         if unexplained:
             fail(
@@ -725,16 +749,27 @@ def main() -> int:
                 f"{name} version drifts: native {native_spec.get('version')} "
                 f"vs browser {browser_spec.get('version')}"
             )
-        if sorted(native_spec.get("features", [])) != sorted(browser_spec.get("features", [])):
+        expected_features = sorted(native_spec.get("features", []))
+        if (
+            name in native_dev_names
+            and name not in browser_dev_names
+            and name not in NATIVE_ONLY_DEV
+        ):
+            # The ordinary browser dependency is the only browser entry covering
+            # a native dev-dependency, so it carries the unified ordinary+dev
+            # feature requirements of native `cargo test`. Extra features with
+            # no dev requirement behind them still fail.
+            expected_features = sorted(
+                set(expected_features) | set(native_dev[name].get("features", []))
+            )
+        if sorted(browser_spec.get("features", [])) != expected_features:
             fail(
-                f"{name} features drift: native {native_spec.get('features', [])} "
+                f"{name} features drift: native {expected_features} "
                 f"vs browser {browser_spec.get('features', [])}"
             )
 
     # 2b. Dev-dependencies and shared unit-test code (#167).
     crate_dir = root / "crates" / "passband-core"
-    browser_dev_names = set(browser_dev)
-    native_dev_names = set(native_dev)
 
     # browser/core must not invent dev-dependencies native core does not have.
     extra_dev = browser_dev_names - native_dev_names - set(NATIVE_ONLY_DEV)
@@ -860,17 +895,26 @@ def main() -> int:
                         f"them (native {native_spec.get('features', [])} vs "
                         f"browser {browser_spec.get('features', [])})"
                     )
-                if (
-                    unified_default_features(
-                        native_manifest["dependencies"].get(name), native_spec
-                    )
-                    and not effective_default_features(browser_spec)
-                ):
-                    fail(
-                        f"dev-dependencies {name} requires default features "
-                        "(native unification enables them) but browser/core's "
-                        "ordinary dependency disables default-features"
-                    )
+                native_defaults = unified_default_features(
+                    native_manifest["dependencies"].get(name), native_spec
+                )
+                browser_defaults = effective_default_features(browser_spec)
+                if native_defaults != browser_defaults:
+                    if native_defaults:
+                        fail(
+                            f"dev-dependencies {name} requires default features "
+                            "(native unification enables them) but browser/core's "
+                            "ordinary dependency disables default-features "
+                            f"(default-features drift: native {native_defaults} vs "
+                            f"browser {browser_defaults})"
+                        )
+                    else:
+                        fail(
+                            f"dev-dependencies {name} default-features drift: "
+                            f"native {native_defaults} vs browser {browser_defaults} "
+                            "(native unification disables default features but "
+                            "browser/core's ordinary dependency enables them)"
+                        )
             continue
 
         # Neither mirrored nor covered: shared unit-test code that references it
