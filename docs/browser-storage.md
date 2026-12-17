@@ -128,7 +128,15 @@ split into two kinds:
 * **everything else** — must already be available to the browser workspace,
   either as an ordinary `browser/core` dependency or a matching
   `browser/core` `[dev-dependencies]` entry (same alias key, effective package,
-  version when native pins one, and features).
+  version when native pins one, features, and effective `default-features`).
+  When an ordinary `browser/core` dependency covers a native dev-dependency,
+  the browser spec must also enable every feature the dev entry requires and
+  not disable default features it needs — native feature unification does not
+  reach the separate browser manifest.
+* **target-specific dependency tables** — the gate fails closed on any
+  `[target.'cfg(...)'.dev-dependencies]` (or `.dependencies`) table in either
+  manifest until `check-manifest-drift.py` learns to classify them, so a
+  `cfg(not(target_arch = "wasm32"))` entry cannot hide from the check.
 
 Aliases are compared by their effective package (`foo = { package = "bar" }`
 must name `bar` on both sides). The gate deliberately does not claim every dev
@@ -136,7 +144,9 @@ dependency must compile on wasm32: integration-test-only crates stay native-only
 through the reviewed exception list, and the check runs the same logic in both
 Python parser paths (`tomllib` on 3.11+, the line fallback on macOS's 3.9).
 `scripts/test_check_manifest_drift.py` proves a `tempfile` reference in
-`engine.rs` fails before the std-only `TempDir` fix and passes after.
+`engine.rs` fails before the std-only `TempDir` fix and passes after, and
+covers the target-table, `default-features` and dev-feature-coverage
+regressions.
 
 Clearing the conflict for a future *in-tree* wasm feature would require
 realigning openmls (`openmls_sqlite_storage` 0.4.0-rc.2 uses `rusqlite 0.41` but

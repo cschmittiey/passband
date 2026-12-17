@@ -477,6 +477,166 @@ fn uses_native_only_crates() {
         )
         self.assert_fails(self.root, "surprise-tool", "dev-dependencies")
 
+    def test_target_specific_native_dev_dependency_fails_closed(self) -> None:
+        """[target.'cfg(not(wasm32))'.dev-dependencies] must not hide from the gate."""
+        target_block = (
+            '\n[target.\'cfg(not(target_arch = "wasm32"))\'.dev-dependencies]\n'
+            'native-test-only = "1.0"\n'
+        )
+        native = NATIVE_MANIFEST + target_block
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = native_test_only::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "target-specific dependency table",
+            "target.cfg(not(target_arch = \"wasm32\")).dev-dependencies",
+            "fail closed",
+        )
+        # A target table in browser/core is also unclassified and fails closed.
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            target_block,
+            "",
+        )
+        edit_fixture(
+            self.root,
+            "crates/passband-core/src/engine.rs",
+            "        assert_eq!(super::engine(), 1);\n        let _ = native_test_only::Widget;",
+            "        assert_eq!(super::engine(), 1);",
+        )
+        write_fixture(
+            self.root,
+            {
+                "browser/core/Cargo.toml": BROWSER_CORE_MANIFEST
+                + '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
+                'wasm-extra = "1.0"\n',
+            },
+        )
+        self.assert_fails(self.root, "target-specific dependency table", "browser/core/Cargo.toml")
+
+    def test_mirrored_dev_dependency_default_features_must_match(self) -> None:
+        """A mirrored dev-dep with default-features off must say so in browser/core."""
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\n'
+            'fake-widgets = { version = "1.0", default-features = false }',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_with_dev('fake-widgets = "1.0"\n'),
+            },
+        )
+        # Native disabled default features; browser leaving them on is drift.
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "default-features drift",
+        )
+        # Matching default-features = false passes.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = "1.0"',
+            'fake-widgets = { version = "1.0", default-features = false }',
+        )
+        self.assert_passes(self.root)
+        # Reverse mismatch: native leaves defaults on, browser disables them.
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'fake-widgets = { version = "1.0", default-features = false }',
+            'fake-widgets = "1.0"',
+        )
+        self.assert_fails(self.root, "fake-widgets", "default-features drift")
+
+    def test_ordinary_browser_dependency_must_cover_native_dev_features(self) -> None:
+        """Native dev-only feature requirements are not unified into browser/core."""
+        native = NATIVE_MANIFEST.replace(
+            'getrandom = "0.3"',
+            'fake-widgets = { version = "1.0", features = ["std"] }\ngetrandom = "0.3"',
+        ).replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = { version = "1.0", features = ["derive"] }\ntempfile = "3.27.0"',
+        )
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = { version = "1.0", features = ["std"] }\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        # Ordinary browser dep covers the crate but not the dev-only `derive`.
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "requires features ['derive']",
+            "ordinary dependency does not enable",
+        )
+        # Passing after: mirror the dev entry in browser/core [dev-dependencies].
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }',
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }\n'
+            '\n[dev-dependencies]\n'
+            'fake-widgets = { version = "1.0", features = ["derive"] }',
+        )
+        self.assert_passes(self.root)
+
+    def test_ordinary_browser_dependency_disabling_default_features_fails_for_dev(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'getrandom = "0.3"',
+            'fake-widgets = { version = "1.0", default-features = false }\ngetrandom = "0.3"',
+        ).replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = "1.0"\ntempfile = "3.27.0"',
+        )
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = { version = "1.0", default-features = false }\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        # Native dev entry uses default features; browser disables them.
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "requires default features",
+        )
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 
@@ -508,6 +668,23 @@ fn uses_native_only_crates() {
             '\n[dev-dependencies.otherkit]\npackage = "other-widgets"\nversion = "2.0"\n',
         )
         browser = browser_with_dev('widgetkit = { package = "real-widgets", version = "1.0" }\n')
+        for label, text in (("native", native), ("browser", browser)):
+            with self.subTest(manifest=label):
+                self.assertEqual(
+                    checker_module.parse_manifest_fallback(text),
+                    checker_module.parse_manifest_tomllib(text),
+                )
+
+    @unittest.skipIf(not HAS_TOMLIB, "tomllib requires Python 3.11+")
+    def test_target_table_fixture_parses_identically_in_both_parsers(self) -> None:
+        native = NATIVE_MANIFEST + (
+            '\n[target.\'cfg(not(target_arch = "wasm32"))\'.dev-dependencies]\n'
+            'native-test-only = "1.0"\n'
+        )
+        browser = BROWSER_CORE_MANIFEST + (
+            '\n[target.\'cfg(target_arch = "wasm32")\'.dependencies]\n'
+            'wasm-extra = { version = "1.0", default-features = false, features = ["a", "b"] }\n'
+        )
         for label, text in (("native", native), ("browser", browser)):
             with self.subTest(manifest=label):
                 self.assertEqual(

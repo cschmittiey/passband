@@ -41,6 +41,8 @@ python3 "$BROWSER/scripts/check-manifest-drift.py" "$ROOT"
 # The drift check is only useful if a #165-shaped break fails with a named
 # reason instead of passing (the old check ignored [dev-dependencies] entirely).
 # Pure stdlib on a temp fixture, under a second; runs in CI with python3.
+# Covers target-specific tables failing closed, default-features and
+# dev-feature coverage, and both Python parser paths.
 step "manifest drift regression suite (tempfile / dev-deps / aliases / both parsers)"
 python3 "$BROWSER/scripts/test_check_manifest_drift.py"
 

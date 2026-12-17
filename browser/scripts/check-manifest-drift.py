@@ -54,14 +54,23 @@ gates:
    This does NOT claim every dev-dependency must compile on wasm32: crates used
    only by integration tests or examples stay native-only through the explicit
    exception list plus the actual source-reference check.
+   Target-specific dependency tables (`[target.'cfg(...)'.dev-dependencies]`)
+   are not classified yet, so the gate **fails closed** on any `[target...]`
+   table in either manifest rather than letting a native-only entry hide from
+   the checks above. A mirrored dev-dependency must match native core's
+   effective `default-features` as well as its features, and when an ordinary
+   `browser/core` dependency covers a native dev-dependency, that dependency
+   must enable every feature (and default features) the dev entry requires,
+   because native feature unification does not reach the separate browser
+   manifest.
 4. **The lockfile is committed and pinned.** `browser/Cargo.lock` must exist
    and `cargo metadata --locked` must resolve it.
 
 Uses the Python TOML parser from the stdlib (`tomllib`, 3.11+) when present;
 falls back to a small line parser so the script runs on macOS's Python 3.9.
 Both parsers produce the same shape:
-`{"dependencies": {...}, "dev_dependencies": {...}}`. Set
-`PASSBAND_MANIFEST_FORCE_FALLBACK=1` to force the line parser on 3.11+ (the
+`{"dependencies": {...}, "dev_dependencies": {...}, "target_tables": [...]}`.
+Set `PASSBAND_MANIFEST_FORCE_FALLBACK=1` to force the line parser on 3.11+ (the
 regression suite runs both paths).
 
 Regression tests: `python3 browser/scripts/test_check_manifest_drift.py`.
@@ -136,14 +145,24 @@ def _normalize_dep_table(table: dict) -> dict[str, dict]:
     return out
 
 
-def parse_manifest_tomllib(text: str) -> dict[str, dict[str, dict]]:
+def parse_manifest_tomllib(text: str) -> dict:
     """Parse the two dependency tables with the stdlib TOML parser (3.11+)."""
     assert tomllib is not None
     data = tomllib.loads(text)
     dev = data.get("dev-dependencies", data.get("dev_dependencies", {}))
+    target_tables: list[str] = []
+    target = data.get("target")
+    if isinstance(target, dict):
+        for cfg, block in target.items():
+            if isinstance(block, dict):
+                for kind in block:
+                    target_tables.append(f"target.{cfg}.{kind}")
+            else:
+                target_tables.append(f"target.{cfg}")
     return {
         "dependencies": _normalize_dep_table(data.get("dependencies", {})),
         "dev_dependencies": _normalize_dep_table(dev),
+        "target_tables": sorted(set(target_tables)),
     }
 
 
@@ -256,14 +275,20 @@ def _bracket_balance(text: str) -> int:
     return depth
 
 
-def parse_manifest_fallback(text: str) -> dict[str, dict[str, dict]]:
+def parse_manifest_fallback(text: str) -> dict:
     """Line-oriented parser for Python 3.9: `[dependencies]` + `[dev-dependencies]`.
 
     Handles shorthand `name = "1.2"`, inline tables (including `package = ...`
     and multi-item `features = [...]`), `name.workspace = true`, subtables
-    `[dev-dependencies.name]`, and arrays that span lines.
+    `[dev-dependencies.name]`, and arrays that span lines. Any `[target...]`
+    header is recorded in `target_tables` so the gate can fail closed on it.
     """
-    result: dict[str, dict[str, dict]] = {"dependencies": {}, "dev_dependencies": {}}
+    result: dict = {
+        "dependencies": {},
+        "dev_dependencies": {},
+        "target_tables": [],
+    }
+    target_tables: set[str] = set()
     section_kind: str | None = None
     section_dep: str | None = None
     lines = text.splitlines()
@@ -279,6 +304,11 @@ def parse_manifest_fallback(text: str) -> dict[str, dict[str, dict]]:
                 part.strip().strip('"').strip("'")
                 for part in _split_top_level(header, ".")
             ]
+            if parts and parts[0] == "target":
+                target_tables.add(".".join(parts[:3]) if len(parts) >= 3 else ".".join(parts))
+                section_kind = None
+                section_dep = None
+                continue
             kind = _SECTION_KINDS.get(parts[0]) if parts else None
             if kind is not None:
                 section_kind = kind
@@ -321,17 +351,18 @@ def parse_manifest_fallback(text: str) -> dict[str, dict[str, dict]]:
             continue
         # Shorthand `name = "1.2"`.
         result[section_kind][dep_name] = {"version": _parse_scalar(rest)}
+    result["target_tables"] = sorted(target_tables)
     return result
 
 
-def parse_manifest(text: str) -> dict[str, dict[str, dict]]:
+def parse_manifest(text: str) -> dict:
     force_fallback = os.environ.get("PASSBAND_MANIFEST_FORCE_FALLBACK") == "1"
     if tomllib is not None and not force_fallback:
         return parse_manifest_tomllib(text)
     return parse_manifest_fallback(text)
 
 
-def load_manifest(path: Path) -> dict[str, dict[str, dict]]:
+def load_manifest(path: Path) -> dict:
     return parse_manifest(path.read_text())
 
 
@@ -493,6 +524,12 @@ def effective_package(name: str, spec: dict) -> str:
     return package if isinstance(package, str) else name
 
 
+def effective_default_features(spec: dict) -> bool:
+    """Cargo semantics: absent `default-features` means default features on."""
+    value = spec.get("default-features", spec.get("default_features"))
+    return True if value is None else bool(value)
+
+
 def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
     core_manifest = root / "crates" / "passband-core" / "Cargo.toml"
@@ -540,6 +577,21 @@ def main() -> int:
     browser_manifest = load_manifest(browser_core)
     native_dev = native_manifest["dev_dependencies"]
     browser_dev = browser_manifest["dev_dependencies"]
+
+    # Target-specific dependency tables (`[target.'cfg(...)'.dev-dependencies]`,
+    # `[...'.dependencies]`) are not classified yet, so fail closed: a
+    # `cfg(not(target_arch = "wasm32"))` dev-dependency would otherwise be
+    # invisible to the browser gate and preserve the #167 break.
+    for rel, manifest in (
+        ("crates/passband-core/Cargo.toml", native_manifest),
+        ("browser/core/Cargo.toml", browser_manifest),
+    ):
+        for table in manifest.get("target_tables", []):
+            fail(
+                f"{rel} has a target-specific dependency table ({table}) that "
+                "the drift gate does not classify yet; extend "
+                "check-manifest-drift.py before relying on it (fail closed, #167)"
+            )
 
     native_all = native_manifest["dependencies"]
     # Optional native dependencies (`uniffi`) are native-only by design; the
@@ -684,8 +736,11 @@ def main() -> int:
                     f"dev-dependencies {name} package drifts: native {native_pkg} "
                     f"vs browser {browser_pkg}"
                 )
-            if name not in ALLOWED_DIFFS and not native_spec.get("workspace"):
-                if str(native_spec.get("version")) != str(browser_dev_spec.get("version")):
+            if name not in ALLOWED_DIFFS:
+                if (
+                    not native_spec.get("workspace")
+                    and str(native_spec.get("version")) != str(browser_dev_spec.get("version"))
+                ):
                     fail(
                         f"dev-dependencies {name} version drifts: native "
                         f"{native_spec.get('version')} vs browser "
@@ -699,12 +754,23 @@ def main() -> int:
                         f"{native_spec.get('features', [])} vs browser "
                         f"{browser_dev_spec.get('features', [])}"
                     )
+                if effective_default_features(native_spec) != effective_default_features(
+                    browser_dev_spec
+                ):
+                    fail(
+                        f"dev-dependencies {name} default-features drift: native "
+                        f"{effective_default_features(native_spec)} vs browser "
+                        f"{effective_default_features(browser_dev_spec)}"
+                    )
             continue
 
         # Not in browser dev-deps: an ordinary browser dependency already
-        # covers it (minicbor, passband-dag), as long as the alias/package and
-        # any native version pin agree. Features are skipped here: native's
-        # ordinary dependency already unified its features with the dev entry.
+        # covers it (minicbor, passband-dag), as long as the alias/package,
+        # any native version pin, and the dev entry's feature/default-feature
+        # requirements agree. Native's ordinary dependency unified its features
+        # with the dev entry in the native resolve, but that unification does
+        # not reach the separate browser manifest, so the browser spec must
+        # enable every feature (and default features) the dev entry needs.
         if name in browser_names:
             browser_spec = browser[name]
             native_pkg = effective_package(name, native_spec)
@@ -723,6 +789,27 @@ def main() -> int:
                     f"dev-dependencies {name} version drifts: native "
                     f"{native_spec.get('version')} vs browser {browser_spec.get('version')}"
                 )
+            if name not in ALLOWED_DIFFS:
+                missing_features = sorted(
+                    set(native_spec.get("features", []))
+                    - set(browser_spec.get("features", []))
+                )
+                if missing_features:
+                    fail(
+                        f"dev-dependencies {name} requires features {missing_features} "
+                        "but browser/core's ordinary dependency does not enable "
+                        f"them (native {native_spec.get('features', [])} vs "
+                        f"browser {browser_spec.get('features', [])})"
+                    )
+                if (
+                    effective_default_features(native_spec)
+                    or effective_default_features(native_manifest["dependencies"].get(name, {}))
+                ) and not effective_default_features(browser_spec):
+                    fail(
+                        f"dev-dependencies {name} requires default features "
+                        "(native unification enables them) but browser/core's "
+                        "ordinary dependency disables default-features"
+                    )
             continue
 
         # Neither mirrored nor covered: shared unit-test code that references it
