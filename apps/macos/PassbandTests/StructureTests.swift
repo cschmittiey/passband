@@ -499,7 +499,7 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(model.canCommitCarve)
 
         let outcome = await model.apply(.name, slug: "tangent")
-        guard case let .applied(landed)? = outcome else {
+        guard case let .applied(landed, _)? = outcome else {
             return XCTFail("Name must apply, got \(String(describing: outcome))")
         }
         let topic = try XCTUnwrap(landed, "Name lands on the topic it created")
@@ -527,7 +527,7 @@ final class StructureTests: XCTestCase {
         _ = await model.select(tip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(newTopic)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(newTopic, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("the carve must land first")
         }
         XCTAssertEqual(model.rows.first { $0.id == tip.id }?.home, newTopic, "the run moved")
@@ -591,7 +591,7 @@ final class StructureTests: XCTestCase {
         _ = await model.select(tip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(destination)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(destination, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("the first carve must land")
         }
 
@@ -628,7 +628,7 @@ final class StructureTests: XCTestCase {
         _ = await model.select(tip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(carved)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(carved, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("the carve must land")
         }
         let carvedID = try XCTUnwrap(carved)
@@ -705,7 +705,7 @@ final class StructureTests: XCTestCase {
         _ = await model.select(tip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(carved)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(carved, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("the carve must land")
         }
         let stub = try XCTUnwrap(model.departureStubs(for: room).first)
@@ -1050,7 +1050,7 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(selectedFirst)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(tangentOpt)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(tangentOpt, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("carving #tangent must land")
         }
         let tangent = try XCTUnwrap(tangentOpt)
@@ -1097,7 +1097,7 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(selectedTip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(carvedOpt)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(carvedOpt, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("carve must land")
         }
         let carved = try XCTUnwrap(carvedOpt)
@@ -1165,7 +1165,7 @@ final class StructureTests: XCTestCase {
         model.carveFlow.verb = .name
         model.carveFlow.slug = "multi"
         _ = await model.previewCarve()
-        guard case let .applied(multiOpt)? = await model.apply(.name, slug: "multi") else {
+        guard case let .applied(multiOpt, _)? = await model.apply(.name, slug: "multi") else {
             return XCTFail("carve #multi must land")
         }
         let multi = try XCTUnwrap(multiOpt)
@@ -1366,7 +1366,7 @@ final class StructureTests: XCTestCase {
         _ = await model.select(firstTip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(tangentOpt)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(tangentOpt, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("carving #tangent must land")
         }
         let tangent = try XCTUnwrap(tangentOpt)
@@ -1438,19 +1438,24 @@ final class StructureTests: XCTestCase {
         model.coreAwaitHook = { event in
             guard event == "apply-before", graphHook == 0 else { return }
             graphHook += 1
-            // A reply is queued below the previewed run in another handle,
-            // changing the graph after the guards but before the op is built.
+            // #134-5: a reply is posted, accepted and mirrored into core's
+            // state through another handle — WITHOUT reloading the model, so
+            // its cached `RoomGraphBasis` is unchanged and the old cache-only
+            // guard would pass. Core's own commit-boundary check sees the
+            // live mirrored graph and refuses the stale commit.
             let raw = try! CoreClient(databaseURL: self.database, signer: DemoSigner(name: "You"))
-            _ = try? await raw.enqueueText(
+            let lateHub = DemoHub()
+            let late = try! await raw.enqueueText(
                 space: room, parents: [runB.id], body: "late reply below the run",
                 targetTopic: .topic(topic: origin)
             )
-            await model.reloadAll()
+            _ = try! await raw.flush(via: lateHub, expecting: [late.nodeId])
         }
         let blockedApply = await model.apply(.move, destination: tangent)
         model.coreAwaitHook = nil
         XCTAssertEqual(graphHook, 1, "the apply-window race actually happened")
-        XCTAssertNil(blockedApply, "apply must revalidate the graph at the commit boundary")
+        XCTAssertNil(blockedApply, "core must refuse a commit whose effect changed since preview")
+        await model.reloadAll()
         XCTAssertEqual(
             model.rows.first { $0.id == runB.id }?.home, origin,
             "the unseen reply's run was not moved"
@@ -1458,6 +1463,10 @@ final class StructureTests: XCTestCase {
         XCTAssertFalse(
             model.rows.contains { $0.id == runB.id && $0.home == tangent },
             "no part of the run reached the destination"
+        )
+        XCTAssertTrue(
+            model.rows.contains { $0.parents.contains(runB.id) },
+            "the unseen mirrored reply is present and stayed home"
         )
     }
 
@@ -1495,7 +1504,7 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(selectedTip)
         model.carveFlow.slug = "tangent"
         _ = await model.previewCarve()
-        guard case let .applied(carvedOpt)? = await model.apply(.name, slug: "tangent") else {
+        guard case let .applied(carvedOpt, _)? = await model.apply(.name, slug: "tangent") else {
             return XCTFail("carve must land")
         }
         let carved = try XCTUnwrap(carvedOpt)
@@ -1562,7 +1571,7 @@ final class StructureTests: XCTestCase {
         model.carveFlow.verb = .name
         model.carveFlow.slug = "carved"
         _ = await model.previewCarve()
-        guard case let .applied(cOpt)? = await model.apply(.name, slug: "carved") else {
+        guard case let .applied(cOpt, _)? = await model.apply(.name, slug: "carved") else {
             return XCTFail("carve #carved must land")
         }
         let carved = try XCTUnwrap(cOpt)
@@ -1632,6 +1641,110 @@ final class StructureTests: XCTestCase {
             model.rows.first { $0.id == alphaRoot.nodeId }?.home, carved,
             "the returned run is back in the restored topic"
         )
+    }
+
+    /// #134-10 provenance: in G with g -> x1 -> r1, Name X from x1, Name A from
+    /// r1, empty top-level B, then Move all of A into B. Undo must restore A
+    /// with its real provenance (X -> A) so a later Dissolve sends r1 back to
+    /// X, not to the lowest-id topic G.
+    func testStagedUndoRestoresOriginalProvenanceSoLaterDissolveReturnsHome() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let general = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "general" }?.topicId)
+        let raw = try client(of: model)
+
+        // A new top-level B that we will empty.
+        let b = TopicID.make()
+        let bHub = DemoHub()
+        let bRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "b root",
+            targetTopic: .newTopic(topic: b, slug: "b")
+        )
+        _ = try await raw.flush(via: bHub, expecting: [bRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: b, root: bRoot.nodeId, slug: "b")
+        )
+        // A fresh top-level G with g -> x1 -> r1 so X and A carve from it.
+        let g = TopicID.make()
+        let gHub = DemoHub()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "g root",
+            targetTopic: .newTopic(topic: g, slug: "g")
+        )
+        _ = try await raw.flush(via: gHub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "g")
+        )
+        let x1 = try await raw.enqueueText(
+            space: room, parents: [gRoot.nodeId], body: "x1", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: gHub, expecting: [x1.nodeId])
+        let r1 = try await raw.enqueueText(
+            space: room, parents: [x1.nodeId], body: "r1", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: gHub, expecting: [r1.nodeId])
+        await model.reloadAll()
+
+        // Name X from x1 (which includes r1), then Name A from r1.
+        let x = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: x, tops: [x1.nodeId], slug: "x")
+        )
+        await model.reloadAll()
+        // Move X's r1 out into A by naming A from r1 within X.
+        model.toggleSelectionMode()
+        let r1Row = try XCTUnwrap(model.rows.first { $0.id == r1.nodeId })
+        let selectedR1 = await model.select(r1Row)
+        XCTAssertTrue(selectedR1)
+        model.carveFlow.verb = .name
+        model.carveFlow.slug = "a"
+        _ = await model.previewCarve()
+        guard case let .applied(aOpt, _)? = await model.apply(.name, slug: "a") else {
+            return XCTFail("carve #a from r1 must land")
+        }
+        _ = aOpt
+        // Empty B into #general so moving all of A into B makes A's run whole B.
+        _ = try await raw.applyNamingOp(
+            space: room, op: .move(tops: [bRoot.nodeId], destination: general)
+        )
+        await model.reloadAll()
+        let carriedA = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "a" }?.topicId)
+
+        // Move all of A into the empty top-level B -> A is consumed.
+        model.toggleSelectionMode()
+        let carriedRow = try XCTUnwrap(model.rows.first { $0.id == r1.nodeId })
+        let selectedCarried = await model.select(carriedRow)
+        XCTAssertTrue(selectedCarried)
+        model.carveFlow.verb = .move
+        model.carveFlow.destination = b
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.move, destination: b) else {
+            return XCTFail("moving whole A into B must land")
+        }
+        XCTAssertFalse((model.topicsByRoom[room] ?? []).contains { $0.topicId == carriedA })
+
+        // Undo restores A with its real provenance X -> A (not G -> A).
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .moved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "consumed-topic Undo must restore #a")
+        XCTAssertEqual(model.rows.first { $0.id == r1.nodeId }?.home, carriedA)
+
+        // A later Dissolve of A must send r1 back to X, not to G.
+        model.toggleSelectionMode()
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = carriedA
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving restored A must land")
+        }
+        await model.reloadAll()
+        XCTAssertEqual(
+            model.rows.first { $0.id == r1.nodeId }?.home, x,
+            "a later Dissolve must return r1 to its real source X, not to G"
+        )
+        let xMembers = Set(model.rows.filter { $0.home == x }.map(\.id))
+        XCTAssertTrue(xMembers.contains(x1.nodeId), "x1 is still in X")
+        XCTAssertTrue(xMembers.contains(r1.nodeId), "r1 returned to X")
     }
 
 }

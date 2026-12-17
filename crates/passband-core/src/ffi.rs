@@ -51,6 +51,13 @@ pub enum FfiError {
         /// Human-readable reason.
         message: String,
     },
+    /// The live graph no longer matches the effect a Preview promised, so the
+    /// op was refused and nothing changed (#134-5). Preview again.
+    #[error("{message}")]
+    Stale {
+        /// Human-readable reason.
+        message: String,
+    },
 }
 
 impl From<CoreError> for FfiError {
@@ -59,6 +66,7 @@ impl From<CoreError> for FfiError {
             CoreError::Transport(inner) => Self::Transport {
                 message: inner.to_string(),
             },
+            CoreError::Stale(message) => Self::Stale { message },
             other => Self::Core {
                 message: other.to_string(),
             },
@@ -120,8 +128,8 @@ fn v7_topic_of(bytes: &[u8]) -> Result<TopicId, FfiError> {
 
 /// Converts a restore request, checking every id before planning runs.
 ///
-/// The restored topic id must be UUIDv7 (it becomes a `CreateTopic`/`Name`
-/// record); a malformed id is an input error, never a refusal.
+/// The restored topic id must be UUIDv7 (it becomes a `Name` record); a
+/// malformed id is an input error, never a refusal.
 fn restore_request_of(
     request: &FfiRestoreRequest,
 ) -> Result<passband_dag::RestoreRequest, FfiError> {
@@ -142,14 +150,129 @@ fn restore_request_of(
             expected_nodes: node_ids(&run.expected_nodes)?.into_iter().collect(),
         });
     }
+    let expected_origins = node_ids(&request.expected_origins)?.into_iter().collect();
+    let mut expected_merge_homes = std::collections::BTreeMap::new();
+    for merge in &request.merge_homes {
+        expected_merge_homes.insert(node_of(&merge.node)?, node_of(&merge.parent)?);
+    }
+    let mut ledger = Vec::with_capacity(request.ledger.len());
+    for row in &request.ledger {
+        ledger.push(passband_dag::RestoreLedgerRow {
+            run_root: node_of(&row.run_root)?,
+            from_topic: topic_of(&row.from_topic)?,
+            to_topic: topic_of(&row.to_topic)?,
+            from_seat: row.from_seat.as_deref().map(node_of).transpose()?,
+            to_seat: row.to_seat.as_deref().map(node_of).transpose()?,
+        });
+    }
     Ok(passband_dag::RestoreRequest {
         topic_id,
         slug: request.slug.clone(),
-        lens: crate::DEFAULT_LENS,
+        lens: lens_of(&request.lens)?,
         original_origin,
+        expected_origins,
+        expected_merge_homes,
+        ledger,
         runs,
         expected_nodes: node_ids(&request.expected_nodes)?.into_iter().collect(),
     })
+}
+
+/// Converts the shell's lens value into the protocol's `LensKind`.
+fn lens_of(lens: &FfiLens) -> Result<passband_proto::LensKind, FfiError> {
+    Ok(match lens {
+        FfiLens::Stream => passband_proto::LensKind::Stream,
+        FfiLens::TopicStream => passband_proto::LensKind::TopicStream,
+        FfiLens::Board => passband_proto::LensKind::Board,
+        FfiLens::Custom { id } => passband_proto::LensKind::Custom(array::<32>(id, "lens id")?),
+    })
+}
+
+impl From<passband_proto::LensKind> for FfiLens {
+    fn from(lens: passband_proto::LensKind) -> Self {
+        match lens {
+            passband_proto::LensKind::Stream => Self::Stream,
+            passband_proto::LensKind::TopicStream => Self::TopicStream,
+            passband_proto::LensKind::Board => Self::Board,
+            passband_proto::LensKind::Custom(id) => Self::Custom { id: id.to_vec() },
+        }
+    }
+}
+
+/// Converts the shell's commit expectation into the engine's.
+fn expectation_of(
+    expected: &FfiApplyExpectation,
+) -> Result<crate::engine::ApplyExpectation, FfiError> {
+    Ok(match expected {
+        FfiApplyExpectation::Name {
+            topic,
+            source,
+            nodes,
+        } => crate::engine::ApplyExpectation::Name {
+            topic_id: v7_topic_of(topic)?,
+            source: topic_of(source)?,
+            nodes: node_ids(nodes)?.into_iter().collect(),
+        },
+        FfiApplyExpectation::Move { destination, nodes } => crate::engine::ApplyExpectation::Move {
+            destination: topic_of(destination)?,
+            nodes: node_ids(nodes)?.into_iter().collect(),
+        },
+        FfiApplyExpectation::Unname { topic, nodes } => crate::engine::ApplyExpectation::Unname {
+            topic_id: topic_of(topic)?,
+            nodes: node_ids(nodes)?.into_iter().collect(),
+        },
+        FfiApplyExpectation::Rename { topic } => crate::engine::ApplyExpectation::Rename {
+            topic_id: topic_of(topic)?,
+        },
+    })
+}
+
+/// Converts a captured restoration request into the shell's record.
+fn ffi_restore_request(request: &passband_dag::RestoreRequest) -> FfiRestoreRequest {
+    FfiRestoreRequest {
+        topic_id: request.topic_id.as_bytes().to_vec(),
+        slug: request.slug.clone(),
+        lens: request.lens.into(),
+        original_origin: request.original_origin.map(|id| id.0.to_vec()),
+        expected_origins: request
+            .expected_origins
+            .iter()
+            .map(|id| id.0.to_vec())
+            .collect(),
+        merge_homes: request
+            .expected_merge_homes
+            .iter()
+            .map(|(node, parent)| FfiMergeHome {
+                node: node.0.to_vec(),
+                parent: parent.0.to_vec(),
+            })
+            .collect(),
+        ledger: request
+            .ledger
+            .iter()
+            .map(|row| FfiRestoreLedgerRow {
+                run_root: row.run_root.0.to_vec(),
+                from_topic: row.from_topic.as_bytes().to_vec(),
+                to_topic: row.to_topic.as_bytes().to_vec(),
+                from_seat: row.from_seat.map(|id| id.0.to_vec()),
+                to_seat: row.to_seat.map(|id| id.0.to_vec()),
+            })
+            .collect(),
+        runs: request
+            .runs
+            .iter()
+            .map(|run| FfiRestoreRun {
+                tops: run.tops.iter().map(|id| id.0.to_vec()).collect(),
+                destination: run.destination.as_bytes().to_vec(),
+                expected_nodes: run.expected_nodes.iter().map(|id| id.0.to_vec()).collect(),
+            })
+            .collect(),
+        expected_nodes: request
+            .expected_nodes
+            .iter()
+            .map(|id| id.0.to_vec())
+            .collect(),
+    }
 }
 
 fn post_target_of(target: FfiPostTarget) -> Result<PostTarget, FfiError> {
@@ -188,6 +311,59 @@ fn pending_entry(
         .ok_or_else(|| FfiError::Core {
             message: "queued draft is not visible".to_owned(),
         })
+}
+
+/// A clock that never moves and nonces that never repeat, for deterministic
+/// FFI tests of op-id chaining (#160). Not exported to shells: a real client
+/// uses `SystemEnvironment`.
+struct FixedEnvironment {
+    now_ms: i64,
+    nonce: std::sync::atomic::AtomicU64,
+}
+
+impl crate::engine::Environment for FixedEnvironment {
+    fn now_ms(&self) -> i64 {
+        self.now_ms
+    }
+
+    fn nonce(&self) -> [u8; 16] {
+        let seq = self
+            .nonce
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut out = [0_u8; 16];
+        out[8..].copy_from_slice(&seq.to_be_bytes());
+        out
+    }
+}
+
+impl PassbandCore {
+    /// Opens (or creates) the database at `path` with a **fixed** clock and
+    /// counting nonces, so naming-op ids and authored times are deterministic.
+    ///
+    /// A test seam only — not exported through UniFFI. Production shells use
+    /// [`PassbandCore::open`], which installs `SystemEnvironment`.
+    ///
+    /// # Errors
+    /// As [`PassbandCore::open`].
+    pub fn open_with_clock(
+        path: String,
+        signer: Arc<dyn FfiSigner>,
+        now_ms: i64,
+    ) -> Result<Arc<Self>, FfiError> {
+        let author = PrincipalId(array::<32>(&signer.author(), "author")?);
+        let signer = Arc::new(SignerAdapter {
+            inner: signer,
+            author,
+        });
+        let env = Arc::new(FixedEnvironment {
+            now_ms,
+            nonce: std::sync::atomic::AtomicU64::new(0),
+        });
+        let core = Core::open(Path::new(&path), signer, env)?;
+        Ok(Arc::new(Self {
+            core: Mutex::new(core),
+        }))
+    }
 }
 
 /// The envelope limits a shell needs to stop the user before a send
@@ -876,6 +1052,50 @@ pub struct FfiTopic {
     /// exact anchor the topic had, so Undo reads it from here rather than
     /// guessing from current rows.
     pub original_origin: Vec<u8>,
+    /// The topic's presentation lens, restored exactly (#134-10).
+    pub lens: FfiLens,
+}
+
+/// A topic's presentation lens (RFC 001 §3.1).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLens {
+    /// The default chronological stream.
+    Stream,
+    /// Topic-scoped stream.
+    TopicStream,
+    /// Board layout.
+    Board,
+    /// A custom lens identified by 32 bytes.
+    Custom {
+        /// 32-byte lens id.
+        id: Vec<u8>,
+    },
+}
+
+/// One `merge_homes` entry: a split multi-parent node and the parent whose
+/// topic it continues (RFC 001 §3.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMergeHome {
+    /// 32-byte node id.
+    pub node: Vec<u8>,
+    /// 32-byte parent id.
+    pub parent: Vec<u8>,
+}
+
+/// One recorded `move_ledger` row a restored topic's run had before the topic
+/// was consumed or dissolved (#134-10 provenance).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRestoreLedgerRow {
+    /// 32-byte run root.
+    pub run_root: Vec<u8>,
+    /// 16-byte topic the run originally came from.
+    pub from_topic: Vec<u8>,
+    /// 16-byte topic it had arrived in (the topic being restored).
+    pub to_topic: Vec<u8>,
+    /// 32-byte parent it inherited from in `from_topic`, if any.
+    pub from_seat: Option<Vec<u8>>,
+    /// 32-byte parent it inherited from in `to_topic`, if any.
+    pub to_seat: Option<Vec<u8>>,
 }
 
 /// One run that returns to a restored topic (#134-7 / #134-10).
@@ -890,20 +1110,66 @@ pub struct FfiRestoreRun {
 }
 
 /// A request to restore a topic a whole-topic `Move` consumed or `Unname`
-/// dissolved: exact id, slug, anchor, and every returned run.
+/// dissolved: exact id, slug, lens, anchor, origins, merge homes, move
+/// provenance, and every returned run.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiRestoreRequest {
     /// 16-byte `TopicId` to restore (UUIDv7).
     pub topic_id: Vec<u8>,
     /// Slug the topic had.
     pub slug: String,
+    /// Presentation lens the topic had.
+    pub lens: FfiLens,
     /// 32-byte `original_origin` the topic had; nil when the caller does not
     /// know it (the plan then cannot verify the anchor).
     pub original_origin: Option<Vec<u8>>,
+    /// 32-byte exact `origins` set the topic listed.
+    pub expected_origins: Vec<Vec<u8>>,
+    /// Exact `merge_homes` entries the restored nodes had.
+    pub merge_homes: Vec<FfiMergeHome>,
+    /// Recorded `move_ledger` rows the restored runs had.
+    pub ledger: Vec<FfiRestoreLedgerRow>,
     /// Every run that returns to the topic.
     pub runs: Vec<FfiRestoreRun>,
     /// 32-byte exact union of every run's nodes.
     pub expected_nodes: Vec<Vec<u8>>,
+}
+
+/// The exact effect a Preview promised for one naming op (#134-5).
+///
+/// Core checks this against the live graph in the same locked step as the
+/// apply: a run that changed since Preview is refused with `FfiError::Stale`
+/// and nothing moves.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiApplyExpectation {
+    /// `Name` creates `topic` from exactly `nodes`, all home in `source`.
+    Name {
+        /// 16-byte minted topic id.
+        topic: Vec<u8>,
+        /// 16-byte source topic.
+        source: Vec<u8>,
+        /// 32-byte nodes that change home.
+        nodes: Vec<Vec<u8>>,
+    },
+    /// `Move` relocates exactly `nodes` into `destination`.
+    Move {
+        /// 16-byte destination topic.
+        destination: Vec<u8>,
+        /// 32-byte nodes that change home.
+        nodes: Vec<Vec<u8>>,
+    },
+    /// `Unname` dissolves `topic`, moving exactly `nodes` out of it.
+    Unname {
+        /// 16-byte topic being dissolved.
+        topic: Vec<u8>,
+        /// 32-byte nodes that change home.
+        nodes: Vec<Vec<u8>>,
+    },
+    /// `Rename` changes only `topic`'s slug and moves nothing.
+    Rename {
+        /// 16-byte topic being renamed.
+        topic: Vec<u8>,
+    },
 }
 
 /// How a restore request ended. Only `Restored` changed anything; every other
@@ -1174,6 +1440,11 @@ pub enum FfiNamingOutcome {
     Applied {
         /// 16-byte topic id the operation landed on, if any.
         topic: Option<Vec<u8>>,
+        /// The restoration request for a topic this op removed (a whole-topic
+        /// `Move` consuming a carved source, or an `Unname` dissolving one),
+        /// captured by core from the live state it changed (#134-7/#134-10).
+        /// A shell hands it back to `restoreTopic` for Undo, unchanged.
+        removed_topic: Option<FfiRestoreRequest>,
     },
     /// Refused; nothing changed (`REQ-DAG-08`).
     Refused {
@@ -1622,13 +1893,48 @@ impl PassbandCore {
         let space_id = space_of(&space)?;
         let op = op.checked()?;
         let mut core = self.core()?;
-        match core.apply_naming_op(space_id, op) {
-            Ok(topic) => Ok(FfiNamingOutcome::Applied {
-                topic: topic.map(|topic| topic.as_bytes().to_vec()),
+        match core.apply_naming_op_expecting(space_id, op, None) {
+            Ok(applied) => Ok(FfiNamingOutcome::Applied {
+                topic: applied.topic.map(|topic| topic.as_bytes().to_vec()),
+                removed_topic: applied.removed.as_ref().map(ffi_restore_request),
             }),
             Err(CoreError::Refused(code)) => Ok(FfiNamingOutcome::Refused {
                 refusal: code.into(),
             }),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// Applies one naming op only if its effect on the live graph is exactly
+    /// `expected` (#134-5).
+    ///
+    /// The expectation is checked inside the same locked step as the apply,
+    /// against the state the cache holds right now, so a reply or naming op
+    /// that landed after Preview refuses the commit with `FfiError::Stale`
+    /// instead of moving a node the Preview never showed.
+    ///
+    /// # Errors
+    /// [`FfiError::Core`] carrying `Stale` when the graph changed since the
+    /// Preview, plus the errors of [`Self::apply_naming_op`].
+    pub fn apply_naming_op_expecting(
+        &self,
+        space: Vec<u8>,
+        op: FfiNamingOp,
+        expected: FfiApplyExpectation,
+    ) -> Result<FfiNamingOutcome, FfiError> {
+        let space_id = space_of(&space)?;
+        let op = op.checked()?;
+        let expected = expectation_of(&expected)?;
+        let mut core = self.core()?;
+        match core.apply_naming_op_expecting(space_id, op, Some(&expected)) {
+            Ok(applied) => Ok(FfiNamingOutcome::Applied {
+                topic: applied.topic.map(|topic| topic.as_bytes().to_vec()),
+                removed_topic: applied.removed.as_ref().map(ffi_restore_request),
+            }),
+            Err(CoreError::Refused(code)) => Ok(FfiNamingOutcome::Refused {
+                refusal: code.into(),
+            }),
+            Err(CoreError::Stale(message)) => Err(FfiError::Stale { message }),
             Err(other) => Err(other.into()),
         }
     }
@@ -1676,6 +1982,7 @@ impl PassbandCore {
                 topic_id: topic.topic_id.as_bytes().to_vec(),
                 slug: topic.slug,
                 original_origin: topic.original_origin.0.to_vec(),
+                lens: topic.default_lens.into(),
             })
             .collect())
     }

@@ -1137,12 +1137,14 @@ final class AppModel {
             // Commit-boundary revalidation: the graph/inputs must be exactly
             // what was previewed, now that the `homeSnapshot` await is done.
             guard carveRequest(room: room) == request else { return nil }
+            let minted = TopicID.make()
             guard let op = verb.op(
                 topic: home, tops: request.tops, slug: effectiveSlug, destination: nil,
-                minted: TopicID.make()
-            ) else { return nil }
-            guard let outcome = await commit(op, in: room) else { return nil }
-            if case let .applied(topic) = outcome {
+                minted: minted
+            ), let expected = plan.expectation(verb: .name, topic: minted, destination: nil)
+            else { return nil }
+            guard let outcome = await commit(op, expecting: expected, in: room) else { return nil }
+            if case let .applied(topic, _) = outcome {
                 recordDeparture(
                     verb: .name, room: room, before: before, after: await homeSnapshot(room),
                     topic: topic ?? home, slug: effectiveSlug, destination: nil,
@@ -1175,9 +1177,11 @@ final class AppModel {
             guard let op = verb.op(
                 topic: home, tops: request.tops, slug: "", destination: effectiveDest,
                 minted: nil
+            ), let expected = plan.expectation(
+                verb: .move, topic: home, destination: effectiveDest
             ) else { return nil }
-            guard let outcome = await commit(op, in: room) else { return nil }
-            if case let .applied(topic) = outcome {
+            guard let outcome = await commit(op, expecting: expected, in: room) else { return nil }
+            if case let .applied(topic, removed) = outcome {
                 let after = await homeSnapshot(room)
                 let topicsAfter = topicsByRoom[room] ?? []
                 let sourceConsumed = topicsBefore.contains { $0.topicId == home }
@@ -1187,7 +1191,8 @@ final class AppModel {
                     topic: topic ?? effectiveDest, slug: nil, destination: effectiveDest,
                     tips: tips, origin: home,
                     originSlug: originSlug, sourceConsumed: sourceConsumed,
-                    originOriginalOrigin: originAnchor
+                    originOriginalOrigin: originAnchor,
+                    removed: removed
                 )
             }
             return outcome
@@ -1203,7 +1208,9 @@ final class AppModel {
             guard let op = verb.op(
                 topic: home, tops: [], slug: effectiveSlug, destination: nil, minted: nil
             ) else { return nil }
-            guard let outcome = await commit(op, in: room) else { return nil }
+            guard let outcome = await commit(
+                op, expecting: .rename(topic: home), in: room
+            ) else { return nil }
             if case .applied = outcome {
                 recordDeparture(
                     verb: .rename, room: room, before: [:], after: nil,
@@ -1230,13 +1237,19 @@ final class AppModel {
             guard let op = verb.op(
                 topic: home, tops: [], slug: "", destination: nil, minted: nil
             ) else { return nil }
-            guard let outcome = await commit(op, in: room) else { return nil }
-            if case .applied = outcome {
+            let dissolveMembers = carveFlow.dissolve?.members ?? []
+            guard let outcome = await commit(
+                op,
+                expecting: .unname(topic: home, nodes: dissolveMembers),
+                in: room
+            ) else { return nil }
+            if case let .applied(_, removed) = outcome {
                 let after = await homeSnapshot(room)
                 recordDeparture(
                     verb: .unname, room: room, before: before, after: after,
                     topic: home, slug: oldSlug, destination: nil, tips: [], origin: home,
-                    entriesBefore: entriesBefore, originOriginalOrigin: oldAnchor
+                    entriesBefore: entriesBefore, originOriginalOrigin: oldAnchor,
+                    removed: removed
                 )
             }
             return outcome
@@ -1248,9 +1261,13 @@ final class AppModel {
     /// Re-enters through `reload` so `markRead`'s "last confirmed row" invariant
     /// stays in one place (13b's handoff note), and so `nodeHomes` is re-read
     /// rather than patched locally.
-    private func commit(_ op: FfiNamingOp, in room: Data) async -> FfiNamingOutcome? {
+    private func commit(
+        _ op: FfiNamingOp, expecting expected: FfiApplyExpectation, in room: Data
+    ) async -> FfiNamingOutcome? {
         do {
-            let outcome = try await client.applyNamingOp(space: room, op: op)
+            let outcome = try await client.applyNamingOp(
+                space: room, op: op, expecting: expected
+            )
             if case let .refused(refusal) = outcome {
                 record(refusal)
                 // A refusal is a preview that failed at commit time: keep it on
@@ -1264,6 +1281,18 @@ final class AppModel {
             carveFlow = CarveFlow()
             await reload(room)
             return outcome
+        } catch let error as FfiError {
+            // #134-5: core refused the commit because the live graph no longer
+            // matched the previewed effect (`Stale`). Nothing moved; drop the
+            // stale plan so Approve stays unreachable until Preview again.
+            if case let .Stale(message) = error {
+                carveFlow.invalidate()
+                await reload(room)
+                lastError = message
+                return nil
+            }
+            report(error)
+            return nil
         } catch {
             report(error)
             return nil
@@ -1292,7 +1321,7 @@ final class AppModel {
         topic: Data, slug: String?, destination: Data?, tips: [Data], origin: Data,
         previousSlug: String? = nil, originSlug: String? = nil,
         sourceConsumed: Bool = false, entriesBefore: [FfiEntry] = [],
-        originOriginalOrigin: Data? = nil
+        originOriginalOrigin: Data? = nil, removed: FfiRestoreRequest? = nil
     ) {
         let slugs = Dictionary(
             (topicsByRoom[room] ?? []).map { ($0.topicId, $0.slug) },
@@ -1307,16 +1336,11 @@ final class AppModel {
             case .name:
                 undo = .unname(topic: topic)
             default:
-                if sourceConsumed, let originSlug {
-                    // Moving a whole carved topic deleted `origin`; Undo asks
-                    // core for a verified, whole-topic-capable restoration of
-                    // that exact TopicId, slug, anchor, and run (#134 #7).
-                    let expected = Array(moved.keys).sorted { $0.hex < $1.hex }
-                    undo = .recreateMovedTopic(
-                        topic: origin, tops: tips, slug: originSlug,
-                        destination: destination ?? origin,
-                        originalOrigin: originOriginalOrigin, expectedNodes: expected
-                    )
+                if sourceConsumed, let removed {
+                    // Moving a whole carved topic deleted `origin`; the restore
+                    // request core captured at the consuming commit carries its
+                    // exact id, slug, lens, anchor and provenance (#134 #7).
+                    undo = .restore(removed: removed, slug: removed.slug)
                 } else {
                     undo = .move(tops: tips, destination: origin)
                 }
@@ -1338,19 +1362,7 @@ final class AppModel {
         case .unname:
             let moved = moved(from: before, to: after ?? [:])
             let destinations = Array(Set(moved.values)).compactMap { slugs[$0] }.sorted()
-            let undo: UndoPlan?
-            if let slug, !moved.isEmpty {
-                let runs = buildDissolveRuns(moved: moved, entries: entriesBefore)
-                let expected = Array(moved.keys).sorted { $0.hex < $1.hex }
-                undo = runs.isEmpty
-                    ? nil
-                    : .restoreDissolved(
-                        topic: topic, slug: slug, originalOrigin: originOriginalOrigin,
-                        runs: runs, expectedNodes: expected
-                    )
-            } else {
-                undo = nil
-            }
+            let undo: UndoPlan? = removed.map { .restore(removed: $0, slug: $0.slug) }
             departures.append(
                 DepartureStub(
                     room: room, id: topic, kind: .dissolved, count: moved.count, slug: slug,
@@ -1358,52 +1370,6 @@ final class AppModel {
                 )
             )
         }
-    }
-
-    /// Groups dissolved nodes by post-dissolve destination topic and connected
-    /// component so `restoreDissolved` can verify multi-source runs and
-    /// intervening edits before restoring the dissolved topic (#134 finding 10).
-    private func buildDissolveRuns(moved: [Data: Data], entries: [FfiEntry]) -> [DissolveRunPlan] {
-        let parentsByID = Dictionary(
-            entries.map { ($0.nodeId, $0.parents) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let byDestination = Dictionary(grouping: moved.keys, by: { moved[$0]! })
-        var plans: [DissolveRunPlan] = []
-        for dest in byDestination.keys.sorted(by: { $0.hex < $1.hex }) {
-            let group = Set(byDestination[dest] ?? [])
-            // Build undirected adjacency inside `group` to split disconnected
-            // runs that happened to land in the same destination topic.
-            var adj: [Data: Set<Data>] = [:]
-            for node in group {
-                for parent in parentsByID[node] ?? [] where group.contains(parent) {
-                    adj[node, default: []].insert(parent)
-                    adj[parent, default: []].insert(node)
-                }
-            }
-            var visited: Set<Data> = []
-            for start in group.sorted(by: { $0.hex < $1.hex }) where !visited.contains(start) {
-                var component: Set<Data> = []
-                var stack = [start]
-                while let cur = stack.popLast() {
-                    guard visited.insert(cur).inserted else { continue }
-                    component.insert(cur)
-                    for next in adj[cur] ?? [] where !visited.contains(next) {
-                        stack.append(next)
-                    }
-                }
-                let roots = component.filter { node in
-                    !(parentsByID[node] ?? []).contains { component.contains($0) }
-                }.sorted { $0.hex < $1.hex }
-                let expected = component.sorted { $0.hex < $1.hex }
-                if !roots.isEmpty {
-                    plans.append(
-                        DissolveRunPlan(destination: dest, tops: roots, expectedNodes: expected)
-                    )
-                }
-            }
-        }
-        return plans
     }
 
     /// Nodes whose home changed between two snapshots, with their new home.
@@ -1453,18 +1419,8 @@ final class AppModel {
             return await applySimpleUndo(stub, op: .move(tops: tops, destination: destination))
         case let .rename(topic, slug):
             return await applySimpleUndo(stub, op: .rename(topic: topic, slug: slug))
-        case let .recreateMovedTopic(
-            topic, tops, slug, destination, originalOrigin, expectedNodes
-        ):
-            return await undoConsumedMove(
-                stub, topic: topic, tops: tops, slug: slug, destination: destination,
-                originalOrigin: originalOrigin, expectedNodes: expectedNodes
-            )
-        case let .restoreDissolved(topic, slug, originalOrigin, runs, expectedNodes):
-            return await undoDissolve(
-                stub, topic: topic, slug: slug, originalOrigin: originalOrigin,
-                runs: runs, expectedNodes: expectedNodes
-            )
+        case let .restore(removed, slug):
+            return await undoRestore(stub, removed: removed, slug: slug)
         }
     }
 
@@ -1487,61 +1443,24 @@ final class AppModel {
         }
     }
 
-    /// Reverses a Move that emptied and deleted a carved source topic (#134 #7):
-    /// asks core for a verified, whole-topic-capable, atomic restoration of the
-    /// exact `TopicId`, slug, anchor, and run. This works when the destination
-    /// owns exactly the moved run (`WholeTopic` for a direct `Name`) as well as
-    /// when it has other content.
-    private func undoConsumedMove(
-        _ stub: DepartureStub, topic: Data, tops: [Data], slug: String, destination: Data,
-        originalOrigin: Data?, expectedNodes: [Data]
-    ) async -> Bool {
-        let driftNote = RefusalExplanation(
-            summary: "Topic changed since it moved",
-            detail: "Messages in this run changed after the move, so Undo cannot "
-                + "restore #\(slug) without changing what it held.",
-            recovery: nil, offendingNode: nil
-        )
-        let request = FfiRestoreRequest(
-            topicId: topic, slug: slug, originalOrigin: originalOrigin,
-            runs: [
-                FfiRestoreRun(
-                    tops: tops, destination: destination, expectedNodes: expectedNodes
-                )
-            ],
-            expectedNodes: expectedNodes
-        )
-        return await applyRestoreUndo(stub, request: request, driftNote: driftNote)
-    }
-
-    /// Reverses a Dissolve (`Unname`) by asking core for an exact, verified,
-    /// whole-topic-capable, atomic restoration of the original `TopicId`, slug,
-    /// anchor, and every returned run (#134 finding 10).
+    /// Reverses a `Move` that emptied and deleted a carved source topic, or an
+    /// `Unname` that dissolved one, from the `FfiRestoreRequest` core captured
+    /// at the commit that removed the topic (#134 #7, #10).
     ///
-    /// Core plans only sequences of existing legal ops whose simulated end state
-    /// is the exact requested partition and applies them in one savepoint, so a
-    /// refusal, drift, or failed postcondition leaves the store untouched.
-    private func undoDissolve(
-        _ stub: DepartureStub, topic: Data, slug: String, originalOrigin: Data?,
-        runs: [DissolveRunPlan], expectedNodes: [Data]
+    /// Core plans only sequences of legal `Name`/`Move` ops whose simulated end
+    /// state is the exact requested partition, provenance and lens, and applies
+    /// them in one savepoint — a refusal, drift or failed postcondition leaves
+    /// the store untouched.
+    private func undoRestore(
+        _ stub: DepartureStub, removed: FfiRestoreRequest, slug: String
     ) async -> Bool {
-        guard !runs.isEmpty, !expectedNodes.isEmpty else { return false }
         let driftNote = RefusalExplanation(
-            summary: "Topic changed after it dissolved",
-            detail: "Messages or topics changed after #\(slug) was dissolved, so Undo cannot "
-                + "restore the original topic safely.",
+            summary: "Topic changed since it was removed",
+            detail: "Messages or topics changed after #\(slug) was removed, so Undo "
+                + "cannot restore it without changing what it held.",
             recovery: nil, offendingNode: nil
         )
-        let request = FfiRestoreRequest(
-            topicId: topic, slug: slug, originalOrigin: originalOrigin,
-            runs: runs.map {
-                FfiRestoreRun(
-                    tops: $0.tops, destination: $0.destination, expectedNodes: $0.expectedNodes
-                )
-            },
-            expectedNodes: expectedNodes
-        )
-        return await applyRestoreUndo(stub, request: request, driftNote: driftNote)
+        return await applyRestoreUndo(stub, request: removed, driftNote: driftNote)
     }
 
     /// Runs a verified restoration through core and lands any refusal on the
@@ -2324,7 +2243,8 @@ final class AppModel {
     private func report(_ error: Error) {
         if let ffi = error as? FfiError {
             switch ffi {
-            case let .Core(message), let .Transport(message), let .InvalidInput(message):
+            case let .Core(message), let .Transport(message), let .InvalidInput(message),
+                 let .Stale(message):
                 lastError = message
             }
         } else {

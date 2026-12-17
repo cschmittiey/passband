@@ -3,7 +3,12 @@
 //! Every test starts from a real `SpaceState`, drives the forward operations
 //! with the same functions replay uses, and then asks `plan_restore` for an
 //! exact inverse. The planned sequence is replayed on a clone and the resulting
-//! ownership partition, topic identity, and `original_origin` are asserted.
+//! ownership partition, topic identity, provenance, and lens are asserted.
+//!
+//! The request each test hands `plan_restore` is captured by `capture_removed`
+//! from the live state at the moment the forward op removed the topic — the
+//! same call core makes — so a test never hand-builds provenance the engine
+//! would not record.
 
 mod common;
 
@@ -12,7 +17,9 @@ use minicbor::bytes::ByteArray;
 use passband_dag::carve::preview;
 use passband_dag::ops::{create_topic, move_run, name, unname};
 use passband_dag::ownership::resolve;
-use passband_dag::restore::{RestorePlanError, RestoreRequest, RestoreRun, plan_restore};
+use passband_dag::restore::{
+    RestoreLedgerRow, RestorePlanError, RestoreRequest, RestoreRun, capture_removed, plan_restore,
+};
 use passband_dag::{OpContext, SpaceState, replay};
 use passband_proto::{
     LensKind, NamingOpKind, NodeId, RefusalCode, Signature, SignedNamingOp, TopicId,
@@ -85,6 +92,35 @@ fn run(destination: TopicId, tops: &[NodeId], expected: &[NodeId]) -> RestoreRun
     }
 }
 
+/// Asserts the planned sequence signs only legal carve operations: `Name` and
+/// `Move`, never a bare `CreateTopic` on an existing reply (the Hub refuses a
+/// direct `CreateTopic`, RFC 001 §2.4).
+fn assert_legal_ops(plan: &[NamingOpKind]) {
+    for op in plan {
+        assert!(
+            matches!(op, NamingOpKind::Name { .. } | NamingOpKind::Move { .. }),
+            "restoration must use Name/Move only, got {op:?}"
+        );
+    }
+}
+
+/// `move_run` wrapper that captures the removed topic's restoration request
+/// from the live state the way core does.
+fn move_capturing(
+    space: &mut SpaceState,
+    tops: &[NodeId],
+    dest: TopicId,
+) -> Option<RestoreRequest> {
+    let before = space.clone();
+    move_run(space, tops, dest, opctx()).expect("forward move");
+    let removed = before
+        .topics
+        .keys()
+        .find(|topic| !space.topics.contains_key(topic))
+        .copied();
+    removed.and_then(|topic| capture_removed(&before, space, topic))
+}
+
 // r[related req-dag-06]
 #[test]
 fn restores_a_consumed_carved_topic_whose_destination_is_exactly_the_moved_run() {
@@ -102,10 +138,19 @@ fn restores_a_consumed_carved_topic_whose_destination_is_exactly_the_moved_run()
     let a = tid(9);
     name(&mut space, &[nid(2)], "a", LensKind::Stream, opctx(), a).expect("name a");
     // Move all of A into the empty top-level B. A is consumed.
-    move_run(&mut space, &[nid(2)], b, opctx()).expect("move whole a into b");
+    let request = move_capturing(&mut space, &[nid(2)], b).expect("capture removed a");
     assert!(
         !space.topics.contains_key(&a),
         "the carved source was consumed"
+    );
+    assert_eq!(request.topic_id, a);
+    assert_eq!(request.slug, "a");
+    assert_eq!(request.original_origin, Some(nid(2)));
+    assert_eq!(request.runs.len(), 1);
+    assert_eq!(request.runs[0].destination, b);
+    assert_eq!(
+        request.runs[0].expected_nodes,
+        [nid(2), nid(3)].into_iter().collect()
     );
     assert_eq!(
         preview(&space, &[nid(2)]),
@@ -113,15 +158,8 @@ fn restores_a_consumed_carved_topic_whose_destination_is_exactly_the_moved_run()
     );
 
     let before_owns = resolve(&space);
-    let request = RestoreRequest {
-        topic_id: a,
-        slug: "a".to_owned(),
-        lens: LensKind::Stream,
-        original_origin: Some(nid(2)),
-        runs: vec![run(b, &[nid(2)], &[nid(2), nid(3)])],
-        expected_nodes: [nid(2), nid(3)].into_iter().collect(),
-    };
     let plan = plan_restore(&space, &request).expect("a legal inverse exists");
+    assert_legal_ops(&plan.ops);
     let mut expected = before_owns.home.clone();
     expected.insert(nid(2), a);
     expected.insert(nid(3), a);
@@ -132,6 +170,7 @@ fn restores_a_consumed_carved_topic_whose_destination_is_exactly_the_moved_run()
     assert!(after.topics.contains_key(&a), "exact topic id restored");
     assert_eq!(after.topics[&a].slug, "a");
     assert_eq!(after.topics[&a].original_origin, nid(2));
+    assert_eq!(after.topics[&a].default_lens, LensKind::Stream);
     assert_eq!(resolve(&after).home.get(&nid(2)), Some(&a));
     assert_eq!(resolve(&after).home.get(&nid(3)), Some(&a));
     assert!(
@@ -179,7 +218,7 @@ fn restores_a_dissolved_topic_whose_returned_run_is_the_whole_destination() {
     let c = tid(9);
     reply(&mut space, 4, &[1], general, 1_300);
     reply(&mut space, 5, &[4], general, 1_400);
-    name(&mut space, &[nid(4)], "c", LensKind::Stream, opctx(), c).expect("name c");
+    name(&mut space, &[nid(4)], "c", LensKind::Board, opctx(), c).expect("name c");
 
     // Whole top-level A (root nid(50)) into C.
     move_run(&mut space, &[nid(50)], c, opctx()).expect("move whole a into c");
@@ -189,23 +228,52 @@ fn restores_a_dissolved_topic_whose_returned_run_is_the_whole_destination() {
     assert_eq!(c_original_origin, nid(4));
 
     // Dissolve C: A's run goes back to the now-empty top-level A.
+    let before = space.clone();
     unname(&mut space, c).expect("dissolve c");
+    let request = capture_removed(&before, &space, c).expect("capture dissolved c");
     assert!(!space.topics.contains_key(&c));
     assert_eq!(
         preview(&space, &[nid(50)]),
         Err(RefusalCode::WholeTopic { topic_id: a })
     );
+    assert_eq!(
+        request.original_origin,
+        Some(c_original_origin),
+        "the original anchor is captured"
+    );
+    assert_eq!(
+        request.lens,
+        LensKind::Board,
+        "the original lens is captured"
+    );
+    assert_eq!(request.runs.len(), 1);
+    assert_eq!(request.runs[0].destination, a);
+    assert_eq!(
+        request.runs[0].expected_nodes,
+        [nid(50)].into_iter().collect()
+    );
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.run_root == nid(50) && row.from_topic == a && row.to_topic == c),
+        "the moved run's provenance row is captured: {:?}",
+        request.ledger
+    );
     let before_owns = resolve(&space);
 
-    let request = RestoreRequest {
-        topic_id: c,
-        slug: "c".to_owned(),
-        lens: LensKind::Stream,
-        original_origin: Some(c_original_origin),
-        runs: vec![run(a, &[nid(50)], &[nid(50)])],
-        expected_nodes: [nid(50)].into_iter().collect(),
-    };
     let plan = plan_restore(&space, &request).expect("a legal inverse exists");
+    assert_legal_ops(&plan.ops);
+    // The legal anchor restoration is a Name on C's recorded origin, not a
+    // bare CreateTopic on an existing reply (the Hub refuses that op).
+    assert!(!plan.ops.is_empty(), "a plan was produced");
+    assert!(
+        matches!(plan.ops.first(), Some(NamingOpKind::Name { topic_id, .. }) if *topic_id == c),
+        "anchor restoration re-creates C through Name: {:?}",
+        plan.ops
+    );
+    // The final Move returns C's original run to #general, so no stale ledger
+    // row for it survives in the restored topic.
     let after = apply_plan(&space, &plan.ops);
     assert_invariants(&after);
     assert!(after.topics.contains_key(&c), "exact topic id restored");
@@ -214,11 +282,32 @@ fn restores_a_dissolved_topic_whose_returned_run_is_the_whole_destination() {
         after.topics[&c].original_origin, c_original_origin,
         "anchor restored"
     );
+    assert_eq!(
+        after.topics[&c].default_lens,
+        LensKind::Board,
+        "lens restored exactly (#134-10)"
+    );
     assert_eq!(resolve(&after).home.get(&nid(50)), Some(&c));
     // Every other node kept the home it had before the restoration.
     let mut expected = before_owns.home.clone();
     expected.insert(nid(50), c);
     assert_eq!(resolve(&after).home, expected);
+    assert_eq!(
+        after.topics[&general].default_lens,
+        LensKind::Stream,
+        "other topics keep their lens"
+    );
+    // The anchor's run returned to #general, and no stale ledger row for it
+    // remains in C.
+    assert_eq!(resolve(&after).home.get(&nid(4)), Some(&general));
+    assert!(
+        after
+            .move_ledger
+            .iter()
+            .all(|row| !(row.run_root == nid(4) && row.to_topic == c)),
+        "no stale ledger row for the returned anchor: {:?}",
+        after.move_ledger
+    );
 }
 
 // r[related req-dag-06]
@@ -229,18 +318,10 @@ fn refuses_when_a_run_changed_after_the_forward_operation() {
     reply(&mut space, 3, &[2], general, 1_200);
     let a = tid(9);
     name(&mut space, &[nid(2)], "a", LensKind::Stream, opctx(), a).expect("name a");
-    move_run(&mut space, &[nid(2)], b, opctx()).expect("move whole a into b");
+    let request = move_capturing(&mut space, &[nid(2)], b).expect("capture removed a");
     // An intervening reply joins the moved run in B.
     reply(&mut space, 6, &[3], b, 2_000);
 
-    let request = RestoreRequest {
-        topic_id: a,
-        slug: "a".to_owned(),
-        lens: LensKind::Stream,
-        original_origin: Some(nid(2)),
-        runs: vec![run(b, &[nid(2)], &[nid(2), nid(3)])],
-        expected_nodes: [nid(2), nid(3)].into_iter().collect(),
-    };
     assert_eq!(plan_restore(&space, &request), Err(RestorePlanError::Drift));
 }
 
@@ -250,16 +331,9 @@ fn refuses_when_the_slug_is_taken_and_leaves_nothing_mutated() {
     reply(&mut space, 2, &[1], general, 1_100);
     let a = tid(9);
     name(&mut space, &[nid(2)], "a", LensKind::Stream, opctx(), a).expect("name a");
-    move_run(&mut space, &[nid(2)], b, opctx()).expect("move whole a into b");
+    let mut request = move_capturing(&mut space, &[nid(2)], b).expect("capture removed a");
+    request.slug = "general".to_owned();
     let before = space.clone();
-    let request = RestoreRequest {
-        topic_id: a,
-        slug: "general".to_owned(),
-        lens: LensKind::Stream,
-        original_origin: Some(nid(2)),
-        runs: vec![run(b, &[nid(2)], &[nid(2)])],
-        expected_nodes: [nid(2)].into_iter().collect(),
-    };
     assert_eq!(
         plan_restore(&space, &request),
         Err(RestorePlanError::Refused(RefusalCode::DuplicateSlug {
@@ -273,30 +347,202 @@ fn refuses_when_the_slug_is_taken_and_leaves_nothing_mutated() {
 fn multi_run_restoration_handles_one_run_being_the_whole_of_its_destination() {
     // Two runs return to a dissolved topic; one is the entire content of an
     // emptied top-level topic, the other sits in an occupied topic.
-    let (mut space, general, a) = two_topics();
+    let (mut space, general, _a) = two_topics();
     reply(&mut space, 2, &[1], general, 1_100);
     reply(&mut space, 3, &[2], general, 1_200);
     let c = tid(9);
     reply(&mut space, 4, &[1], general, 1_300);
     name(&mut space, &[nid(4)], "c", LensKind::Stream, opctx(), c).expect("name c");
     move_run(&mut space, &[nid(50)], c, opctx()).expect("move a into c");
+    let before = space.clone();
     unname(&mut space, c).expect("dissolve c");
+    let request = capture_removed(&before, &space, c).expect("capture dissolved c");
+    assert_eq!(request.runs.len(), 2, "two runs return");
 
-    let request = RestoreRequest {
-        topic_id: c,
-        slug: "c".to_owned(),
-        lens: LensKind::Stream,
-        original_origin: Some(nid(4)),
-        runs: vec![
-            run(a, &[nid(50)], &[nid(50)]),
-            run(general, &[nid(4)], &[nid(4)]),
-        ],
-        expected_nodes: [nid(50), nid(4)].into_iter().collect(),
-    };
     let plan = plan_restore(&space, &request).expect("multi-run inverse exists");
+    assert_legal_ops(&plan.ops);
     let after = apply_plan(&space, &plan.ops);
     assert_invariants(&after);
     assert!(after.topics.contains_key(&c));
     assert_eq!(resolve(&after).home.get(&nid(50)), Some(&c));
     assert_eq!(resolve(&after).home.get(&nid(4)), Some(&c));
+}
+
+// r[related req-dag-06]
+#[test]
+fn staged_undo_restores_original_provenance_so_a_later_dissolve_returns_nodes_home() {
+    // #134-10 provenance: in G with g -> x1 -> r1, Name X from x1, Name A from
+    // r1, empty top-level B, then Move all of A into B. Undo must restore A so
+    // it came from X (seated by x1), not from G; a later Dissolve of A must
+    // send r1 back to X, not G.
+    let (mut space, general, b) = two_topics();
+    let g_root = nid(1);
+    reply(&mut space, 11, &[1], general, 1_100); // x1
+    reply(&mut space, 12, &[11], general, 1_200); // r1
+
+    let x = tid(7);
+    let a = tid(9);
+    // X is carved from x1 (which includes r1 below it).
+    name(&mut space, &[nid(11)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    // A is carved out of X from r1 only.
+    name(&mut space, &[nid(12)], "a", LensKind::Stream, opctx(), a).expect("name a");
+    assert_eq!(resolve(&space).home.get(&nid(12)), Some(&a));
+    // Empty top-level B so the move makes A's run the whole of B.
+    move_run(&mut space, &[nid(50)], general, opctx()).expect("empty b");
+    let request = move_capturing(&mut space, &[nid(12)], b).expect("capture removed a");
+
+    // The captured provenance must be X -> A seated by x1, not G -> A.
+    let row = request
+        .ledger
+        .iter()
+        .find(|row: &&RestoreLedgerRow| row.run_root == nid(12))
+        .expect("a recorded ledger row for r1");
+    assert_eq!(row.from_topic, x, "A came from X, not from #general");
+    assert_eq!(row.to_topic, a);
+    assert_eq!(row.from_seat, Some(nid(11)), "seated by x1");
+    assert_eq!(
+        request.expected_origins,
+        [nid(12)]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        "A's own origins set is restored"
+    );
+
+    let plan = plan_restore(&space, &request).expect("staged inverse exists");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert!(after.topics.contains_key(&a));
+    assert_eq!(resolve(&after).home.get(&nid(12)), Some(&a));
+    // Undo must have staged through X, not G (the lowest topic id).
+    assert!(
+        plan.ops.iter().any(|op| matches!(
+            op,
+            NamingOpKind::Move { dest_topic, .. } if *dest_topic == x
+        )),
+        "the plan parks r1 in its real source X: {:?}",
+        plan.ops
+    );
+    let restored_ledger = after
+        .ledger_entry(&nid(12))
+        .expect("restored provenance ledger row");
+    assert_eq!(restored_ledger.from_topic, x);
+    assert_eq!(restored_ledger.to_topic, a);
+    assert_eq!(restored_ledger.from_seat, Some(nid(11)));
+
+    // A subsequent Dissolve must send r1 back to X, not G.
+    unname(&mut after.clone(), a).expect("verify dissolve is legal");
+    let mut dissolved = after.clone();
+    unname(&mut dissolved, a).expect("dissolve restored A");
+    assert_eq!(
+        resolve(&dissolved).home.get(&nid(12)),
+        Some(&x),
+        "a later Dissolve returns r1 to its real source X"
+    );
+    assert_eq!(resolve(&dissolved).home.get(&nid(11)), Some(&x));
+    assert_eq!(resolve(&dissolved).home.get(&g_root), Some(&general));
+}
+
+// r[related req-dag-06]
+#[test]
+fn restores_custom_and_board_lenses_exactly() {
+    // #134-10 lens: a Board or Custom topic must not come back as Stream.
+    let (mut space, general, b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    let a = tid(9);
+    name(&mut space, &[nid(2)], "a", LensKind::Board, opctx(), a).expect("name a");
+    move_run(&mut space, &[nid(50)], general, opctx()).expect("empty b");
+    let request = move_capturing(&mut space, &[nid(2)], b).expect("capture removed a");
+    assert_eq!(request.lens, LensKind::Board);
+
+    let plan = plan_restore(&space, &request).expect("board-lens inverse exists");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(
+        after.topics[&a].default_lens,
+        LensKind::Board,
+        "the exact recorded Board lens is restored"
+    );
+
+    // A Custom lens is restored just as exactly: the planner takes the lens
+    // from the request, never a hardcoded default.
+    let mut custom_request = request;
+    let custom = LensKind::Custom([0xAB; 32]);
+    custom_request.lens = custom;
+    let plan = plan_restore(&space, &custom_request).expect("custom-lens inverse exists");
+    let after = apply_plan(&space, &plan.ops);
+    assert_eq!(
+        after.topics[&a].default_lens, custom,
+        "the exact recorded Custom lens is restored"
+    );
+}
+
+// r[related req-dag-06]
+#[test]
+fn refuses_provenance_that_names_a_nonexistent_topic_or_wrong_destination() {
+    // #134-10: recorded provenance must name a live source topic and the topic
+    // being restored; the planner never guesses either.
+    let (mut space, general, b) = two_topics();
+    reply(&mut space, 11, &[1], general, 1_100);
+    reply(&mut space, 12, &[11], general, 1_200);
+    let x = tid(7);
+    let a = tid(9);
+    name(&mut space, &[nid(11)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    name(&mut space, &[nid(12)], "a", LensKind::Stream, opctx(), a).expect("name a");
+    move_run(&mut space, &[nid(50)], general, opctx()).expect("empty b");
+    let request = move_capturing(&mut space, &[nid(12)], b).expect("capture removed a");
+
+    let mut bad_source = request.clone();
+    for row in &mut bad_source.ledger {
+        row.from_topic = tid(0xEE);
+    }
+    assert_eq!(
+        plan_restore(&space, &bad_source),
+        Err(RestorePlanError::Drift),
+        "provenance naming a nonexistent topic is drift"
+    );
+
+    let mut bad_destination = request;
+    bad_destination.ledger[0].to_topic = general;
+    assert_eq!(
+        plan_restore(&space, &bad_destination),
+        Err(RestorePlanError::Drift),
+        "a provenance row whose to_topic is not the restored topic is drift"
+    );
+}
+
+#[test]
+fn an_unrestorable_extra_origin_or_merge_home_is_drift() {
+    let (mut space, general, b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    let a = tid(9);
+    name(&mut space, &[nid(2)], "a", LensKind::Stream, opctx(), a).expect("name a");
+    let request = move_capturing(&mut space, &[nid(2)], b).expect("capture removed a");
+
+    let mut bad_origins = request.clone();
+    bad_origins.expected_origins.insert(nid(1));
+    assert_eq!(
+        plan_restore(&space, &bad_origins),
+        Err(RestorePlanError::Drift),
+        "an origin outside the restored node set is drift"
+    );
+
+    let mut bad_merge = request;
+    bad_merge.expected_merge_homes.insert(nid(2), nid(0xEE));
+    assert_eq!(
+        plan_restore(&space, &bad_merge),
+        Err(RestorePlanError::Drift),
+        "a merge home that is not a real parent is drift"
+    );
+}
+
+#[test]
+fn existing_restore_run_constructor_still_matches() {
+    // Guard against the helper drifting from the public type.
+    let (space, general, b) = two_topics();
+    assert!(!space.topics.is_empty());
+    let run = run(b, &[nid(2)], &[nid(2)]);
+    assert_eq!(run.destination, b);
+    assert_ne!(general, b);
 }

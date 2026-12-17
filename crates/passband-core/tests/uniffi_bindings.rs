@@ -132,13 +132,21 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "func previewUnname(",
         "enum FfiDissolvePreview",
         // #160 (#134-7/#134-10): verified, whole-topic-capable, atomic
-        // restoration for consumed/dissolved topics, and the topic anchor it
-        // verifies against.
+        // restoration for consumed/dissolved topics, and the topic anchor and
+        // lens it verifies against.
         "func restoreTopic(",
         "struct FfiRestoreRequest",
         "struct FfiRestoreRun",
+        "struct FfiRestoreLedgerRow",
+        "struct FfiMergeHome",
         "enum FfiRestoreOutcome",
+        "enum FfiLens",
         "var originalOrigin: Data",
+        "var lens: FfiLens",
+        // #134-5: the guarded commit that checks an expected effect against
+        // the live graph inside the same locked step as the apply.
+        "func applyNamingOpExpecting(",
+        "enum FfiApplyExpectation",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }
@@ -213,7 +221,7 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "with no topic, preview cannot answer for any selection: {stdout}"
     );
     assert!(
-        stdout.contains("created=16 topics=1"),
+        stdout.contains("created=16 removed=true topics=1"),
         "CreateTopic is what gives the store a topic: {stdout}"
     );
     assert!(stdout.contains("leaves=1"), "{stdout}");
@@ -417,8 +425,8 @@ let created = try core.applyNamingOp(
     space: space,
     op: .createTopic(topic: general, root: row.nodeId, slug: "general")
 )
-if case let .applied(topic) = created {
-    print("created=\(topic?.count ?? 0) topics=\(try core.topics(space: space).count)")
+if case let .applied(topic, removed) = created {
+    print("created=\(topic?.count ?? 0) removed=\(removed == nil) topics=\(try core.topics(space: space).count)")
 }
 print("leaves=\(try core.topicLeaves(space: space, topic: general).count)")
 
@@ -520,13 +528,15 @@ hub.accept = third.nodeId
 _ = try core.flushOutbox(transport: hub)
 
 // Two more, spaced so the gaps land in *different* pinned buckets — one just
-// over a second, one just under a second and a half (`log_gap_bucket` is base
+// over a second, one between 1.25 s and 1.5 s (`log_gap_bucket` is base
 // 1000 ms, ratio 5/4, so 1.0-1.25 s is bucket 1 and 1.25-1.56 s is bucket 2).
+// The pauses leave headroom for the sleep and flush to overshoot without
+// skipping a bucket.
 // Without this the whole room would be authored inside one millisecond and the
 // histogram would only ever exercise bucket 0 — a bindings bug in the bucket
 // field could hide behind it.
 var parent = third.nodeId
-for (body, pause) in [("spaced one", 1.1), ("spaced two", 1.4)] {
+for (body, pause) in [("spaced one", 1.01), ("spaced two", 1.32)] {
     Thread.sleep(forTimeInterval: pause)
     let row = try core.enqueueText(
         space: space, parents: [parent], body: body,

@@ -1,10 +1,11 @@
 //! #134-7 / #134-10 over the FFI surface: `restore_topic` is a verified,
 //! whole-topic-capable, atomic inverse for a consumed or dissolved topic.
 //!
-//! Each case drives the real forward operations (`apply_naming_op`) and then
-//! asks `PassbandCore.restore_topic` for the exact original `TopicId`, slug,
-//! `original_origin`, and node set. Every refusal / drift / unsupported answer
-//! is asserted to leave the persisted cache snapshot byte-identical.
+//! Each case drives the real forward operations (`apply_naming_op`) and takes
+//! the `removed_topic` capture core itself returns when a topic is consumed or
+//! dissolved, then hands it back to `restore_topic`. Every refusal / drift /
+//! unsupported answer is asserted to leave the persisted cache snapshot
+//! byte-identical.
 #![cfg(feature = "uniffi")]
 
 mod common;
@@ -13,9 +14,9 @@ use std::sync::{Arc, Mutex};
 
 use passband_core::SpaceCache;
 use passband_core::ffi::{
-    FfiCarvePreview, FfiCursor, FfiError, FfiFrontierReply, FfiLeaf, FfiNamingOp, FfiNamingOutcome,
-    FfiPostTarget, FfiRefusal, FfiRestoreOutcome, FfiRestoreRequest, FfiRestoreRun, FfiSigner,
-    FfiSubmitOutcome, FfiSyncReply, FfiTopic, FfiTransport, FfiVisibility, PassbandCore,
+    FfiApplyExpectation, FfiCarvePreview, FfiCursor, FfiError, FfiFrontierReply, FfiLeaf, FfiLens,
+    FfiNamingOp, FfiNamingOutcome, FfiPostTarget, FfiRefusal, FfiRestoreOutcome, FfiRestoreRequest,
+    FfiSigner, FfiSubmitOutcome, FfiSyncReply, FfiTopic, FfiTransport, FfiVisibility, PassbandCore,
 };
 use passband_proto::SpaceId;
 
@@ -141,15 +142,16 @@ impl Fixture {
         );
     }
 
-    fn apply(&self, op: FfiNamingOp) {
+    /// Applies a naming op and returns the `removed_topic` capture, if any.
+    fn apply(&self, op: FfiNamingOp) -> Option<FfiRestoreRequest> {
         let outcome = self
             .core
             .apply_naming_op(self.space.clone(), op)
             .expect("apply");
-        assert!(
-            matches!(outcome, FfiNamingOutcome::Applied { .. }),
-            "{outcome:?}"
-        );
+        match outcome {
+            FfiNamingOutcome::Applied { removed_topic, .. } => removed_topic,
+            FfiNamingOutcome::Refused { refusal } => panic!("unexpected refusal: {refusal:?}"),
+        }
     }
 
     /// A fresh SQLite read of the persisted state, not the open handle's memory.
@@ -178,8 +180,8 @@ fn v7(byte: u8) -> Vec<u8> {
 }
 
 // #134-7: a whole carved topic moved into an EMPTY top-level destination is
-// restorable through the FFI; the exact id, slug and anchor come back, and the
-// persisted timeline/naming log gains only the restoration ops.
+// restorable through the FFI, from the capture core returned at the consuming
+// Move; the exact id, slug, anchor and lens come back.
 #[test]
 fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destination() {
     let f = open("restore_consumed");
@@ -214,13 +216,13 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
     f.open_topic(&b, &root_b, "b");
 
     // Empty top-level B by moving its root into occupied #general.
-    f.apply(FfiNamingOp::Move {
+    let _ = f.apply(FfiNamingOp::Move {
         tops: vec![root_b],
         destination: general.clone(),
     });
 
     // Carve #a out of #general's reply, then move whole #a into empty #b.
-    f.apply(FfiNamingOp::Name {
+    let _ = f.apply(FfiNamingOp::Name {
         topic: a.clone(),
         tops: vec![reply.clone()],
         slug: "a".to_owned(),
@@ -233,10 +235,21 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
         .original_origin;
     assert_eq!(anchor, reply, "the carved topic's anchor is the run root");
 
-    f.apply(FfiNamingOp::Move {
-        tops: vec![reply.clone()],
-        destination: b.clone(),
-    });
+    let request = f
+        .apply(FfiNamingOp::Move {
+            tops: vec![reply.clone()],
+            destination: b.clone(),
+        })
+        .expect("the consuming Move captures the removed topic");
+    assert_eq!(request.topic_id, a);
+    assert_eq!(request.slug, "a");
+    assert_eq!(request.lens, FfiLens::Stream);
+    assert_eq!(request.original_origin, Some(anchor.clone()));
+    assert_eq!(request.expected_origins, vec![reply.clone()]);
+    assert_eq!(request.runs.len(), 1);
+    assert_eq!(request.runs[0].destination, b);
+    assert_eq!(request.runs[0].expected_nodes, vec![reply.clone()]);
+    assert_eq!(request.expected_nodes, vec![reply.clone()]);
     assert!(
         !f.topics().iter().any(|t| t.topic_id == a),
         "moving whole #a into empty #b consumed #a"
@@ -257,20 +270,7 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
 
     let outcome = f
         .core
-        .restore_topic(
-            f.space.clone(),
-            FfiRestoreRequest {
-                topic_id: a.clone(),
-                slug: "a".to_owned(),
-                original_origin: Some(anchor.clone()),
-                runs: vec![FfiRestoreRun {
-                    tops: vec![reply.clone()],
-                    destination: b.clone(),
-                    expected_nodes: vec![reply.clone()],
-                }],
-                expected_nodes: vec![reply.clone()],
-            },
-        )
+        .restore_topic(f.space.clone(), request)
         .expect("restore");
     assert_eq!(
         outcome,
@@ -285,6 +285,7 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
         .expect("exact topic id restored");
     assert_eq!(restored.slug, "a");
     assert_eq!(restored.original_origin, anchor, "exact anchor restored");
+    assert_eq!(restored.lens, FfiLens::Stream, "lens restored");
     assert_eq!(f.homes().get(&reply), Some(&a), "the run is back in #a");
     assert!(
         f.topics().iter().any(|t| t.topic_id == b),
@@ -303,6 +304,7 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
         nodes_before,
         "no timeline row added or removed"
     );
+    let _ = homes_before;
 
     // The store reopened fresh sees the same partition.
     let reopened = PassbandCore::open(
@@ -320,13 +322,11 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
         .map(|h| (h.node, h.topic))
         .collect();
     assert_eq!(reopened_homes, f.homes());
-    let _ = homes_before;
 }
 
 // #134-10 whole-topic case: move whole top-level A into carved C, move C's
 // original run away, dissolve C. The returned run owns exactly the now-empty
-// top-level A, so the old primary selection refused with WedTopic for every
-// candidate. Restore must still succeed with exact identity.
+// top-level A. Restore must still succeed with exact identity and lens.
 #[test]
 fn restore_topic_restores_a_dissolved_topic_whose_returned_run_is_the_whole_of_its_destination() {
     let f = open("restore_dissolved");
@@ -369,7 +369,7 @@ fn restore_topic_restores_a_dissolved_topic_whose_returned_run_is_the_whole_of_i
     );
 
     // Carved topic C holding c_run.
-    f.apply(FfiNamingOp::Name {
+    let _ = f.apply(FfiNamingOp::Name {
         topic: c.clone(),
         tops: vec![c_run.clone()],
         slug: "c".into(),
@@ -383,15 +383,17 @@ fn restore_topic_restores_a_dissolved_topic_whose_returned_run_is_the_whole_of_i
     assert_eq!(c_anchor, c_run);
 
     // Whole top-level A into C; C's original run away into #general; dissolve C.
-    f.apply(FfiNamingOp::Move {
+    let _ = f.apply(FfiNamingOp::Move {
         tops: vec![a_root.clone()],
         destination: c.clone(),
     });
-    f.apply(FfiNamingOp::Move {
+    let _ = f.apply(FfiNamingOp::Move {
         tops: vec![c_run.clone()],
         destination: general.clone(),
     });
-    f.apply(FfiNamingOp::Unname { topic: c.clone() });
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: c.clone() })
+        .expect("the dissolve captures the removed topic");
     assert!(!f.topics().iter().any(|t| t.topic_id == c));
     assert_eq!(
         f.homes().get(&a_root),
@@ -407,23 +409,15 @@ fn restore_topic_restores_a_dissolved_topic_whose_returned_run_is_the_whole_of_i
             refusal: FfiRefusal::WholeTopic { .. }
         }
     ));
+    assert_eq!(request.topic_id, c);
+    assert_eq!(request.original_origin, Some(c_anchor.clone()));
+    assert_eq!(request.lens, FfiLens::Stream);
+    assert_eq!(request.runs.len(), 1);
+    assert_eq!(request.runs[0].destination, a);
 
     let outcome = f
         .core
-        .restore_topic(
-            f.space.clone(),
-            FfiRestoreRequest {
-                topic_id: c.clone(),
-                slug: "c".into(),
-                original_origin: Some(c_anchor.clone()),
-                runs: vec![FfiRestoreRun {
-                    tops: vec![a_root.clone()],
-                    destination: a.clone(),
-                    expected_nodes: vec![a_root.clone()],
-                }],
-                expected_nodes: vec![a_root.clone()],
-            },
-        )
+        .restore_topic(f.space.clone(), request)
         .expect("restore");
     assert_eq!(
         outcome,
@@ -437,6 +431,7 @@ fn restore_topic_restores_a_dissolved_topic_whose_returned_run_is_the_whole_of_i
         .expect("c restored");
     assert_eq!(restored.slug, "c");
     assert_eq!(restored.original_origin, c_anchor, "exact anchor restored");
+    assert_eq!(restored.lens, FfiLens::Stream);
     assert_eq!(f.homes().get(&a_root), Some(&c));
     assert_eq!(
         f.homes().get(&c_run),
@@ -479,44 +474,29 @@ fn restore_topic_failures_leave_the_persisted_snapshot_byte_identical() {
         },
     );
     f.open_topic(&b, &b_root, "b");
-    f.apply(FfiNamingOp::Move {
+    let _ = f.apply(FfiNamingOp::Move {
         tops: vec![b_root],
         destination: general.clone(),
     });
-    f.apply(FfiNamingOp::Name {
+    let _ = f.apply(FfiNamingOp::Name {
         topic: a.clone(),
         tops: vec![reply.clone()],
         slug: "a".into(),
     });
-    let anchor = f
-        .topics()
-        .into_iter()
-        .find(|t| t.topic_id == a)
-        .expect("a")
-        .original_origin;
-    f.apply(FfiNamingOp::Move {
-        tops: vec![reply.clone()],
-        destination: b.clone(),
-    });
+    let request = f
+        .apply(FfiNamingOp::Move {
+            tops: vec![reply.clone()],
+            destination: b.clone(),
+        })
+        .expect("capture consumed #a");
 
     // 1. Duplicate slug -> Refused(DuplicateSlug), nothing mutated.
     let snapshot = f.persisted();
+    let mut duplicate = request.clone();
+    duplicate.slug = "general".into();
     let duplicate = f
         .core
-        .restore_topic(
-            f.space.clone(),
-            FfiRestoreRequest {
-                topic_id: a.clone(),
-                slug: "general".into(),
-                original_origin: Some(anchor.clone()),
-                runs: vec![FfiRestoreRun {
-                    tops: vec![reply.clone()],
-                    destination: b.clone(),
-                    expected_nodes: vec![reply.clone()],
-                }],
-                expected_nodes: vec![reply.clone()],
-            },
-        )
+        .restore_topic(f.space.clone(), duplicate)
         .expect("restore");
     assert!(
         matches!(duplicate, FfiRestoreOutcome::Refused { .. }),
@@ -537,25 +517,110 @@ fn restore_topic_failures_leave_the_persisted_snapshot_byte_identical() {
     let snapshot = f.persisted();
     let drifted = f
         .core
-        .restore_topic(
-            f.space.clone(),
-            FfiRestoreRequest {
-                topic_id: a.clone(),
-                slug: "a".into(),
-                original_origin: Some(anchor),
-                runs: vec![FfiRestoreRun {
-                    tops: vec![reply.clone()],
-                    destination: b.clone(),
-                    expected_nodes: vec![reply.clone()],
-                }],
-                expected_nodes: vec![reply.clone()],
-            },
-        )
+        .restore_topic(f.space.clone(), request)
         .expect("restore");
     assert_eq!(drifted, FfiRestoreOutcome::Changed, "grown run is drift");
     assert_eq!(
         f.persisted(),
         snapshot,
         "drifted restore must not mutate anything"
+    );
+}
+
+// #134-5: a commit whose previewed effect no longer matches the live graph is
+// refused with `Stale` and nothing moves.
+#[test]
+fn apply_naming_op_expecting_refuses_a_stale_effect_and_moves_nothing() {
+    let f = open("expect_stale");
+    let general = v7(0x14);
+    let b = v7(0x24);
+    let a = v7(0x34);
+
+    let root = f.post(
+        Vec::new(),
+        "root",
+        FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".into(),
+        },
+    );
+    f.open_topic(&general, &root, "general");
+    let reply = f.post(
+        vec![root.clone()],
+        "reply",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let b_root = f.post(
+        Vec::new(),
+        "b root",
+        FfiPostTarget::NewTopic {
+            topic: b.clone(),
+            slug: "b".into(),
+        },
+    );
+    f.open_topic(&b, &b_root, "b");
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![b_root],
+        destination: general.clone(),
+    });
+    // Preview a Name of exactly `reply` into a fresh topic `a`.
+    assert_eq!(
+        f.core
+            .preview_carve(f.space.clone(), vec![reply.clone()])
+            .expect("preview"),
+        FfiCarvePreview::Plan {
+            home: general.clone(),
+            run_root: reply.clone(),
+            nodes: vec![reply.clone()],
+        }
+    );
+    // Before the commit, an unseen reply lands below `reply` in #general.
+    let late = f.post(
+        vec![reply.clone()],
+        "late reply",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let homes_before = f.homes();
+    let snapshot = f.persisted();
+
+    let expected = FfiApplyExpectation::Name {
+        topic: a.clone(),
+        source: general.clone(),
+        nodes: vec![reply.clone()],
+    };
+    let err = f
+        .core
+        .apply_naming_op_expecting(
+            f.space.clone(),
+            FfiNamingOp::Name {
+                topic: a.clone(),
+                tops: vec![reply.clone()],
+                slug: "a".into(),
+            },
+            expected,
+        )
+        .expect_err("the run grew after preview");
+    assert!(
+        matches!(err, FfiError::Stale { .. }),
+        "stale commit must be refused with Stale: {err:?}"
+    );
+    assert_eq!(f.homes(), homes_before, "nothing moved");
+    assert_eq!(
+        f.homes().get(&late),
+        Some(&general),
+        "the unseen reply was not swept along"
+    );
+    assert_eq!(
+        f.persisted(),
+        snapshot,
+        "a stale commit must not write anything"
+    );
+    assert!(
+        !f.topics().iter().any(|t| t.topic_id == a),
+        "no topic was created for the stale commit"
     );
 }

@@ -111,6 +111,17 @@ actor CoreClient {
         try core.applyNamingOp(space: space, op: op)
     }
 
+    /// Applies one naming op only if its effect on the live graph is exactly
+    /// `expected` (#134-5). Core checks the expectation against the state it
+    /// holds in the same locked step as the apply, so a change that landed
+    /// after the Preview refuses the commit (`FfiError.Stale`) instead of
+    /// moving an unseen node.
+    func applyNamingOp(
+        space: Data, op: FfiNamingOp, expecting expected: FfiApplyExpectation
+    ) throws -> FfiNamingOutcome {
+        try core.applyNamingOpExpecting(space: space, op: op, expected: expected)
+    }
+
     /// Restores a consumed or dissolved topic as an exact, verified inverse
     /// (#134-7, #134-10): exact `TopicId`, slug, `original_origin`, and every
     /// run's nodes, applied in one atomic savepoint inside core.

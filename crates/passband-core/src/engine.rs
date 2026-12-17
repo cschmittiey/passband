@@ -64,6 +64,128 @@ pub enum RestoreOutcome {
 /// per concurrent writer that lands during the exchange.
 const MAX_FRONTIER_ROUNDS: usize = 8;
 
+/// What one applied naming op did, including the removal capture for Undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedNaming {
+    /// The topic the operation created or landed on, when it has one.
+    pub topic: Option<TopicId>,
+    /// The restoration request for a topic this op removed (a whole-topic
+    /// `Move` consuming a carved source, or an `Unname` dissolving one).
+    pub removed: Option<passband_dag::RestoreRequest>,
+}
+
+/// The exact effect a Preview promised for one naming op (#134-5).
+///
+/// A shell passes this with the commit; core checks it against the live state
+/// in the same locked step as the apply. A run that gained or lost a member
+/// (or a topic that changed shape) since Preview does not match, so the op is
+/// not applied and no unseen node can move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyExpectation {
+    /// `Name` creates exactly `topic_id` from `nodes`, all of which were home in
+    /// `source` before.
+    Name {
+        /// The minted topic id `Name` will create.
+        topic_id: TopicId,
+        /// The topic the run was carved from.
+        source: TopicId,
+        /// Exactly the nodes whose home changes.
+        nodes: BTreeSet<NodeId>,
+    },
+    /// `Move` relocates exactly `nodes`, each from another topic into
+    /// `destination`.
+    Move {
+        /// The destination topic.
+        destination: TopicId,
+        /// Exactly the nodes whose home changes (empty for an already-home run).
+        nodes: BTreeSet<NodeId>,
+    },
+    /// `Unname` dissolves exactly `topic_id`, moving exactly `nodes` out of it.
+    Unname {
+        /// The topic being dissolved.
+        topic_id: TopicId,
+        /// Exactly the nodes whose home changes.
+        nodes: BTreeSet<NodeId>,
+    },
+    /// `Rename` changes only the slug of `topic_id` and moves nothing.
+    Rename {
+        /// The topic being renamed.
+        topic_id: TopicId,
+    },
+}
+
+impl ApplyExpectation {
+    /// Checks `expect` against the effect `probe` actually had on `before`.
+    fn matches(&self, before: &passband_dag::SpaceState, probe: &passband_dag::SpaceState) -> bool {
+        let before_owns = resolve(before);
+        let after_owns = resolve(probe);
+        let changed: BTreeSet<NodeId> = before_owns
+            .home
+            .iter()
+            .filter(|(node, home)| after_owns.home.get(node) != Some(home))
+            .map(|(node, _)| *node)
+            .collect();
+        let created: BTreeSet<TopicId> = probe
+            .topics
+            .keys()
+            .filter(|topic| !before.topics.contains_key(topic))
+            .copied()
+            .collect();
+        let removed: BTreeSet<TopicId> = before
+            .topics
+            .keys()
+            .filter(|topic| !probe.topics.contains_key(topic))
+            .copied()
+            .collect();
+        match self {
+            Self::Name {
+                topic_id,
+                source,
+                nodes,
+            } => {
+                created == [*topic_id].into_iter().collect()
+                    && removed.is_empty()
+                    && changed == *nodes
+                    && !nodes.is_empty()
+                    && nodes
+                        .iter()
+                        .all(|node| before_owns.home.get(node) == Some(source))
+                    && nodes
+                        .iter()
+                        .all(|node| after_owns.home.get(node) == Some(topic_id))
+            },
+            Self::Move { destination, nodes } => {
+                created.is_empty()
+                    && before.topics.contains_key(destination)
+                    && changed == *nodes
+                    && nodes.iter().all(|node| {
+                        before_owns.home.get(node) != Some(destination)
+                            && after_owns.home.get(node) == Some(destination)
+                    })
+                    && removed.iter().all(|topic| {
+                        !before_owns.members(*topic).is_empty()
+                            && before_owns.members(*topic).is_subset(nodes)
+                    })
+            },
+            Self::Unname { topic_id, nodes } => {
+                created.is_empty()
+                    && removed == [*topic_id].into_iter().collect()
+                    && changed == *nodes
+                    && nodes
+                        .iter()
+                        .all(|node| before_owns.home.get(node) == Some(topic_id))
+            },
+            Self::Rename { topic_id } => {
+                created.is_empty()
+                    && removed.is_empty()
+                    && changed.is_empty()
+                    && before.topics.contains_key(topic_id)
+                    && probe.topics.contains_key(topic_id)
+            },
+        }
+    }
+}
+
 /// The device key that signs drafts.
 ///
 /// A shell implements this over its keystore (the Keychain on Apple
@@ -602,6 +724,28 @@ impl Core {
         space: SpaceId,
         op: NamingOpKind,
     ) -> Result<Option<TopicId>, CoreError> {
+        Ok(self.apply_naming_op_expecting(space, op, None)?.topic)
+    }
+
+    /// Applies one naming op, optionally requiring that its effect on the live
+    /// graph is exactly `expected` (#134-5), and returns whatever topic the op
+    /// removed (a whole-topic `Move` consuming a carved source, or an `Unname`
+    /// dissolving one) as a captured restoration request (#134-7, #134-10).
+    ///
+    /// The check runs inside the same lock as the apply, against the state the
+    /// cache holds right now — never against a shell's cached view — so a reply
+    /// or naming op that landed after Preview is seen and the commit is refused
+    /// with [`CoreError::Stale`] before anything is written.
+    ///
+    /// # Errors
+    /// As [`Self::apply_naming_op`], plus [`CoreError::Stale`] when `expected`
+    /// does not match the live effect.
+    pub fn apply_naming_op_expecting(
+        &mut self,
+        space: SpaceId,
+        op: NamingOpKind,
+        expected: Option<&ApplyExpectation>,
+    ) -> Result<AppliedNaming, CoreError> {
         let ctx = passband_dag::OpContext::new(self.signer.author(), self.env.now_ms());
         // Check first, on a copy: a refusal must leave the cache untouched, and
         // the same pure function decides what `Name` would do, so the preview a
@@ -616,6 +760,16 @@ impl Core {
             let touched = apply_naming(&mut probe, &op, ctx)?;
             (touched, probe)
         };
+        // #134-5: the commit boundary is here, against the live state. If the
+        // effect the Preview promised no longer matches what this op would do
+        // to the graph core actually holds, nothing is signed or stored.
+        if let Some(expected) = expected
+            && !expected.matches(&before, &predicted)
+        {
+            return Err(CoreError::Stale(
+                "the live graph no longer matches the previewed effect".to_owned(),
+            ));
+        }
 
         let prev_op_id = self
             .cache
@@ -657,7 +811,18 @@ impl Core {
                     .to_owned(),
             ));
         }
-        Ok(touched)
+        // A topic the op removed is captured from the state the op actually
+        // changed, so Undo hands core back the exact topic identity, lens,
+        // origins, merge homes and move provenance it had.
+        let removed = before
+            .topics
+            .keys()
+            .find(|topic_id| !after.topics.contains_key(topic_id))
+            .and_then(|topic_id| passband_dag::capture_removed(&before, &after, *topic_id));
+        Ok(AppliedNaming {
+            topic: touched,
+            removed,
+        })
     }
 
     /// Restores a topic a whole-topic `Move` consumed or `Unname` dissolved:
@@ -740,8 +905,6 @@ impl Core {
         }
         let expected_homes = plan.expected_homes.clone();
         let topic_id = request.topic_id;
-        let slug = request.slug.clone();
-        let original_origin = request.original_origin;
         self.cache.atomically(|cache| {
             for record in &records {
                 match cache.ingest_naming_op(record)? {
@@ -754,21 +917,14 @@ impl Core {
                 }
             }
             let after = cache.space_state(space)?;
-            if resolve(&after).home != expected_homes {
+            if !passband_dag::verify_restored(&after, request, plan) {
                 return Err(CoreError::Corrupt(
-                    "restored partition does not match the verified plan".to_owned(),
+                    "restored state does not match the verified plan".to_owned(),
                 ));
             }
-            let Some(topic) = after.topics.get(&topic_id) else {
+            if resolve(&after).home != expected_homes || !after.topics.contains_key(&topic_id) {
                 return Err(CoreError::Corrupt(
-                    "restored topic is missing after its plan applied".to_owned(),
-                ));
-            };
-            if topic.slug != slug
-                || original_origin.is_some_and(|origin| topic.original_origin != origin)
-            {
-                return Err(CoreError::Corrupt(
-                    "restored topic identity does not match the request".to_owned(),
+                    "restored partition does not match the verified plan".to_owned(),
                 ));
             }
             Ok(())
@@ -1446,8 +1602,9 @@ mod tests {
     }
 
     /// Builds a state with a consumed carved topic moved into an empty
-    /// top-level destination, the #134-7 shape.
-    fn consumed_move_fixture(core: &mut Core) -> (TopicId, NodeId) {
+    /// top-level destination, the #134-7 shape, and returns the restoration
+    /// request core captured at the consuming commit.
+    fn consumed_move_fixture(core: &mut Core) -> (TopicId, NodeId, passband_dag::RestoreRequest) {
         let general = topic(0x10);
         let dest = topic(0x20);
         let a = topic(0x30);
@@ -1499,44 +1656,35 @@ mod tests {
             },
         )
         .expect("name a");
-        core.apply_naming_op(
-            SPACE,
-            NamingOpKind::Move {
-                tops: vec![r1_id],
-                dest_topic: dest,
-            },
-        )
-        .expect("move a into dest");
-        (a, r1_id)
+        let applied = core
+            .apply_naming_op_expecting(
+                SPACE,
+                NamingOpKind::Move {
+                    tops: vec![r1_id],
+                    dest_topic: dest,
+                },
+                None,
+            )
+            .expect("move a into dest");
+        let request = applied
+            .removed
+            .expect("the consuming move captures the removed topic");
+        (a, r1_id, request)
     }
 
     // #134-10 atomicity: a restoration that fails its postcondition inside the
-    // savepoint must roll back every earlier step (the primary `CreateTopic`
-    // included), leaving the persisted store byte-identical to before.
+    // savepoint must roll back every earlier step, leaving the persisted store
+    // byte-identical to before.
     #[test]
     fn restore_topic_returns_changed_when_a_run_drifted_and_leaves_store_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
-        let (a, r1) = consumed_move_fixture(&mut core);
+        let (a, r1, request) = consumed_move_fixture(&mut core);
         // A reply joins the moved run after the move (intervening edit).
         let late = node(vec![r1], 9, 5_000);
         core.cache_mut().ingest_node(&late).expect("late reply");
         let before = core.cache().snapshot(SPACE).expect("snapshot");
-        let state = core.cache().space_state(SPACE).expect("state");
-        let dest = resolve(&state).home.get(&r1).copied().expect("home");
-        let request = passband_dag::RestoreRequest {
-            topic_id: a,
-            slug: "a".to_owned(),
-            lens: LensKind::Stream,
-            original_origin: Some(r1),
-            runs: vec![passband_dag::RestoreRun {
-                tops: vec![r1],
-                destination: dest,
-                expected_nodes: [r1].into_iter().collect(),
-            }],
-            expected_nodes: [r1].into_iter().collect(),
-        };
         let outcome = core.restore_topic(SPACE, &request).expect("restore");
         assert_eq!(
             outcome,
@@ -1548,6 +1696,14 @@ mod tests {
             before,
             "a drifted restoration must not touch the persisted store"
         );
+        assert!(
+            !core
+                .topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(t, _)| *t == a),
+            "nothing was recreated"
+        );
     }
 
     #[test]
@@ -1555,22 +1711,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
-        let (a, r1) = consumed_move_fixture(&mut core);
+        let (a, r1, request) = consumed_move_fixture(&mut core);
         let before = core.cache().snapshot(SPACE).expect("snapshot");
         let state = core.cache().space_state(SPACE).expect("state");
         let dest = resolve(&state).home.get(&r1).copied().expect("home");
-        let request = passband_dag::RestoreRequest {
-            topic_id: a,
-            slug: "a".to_owned(),
-            lens: LensKind::Stream,
-            original_origin: Some(r1),
-            runs: vec![passband_dag::RestoreRun {
-                tops: vec![r1],
-                destination: dest,
-                expected_nodes: [r1].into_iter().collect(),
-            }],
-            expected_nodes: [r1].into_iter().collect(),
-        };
         let mut plan = passband_dag::plan_restore(&state, &request).expect("plan");
         // Corrupt the expected partition so the in-savepoint postcondition fails
         // after every planned step has already applied.
@@ -1583,7 +1727,7 @@ mod tests {
         let after = core.cache().snapshot(SPACE).expect("snapshot");
         assert_eq!(
             after, before,
-            "a failed restoration must roll back the primary step too"
+            "a failed restoration must roll back every planned step"
         );
         assert!(
             !core
@@ -1592,6 +1736,102 @@ mod tests {
                 .iter()
                 .any(|(t, _)| *t == a),
             "no partially restored topic survives the rollback"
+        );
+    }
+
+    /// #134-5: the commit boundary checks the expected effect against the LIVE
+    /// graph inside the same locked step. A reply that arrived after Preview
+    /// making the run bigger is refused with `Stale`, and nothing moves.
+    #[test]
+    fn expecting_the_previewed_effect_refuses_an_unseen_reply_added_after_preview() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let (a, r1, request) = consumed_move_fixture(&mut core);
+        // Undo the consuming move first so the topic exists again for a second
+        // commit to test against.
+        let restored = core
+            .restore_topic(SPACE, &request)
+            .expect("restore the consumed topic");
+        assert_eq!(restored, RestoreOutcome::Restored(a));
+
+        let general = topic(0x10);
+        let state = core.cache().space_state(SPACE).expect("state");
+        let owns = resolve(&state);
+        let before_nodes: std::collections::BTreeSet<NodeId> = owns.members(a);
+        assert_eq!(before_nodes, [r1].into_iter().collect());
+
+        // Preview promised moving exactly `r1` from `a` into general. Then an
+        // unseen reply joins the run directly in core's mirror (no reloadAll
+        // equivalent needed: this IS the live graph).
+        let late = node(vec![r1], 7, 4_000);
+        let late_id = node_id(&late.envelope);
+        core.cache_mut().ingest_node(&late).expect("late reply");
+        let expected = crate::ApplyExpectation::Move {
+            destination: general,
+            nodes: before_nodes.clone(),
+        };
+        let outcome = core.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![r1],
+                dest_topic: general,
+            },
+            Some(&expected),
+        );
+        assert!(
+            matches!(outcome, Err(CoreError::Stale(_))),
+            "a run that grew after preview must be refused: {outcome:?}"
+        );
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            after.home.get(&r1),
+            Some(&a),
+            "the previewed member stayed put"
+        );
+        assert_eq!(
+            after.home.get(&late_id),
+            Some(&a),
+            "the unseen reply stayed put and was not swept along"
+        );
+    }
+
+    /// #134-5: an expectation that matches the live graph commits normally.
+    #[test]
+    fn expecting_the_previewed_effect_commits_when_the_graph_matches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let (a, r1, request) = consumed_move_fixture(&mut core);
+        let restored = core
+            .restore_topic(SPACE, &request)
+            .expect("restore the consumed topic");
+        assert_eq!(restored, RestoreOutcome::Restored(a));
+        let general = topic(0x10);
+        let expected = crate::ApplyExpectation::Move {
+            destination: general,
+            nodes: [r1].into_iter().collect(),
+        };
+        let applied = core
+            .apply_naming_op_expecting(
+                SPACE,
+                NamingOpKind::Move {
+                    tops: vec![r1],
+                    dest_topic: general,
+                },
+                Some(&expected),
+            )
+            .expect("matching expectation commits");
+        assert_eq!(applied.topic, Some(general));
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(after.home.get(&r1), Some(&general));
+        assert!(
+            !core
+                .topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(t, _)| *t == a),
+            "the emptied carved source was consumed by the whole-topic move"
         );
     }
 }

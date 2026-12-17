@@ -160,6 +160,27 @@ struct CarvePlan: Equatable {
             return false
         }
     }
+
+    /// The exact effect this plan promises, for core's commit-boundary check
+    /// (#134-5). Built from the previewed plan only; core compares it against
+    /// the live graph in the same locked step as the apply, so a node the
+    /// Preview never showed cannot be swept along.
+    func expectation(
+        verb: NamingVerb, topic: Data, destination: Data?
+    ) -> FfiApplyExpectation? {
+        switch verb {
+        case .name:
+            guard !wholeTopic else { return nil }
+            return .name(topic: topic, source: home, nodes: nodes)
+        case .move:
+            guard let destination else { return nil }
+            return .move(destination: destination, nodes: nodes)
+        case .rename:
+            return .rename(topic: topic)
+        case .unname:
+            return nil
+        }
+    }
 }
 
 /// What a Preview answered, bound to the inputs it described.
@@ -597,6 +618,12 @@ struct DepartureStub: Identifiable, Equatable {
 
 /// One run that left a dissolved topic, captured so Undo can verify each run's
 /// home and exact membership before restoring the topic (#134 finding 10).
+///
+/// The restoration request itself is no longer assembled in Swift: core
+/// captures it from the live state at the commit that removes the topic
+/// (`FfiNamingOutcome.applied.removedTopic`), so slug, lens, `original_origin`,
+/// `origins`, `merge_homes` and `move_ledger` provenance all come from the
+/// engine rather than a reconstruction here.
 struct DissolveRunPlan: Equatable {
     /// Topic this run returned to when the carved topic was dissolved.
     let destination: Data
@@ -613,33 +640,22 @@ struct DissolveRunPlan: Equatable {
 /// - `Name` → `Unname` of the created topic.
 /// - `Move` (source survived) → `Move` back to the source topic.
 /// - `Move` (emptied carved source deleted) → verified restoration of that
-///   exact `TopicId`, slug, and `original_origin` after checking the run has
-///   not changed. Core plans a whole-topic-capable sequence of legal ops and
-///   applies it atomically (#134 #7).
+///   exact topic, using the `FfiRestoreRequest` core captured when the
+///   consuming op ran (#134 #7).
 /// - `Rename` → `Rename` back to the previous slug.
-/// - `Unname` → verified restoration of the exact `TopicId`, slug, anchor, and
-///   every run (including multi-source runs and whole-topic returned runs),
-///   refused with zero mutation if any intervening edit changed a run's
-///   membership or home (#134 #10).
+/// - `Unname` → verified restoration from the `FfiRestoreRequest` core
+///   captured when the dissolve ran (#134 #10).
 enum UndoPlan: Equatable {
     case unname(topic: Data)
     case move(tops: [Data], destination: Data)
-    case recreateMovedTopic(
-        topic: Data, tops: [Data], slug: String, destination: Data,
-        originalOrigin: Data?, expectedNodes: [Data]
-    )
-    case restoreDissolved(
-        topic: Data, slug: String, originalOrigin: Data?,
-        runs: [DissolveRunPlan], expectedNodes: [Data]
-    )
+    case restore(removed: FfiRestoreRequest, slug: String)
     case rename(topic: Data, slug: String)
 
     var title: String {
         switch self {
         case .unname: "Undo dissolves the new topic"
         case .move: "Undo moves the run back"
-        case let .recreateMovedTopic(_, _, slug, _, _, _): "Undo restores #\(slug)"
-        case let .restoreDissolved(_, slug, _, _, _): "Undo restores #\(slug)"
+        case let .restore(_, slug): "Undo restores #\(slug)"
         case .rename: "Undo restores the old name"
         }
     }

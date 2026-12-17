@@ -68,4 +68,10 @@ pub enum CoreError {
     /// annotation without a target).
     #[error("invalid draft: {0}")]
     InvalidDraft(String),
+
+    /// The live graph no longer matches the effect a preview promised, so the
+    /// op was not applied (#134-5). Checked against the live state in the same
+    /// atomic step as the apply, never against a shell's cached view.
+    #[error("the graph changed since the preview: {0}")]
+    Stale(String),
 }

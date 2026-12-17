@@ -89,7 +89,13 @@ fn open_core(
     let signer = Arc::new(StubSigner {
         author: common::AUTHOR.0.to_vec(),
     });
-    let core = PassbandCore::open(db.to_str().expect("utf8").to_owned(), signer).expect("open");
+    // #160: a fixed clock so naming-op ids and authored times are deterministic.
+    let core = PassbandCore::open_with_clock(
+        db.to_str().expect("utf8").to_owned(),
+        signer,
+        1_700_000_000_000,
+    )
+    .expect("open");
     let space = common::SPACE.0.to_vec();
     core.register_space(space.clone(), FfiVisibility::PublicSigned)
         .expect("register");
