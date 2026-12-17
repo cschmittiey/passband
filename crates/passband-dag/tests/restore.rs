@@ -981,3 +981,77 @@ fn dissolved_topic_with_a_consumed_carved_child_restores_immediately() {
     }
     assert_eq!(after.merge_homes, before.merge_homes);
 }
+
+// #134-10 (review round 6 item 3): immediate Dissolve Undo when the carved
+// child X that the inverse consumes itself owns a carved child Z.  Top-level G
+// holds 1 -> 2 -> 3 -> 4; Name T [2]; Name X [3]; Name Z [4]; Unname T;
+// immediately Undo.  The exact legal inverse is Name T [2]; Move 3 -> T
+// (consume X, deleting its ledger rows); Name X [3]; Move 4 -> X (consume Z);
+// Name Z [4].  A single greedy pass per captured outgoing row accepts
+// `Move 3 -> T; Name X [3]` (its own T -> X row is right) and never backtracks
+// when the still-required X -> Z row for node 4 turned out to be collateral,
+// returning Unsupported.  The search must backtrack and restore all three
+// provenance rows.
+#[test]
+fn dissolved_topic_with_a_two_level_consumed_carved_child_restores_immediately() {
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    reply(&mut space, 4, &[3], general, 1_300);
+    let t = tid(7);
+    let x = tid(9);
+    let z = tid(11);
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    name(&mut space, &[nid(3)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    name(&mut space, &[nid(4)], "z", LensKind::Stream, opctx(), z).expect("name z");
+    let before = space.clone();
+    let before_ledger = before.move_ledger.clone();
+    let before_merges = before.merge_homes.clone();
+    assert!(
+        before_ledger
+            .iter()
+            .any(|e| e.run_root == nid(4) && e.from_topic == x && e.to_topic == z),
+        "X -> Z provenance recorded before the dissolve: {before_ledger:?}"
+    );
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    // Only rows touching T are captured; the X -> Z row is collateral that the
+    // inverse's own Move consumes and must recreate.
+    assert!(
+        request
+            .ledger
+            .iter()
+            .all(|row| row.from_topic == t || row.to_topic == t),
+        "captured ledger is the T-touching rows only: {:?}",
+        request.ledger
+    );
+
+    let plan = plan_restore(&space, &request)
+        .expect("immediate Undo must plan an exact inverse for the two-level consumed child");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(after.topics, before.topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    for row in &before_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .unwrap_or_else(|| panic!("missing restored ledger row {:?}", row.run_root));
+        assert_eq!(got.from_topic, row.from_topic);
+        assert_eq!(got.to_topic, row.to_topic);
+        assert_eq!(got.from_seat, row.from_seat);
+        assert_eq!(got.to_seat, row.to_seat);
+    }
+    assert_eq!(after.merge_homes, before_merges);
+    // A later Dissolve of T still returns 2 to G.
+    let mut dissolved = after.clone();
+    unname(&mut dissolved, t).expect("dissolve T again");
+    assert_eq!(resolve(&dissolved).home.get(&nid(2)), Some(&general));
+    assert_eq!(resolve(&dissolved).home.get(&nid(3)), Some(&x));
+    assert_eq!(resolve(&dissolved).home.get(&nid(4)), Some(&z));
+}

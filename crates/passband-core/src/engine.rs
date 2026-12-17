@@ -771,9 +771,11 @@ impl Core {
     /// later step rolls the whole transaction back instead of leaving a
     /// committed op that does not match its own check (#134-5).
     ///
-    /// The replay this commits through is the verifiable whole-log replay from
-    /// a nodes-only baseline, inside that same transaction, so the partition
-    /// persisted is exactly the one the check simulated (`REQ-DAG-13`).
+    /// The commit applies the signed op incrementally through the same single
+    /// pure transition (`passband_dag::apply_one`) the check simulated, in Hub
+    /// `seq` order, inside that same transaction — no stored op is re-run — so
+    /// the partition persisted is exactly the one the check simulated
+    /// (`REQ-DAG-13`).
     ///
     /// # Errors
     /// As [`Self::apply_naming_op`], plus [`CoreError::Stale`] when `expected`
@@ -2227,11 +2229,11 @@ mod tests {
         );
     }
 
-    /// #134-5 whole-log replay (review item 2): a plain ingest replays the
-    /// complete historical naming log from a nodes-only baseline, not on top
-    /// of the current Layer 2 rows.  Replaying the historical `Move a -> H`
-    /// against an already-partitioned state would take `a` back out of X and
-    /// persist a different partition from the one the checked op simulated.
+    /// #134-5 (review items 2, 6/1): a plain ingest applies the new op
+    /// incrementally on the live Layer 2 in Hub `seq` order and never re-runs
+    /// historical ops — neither against the current partition (replaying
+    /// `Move a -> H` again would take `a` back out of X) nor against a grown
+    /// node set (that would rewrite the recorded `node_ids`).
     #[test]
     fn checked_move_commits_the_simulated_partition_when_history_contains_moves() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2567,19 +2569,159 @@ mod tests {
         );
     }
 
-    /// #134-5 (review round 5 item 1): an older valid op delivered AFTER a newer
-    /// one must still apply in deterministic log order (RFC 001 §3.6), not at
-    /// arrival order. Rename G -> `a` (authored earlier) arrives after Rename
-    /// G -> `a-final` (authored later, causally later) has already applied.
+    /// #134-5 (review round 6 item 1): a live Hub `seq` stream must be applied
+    /// in `seq` order, never reordered by `authored_at_ms` (RFC 001 §3.6: "total
+    /// order is fixed by space seq"; timestamp/topological ordering is only the
+    /// post-hoc recovery rule for a union without an unbroken stream).
+    ///
+    /// Concrete race: two peers both Move reply `a` home, chaining onto the same
+    /// `prev_op_id`. A's clock is 60s fast (still inside the allowed skew) so
+    /// A's `authored_at_ms` is LATER than B's, but the Hub admitted A first
+    /// (seq 10) and B second (seq 11). The active Hub ends with `a` in T2 (B's
+    /// destination). A client that replays by timestamp would end with `a` in
+    /// T1, violating `REQ-DAG-13`'s identical-partition rule.
     #[test]
-    fn an_older_op_delivered_late_applies_in_deterministic_log_order() {
+    fn live_seq_order_is_preserved_for_racing_skew_timestamped_moves() {
+        use passband_dag::SpaceState;
+        use passband_proto::SignedNamingOp;
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("core.sqlite");
         let mut core = fresh_core(&db);
         let g = topic(0x10);
+        let t1 = topic(0x20);
+        let t2 = topic(0x30);
         let g_root = node(Vec::new(), 1, 1_000);
         let g_root_id = node_id(&g_root.envelope);
-        core.cache_mut().ingest_node(&g_root).expect("root");
+        let a = node(vec![g_root_id], 2, 1_100);
+        let a_id = node_id(&a.envelope);
+        let t1_root = node(Vec::new(), 3, 1_200);
+        let t1_root_id = node_id(&t1_root.envelope);
+        let t2_root = node(Vec::new(), 4, 1_300);
+        let t2_root_id = node_id(&t2_root.envelope);
+        for wire in [&g_root, &a, &t1_root, &t2_root] {
+            core.cache_mut().ingest_node(wire).expect("node");
+        }
+        for (topic_id, root_id, slug) in [
+            (g, g_root_id, "g"),
+            (t1, t1_root_id, "t1"),
+            (t2, t2_root_id, "t2"),
+        ] {
+            core.apply_naming_op(
+                SPACE,
+                NamingOpKind::CreateTopic {
+                    topic_id,
+                    root: root_id,
+                    slug: slug.to_owned(),
+                    default_lens: LensKind::Stream,
+                },
+            )
+            .expect("create");
+        }
+        let create_head = core.cache().snapshot(SPACE).expect("snapshot").naming_ops;
+        let head: [u8; 32] = create_head
+            .iter()
+            .map(|(_, body)| passband_proto::canonical_decode::<SignedNamingOp>(body).expect("op"))
+            .max_by_key(|op| op.authored_at_ms)
+            .expect("a create op")
+            .op_id
+            .as_slice()
+            .try_into()
+            .expect("32-byte id");
+        // A: clock 60s fast (later timestamp), Hub admits it FIRST (seq 10).
+        let mut a_move = SignedNamingOp {
+            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
+            space_id: SPACE,
+            actor: PrincipalId([0x44; 32]),
+            device_seq: 1,
+            prev_op_id: Some(minicbor::bytes::ByteArray::from(head)),
+            authored_at_ms: 70_000,
+            op: NamingOpKind::Move {
+                tops: vec![a_id],
+                dest_topic: t1,
+            },
+            proposal_ref: None,
+            signature: Signature::Ed25519([0xAB; 64]),
+        };
+        a_move.op_id = minicbor::bytes::ByteArray::from(a_move.compute_op_id());
+        // B: honest clock (EARLIER timestamp), Hub admits it SECOND (seq 11).
+        let mut b_move = SignedNamingOp {
+            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
+            space_id: SPACE,
+            actor: PrincipalId([0x55; 32]),
+            device_seq: 1,
+            prev_op_id: Some(minicbor::bytes::ByteArray::from(head)),
+            authored_at_ms: 10_000,
+            op: NamingOpKind::Move {
+                tops: vec![a_id],
+                dest_topic: t2,
+            },
+            proposal_ref: None,
+            signature: Signature::Ed25519([0xCD; 64]),
+        };
+        b_move.op_id = minicbor::bytes::ByteArray::from(b_move.compute_op_id());
+
+        core.cache_mut().ingest_naming_op(&a_move).expect("seq 10");
+        core.cache_mut().ingest_naming_op(&b_move).expect("seq 11");
+        let homes = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            homes.home.get(&a_id),
+            Some(&t2),
+            "the Hub's seq order (A then B) leaves `a` in T2; timestamp order would wrongly leave it in T1"
+        );
+
+        // The post-hoc recovery rule (a union without a `seq` stream) still
+        // orders by timestamp: `passband_dag::replay` over the same two ops
+        // lands `a` in T1. The two paths are deliberately different per §3.6.
+        let mut state = SpaceState::new();
+        for wire in [&g_root, &a, &t1_root, &t2_root] {
+            state.nodes.insert(
+                node_id(&wire.envelope),
+                passband_dag::NodeHeader::topology(
+                    node_id(&wire.envelope),
+                    wire.envelope.parents.clone(),
+                    wire.envelope.kind,
+                    wire.envelope.authored_at_ms,
+                ),
+            );
+        }
+        // Seed the recovery state with the three creates, then the two moves.
+        let create_bodies: Vec<SignedNamingOp> = create_head
+            .iter()
+            .map(|(_, body)| passband_proto::canonical_decode(body).expect("op"))
+            .collect();
+        let mut log = create_bodies;
+        log.push(a_move);
+        log.push(b_move);
+        let report = passband_dag::replay(&mut state, &log).expect("post-hoc replay");
+        assert_eq!(report.skipped.len(), 0, "both moves applied: {report:?}");
+        let recovered = resolve(&state);
+        assert_eq!(
+            recovered.home.get(&a_id),
+            Some(&t1),
+            "post-hoc recovery orders by timestamp, so B (earlier) applies before A and A wins"
+        );
+    }
+
+    /// #134-5 (review round 6 item 2): a cache upgraded from the pre-watermark
+    /// schema must not replay historical ops over replies that arrived later.
+    /// Reproduces the reviewer's exact repro starting from a legacy
+    /// `naming_ops` table (no `status`, no `node_watermark`): create G with
+    /// `g -> a`; `Name X [a]`; ingest a late reply under `a`; upgrade the
+    /// schema; then Rename X and Move/Unname must all commit, leaving the
+    /// original Layer 2 and the historical `MoveEntry.node_ids = [a]` intact.
+    #[test]
+    fn upgraded_legacy_cache_does_not_rerun_history_over_later_replies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let g = topic(0x10);
+        let x = topic(0x20);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        let a = node(vec![g_root_id], 2, 1_100);
+        let a_id = node_id(&a.envelope);
+        core.cache_mut().ingest_node(&g_root).expect("g root");
+        core.cache_mut().ingest_node(&a).expect("a");
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2590,60 +2732,101 @@ mod tests {
             },
         )
         .expect("create g");
-
-        // Build two signed ops as two peers racing from the same causal head:
-        // the earlier-authored rename and the later-authored rename both chain
-        // onto CreateTopic, so deterministic order is `(authored_at_ms, op_id)`.
-        let create_head = core.cache().snapshot(SPACE).expect("snapshot").naming_ops;
-        let create_op: passband_proto::SignedNamingOp =
-            passband_proto::canonical_decode(&create_head[0].1).expect("create body");
-        let mut earlier = passband_proto::SignedNamingOp {
-            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
-            space_id: SPACE,
-            actor: PrincipalId([0x44; 32]),
-            device_seq: 1,
-            prev_op_id: Some(minicbor::bytes::ByteArray::from(*create_op.op_id)),
-            authored_at_ms: 2_000,
-            op: NamingOpKind::Rename {
-                topic_id: g,
-                slug: "a".to_owned(),
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: x,
+                tops: vec![a_id],
+                slug: "x".to_owned(),
+                default_lens: LensKind::Stream,
             },
-            proposal_ref: None,
-            signature: Signature::Ed25519([0xAB; 64]),
-        };
-        earlier.op_id = minicbor::bytes::ByteArray::from(earlier.compute_op_id());
-        let mut later = passband_proto::SignedNamingOp {
-            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
-            space_id: SPACE,
-            actor: PrincipalId([0x44; 32]),
-            device_seq: 1,
-            prev_op_id: Some(minicbor::bytes::ByteArray::from(*create_op.op_id)),
-            authored_at_ms: 3_000,
-            op: NamingOpKind::Rename {
-                topic_id: g,
-                slug: "a-final".to_owned(),
-            },
-            proposal_ref: None,
-            signature: Signature::Ed25519([0xAB; 64]),
-        };
-        later.op_id = minicbor::bytes::ByteArray::from(later.compute_op_id());
+        )
+        .expect("name x");
+        // Ordinary reply `late` whose parent is `a` lands in X.
+        let late = node(vec![a_id], 3, 1_200);
+        let late_id = node_id(&late.envelope);
+        core.cache_mut().ingest_node(&late).expect("late reply");
+        assert_eq!(
+            resolve(&core.cache().space_state(SPACE).expect("state"))
+                .home
+                .get(&late_id),
+            Some(&x)
+        );
+        let ledger_before = core.cache().space_state(SPACE).expect("state").move_ledger;
+        assert!(
+            ledger_before
+                .iter()
+                .any(|e| e.run_root == a_id && e.node_ids == vec![a_id]),
+            "historical Name X recorded node_ids=[a]: {ledger_before:?}"
+        );
+        drop(core);
 
-        // The newer-authored op arrives and applies first.
-        core.cache_mut().ingest_naming_op(&later).expect("later op");
+        // Degrade the cache to the pre-watermark schema: no `status` column,
+        // every legacy row carries only `applied = 1`.
+        {
+            let conn = rusqlite::Connection::open(&db).expect("raw open");
+            conn.execute_batch("ALTER TABLE naming_ops DROP COLUMN status")
+                .expect("degrade schema");
+            let cols: Vec<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('naming_ops')")
+                .expect("cols")
+                .query_map([], |row| row.get(0))
+                .expect("map")
+                .collect::<Result<_, _>>()
+                .expect("collect");
+            assert!(
+                !cols.iter().any(|c| c == "status" || c == "node_watermark"),
+                "legacy schema has neither status nor watermark: {cols:?}"
+            );
+        }
+
+        // Re-open: the migration runs and restores `status`, defaulting every
+        // legacy row to Applied.
+        let mut upgraded = fresh_core(&db);
         assert_eq!(
-            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
-            "a-final"
+            upgraded.cache().space_state(SPACE).expect("state").topics[&x].slug,
+            "x"
         );
-        // The older-authored op arrives late. Deterministic log order replays
-        // it BEFORE `later` (same head, earlier authored_at_ms), so the final
-        // state is still `a-final`, never `a`.
-        core.cache_mut()
-            .ingest_naming_op(&earlier)
-            .expect("earlier op");
-        assert_eq!(
-            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
-            "a-final",
-            "deterministic replay order keeps the later authored rename as the final slug"
+
+        // Rename X, then a plain Move and Unname: none may fail `Corrupt`, and
+        // the historical ledger row must keep node_ids=[a].
+        let expected = crate::ApplyExpectation::Rename { topic_id: x };
+        let outcome = upgraded.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: x,
+                slug: "x-renamed".to_owned(),
+            },
+            Some(&expected),
         );
+        assert!(
+            outcome.is_ok(),
+            "valid Rename after upgrading a legacy cache must not roll back as Corrupt: {outcome:?}"
+        );
+        let state = upgraded.cache().space_state(SPACE).expect("state");
+        assert_eq!(state.topics[&x].slug, "x-renamed");
+        assert!(
+            state
+                .move_ledger
+                .iter()
+                .any(|e| e.run_root == a_id && e.node_ids == vec![a_id]),
+            "historical Name X kept node_ids=[a] after upgrade: {:?}",
+            state.move_ledger
+        );
+        upgraded
+            .apply_naming_op(
+                SPACE,
+                NamingOpKind::Move {
+                    tops: vec![late_id],
+                    dest_topic: g,
+                },
+            )
+            .expect("Move after upgrade");
+        upgraded
+            .apply_naming_op(SPACE, NamingOpKind::Unname { topic_id: x })
+            .expect("Unname after upgrade");
+        let homes = resolve(&upgraded.cache().space_state(SPACE).expect("state"));
+        assert_eq!(homes.home.get(&a_id), Some(&g));
+        assert_eq!(homes.home.get(&late_id), Some(&g));
     }
 }

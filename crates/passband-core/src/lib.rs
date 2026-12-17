@@ -100,12 +100,8 @@ pub struct Layer2Snapshot {
     pub move_ledger: Vec<MoveEntry>,
 }
 
-/// One stored naming op with its persisted replay metadata.
-type StoredOp = ([u8; 32], SignedNamingOp, NamingStatus, i64);
-
-/// One op's status after a canonical replay pass, with the node watermark to
-/// persist for it.
-type ReplayedOp = ([u8; 32], NamingStatus, i64);
+/// One stored naming op with its persisted status: `(op_id, body, status)`.
+type StoredOp = ([u8; 32], SignedNamingOp, NamingStatus);
 
 /// Whether a stored naming op is reflected in Layer 2.
 ///
@@ -592,14 +588,24 @@ impl SpaceCache {
     ///
     /// The op is applied through the single pure transition
     /// [`passband_dag::apply_one`] — the same code path a live write and a
-    /// whole-log replay run (`REQ-DAG-13`) — against the stored Layer 2 rows.
-    /// Historical applied ops are never re-run: a `Move` recorded before a reply
-    /// existed keeps its `MoveEntry.node_ids` (RFC 001 §3.6 deterministic replay
-    /// orders the *pending* set, it does not re-derive history over a grown node
-    /// set). A row's status is one of:
+    /// post-hoc whole-log replay run (`REQ-DAG-13`) — against the *current*
+    /// stored Layer 2 rows, in the order the Hub's `seq` stream delivered it
+    /// (RFC 001 §3.6: "total order is fixed by space seq"). No stored op is
+    /// re-run, so:
+    ///
+    /// * a client never reorders a live, Hub-sequenced stream by timestamp
+    ///   (a racing `Move` whose author's clock is skewed still applies in the
+    ///   Hub's order, matching the active Hub's partition), and
+    /// * a historical `Move` keeps the `MoveEntry.node_ids` it recorded at the
+    ///   time: replies that arrived later never join an old move's ledger row,
+    ///   even on a cache upgraded from a schema with no watermarks.
+    ///
+    /// Post-hoc recovery ordering (topological/timestamp, for a union of
+    /// caches without a `seq` stream) lives in [`passband_dag::replay`], not
+    /// here. A row's status is one of:
     ///
     /// * `0` — **waiting** for a prerequisite (`UnknownNode`/`UnknownTopic`), so
-    ///   it is retried when more nodes or ops arrive;
+    ///   it is retried, in stored order, when more nodes or ops arrive;
     /// * `1` — **applied** and reflected in Layer 2;
     /// * `2` — **settled**: either legitimately effect-free (`Ok(false)`, e.g.
     ///   renaming a topic to the slug it already has) or permanently skipped
@@ -617,43 +623,65 @@ impl SpaceCache {
         if let Some(status) = self.naming_op_status(op.space_id, *op.op_id)? {
             return match status {
                 NamingStatus::Applied | NamingStatus::Settled => Ok(Ingest::AlreadyPresent),
-                // Stored but waiting for a prerequisite: a new node/op may have
-                // made it applicable, so retry the waiting set (in canonical
-                // order) rather than dropping the arrival.
-                NamingStatus::Waiting => Ok(if self.replay_naming_log(op.space_id)? > 0 {
+                // Stored but waiting for a prerequisite: a new node may have
+                // made it applicable, so retry the waiting set in stored order
+                // rather than dropping the arrival.
+                NamingStatus::Waiting => Ok(if self.retry_waiting_ops(op.space_id)? > 0 {
                     Ingest::Inserted
                 } else {
                     Ingest::Skipped
                 }),
             };
         }
-        let watermark = self.max_node_rowid(op.space_id)?;
+        let mut state = self.space_state(op.space_id)?;
+        let status = match passband_dag::apply_one(&mut state, op) {
+            Ok(true) => NamingStatus::Applied,
+            // Legitimately effect-free (`Ok(false)`), or a refusal later
+            // arrivals cannot undo: settled, never retried.
+            Ok(false) => NamingStatus::Settled,
+            // Waiting for a prerequisite node/topic: stored so a later arrival
+            // can give it a retry, but Layer 2 is untouched.
+            Err(passband_proto::RefusalCode::UnknownNode { .. })
+            | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => NamingStatus::Waiting,
+            Err(_) => NamingStatus::Settled,
+        };
+        // One savepoint covers the op row and the Layer 2 rows it produced: a
+        // crash leaves either both or neither, never an Applied row whose
+        // partition is stale.
         let tx = self.conn.savepoint()?;
-        tx.execute(
-            "INSERT INTO naming_ops (space_id, op_id, body, applied, node_watermark)
-             VALUES (?1, ?2, ?3, 0, ?4)",
-            params![
-                op.space_id.0.as_slice(),
-                op.op_id.as_slice(),
-                passband_proto::canonical_cbor(op),
-                watermark,
-            ],
-        )?;
-        tx.commit()?;
-        let (state, statuses) = self.canonical_replay(op.space_id)?;
-        let status = statuses
-            .iter()
-            .find(|(id, _, _)| *id == *op.op_id)
-            .map(|(_, status, _)| *status)
-            .ok_or_else(|| CoreError::Corrupt("naming op vanished after storage".to_owned()))?;
-        let tx = self.conn.savepoint()?;
-        Self::persist_replay(&tx, op.space_id, &state, &statuses)?;
+        Self::store_naming_op(&tx, op, status)?;
+        if status == NamingStatus::Applied {
+            write_layer2(&tx, op.space_id, &state)?;
+        }
         tx.commit()?;
         Ok(if status == NamingStatus::Applied {
             Ingest::Inserted
         } else {
             Ingest::Skipped
         })
+    }
+
+    /// Writes (or updates) `op`'s row with `status`, mirroring it into the
+    /// legacy `applied` column. Does not touch Layer 2.
+    fn store_naming_op(
+        tx: &rusqlite::Savepoint<'_>,
+        op: &SignedNamingOp,
+        status: NamingStatus,
+    ) -> Result<(), CoreError> {
+        tx.execute(
+            "INSERT INTO naming_ops (space_id, op_id, body, applied, status)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(space_id, op_id) DO UPDATE SET status = excluded.status,
+                 applied = excluded.applied",
+            params![
+                op.space_id.0.as_slice(),
+                op.op_id.as_slice(),
+                passband_proto::canonical_cbor(op),
+                i64::from(status != NamingStatus::Waiting),
+                status.code(),
+            ],
+        )?;
+        Ok(())
     }
 
     /// The Layer 2 rows for a Space, with every topic's `leaves` derived from
@@ -772,10 +800,10 @@ impl SpaceCache {
 
     /// Layer 1 only: every cached header of a Space with no Layer 2 rows.
     ///
-    /// This is the baseline a verifiable whole-log replay starts from
-    /// (`REQ-DAG-13`): Layer 2 is a pure function of the headers and the
-    /// signed naming log, so replaying must never be seeded with the stored
-    /// partition it is meant to derive.
+    /// This is the baseline a post-hoc whole-log replay starts from
+    /// (`REQ-DAG-13`, [`passband_dag::replay`]): a union of caches without an
+    /// unbroken `seq` stream rebuilds Layer 2 from headers plus the verified
+    /// naming log, never from the stored partition it is meant to derive.
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
@@ -875,9 +903,9 @@ impl SpaceCache {
     /// `true` when anything changed.
     ///
     /// # Errors
-    /// Returns [`CoreError`] on a failed replay or write.
+    /// Returns [`CoreError`] on a failed read or write.
     pub fn retry_unapplied_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        self.replay_naming_log(space)
+        self.retry_waiting_ops(space)
     }
 
     /// Drops an acknowledged draft, returning `true` when a row was removed.
@@ -994,15 +1022,8 @@ impl SpaceCache {
         row.map(NamingStatus::from_code).transpose()
     }
 
-    /// Replays the stored naming log from the Layer 1 baseline in RFC 001 §3.6
-    /// deterministic order and rewrites Layer 2/statuses if anything changed.
-    ///
-    /// An op is stored before its effect (a crash-free archive, a frontier
-    /// diff that sent the log first), so an op that arrived ahead of its node
-    /// must not be lost. Replay is idempotent, so re-running the log costs one
-    /// pass and converges.
-    ///
-    /// How many ops are stored but not yet reflected in Layer 2.
+    /// How many ops are stored but not yet reflected in Layer 2 (still
+    /// `Waiting` for a prerequisite node or topic).
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
@@ -1015,76 +1036,28 @@ impl SpaceCache {
         u64::try_from(count).map_err(|_| CoreError::Corrupt("negative op count".to_owned()))
     }
 
-    fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        let before = self.naming_op_statuses(space)?;
-        let (state, statuses) = self.canonical_replay(space)?;
-        let after_statuses: Vec<([u8; 32], NamingStatus)> = statuses
+    /// Retries every `Waiting` op in stored (Hub `seq`) order against the live
+    /// Layer 2 state, returning how many newly applied.
+    ///
+    /// Only ops that have never taken effect are retried, and each runs
+    /// exactly once against the current state — a settled op (effect-free or
+    /// permanently refused) is never revisited, so an old same-slug `Rename`
+    /// can never time-travel past a later one, and applied history is never
+    /// re-executed over replies that arrived after it.
+    fn retry_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        let ops = self.naming_ops_with_status(space)?;
+        let waiting: Vec<&SignedNamingOp> = ops
             .iter()
-            .map(|(id, status, _)| (*id, *status))
+            .filter(|(_, _, status)| *status == NamingStatus::Waiting)
+            .map(|(_, op, _)| op)
             .collect();
-        if before == after_statuses {
+        if waiting.is_empty() {
             return Ok(0);
         }
-        let applied_now = before
-            .iter()
-            .zip(&after_statuses)
-            .filter(|((_, old), (_, new))| {
-                *old == NamingStatus::Waiting && *new == NamingStatus::Applied
-            })
-            .count();
-        let tx = self.conn.savepoint()?;
-        Self::persist_replay(&tx, space, &state, &statuses)?;
-        tx.commit()?;
-        Ok(u64::try_from(applied_now).unwrap_or(u64::MAX))
-    }
-
-    /// Replays the complete stored naming log from `baseline_state` (Layer 1
-    /// headers, no Layer 2 rows) in deterministic log order
-    /// ([`passband_dag::deterministic_order`], RFC 001 §3.6).
-    ///
-    /// Deterministic order is what makes an older op delivered after a newer
-    /// one land in its canonical place instead of at arrival position. Each op
-    /// still sees the node set it originally saw: an `applied`/`settled` row is
-    /// replayed with `nodes.rowid <= node_watermark`, so a historical `Move`
-    /// never sweeps replies that arrived after it and never rewrites its
-    /// recorded `MoveEntry.node_ids`. Rows still `Waiting` for a prerequisite
-    /// see every node currently cached, and once one finally settles (Applied
-    /// or Settled) its watermark advances to the set it actually saw.
-    ///
-    /// Status result per op:
-    /// * [`NamingStatus::Applied`] — `Ok(true)`, state changed;
-    /// * [`NamingStatus::Settled`] — `Ok(false)` (legitimately effect-free, or
-    ///   already present) or a refusal later arrivals cannot undo;
-    /// * [`NamingStatus::Waiting`] — `UnknownNode`/`UnknownTopic`: its
-    ///   prerequisite has not arrived yet and it will be retried.
-    ///
-    /// Returns the derived state and, per op, its status and effective
-    /// watermark to persist.
-    fn canonical_replay(&self, space: SpaceId) -> Result<(SpaceState, Vec<ReplayedOp>), CoreError> {
-        let mut state = self.baseline_state(space)?;
-        let all_nodes: BTreeMap<NodeId, NodeHeader> = state.nodes.clone();
-        let rowids = self.node_rowids(space)?;
-        let max_rowid = rowids.values().copied().max().unwrap_or(0);
-        let ops = self.naming_ops_with_meta(space)?;
-        let bodies: Vec<SignedNamingOp> = ops.iter().map(|(_, op, _, _)| op.clone()).collect();
-        let order = passband_dag::deterministic_order(&bodies);
-        let mut statuses: Vec<ReplayedOp> = ops
-            .iter()
-            .map(|(id, _, old, watermark)| (*id, *old, *watermark))
-            .collect();
-        for index in order {
-            let (_, op, old_status, watermark) = &ops[index];
-            let was_waiting = *old_status == NamingStatus::Waiting;
-            let visible: BTreeMap<NodeId, NodeHeader> = if was_waiting || *watermark <= 0 {
-                all_nodes.clone()
-            } else {
-                all_nodes
-                    .iter()
-                    .filter(|(node, _)| rowids.get(*node).is_none_or(|row| *row <= *watermark))
-                    .map(|(node, header)| (*node, header.clone()))
-                    .collect()
-            };
-            state.nodes = visible;
+        let mut state = self.space_state(space)?;
+        let mut applied = 0_u64;
+        let mut outcomes: Vec<(&SignedNamingOp, NamingStatus)> = Vec::new();
+        for op in waiting {
             let next = match passband_dag::apply_one(&mut state, op) {
                 Ok(true) => NamingStatus::Applied,
                 Ok(false) => NamingStatus::Settled,
@@ -1092,24 +1065,30 @@ impl SpaceCache {
                 | Err(passband_proto::RefusalCode::UnknownTopic { .. }) => NamingStatus::Waiting,
                 Err(_) => NamingStatus::Settled,
             };
-            statuses[index].1 = next;
-            // An op that was waiting saw every currently cached node when it
-            // finally applied; record that set so a later replay does not hide
-            // the very node it depended on.
-            if was_waiting && next != NamingStatus::Waiting {
-                statuses[index].2 = max_rowid;
+            if next == NamingStatus::Applied {
+                applied += 1;
+            }
+            if next != NamingStatus::Waiting {
+                outcomes.push((op, next));
             }
         }
-        state.nodes = all_nodes;
-        passband_dag::ownership::rebalance(&mut state);
-        Ok((state, statuses))
+        if outcomes.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.savepoint()?;
+        write_layer2(&tx, space, &state)?;
+        for (op, status) in &outcomes {
+            Self::store_naming_op(&tx, op, *status)?;
+        }
+        tx.commit()?;
+        Ok(applied)
     }
 
-    /// Every stored naming op in arrival order with its persisted status and
-    /// node watermark: `(op_id, body, status, node_watermark)`.
-    fn naming_ops_with_meta(&self, space: SpaceId) -> Result<Vec<StoredOp>, CoreError> {
+    /// Every stored naming op in stored (arrival / Hub `seq`) order with its
+    /// persisted status.
+    fn naming_ops_with_status(&self, space: SpaceId) -> Result<Vec<StoredOp>, CoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT op_id, body, status, node_watermark FROM naming_ops
+            "SELECT op_id, body, status FROM naming_ops
              WHERE space_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![space.0.as_slice()], |row| {
@@ -1117,12 +1096,11 @@ impl SpaceCache {
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, body, status, watermark) = row?;
+            let (id, body, status) = row?;
             let id: [u8; 32] = id
                 .as_slice()
                 .try_into()
@@ -1131,77 +1109,9 @@ impl SpaceCache {
                 id,
                 passband_proto::canonical_decode(&body)?,
                 NamingStatus::from_code(status)?,
-                watermark,
             ));
         }
         Ok(out)
-    }
-
-    /// The stored status of every naming op of a Space, in arrival order.
-    fn naming_op_statuses(
-        &self,
-        space: SpaceId,
-    ) -> Result<Vec<([u8; 32], NamingStatus)>, CoreError> {
-        Ok(self
-            .naming_ops_with_meta(space)?
-            .into_iter()
-            .map(|(id, _, status, _)| (id, status))
-            .collect())
-    }
-
-    /// Writes the replayed Layer 2 rows and each op's new status and watermark
-    /// inside `tx`.
-    fn persist_replay(
-        tx: &rusqlite::Savepoint<'_>,
-        space: SpaceId,
-        state: &SpaceState,
-        statuses: &[ReplayedOp],
-    ) -> Result<(), CoreError> {
-        write_layer2(tx, space, state)?;
-        for (op_id, status, watermark) in statuses {
-            tx.execute(
-                "UPDATE naming_ops SET status = ?3, applied = ?4, node_watermark = ?5
-                 WHERE space_id = ?1 AND op_id = ?2",
-                params![
-                    space.0.as_slice(),
-                    op_id.as_slice(),
-                    status.code(),
-                    i64::from(*status != NamingStatus::Waiting),
-                    watermark,
-                ],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// `node_id -> rowid` for every cached node of a Space.
-    fn node_rowids(&self, space: SpaceId) -> Result<BTreeMap<NodeId, i64>, CoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT node_id, rowid FROM nodes WHERE space_id = ?1")?;
-        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
-        })?;
-        let mut out = BTreeMap::new();
-        for row in rows {
-            let (id, rowid) = row?;
-            out.insert(id_of(&id)?, rowid);
-        }
-        Ok(out)
-    }
-
-    /// The highest `nodes.rowid` in a Space, or 0 when it has none.
-    fn max_node_rowid(&self, space: SpaceId) -> Result<i64, CoreError> {
-        let row: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT MAX(rowid) FROM nodes WHERE space_id = ?1",
-                params![space.0.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(row.unwrap_or(0))
     }
 
     /// The `op_id` of the most recently stored naming op that is not waiting
@@ -1407,16 +1317,12 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
 
         -- `status` is 0 while an op waits for its node, 1 once applied, and 2
         -- once settled (effect-free or permanently refused, never retried).
-        -- `node_watermark` is the highest `nodes.rowid` that existed when the
-        -- op was stored, so a replay of the full log shows each historical op
-        -- only the nodes it originally saw.
         CREATE TABLE IF NOT EXISTS naming_ops (
             space_id       BLOB    NOT NULL REFERENCES spaces (space_id),
             op_id          BLOB    NOT NULL CHECK (length(op_id) = 32),
             body           BLOB    NOT NULL,
             applied        INTEGER NOT NULL DEFAULT 1,
             status         INTEGER NOT NULL DEFAULT 1,
-            node_watermark INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (space_id, op_id)
         );
 
@@ -1474,17 +1380,11 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
              UPDATE naming_ops SET status = 0 WHERE applied = 0;",
         )?;
     }
-    let has_watermark: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('naming_ops') WHERE name = 'node_watermark'")?
-        .exists([])?;
-    if !has_watermark {
-        // Existing rows predate watermarks. A watermark of 0 means "see every
-        // cached node", which is exactly how the old incremental replay treated
-        // them, and it keeps a reopened cache on the same partition it had.
-        conn.execute_batch(
-            "ALTER TABLE naming_ops ADD COLUMN node_watermark INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
+    // A cache that briefly carried the retracted `node_watermark` column keeps
+    // it (SQLite cannot drop a column without rebuilding the table); no code
+    // reads or writes it. Every stored op is applied exactly once against the
+    // live partition, in Hub `seq` order, so no watermark is needed to keep a
+    // historical `Move` from sweeping later replies.
     Ok(())
 }
 

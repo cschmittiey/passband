@@ -2396,3 +2396,110 @@ fn opening_a_topic_over_an_already_homed_root_reports_a_defect_rather_than_guess
         "both topics exist; the report is the defect, not a missing row"
     );
 }
+
+#[test]
+// r[verify req-dag-13]
+fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() {
+    // #134-5 (review round 6 item 1): two peers both Move reply `a` home,
+    // chaining on the same `prev_op_id`. A's clock is 60s fast so its
+    // `authored_at_ms` is LATER, but the Hub admitted A first (seq N) and B
+    // second (seq N+1) and its live graph ends with `a` in T2. A client that
+    // syncs the `seq` stream must derive the Hub's partition, not a
+    // timestamp-reordered one.
+    let hub = FakeHub::new(5_000);
+    let g = topic(0x71);
+    let t1 = topic(0x72);
+    let t2 = topic(0x73);
+    let g_root = hub.publish(&foreign(vec![], 1, "g root"));
+    hub.publish_op(create_topic(g, g_root, "g", 1_700_000_000_000));
+    let t1_root = hub.publish(&foreign(vec![], 2, "t1 root"));
+    hub.publish_op(create_topic(t1, t1_root, "t1", 1_700_000_001_000));
+    let t2_root = hub.publish(&foreign(vec![], 3, "t2 root"));
+    hub.publish_op(create_topic(t2, t2_root, "t2", 1_700_000_002_000));
+    let a = hub.publish(&foreign(vec![g_root], 4, "a reply"));
+    let head = hub
+        .frames()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            Frame::NamingOp(op) => Some(*op.op_id),
+            _ => None,
+        })
+        .next_back()
+        .expect("the t2 create op");
+    // A: fast clock (LATER authored_at_ms), admitted FIRST by the Hub.
+    let a_move = naming_op(
+        Some(head),
+        1_700_000_070_000,
+        NamingOpKind::Move {
+            tops: vec![a],
+            dest_topic: t1,
+        },
+    );
+    // B: honest clock (EARLIER authored_at_ms), admitted SECOND.
+    let b_move = naming_op(
+        Some(head),
+        1_700_000_010_000,
+        NamingOpKind::Move {
+            tops: vec![a],
+            dest_topic: t2,
+        },
+    );
+    hub.publish_op(a_move.clone());
+    hub.publish_op(b_move.clone());
+
+    // The active Hub's live graph: A applied at seq N, B at seq N+1.
+    let mut active = passband_dag::SpaceState::new();
+    for frame in hub.frames() {
+        match frame {
+            Frame::Node(wire) => {
+                let id = node_id(&wire.envelope);
+                active.nodes.insert(
+                    id,
+                    passband_dag::NodeHeader::topology(
+                        id,
+                        wire.envelope.parents.clone(),
+                        wire.envelope.kind,
+                        wire.envelope.authored_at_ms,
+                    ),
+                );
+            },
+            Frame::NamingOp(op) => {
+                passband_dag::apply_one(&mut active, &op).expect("hub seq order applies");
+            },
+            _ => {},
+        }
+    }
+    let hub_home = passband_dag::ownership::resolve(&active)
+        .home
+        .get(&a)
+        .copied()
+        .expect("a has a home");
+    assert_eq!(hub_home, t2, "the active Hub ended with `a` in T2");
+
+    // A fresh client syncs the Hub's ordered stream.
+    let mut client = core_with(77);
+    client.sync(&hub).expect("sync");
+    let client_home = client
+        .cache()
+        .ownership(SPACE)
+        .expect("ownership")
+        .home
+        .get(&a)
+        .copied();
+    assert_eq!(
+        client_home,
+        Some(hub_home),
+        "a client must derive the active Hub's partition from the ordered stream"
+    );
+
+    // A second client that missed the whole stream and replays it as one
+    // recorded FrameLog byte-matches the first.
+    let mut replayer = core_with(78);
+    let log = FrameLog {
+        space: Some(SPACE),
+        frames: hub.frames(),
+        cursor: Some(hub.cursor()),
+    };
+    replayer.replay(&log).expect("replay");
+    assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
+}

@@ -283,3 +283,112 @@ fn a_missing_parent_inside_a_log_is_an_error_not_a_partial_apply() {
     assert_eq!(cache.linear_stream(SPACE).expect("stream").len(), 1);
     let _ = ownership::resolve;
 }
+
+/// #134-5 (review round 6 item 1): the Hub `seq` stream is the total order for
+/// live sync (RFC 001 §3.6). Two peers Move reply `a` home chaining on the same
+/// head; A's clock is 60s fast so its `authored_at_ms` is LATER than B's, but
+/// the Hub sequenced A first and B second. `apply_log` must leave `a` where the
+/// Hub's seq order put it (T2), not where timestamp order would (T1).
+#[test]
+fn a_sync_batch_keeps_hub_seq_order_for_racing_skew_timestamped_moves() {
+    use minicbor::bytes::ByteArray;
+    use passband_proto::{LensKind, NamingOpKind, PrincipalId, Signature, SignedNamingOp};
+
+    let mut cache = cache();
+    let root = node(vec![], NodeKind::Message, 1, "g root", 1_000);
+    let root_id = common::id(&root);
+    let a = node(vec![root_id], NodeKind::Message, 2, "a", 1_100);
+    let a_id = common::id(&a);
+    let t1_root = node(vec![], NodeKind::Message, 3, "t1 root", 1_200);
+    let t1_root_id = common::id(&t1_root);
+    let t2_root = node(vec![], NodeKind::Message, 4, "t2 root", 1_300);
+    let t2_root_id = common::id(&t2_root);
+    let g = topic(0x41);
+    let t1 = topic(0x42);
+    let t2 = topic(0x43);
+
+    let mut first = FrameLog::new(SPACE);
+    for wire in [&root, &a, &t1_root, &t2_root] {
+        first.push(Frame::Node(wire.clone()));
+    }
+    let create_g = common::naming_op(
+        None,
+        1_400,
+        NamingOpKind::CreateTopic {
+            topic_id: g,
+            root: root_id,
+            slug: "g".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let create_t1 = common::naming_op(
+        Some(*create_g.op_id),
+        1_500,
+        NamingOpKind::CreateTopic {
+            topic_id: t1,
+            root: t1_root_id,
+            slug: "t1".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let create_t2 = common::naming_op(
+        Some(*create_t1.op_id),
+        1_600,
+        NamingOpKind::CreateTopic {
+            topic_id: t2,
+            root: t2_root_id,
+            slug: "t2".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let head = *create_t2.op_id;
+    first.push(Frame::NamingOp(create_g));
+    first.push(Frame::NamingOp(create_t1));
+    first.push(Frame::NamingOp(create_t2));
+    apply_log(&mut cache, &first).expect("setup batch");
+
+    // A: fast clock (LATER timestamp), Hub seq first.
+    let mut a_move = SignedNamingOp {
+        op_id: ByteArray::from([0u8; 32]),
+        space_id: SPACE,
+        actor: PrincipalId([0x44; 32]),
+        device_seq: 1,
+        prev_op_id: Some(ByteArray::from(head)),
+        authored_at_ms: 70_000,
+        op: NamingOpKind::Move {
+            tops: vec![a_id],
+            dest_topic: t1,
+        },
+        proposal_ref: None,
+        signature: Signature::Ed25519([0xAB; 64]),
+    };
+    a_move.op_id = ByteArray::from(a_move.compute_op_id());
+    // B: honest clock (EARLIER timestamp), Hub seq second.
+    let mut b_move = SignedNamingOp {
+        op_id: ByteArray::from([0u8; 32]),
+        space_id: SPACE,
+        actor: PrincipalId([0x55; 32]),
+        device_seq: 1,
+        prev_op_id: Some(ByteArray::from(head)),
+        authored_at_ms: 10_000,
+        op: NamingOpKind::Move {
+            tops: vec![a_id],
+            dest_topic: t2,
+        },
+        proposal_ref: None,
+        signature: Signature::Ed25519([0xCD; 64]),
+    };
+    b_move.op_id = ByteArray::from(b_move.compute_op_id());
+
+    let mut racing = FrameLog::new(SPACE);
+    racing.push(Frame::NamingOp(a_move));
+    racing.push(Frame::NamingOp(b_move));
+    apply_log(&mut cache, &racing).expect("racing batch");
+
+    let homes = ownership::resolve(&cache.space_state(SPACE).expect("state"));
+    assert_eq!(
+        homes.home.get(&a_id),
+        Some(&t2),
+        "the batch's seq order (A then B) leaves `a` in T2; timestamp order would wrongly leave it in T1"
+    );
+}

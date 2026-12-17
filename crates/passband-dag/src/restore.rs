@@ -286,139 +286,294 @@ fn simulate(space: &SpaceState, ops: &[NamingOpKind]) -> Option<SpaceState> {
 }
 
 /// Tries `base` and, when a legal repair exists, appends `Move`/`Name` steps
-/// that re-create outgoing `move_ledger` provenance a removal deleted.
+/// that re-create every `move_ledger` provenance row the removal deleted.
 ///
 /// Removing a topic drops every ledger row mentioning it in both directions
 /// (`ops::unname` / whole-topic `move_run`).  Rows of runs that had already
 /// left the removed topic matter: a later `Dissolve` of the run's new topic
-/// reads them to pick the way home.  The repair walks the run through an
-/// intermediate topic and back so the final row is exactly the recorded
-/// `from_topic -> to_topic`, then `is_exact` verifies the whole state.
+/// reads them to pick the way home.  Recreating a consumed carved child also
+/// consumes that child in turn, deleting *its* ledger rows — including rows for
+/// descendants that were never captured as touching the removed topic.  So the
+/// repair is a backtracking search over the full expected ledger, not one
+/// greedy pass per captured row: each candidate must leave its own row exact,
+/// collateral rows re-enter the search as ordinary mismatches, and a branch
+/// that cannot reach `is_exact` backtracks to the next candidate.
 fn verified_with_provenance(
     before: &SpaceState,
     request: &RestoreRequest,
     expected: &Expected,
     base: Vec<NamingOpKind>,
 ) -> Option<Vec<NamingOpKind>> {
-    let mut ops = base;
-    let mut end = simulate(before, &ops)?;
-    let outgoing: Vec<&RestoreLedgerRow> = request
+    let end = simulate(before, &base)?;
+    // Original identity of every topic that could be recreated by a repair:
+    // live topics at plan time plus the topic being restored.
+    let mut meta: BTreeMap<TopicId, TopicMeta> = before
+        .topics
+        .iter()
+        .map(|(id, topic)| {
+            (
+                *id,
+                TopicMeta {
+                    slug: topic.slug.clone(),
+                    lens: topic.default_lens,
+                    original_origin: Some(topic.original_origin),
+                },
+            )
+        })
+        .collect();
+    meta.insert(
+        request.topic_id,
+        TopicMeta {
+            slug: request.slug.clone(),
+            lens: request.lens,
+            original_origin: request.original_origin,
+        },
+    );
+    let mut visited: BTreeSet<LedgerSignature> = BTreeSet::new();
+    repair_provenance(before, request, expected, &meta, end, base, &mut visited, 0)
+}
+
+/// Identity a recreated carved topic must keep (`Name` only carries slug/lens
+/// and derives `original_origin` from the run root, so the search rejects a
+/// re-creation that would change it).
+#[derive(Debug, Clone)]
+struct TopicMeta {
+    slug: String,
+    lens: LensKind,
+    original_origin: Option<NodeId>,
+}
+
+/// What makes two states "the same search node": the ledger projection and
+/// the topic set. Used only to stop the backtracking search from cycling.
+type LedgerSignature = (Vec<(NodeId, LedgerRow)>, Vec<(TopicId, String)>);
+
+fn search_signature(state: &SpaceState) -> LedgerSignature {
+    (
+        ledger_projection(state).into_iter().collect(),
+        state
+            .topics
+            .values()
+            .map(|topic| (topic.topic_id, topic.slug.clone()))
+            .collect(),
+    )
+}
+
+/// Depth-first search over expected ledger rows: find the first row that does
+/// not match, try each legal sequence that restores it exactly, and recurse on
+/// the resulting state (which may have dropped other rows as collateral).
+///
+/// Returns the full op sequence once the state is exactly `expected` and
+/// `is_exact` agrees, or `None` if no branch can.
+#[expect(clippy::too_many_arguments)]
+fn repair_provenance(
+    before: &SpaceState,
+    request: &RestoreRequest,
+    expected: &Expected,
+    meta: &BTreeMap<TopicId, TopicMeta>,
+    state: SpaceState,
+    ops: Vec<NamingOpKind>,
+    visited: &mut BTreeSet<LedgerSignature>,
+    depth: usize,
+) -> Option<Vec<NamingOpKind>> {
+    if depth > 2 * request.ledger.len() + 6 {
+        return None;
+    }
+    if !visited.insert(search_signature(&state)) {
+        return None;
+    }
+    let current = ledger_projection(&state);
+    let mismatch = expected
         .ledger
         .iter()
-        .filter(|row| row.from_topic == request.topic_id && row.to_topic != request.topic_id)
-        .collect();
-    if outgoing.is_empty() {
-        return is_exact(before, &end, request, expected).then_some(ops);
-    }
-    for row in outgoing {
-        let want = (row.from_topic, row.to_topic, row.from_seat, row.to_seat);
-        let current = ledger_projection(&end);
-        if current.get(&row.run_root) == Some(&want) {
-            continue;
-        }
-        let tops = [row.run_root];
-        // Candidate legal sequences that can leave `run_root` sitting in
-        // `row.to_topic` with the exact recorded provenance row.  A bridge
-        // topic is cheaper, but it only works when the final Move is recorded
-        // from the topic being restored: when the destination owns a parent of
-        // the run, the inheritance branch keeps the bridge as `from_topic`
-        // instead, which is not the recorded row.  Carving a temporary topic
-        // and consuming it on the way back drops the row before the final Move,
-        // so the Move is recorded from `request.topic_id` directly.  Try every
-        // candidate that can apply and take the first that reproduces `want`.
-        let mut candidates: Vec<Vec<NamingOpKind>> = Vec::new();
-        if let Some(bridge) = end
-            .topics
+        .find(|(root, want)| current.get(*root) != Some(*want));
+    let Some((root, want)) = mismatch else {
+        let no_extras = current
             .keys()
-            .copied()
-            .find(|topic| *topic != request.topic_id && *topic != row.to_topic)
-        {
-            candidates.push(vec![
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: bridge,
-                },
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: request.topic_id,
-                },
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: row.to_topic,
-                },
-            ]);
-        }
-        if let Some(temp) = fresh_topic_id(&end, request.topic_id) {
-            let counter = request.ledger.len();
-            candidates.push(vec![
-                NamingOpKind::Name {
-                    topic_id: temp,
-                    tops: tops.to_vec(),
-                    slug: format!("{}-restore-{}", request.slug, counter),
-                    default_lens: request.lens,
-                },
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: request.topic_id,
-                },
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: row.to_topic,
-                },
-            ]);
-        }
-        // Direct route through the restored topic: `Move r -> T` records the
-        // row with `from_topic = T` (or drops a stale one when it consumes the
-        // carved source), then `Move r -> Y` puts it back — except when that
-        // first Move consumes Y itself (Y is a carved topic holding only this
-        // run, e.g. `Name T [2]`, `Name X [3]`, `Unname T`).  In that case the
-        // exact legal inverse recreates Y with `Name Y [r]`: same id, slug,
-        // lens and `original_origin`, which restores Y's row and identity.
-        if let Some(y) = before.topics.get(&row.to_topic) {
-            candidates.push(vec![
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: request.topic_id,
-                },
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: row.to_topic,
-                },
-            ]);
-            candidates.push(vec![
-                NamingOpKind::Move {
-                    tops: tops.to_vec(),
-                    dest_topic: request.topic_id,
-                },
-                NamingOpKind::Name {
-                    topic_id: row.to_topic,
-                    tops: tops.to_vec(),
-                    slug: y.slug.clone(),
-                    default_lens: y.default_lens,
-                },
-            ]);
-        }
-        // Apply the first repair sequence that reproduces that exact row.
-        let mut repaired: Option<(SpaceState, Vec<NamingOpKind>)> = None;
-        for candidate in candidates {
-            let mut trial = end.clone();
-            let mut ok = true;
-            for op in &candidate {
-                if apply_sim(&mut trial, op).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok && ledger_projection(&trial).get(&row.run_root) == Some(&want) {
-                repaired = Some((trial, candidate));
+            .all(|root| expected.ledger.contains_key(root));
+        return (no_extras && is_exact(before, &state, request, expected)).then_some(ops);
+    };
+    for candidate in repair_candidates(&state, request, meta, *root, *want) {
+        let mut trial = state.clone();
+        let mut ok = true;
+        for op in &candidate {
+            if apply_sim(&mut trial, op).is_err() {
+                ok = false;
                 break;
             }
         }
-        let (trial, candidate) = repaired?;
-        ops.extend(candidate);
-        end = trial;
+        // The candidate must leave the row it was generated for exact; a
+        // branch that reproduces some other row is not progress.
+        if !ok || ledger_projection(&trial).get(root) != Some(want) {
+            continue;
+        }
+        let mut next_ops = ops.clone();
+        next_ops.extend(candidate);
+        if let Some(found) = repair_provenance(
+            before,
+            request,
+            expected,
+            meta,
+            trial,
+            next_ops,
+            visited,
+            depth + 1,
+        ) {
+            return Some(found);
+        }
     }
-    is_exact(before, &end, request, expected).then_some(ops)
+    None
+}
+
+/// Legal sequences that can put `root` in `want.to_topic` with the exact
+/// recorded provenance row `want` = `(from_topic, to_topic, from_seat,
+/// to_seat)`.
+///
+/// Several routes exist; the search tries each in order until one leaves the
+/// row exact *and* the downstream state can still satisfy the full request.
+fn repair_candidates(
+    state: &SpaceState,
+    request: &RestoreRequest,
+    meta: &BTreeMap<TopicId, TopicMeta>,
+    root: NodeId,
+    want: LedgerRow,
+) -> Vec<Vec<NamingOpKind>> {
+    let (from_topic, to_topic, _from_seat, _to_seat) = want;
+    let tops = [root];
+    let mut candidates: Vec<Vec<NamingOpKind>> = Vec::new();
+    let owns = resolve(state);
+
+    // Recreate `to_topic` out of `from_topic`: `Move r -> F` (which consumes
+    // `to_topic` when it owns only r, dropping its ledger rows as collateral)
+    // then `Name D [r]` carves r back out of F, recording exactly `F -> D`
+    // with `r`'s in-F parent as the seat.  This is the only route when the
+    // wanted row's destination is a carved child that the inverse itself
+    // consumes; it works at any nesting depth because collateral rows simply
+    // become the next mismatch the search repairs.  `Name` derives
+    // `original_origin` from the run root, so it may only recreate a topic
+    // that originally began at r.
+    if to_topic != request.topic_id
+        && state.topics.contains_key(&from_topic)
+        && let Some(meta_to) = meta.get(&to_topic)
+        && meta_to.original_origin == Some(root)
+        && owns.home.get(&root) != Some(&from_topic)
+    {
+        candidates.push(vec![
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: from_topic,
+            },
+            NamingOpKind::Name {
+                topic_id: to_topic,
+                tops: tops.to_vec(),
+                slug: meta_to.slug.clone(),
+                default_lens: meta_to.lens,
+            },
+        ]);
+    }
+    // Direct route through the restored topic: `Move r -> T` records the row
+    // with `from_topic = T` (or drops a stale one when it consumes the carved
+    // source), then `Move r -> D` puts it back; when that first Move consumes D
+    // itself (D is a carved topic holding only this run), `Name D [r]`
+    // recreates D with the same id, slug, lens and anchor.
+    if let Some(y) = meta.get(&to_topic)
+        && state.topics.contains_key(&to_topic)
+    {
+        candidates.push(vec![
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: request.topic_id,
+            },
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: to_topic,
+            },
+        ]);
+        if to_topic != request.topic_id && y.original_origin == Some(root) {
+            candidates.push(vec![
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: request.topic_id,
+                },
+                NamingOpKind::Name {
+                    topic_id: to_topic,
+                    tops: tops.to_vec(),
+                    slug: y.slug.clone(),
+                    default_lens: y.lens,
+                },
+            ]);
+        }
+    } else if to_topic != request.topic_id
+        && let Some(y) = meta.get(&to_topic)
+        && y.original_origin == Some(root)
+    {
+        // `to_topic` was consumed by a collateral step earlier in the search;
+        // recreate it via a Move into the restored topic then Name it back.
+        candidates.push(vec![
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: request.topic_id,
+            },
+            NamingOpKind::Name {
+                topic_id: to_topic,
+                tops: tops.to_vec(),
+                slug: y.slug.clone(),
+                default_lens: y.lens,
+            },
+        ]);
+    }
+    // A bridge topic is cheaper than carving a temporary one, but it only
+    // works when the final Move is recorded from the topic being restored:
+    // when the destination owns a parent of the run, the inheritance branch
+    // keeps the bridge as `from_topic` instead, which is not the recorded row.
+    if let Some(bridge) = state
+        .topics
+        .keys()
+        .copied()
+        .find(|topic| *topic != request.topic_id && *topic != to_topic)
+    {
+        candidates.push(vec![
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: bridge,
+            },
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: request.topic_id,
+            },
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: to_topic,
+            },
+        ]);
+    }
+    // Carving a temporary topic and consuming it on the way back drops the
+    // row before the final Move, so the Move is recorded from
+    // `request.topic_id` directly even when the destination inherits.
+    if let Some(temp) = fresh_topic_id(state, request.topic_id) {
+        let mut counter = request.ledger.len();
+        let mut slug = format!("{}-restore-{}", request.slug, counter);
+        while state.topics.values().any(|topic| topic.slug == slug) {
+            counter += 1;
+            slug = format!("{}-restore-{}", request.slug, counter);
+        }
+        candidates.push(vec![
+            NamingOpKind::Name {
+                topic_id: temp,
+                tops: tops.to_vec(),
+                slug,
+                default_lens: request.lens,
+            },
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: request.topic_id,
+            },
+            NamingOpKind::Move {
+                tops: tops.to_vec(),
+                dest_topic: to_topic,
+            },
+        ]);
+    }
+    candidates
 }
 
 /// A deterministic UUIDv7 topic id not already present in `space`.

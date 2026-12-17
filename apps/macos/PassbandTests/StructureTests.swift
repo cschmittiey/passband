@@ -2095,6 +2095,81 @@ final class StructureTests: XCTestCase {
         )
     }
 
+    /// #134-10 (review round 6 item 3): immediate Dissolve Undo when the
+    /// carved child X that the inverse consumes itself owns a carved child Z.
+    /// G holds 1 -> 2 -> 3 -> 4; Name T [2]; Name X [3]; Name Z [4]; Unname T;
+    /// immediately Undo.  Consuming X deletes the X -> Z ledger row for 4 as
+    /// collateral; the inverse must recreate X and Z and restore all three
+    /// provenance rows (`MoveEntry`), not return Unsupported.
+    func testDissolveUndoRestoresTwoLevelConsumedCarvedChild() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        let g = TopicID.make()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "two-level g root",
+            targetTopic: .newTopic(topic: g, slug: "tl-g")
+        )
+        _ = try await raw.flush(via: hub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "tl-g")
+        )
+        let r2 = try await raw.enqueueText(
+            space: room, parents: [gRoot.nodeId], body: "tl two", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [r2.nodeId])
+        let r3 = try await raw.enqueueText(
+            space: room, parents: [r2.nodeId], body: "tl three", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [r3.nodeId])
+        let r4 = try await raw.enqueueText(
+            space: room, parents: [r3.nodeId], body: "tl four", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [r4.nodeId])
+
+        let t = TopicID.make()
+        let x = TopicID.make()
+        let z = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: t, tops: [r2.nodeId], slug: "tl-t")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: x, tops: [r3.nodeId], slug: "tl-x")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: z, tops: [r4.nodeId], slug: "tl-z")
+        )
+        await model.reloadAll()
+        let membersBefore = Set(model.rows.filter { $0.home == t || $0.home == x || $0.home == z }.map(\.id))
+
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving T must land")
+        }
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(
+            undone,
+            "immediate Undo must restore T through a two-level consumed carved child"
+        )
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(topicsAfter.contains { $0.topicId == t && $0.slug == "tl-t" }, "T restored")
+        XCTAssertTrue(topicsAfter.contains { $0.topicId == x && $0.slug == "tl-x" }, "X recreated")
+        XCTAssertTrue(topicsAfter.contains { $0.topicId == z && $0.slug == "tl-z" }, "Z recreated")
+        XCTAssertEqual(model.rows.first { $0.id == r2.nodeId }?.home, t)
+        XCTAssertEqual(model.rows.first { $0.id == r3.nodeId }?.home, x)
+        XCTAssertEqual(model.rows.first { $0.id == r4.nodeId }?.home, z)
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == t || $0.home == x || $0.home == z }.map(\.id)),
+            membersBefore,
+            "exact membership restored"
+        )
+    }
+
     /// #134-4 (review round 5 item 3): Dissolve Preview is single-flight and
     /// bound to its verb. Switching to Rename while `preview_unname` is
     /// suspended must discard the Dissolve answer rather than record a

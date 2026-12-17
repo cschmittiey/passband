@@ -1468,3 +1468,118 @@ fn restore_topic_handles_dissolved_topic_with_a_consumed_carved_child() {
         "no timeline row added or removed"
     );
 }
+
+// #134-10 (review round 6 item 3) through the FFI: immediate Dissolve Undo
+// when the consumed carved child X itself owns a carved child Z.  Top-level G
+// holds 1 -> 2 -> 3 -> 4; Name T [2]; Name X [3]; Name Z [4]; Unname T;
+// immediately Undo.  Consuming X deletes the X -> Z row for 4 as collateral;
+// the inverse must recreate X and Z and restore all three provenance rows.
+#[test]
+fn restore_topic_handles_two_level_consumed_carved_child() {
+    let f = open("restore_two_level_consumed_child");
+    let g = v7(0x16);
+    let t = v7(0x26);
+    let x = v7(0x36);
+    let z = v7(0x46);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let r2 = f.post(
+        vec![g_root.clone()],
+        "two",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let r3 = f.post(
+        vec![r2.clone()],
+        "three",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let r4 = f.post(
+        vec![r3.clone()],
+        "four",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![r2.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![r3.clone()],
+        slug: "x".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: z.clone(),
+        tops: vec![r4.clone()],
+        slug: "z".into(),
+    });
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let ledger_before: Vec<(
+        passband_proto::NodeId,
+        passband_proto::TopicId,
+        passband_proto::TopicId,
+    )> = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .iter()
+        .map(|e| (e.run_root, e.from_topic, e.to_topic))
+        .collect();
+    assert!(
+        ledger_before.contains(&(nid(&r4), tid(&x), tid(&z))),
+        "X -> Z row recorded before the dissolve: {ledger_before:?}"
+    );
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures T");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .all(|row| row.from_topic == t || row.to_topic == t),
+        "captured ledger is only the T-touching rows: {:?}",
+        request.ledger
+    );
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "immediate Undo must restore T even through a two-level consumed child"
+    );
+    assert_eq!(
+        f.topics(),
+        topics_before,
+        "exact topic rows restored, including X and Z"
+    );
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let restored_ledger: Vec<(
+        passband_proto::NodeId,
+        passband_proto::TopicId,
+        passband_proto::TopicId,
+    )> = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .iter()
+        .map(|e| (e.run_root, e.from_topic, e.to_topic))
+        .collect();
+    for row in &ledger_before {
+        assert!(
+            restored_ledger.contains(row),
+            "provenance row {row:?} restored: {restored_ledger:?}"
+        );
+    }
+}
