@@ -790,3 +790,137 @@ fn external_merge_home_dropped_by_dissolve_is_restored_and_plans() {
         "external merge anchor restored"
     );
 }
+
+// #134-10 (review round 4 item 2): moving one reply back out before Dissolve
+// makes the returned run's current closure include that already-moved-out
+// descendant.  The captured outgoing ledger row is provenance to recreate, not
+// drift: with G holding 1 -> 2 -> 3, Name T [2], Move [3] -> G, Unname T, the
+// exact legal inverse is Name T [2] then Move [3] -> G.
+#[test]
+fn moved_out_descendant_is_not_treated_as_drift_and_restores_exactly() {
+    let (mut space, general, _b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    let t = tid(7);
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    // Move the descendant 3 back out to #general (recorded T -> G).
+    move_run(&mut space, &[nid(3)], general, opctx()).expect("move 3 back to general");
+    let before = space.clone();
+    assert!(
+        before
+            .move_ledger
+            .iter()
+            .any(|e| e.run_root == nid(3) && e.from_topic == t && e.to_topic == general),
+        "T -> G row recorded before the dissolve: {:?}",
+        before.move_ledger
+    );
+
+    unname(&mut space, t).expect("dissolve t");
+    // Removing T dropped the T -> G row; 2 is back in G beside its own child 3.
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.run_root == nid(3) && row.from_topic == t && row.to_topic == general),
+        "outgoing T -> G provenance captured: {:?}",
+        request.ledger
+    );
+    assert_eq!(resolve(&space).home.get(&nid(2)), Some(&general));
+
+    let plan = plan_restore(&space, &request)
+        .expect("immediate Undo must plan an exact inverse instead of reporting Changed");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(after.topics, before.topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    for row in &before.move_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .expect("restored ledger row");
+        assert_eq!(got.from_topic, row.from_topic);
+        assert_eq!(got.to_topic, row.to_topic);
+        assert_eq!(got.from_seat, row.from_seat);
+        assert_eq!(got.to_seat, row.to_seat);
+    }
+    assert_eq!(after.merge_homes, before.merge_homes);
+    assert_eq!(
+        after.topics[&t].origins.iter().copied().collect::<Vec<_>>(),
+        request.expected_origins.iter().copied().collect::<Vec<_>>()
+    );
+}
+
+// #134-10 (review round 4 item 3): outgoing-provenance repair when the recorded
+// destination seat is inherited.  Top-level G (root g) with sibling replies
+// 2 and 3 under g: Name X [3]; Name T [2]; Move [3] -> T (consuming X);
+// Move [3] -> G; Unname T.  The captured outgoing row is T -> G with
+// from_seat=None and to_seat=Some(g).  After recreating T the bridge sequence
+// `3: G -> B -> T -> G` finishes through the inheritance branch, which records
+// B as from_topic, not T; the planner must fall back to the temporary-topic
+// sequence and restore the exact row (and the later Dissolve destination).
+#[test]
+fn outgoing_provenance_with_inherited_destination_seat_uses_fallback_and_is_exact() {
+    let (mut space, general, b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[1], general, 1_200);
+    let x = tid(5);
+    let t = tid(7);
+    name(&mut space, &[nid(3)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    move_run(&mut space, &[nid(3)], t, opctx()).expect("move 3 into t");
+    // Moving 3 back to G inherits through its parent g (G's root), so the row
+    // carries to_seat=Some(g) and from_topic=T.
+    move_run(&mut space, &[nid(3)], general, opctx()).expect("move 3 back to g");
+    let before = space.clone();
+    let row = before
+        .ledger_entry(&nid(3))
+        .expect("T -> G row recorded before the dissolve");
+    assert_eq!(row.from_topic, t);
+    assert_eq!(row.to_topic, general);
+    assert_eq!(row.from_seat, None);
+    assert_eq!(row.to_seat, Some(nid(1)));
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    assert!(
+        request.ledger.iter().any(|row| row.run_root == nid(3)
+            && row.from_topic == t
+            && row.to_topic == general
+            && row.to_seat == Some(nid(1))),
+        "inherited-destination outgoing row captured: {:?}",
+        request.ledger
+    );
+
+    let plan = plan_restore(&space, &request)
+        .expect("a legal exact inverse exists through the temporary-topic fallback");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(after.topics, before.topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    let restored = after
+        .ledger_entry(&nid(3))
+        .expect("outgoing provenance row restored");
+    assert_eq!(
+        restored.from_topic, t,
+        "from_topic is the restored topic, not bridge B"
+    );
+    assert_eq!(restored.to_topic, general);
+    assert_eq!(restored.from_seat, None);
+    assert_eq!(restored.to_seat, Some(nid(1)));
+    let _ = b;
+    // A later Dissolve of T returns 2 to G and leaves 3 in G (its own row).
+    let mut dissolved = after.clone();
+    unname(&mut dissolved, t).expect("dissolve T again");
+    assert_eq!(resolve(&dissolved).home.get(&nid(2)), Some(&general));
+    assert_eq!(resolve(&dissolved).home.get(&nid(3)), Some(&general));
+}

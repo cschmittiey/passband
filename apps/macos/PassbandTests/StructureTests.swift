@@ -1352,6 +1352,144 @@ final class StructureTests: XCTestCase {
         )
     }
 
+    /// #134-1 / #160 (review round 5 item 4): an older selection refusal
+    /// (`StrandedReply` from a lingering selection in topic A) must not mask a
+    /// fresh whole-topic Dissolve refusal for topic B. Previewing Dissolve of
+    /// top-level B records `TopLevelTopic(B)`; B's row must show it, and A's
+    /// old selection refusal must not take precedence.
+    func testOlderSelectionRefusalDoesNotMaskTopLevelDissolveRefusal() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let general = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "general" })
+
+        // Second top-level topic #second with its own root.
+        let secondTopic = TopicID.make()
+        let raw = try client(of: model)
+        let secondHub = DemoHub()
+        let secondRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "second top-level root",
+            targetTopic: .newTopic(topic: secondTopic, slug: "second")
+        )
+        _ = try await raw.flush(via: secondHub, expecting: [secondRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: secondTopic, root: secondRoot.nodeId, slug: "second")
+        )
+        await model.reloadAll()
+
+        // Select a run in topic A (#general) and remove a closure descendant,
+        // producing a lingering `StrandedReply` on `selection`.
+        model.inspectorPresented = false
+        model.toggleSelectionMode()
+        let rowInA = model.rows[1]
+        let descendant = model.rows[2]
+        let selected = await model.select(rowInA)
+        XCTAssertTrue(selected)
+        let removed = await model.removeFromSelection(descendant)
+        XCTAssertFalse(removed)
+        guard case .strandedReply? = model.selection.refusal else {
+            return XCTFail("expected a lingering StrandedReply, got \(String(describing: model.selection.refusal))")
+        }
+
+        // Switch to Dissolve, pick top-level B (#second), and Preview.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = secondTopic
+        let answer = await model.previewCarve()
+        guard case .refused(.topLevelTopic(topic: secondTopic))? = answer else {
+            return XCTFail("top-level dissolve must refuse, got \(String(describing: answer))")
+        }
+
+        // The fresh flow refusal wins over the older selection refusal.
+        guard case let .topLevelTopic(topic: refusing)? = model.activeCarveRefusal else {
+            return XCTFail(
+                "expected TopLevelTopic(B) as the active refusal, got \(String(describing: model.activeCarveRefusal))"
+            )
+        }
+        XCTAssertEqual(refusing, secondTopic)
+        let rowB = try XCTUnwrap(model.rows.first { $0.home == secondTopic })
+        XCTAssertNotNil(model.carveRefusal(for: rowB), "TopLevelTopic(B) renders under B's own row")
+        XCTAssertNil(
+            model.carveRefusal(for: descendant),
+            "the stale selection refusal must not mask the current Dissolve refusal"
+        )
+        XCTAssertNil(model.carveRefusal(for: rowInA), "nor attach to A's selected row")
+        XCTAssertEqual(general.slug, "general")
+    }
+
+    /// #134-10 (review round 5 item 2): moving one reply back out before
+    /// Dissolve must not make immediate Undo report Changed. G has g -> a -> b
+    /// -> c; Name T from a; Move c back to G; Dissolve T; immediately Undo.
+    func testDissolveUndoRestoresWhenADescendantWasMovedOutBeforeDissolve() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        let g = TopicID.make()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "moved-out g root",
+            targetTopic: .newTopic(topic: g, slug: "moved-out-g")
+        )
+        _ = try await raw.flush(via: hub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "moved-out-g")
+        )
+        let a = try await raw.enqueueText(
+            space: room, parents: [gRoot.nodeId], body: "moved-out a", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [a.nodeId])
+        let b = try await raw.enqueueText(
+            space: room, parents: [a.nodeId], body: "moved-out b", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [b.nodeId])
+        let c = try await raw.enqueueText(
+            space: room, parents: [b.nodeId], body: "moved-out c", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [c.nodeId])
+
+        let t = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: t, tops: [a.nodeId], slug: "moved-out-t")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .move(tops: [c.nodeId], destination: g)
+        )
+        await model.reloadAll()
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == t }.map(\.id)),
+            Set([a.nodeId, b.nodeId]),
+            "T owns a and b; c was moved back out to G"
+        )
+
+        // Dissolve T; its run returns to G, where its closure now includes c.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving T must land")
+        }
+        XCTAssertEqual(model.rows.first { $0.id == a.nodeId }?.home, g)
+        XCTAssertEqual(model.rows.first { $0.id == c.nodeId }?.home, g)
+
+        // Immediate Undo (no intervening edit) must restore T exactly.
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "immediate Undo must restore T even with a moved-out descendant")
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(
+            topicsAfter.contains { $0.topicId == t && $0.slug == "moved-out-t" },
+            "exact TopicId and slug restored"
+        )
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == t }.map(\.id)),
+            Set([a.nodeId, b.nodeId]),
+            "exact membership restored"
+        )
+        XCTAssertEqual(
+            model.rows.first { $0.id == c.nodeId }?.home, g,
+            "the moved-out descendant stays in G"
+        )
+    }
+
     /// #134-4/#134-5: an async Move preview is bound to the exact request; a
     /// response whose selection or destination changed while core was working
     /// is discarded, and a commit uses only the captured (previewed) inputs.

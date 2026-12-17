@@ -317,13 +317,23 @@ fn verified_with_provenance(
             continue;
         }
         let tops = [row.run_root];
-        let repaired = if let Some(bridge) = end
+        // Candidate legal sequences that can leave `run_root` sitting in
+        // `row.to_topic` with the exact recorded provenance row.  A bridge
+        // topic is cheaper, but it only works when the final Move is recorded
+        // from the topic being restored: when the destination owns a parent of
+        // the run, the inheritance branch keeps the bridge as `from_topic`
+        // instead, which is not the recorded row.  Carving a temporary topic
+        // and consuming it on the way back drops the row before the final Move,
+        // so the Move is recorded from `request.topic_id` directly.  Try every
+        // candidate that can apply and take the first that reproduces `want`.
+        let mut candidates: Vec<Vec<NamingOpKind>> = Vec::new();
+        if let Some(bridge) = end
             .topics
             .keys()
             .copied()
             .find(|topic| *topic != request.topic_id && *topic != row.to_topic)
         {
-            vec![
+            candidates.push(vec![
                 NamingOpKind::Move {
                     tops: tops.to_vec(),
                     dest_topic: bridge,
@@ -336,13 +346,11 @@ fn verified_with_provenance(
                     tops: tops.to_vec(),
                     dest_topic: row.to_topic,
                 },
-            ]
-        } else {
-            // No third topic exists; carve a temporary one from the run and
-            // consume it again on the way back.
+            ]);
+        }
+        if let Some(temp) = fresh_topic_id(&end, request.topic_id) {
             let counter = request.ledger.len();
-            let temp = fresh_topic_id(&end, request.topic_id)?;
-            vec![
+            candidates.push(vec![
                 NamingOpKind::Name {
                     topic_id: temp,
                     tops: tops.to_vec(),
@@ -357,21 +365,26 @@ fn verified_with_provenance(
                     tops: tops.to_vec(),
                     dest_topic: row.to_topic,
                 },
-            ]
-        };
-        // Apply the repair steps only if they reproduce that exact row.
-        let mut trial = end.clone();
-        let mut ok = true;
-        for op in &repaired {
-            if apply_sim(&mut trial, op).is_err() {
-                ok = false;
+            ]);
+        }
+        // Apply the first repair sequence that reproduces that exact row.
+        let mut repaired: Option<(SpaceState, Vec<NamingOpKind>)> = None;
+        for candidate in candidates {
+            let mut trial = end.clone();
+            let mut ok = true;
+            for op in &candidate {
+                if apply_sim(&mut trial, op).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && ledger_projection(&trial).get(&row.run_root) == Some(&want) {
+                repaired = Some((trial, candidate));
                 break;
             }
         }
-        if !ok || ledger_projection(&trial).get(&row.run_root) != Some(&want) {
-            return None;
-        }
-        ops.extend(repaired);
+        let (trial, candidate) = repaired?;
+        ops.extend(candidate);
         end = trial;
     }
     is_exact(before, &end, request, expected).then_some(ops)
@@ -620,6 +633,26 @@ pub fn plan_restore(
     }
 
     let before_owns = resolve(space);
+    // Runs that had already left the removed topic before it was consumed or
+    // dissolved (outgoing ledger rows, `from_topic == topic_id`).  Their roots
+    // and descendants now live in another topic and may sit inside a returned
+    // run's current Move closure — e.g. `1 -> 2 -> 3`, `Name T [2]`,
+    // `Move [3] -> G`, `Unname T` puts 2 back in G beside its own child 3.
+    // That is the recorded outgoing provenance, not drift: the plan recreates
+    // the topic and moves those runs back out, restoring the exact row.
+    let outgoing_roots: BTreeSet<NodeId> = request
+        .ledger
+        .iter()
+        .filter(|row| row.from_topic == request.topic_id && row.to_topic != request.topic_id)
+        .map(|row| row.run_root)
+        .collect();
+    let mut outgoing_nodes: BTreeSet<NodeId> = BTreeSet::new();
+    for root in &outgoing_roots {
+        outgoing_nodes.insert(*root);
+        if let Ok(closure) = carve::closure(space, &[*root]) {
+            outgoing_nodes.extend(closure.nodes);
+        }
+    }
     let mut union: BTreeSet<NodeId> = BTreeSet::new();
     let mut run_roots: Vec<NodeId> = Vec::with_capacity(request.runs.len());
     for run in &request.runs {
@@ -634,7 +667,8 @@ pub fn plan_restore(
         // Runs can be nested: a removed topic may list an origin whose
         // ancestor was moved in (so the ancestor's descendant closure includes
         // the inner origin).  The closure must stay inside the union of all
-        // returns, and it must contain this run; anything else is drift.
+        // returns plus any already-moved-out runs it sweeps, and it must
+        // contain this run; anything else is drift.
         let closure = carve::closure(space, &run.tops).map_err(RestorePlanError::Refused)?;
         if closure.home != run.destination {
             return Err(RestorePlanError::Drift);
@@ -642,7 +676,13 @@ pub fn plan_restore(
         if !run.expected_nodes.is_subset(&closure.nodes) {
             return Err(RestorePlanError::Drift);
         }
-        if !closure.nodes.is_subset(&request.expected_nodes) {
+        let outside: Vec<NodeId> = closure
+            .nodes
+            .iter()
+            .filter(|node| !request.expected_nodes.contains(node))
+            .copied()
+            .collect();
+        if !outside.iter().all(|node| outgoing_nodes.contains(node)) {
             return Err(RestorePlanError::Drift);
         }
         if !union.is_disjoint(&run.expected_nodes) {

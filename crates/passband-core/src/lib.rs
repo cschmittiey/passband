@@ -573,16 +573,19 @@ impl SpaceCache {
                 Ingest::Skipped
             });
         }
+        // Apply only the ops that are still pending — the stored Layer 2 rows
+        // already reflect every op marked applied, so historical `Name`/`Move`
+        // ops are never run a second time. Re-running them would be wrong two
+        // ways: against the current partition a historical `Move` can undo a
+        // later op (#134-5 round 4), and against a grown node set its closure
+        // (and therefore `MoveEntry.node_ids`) would grow to include replies
+        // that arrived after it (#134-5 round 5). The live state is the one
+        // baseline both the checked simulation and the persisted apply use.
         let waiting = self.unapplied_ops(op.space_id)?;
-        let mut log = self.naming_ops(op.space_id)?;
-        // Replay the COMPLETE log from a nodes-only baseline, never on top of
-        // the current Layer 2 rows: replaying historical `Move`s against an
-        // already-partitioned state can take nodes out of where later ops put
-        // them and persist a partition different from the one the caller
-        // simulated (#134-5, REQ-DAG-13).
-        let mut state = self.baseline_state(op.space_id)?;
-        log.push(op.clone());
-        let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
+        let mut pending = self.unapplied_op_bodies(op.space_id)?;
+        pending.push(op.clone());
+        let mut state = self.space_state(op.space_id)?;
+        let report = replay::replay(&mut state, &pending).map_err(CoreError::Refused)?;
         let applied = report.applied.contains(&op.op_id);
         let newly_applied: Vec<[u8; 32]> = waiting
             .into_iter()
@@ -977,11 +980,13 @@ impl SpaceCache {
     }
 
     fn replay_naming_log(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        let log = self.naming_ops(space)?;
         let waiting = self.unapplied_ops(space)?;
-        // Same nodes-only baseline as `ingest_naming_op`: the verifiable log
-        // is replayed from Layer 1 alone (REQ-DAG-13).
-        let mut state = self.baseline_state(space)?;
+        let log = self.unapplied_op_bodies(space)?;
+        // Same incremental baseline as `ingest_naming_op`: replay only the
+        // still-pending ops on top of the live partition, never the already
+        // applied history (which would re-run historical moves over a grown
+        // node set and rewrite their recorded effects, #134-5).
+        let mut state = self.space_state(space)?;
         let report = replay::replay(&mut state, &log).map_err(CoreError::Refused)?;
         let applied: Vec<[u8; 32]> = waiting
             .iter()
@@ -1052,10 +1057,14 @@ impl SpaceCache {
         }
     }
 
-    fn naming_ops(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, CoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT body FROM naming_ops WHERE space_id = ?1 ORDER BY rowid")?;
+    /// Stored ops that have not yet been reflected in Layer 2, in stored order.
+    ///
+    /// These are the only ops a new replay pass may run: every `applied = 1`
+    /// row is already represented by the current Layer 2 tables.
+    fn unapplied_op_bodies(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body FROM naming_ops WHERE space_id = ?1 AND applied = 0 ORDER BY rowid",
+        )?;
         let rows = stmt.query_map(params![space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for row in rows {

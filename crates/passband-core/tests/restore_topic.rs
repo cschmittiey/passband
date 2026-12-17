@@ -180,6 +180,14 @@ fn v7(byte: u8) -> Vec<u8> {
     common::topic(byte).as_bytes().to_vec()
 }
 
+fn tid(bytes: &[u8]) -> passband_proto::TopicId {
+    passband_proto::TopicId::from_bytes(bytes.try_into().expect("16-byte topic id"))
+}
+
+fn nid(bytes: &[u8]) -> passband_proto::NodeId {
+    passband_proto::NodeId::from_bytes(bytes.try_into().expect("32-byte node id"))
+}
+
 // #134-7: a whole carved topic moved into an EMPTY top-level destination is
 // restorable through the FFI, from the capture core returned at the consuming
 // Move; the exact id, slug, anchor and lens come back.
@@ -1066,4 +1074,297 @@ fn dissolve_expectation_refuses_a_live_destination_redirect_without_signing() {
         "a stale dissolve must not write anything"
     );
     assert!(f.topics().iter().any(|topic| topic.topic_id == t));
+}
+
+// #134-5 (review round 5 item 1): an ordinary reply landing after a carve must
+// not make a subsequent Rename/Move/Unname fail Corrupt.  The historical Name
+// X recorded node_ids=[a]; replaying the whole log from a nodes-only baseline
+// would re-run it over {a, late} and rewrite node_ids.  A later reply must
+// leave the stored ledger row untouched and the next naming op must commit.
+#[test]
+fn a_later_reply_does_not_brick_a_subsequent_naming_op_through_ffi() {
+    let f = open("late_reply_not_brick");
+    let g = v7(0x12);
+    let x = v7(0x22);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let a = f.post(
+        vec![g_root.clone()],
+        "a",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![a.clone()],
+        slug: "x".into(),
+    });
+    let ledger_before = f.persisted().layer2.move_ledger;
+    assert!(
+        ledger_before.iter().any(|entry| entry.run_root == nid(&a)
+            && entry.node_ids == vec![nid(&a)]
+            && entry.from_topic == tid(&g)
+            && entry.to_topic == tid(&x)),
+        "Name X recorded node_ids=[a]: {ledger_before:?}"
+    );
+
+    // An ordinary reply under `a` lands in X (parent inheritance).
+    let late = f.post(
+        vec![a.clone()],
+        "late reply",
+        FfiPostTarget::Topic { topic: x.clone() },
+    );
+    assert_eq!(f.homes().get(&late), Some(&x));
+
+    // A valid Rename with the exact expectation must commit, not Corrupt.
+    let outcome = f
+        .core
+        .apply_naming_op_expecting(
+            f.space.clone(),
+            FfiNamingOp::Rename {
+                topic: x.clone(),
+                slug: "x-renamed".into(),
+            },
+            FfiApplyExpectation::Rename { topic: x.clone() },
+        )
+        .expect("a valid Rename after a late reply must not be rolled back as Corrupt");
+    assert!(
+        matches!(outcome, FfiNamingOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        f.topics()
+            .iter()
+            .any(|t| t.topic_id == x && t.slug == "x-renamed"),
+        "Rename committed"
+    );
+    let ledger_after = f.persisted().layer2.move_ledger;
+    assert!(
+        ledger_after
+            .iter()
+            .any(|entry| entry.run_root == nid(&a) && entry.node_ids == vec![nid(&a)]),
+        "historical Name X kept node_ids=[a]: {ledger_after:?}"
+    );
+
+    // Plain Move and Unname through the unguarded path also stay healthy.
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![late.clone()],
+        destination: g.clone(),
+    });
+    let _ = f.apply(FfiNamingOp::Unname { topic: x.clone() });
+    let homes = f.homes();
+    assert_eq!(homes.get(&a), Some(&g));
+    assert_eq!(homes.get(&late), Some(&g));
+}
+
+// #134-10 (review round 5 item 2) through the FFI: G with 1 -> 2 -> 3, Name T
+// from 2, Move 3 back to G, Unname T, then immediate Undo.  The captured
+// outgoing T -> G row is not drift; the exact inverse is Name T [2] + Move
+// 3 -> G.
+#[test]
+fn restore_topic_handles_moved_out_descendant_immediately() {
+    let f = open("restore_moved_out_descendant");
+    let g = v7(0x13);
+    let t = v7(0x23);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let r2 = f.post(
+        vec![g_root.clone()],
+        "two",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let r3 = f.post(
+        vec![r2.clone()],
+        "three",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![r2.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r3.clone()],
+        destination: g.clone(),
+    });
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let ledger_before: Vec<(
+        passband_proto::NodeId,
+        passband_proto::TopicId,
+        passband_proto::TopicId,
+    )> = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .iter()
+        .map(|e| (e.run_root, e.from_topic, e.to_topic))
+        .collect();
+    assert!(
+        ledger_before.contains(&(nid(&r3), tid(&t), tid(&g))),
+        "T -> G row recorded before the dissolve: {ledger_before:?}"
+    );
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures T");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.run_root == r3 && row.from_topic == t && row.to_topic == g),
+        "outgoing T -> G provenance captured: {:?}",
+        request.ledger
+    );
+    let persisted_before = f.persisted();
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "immediate Undo must not report Changed for a moved-out descendant"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let restored_ledger = f.persisted().layer2.move_ledger;
+    assert!(
+        restored_ledger
+            .iter()
+            .any(|e| e.run_root == nid(&r3) && e.from_topic == tid(&t) && e.to_topic == tid(&g)),
+        "outgoing T -> G row restored: {restored_ledger:?}"
+    );
+    assert_eq!(
+        f.persisted().nodes.len(),
+        persisted_before.nodes.len(),
+        "no timeline row added or removed"
+    );
+}
+
+// #134-10 (review round 5 item 3) through the FFI: outgoing provenance whose
+// destination seat is inherited.  Top-level G (root g) and B, sibling replies
+// 2 and 3 under g: Name X [3]; Name T [2]; Move [3] -> T (consuming X);
+// Move [3] -> G; Unname T; immediately Undo.  The captured row is T -> G with
+// to_seat=Some(g); the bridge path would record B -> G, so the planner uses
+// the temporary-topic fallback and restores the exact row.
+#[test]
+fn restore_topic_restores_outgoing_row_with_inherited_destination_seat() {
+    let f = open("restore_inherited_seat");
+    let g = v7(0x14);
+    let b = v7(0x24);
+    let x = v7(0x34);
+    let t = v7(0x44);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: g.clone(),
+            slug: "g".into(),
+        },
+    );
+    f.open_topic(&g, &g_root, "g");
+    let b_root = f.post(
+        Vec::new(),
+        "b root",
+        FfiPostTarget::NewTopic {
+            topic: b.clone(),
+            slug: "b".into(),
+        },
+    );
+    f.open_topic(&b, &b_root, "b");
+    let r2 = f.post(
+        vec![g_root.clone()],
+        "two",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let r3 = f.post(
+        vec![g_root.clone()],
+        "three",
+        FfiPostTarget::Topic { topic: g.clone() },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![r3.clone()],
+        slug: "x".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![r2.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r3.clone()],
+        destination: t.clone(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r3.clone()],
+        destination: g.clone(),
+    });
+    let row = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .into_iter()
+        .find(|e| e.run_root == nid(&r3))
+        .expect("T -> G row recorded");
+    assert_eq!(row.from_topic, tid(&t));
+    assert_eq!(row.to_topic, tid(&g));
+    assert_eq!(row.from_seat, None);
+    assert_eq!(row.to_seat, Some(nid(&g_root)));
+
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures T");
+    assert!(
+        request.ledger.iter().any(|r| r.run_root == r3
+            && r.from_topic == t
+            && r.to_topic == g
+            && r.to_seat == Some(g_root.clone())),
+        "inherited-destination outgoing row captured: {:?}",
+        request.ledger
+    );
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "exact inverse through the temporary-topic fallback must plan"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let restored = f
+        .persisted()
+        .layer2
+        .move_ledger
+        .into_iter()
+        .find(|e| e.run_root == nid(&r3))
+        .expect("outgoing row restored");
+    assert_eq!(
+        restored.from_topic,
+        tid(&t),
+        "from_topic is T, not bridge B"
+    );
+    assert_eq!(restored.to_topic, tid(&g));
+    assert_eq!(restored.from_seat, None);
+    assert_eq!(restored.to_seat, Some(nid(&g_root)));
 }

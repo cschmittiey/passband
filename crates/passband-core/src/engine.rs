@@ -1876,6 +1876,108 @@ mod tests {
         );
     }
 
+    /// #134-5 (review round 5 item 1): a later ordinary reply must not brick a
+    /// subsequent Rename/Move/Unname. Replaying the whole applied naming log
+    /// from a nodes-only baseline would re-run the historical `Name X` over
+    /// the grown node set (now containing `late`), rewrite its
+    /// `MoveEntry.node_ids` to `[a, late]`, and fail the exact postcondition
+    /// with `Corrupt`. Replay must apply only the still-pending op on top of
+    /// the stored partition, leaving historical move effects intact.
+    #[test]
+    fn a_later_reply_does_not_brick_a_subsequent_naming_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        // G with root g and reply a.
+        let g = topic(0x10);
+        let x = topic(0x20);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        let a = node(vec![g_root_id], 2, 1_100);
+        let a_id = node_id(&a.envelope);
+        core.cache_mut().ingest_node(&g_root).expect("g root");
+        core.cache_mut().ingest_node(&a).expect("a");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: g,
+                root: g_root_id,
+                slug: "g".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("create g");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: x,
+                tops: vec![a_id],
+                slug: "x".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name x");
+        let stored_ledger = core.cache().space_state(SPACE).expect("state").move_ledger;
+        assert!(
+            stored_ledger.iter().any(|entry| entry.run_root == a_id
+                && entry.node_ids == vec![a_id]
+                && entry.from_topic == g
+                && entry.to_topic == x),
+            "Name X recorded node_ids=[a]: {stored_ledger:?}"
+        );
+
+        // An ordinary reply `late` whose parent is `a` lands in X.
+        let late = node(vec![a_id], 3, 1_200);
+        let late_id = node_id(&late.envelope);
+        core.cache_mut().ingest_node(&late).expect("late reply");
+        assert_eq!(
+            resolve(&core.cache().space_state(SPACE).expect("state"))
+                .home
+                .get(&late_id),
+            Some(&x),
+            "the late reply inherits X through its parent"
+        );
+
+        // A plain apply path must not fail Corrupt. A stale Rename expectation
+        // would be `Stale`; an exact one commits.
+        let expected = crate::ApplyExpectation::Rename { topic_id: x };
+        let outcome = core.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: x,
+                slug: "x-renamed".to_owned(),
+            },
+            Some(&expected),
+        );
+        assert!(
+            outcome.is_ok(),
+            "a valid Rename after a late reply must not be rolled back as Corrupt: {outcome:?}"
+        );
+        let state = core.cache().space_state(SPACE).expect("state");
+        assert_eq!(state.topics[&x].slug, "x-renamed");
+        let ledger_after = &state.move_ledger;
+        assert!(
+            ledger_after
+                .iter()
+                .any(|entry| entry.run_root == a_id && entry.node_ids == vec![a_id]),
+            "historical Name X kept node_ids=[a], never rewritten to include late: {ledger_after:?}"
+        );
+        // And plain `apply_naming_op` (the unguarded path) also stays healthy.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![late_id],
+                dest_topic: g,
+            },
+        )
+        .expect("Move after a late reply");
+        core.apply_naming_op(SPACE, NamingOpKind::Unname { topic_id: x })
+            .expect("Unname X after a late reply");
+        let homes = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(homes.home.get(&a_id), Some(&g));
+        assert_eq!(homes.home.get(&late_id), Some(&g));
+    }
+
     /// #134-5: an expectation that matches the live graph commits normally.
     #[test]
     fn expecting_the_previewed_effect_commits_when_the_graph_matches() {

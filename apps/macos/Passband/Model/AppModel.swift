@@ -756,15 +756,20 @@ final class AppModel {
     }
 
     /// Active carve refusal in the room on screen, or `nil`.
+    ///
+    /// A flow refusal is always bound to the flow's current inputs — every
+    /// verb/slug/destination/topic change invalidates it — so when one exists
+    /// for this room it is the answer for the verb on screen. An older
+    /// selection refusal (e.g. a `StrandedReply` from a lingering selection in
+    /// another topic) must not mask a fresh whole-topic Dissolve refusal
+    /// (#134-1, #160): `previewCarve(.unname)` reads the topic picked in the
+    /// flow, not `selection.tops`.
     var activeCarveRefusal: FfiRefusal? {
-        if let selectionRefusal = selection.refusal {
-            return selectionRefusal
-        }
         if let flowRefusal = carveFlow.refusal {
             if let room = carveFlow.previewedRoom, room != selectedRoomID { return nil }
             return flowRefusal
         }
-        return nil
+        return selection.refusal
     }
 
     /// Inline carve refusal attached directly to `row` (ui-direction §3.5,
