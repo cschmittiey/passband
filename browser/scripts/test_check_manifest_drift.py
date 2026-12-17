@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Regression tests for `check-manifest-drift.py` (#167).
+
+Each test builds a throwaway repository fixture with the same three manifests
+the real gate reads (`crates/passband-core/Cargo.toml`, `browser/core/Cargo.toml`,
+`browser/wasm/Cargo.toml`, plus `browser/Cargo.lock`) and runs the checker as a
+subprocess. Both Python parser paths are exercised: the stdlib `tomllib` path
+when the interpreter has it (3.11+) and the line-oriented fallback path forced
+through `PASSBAND_MANIFEST_FORCE_FALLBACK=1`, which is the path macOS's system
+Python 3.9 takes by default.
+
+The first regression case is #165's exact shape: a `tempfile` reference inside
+`crates/passband-core/src/engine.rs`'s `#[cfg(test)] mod tests` while
+`browser/core` does not depend on it. The old checker compared only
+`[dependencies]` and stayed green; this suite requires it to fail on the
+reference and pass once the test uses the std-only `TempDir` again.
+
+Usage: python3 browser/scripts/test_check_manifest_drift.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+# Importing the checker for its parser helpers must not leave a __pycache__ in
+# the checkout (the test runs in CI from a clean tree).
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "check-manifest-drift.py"
+REAL_ROOT = HERE.parents[1]
+
+_spec = importlib.util.spec_from_file_location("check_manifest_drift", SCRIPT)
+assert _spec is not None and _spec.loader is not None
+checker_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(checker_module)
+
+HAS_TOMLIB = checker_module.tomllib is not None
+# (label, force_fallback). On 3.9 only fallback exists; on 3.11+ both run.
+PARSER_VARIANTS = [("fallback", True)]
+if HAS_TOMLIB:
+    PARSER_VARIANTS.append(("tomllib", False))
+
+NATIVE_MANIFEST = """\
+[package]
+name = "passband-core"
+version = "0.1.0"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+getrandom = "0.3"
+passband-dag.workspace = true
+passband-sdk-handler.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+ed25519-consensus = "2.1"
+passband-conformance.workspace = true
+passband-dag.workspace = true
+tempfile = "3.27.0"
+"""
+
+BROWSER_CORE_MANIFEST = """\
+[package]
+name = "passband-core-browser"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "passband_core"
+path = "../../crates/passband-core/src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+passband-dag = { path = "../../crates/passband-dag" }
+passband-sdk-handler = { path = "../../crates/passband-sdk-handler", default-features = false }
+rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }
+sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+"""
+
+WASM_MANIFEST = """\
+[package]
+name = "passband-browser"
+version = "0.1.0"
+
+[dependencies]
+passband-core-browser = { path = "../core" }
+"""
+
+LOCKFILE = """\
+[[package]]
+name = "rusqlite"
+version = "0.42.0"
+
+[[package]]
+name = "sqlite-wasm-rs"
+version = "0.6.3"
+
+[[package]]
+name = "sqlite-wasm-vfs"
+version = "0.3.0"
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.130"
+"""
+
+LIB_RS = """\
+pub fn ok() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plain_test() {
+        assert_eq!(super::ok(), 1);
+    }
+}
+"""
+
+ENGINE_RS = """\
+//! Shared core source compiled for native and wasm.
+//!
+//! Comments mention `tempfile`, `passband_conformance` and `ed25519_consensus`
+//! on purpose: a comment or a string is not a crate reference.
+
+/* Outer block comment /* nested mentions tempfile::tempdir() */ still comment:
+   passband_conformance::link_budget */
+pub fn engine() -> u32 {
+    let note = "tempfile::tempdir()";
+    let raw = r#"tempfile "passband_conformance::x" ed25519_consensus"#;
+    let byte = b"tempfile";
+    let life: &'static str = "ok";
+    let c = 'x';
+    let _ = (note, raw, byte, life, c);
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn plain() {
+        assert_eq!(super::engine(), 1);
+    }
+}
+"""
+
+TESTS_ENGINE_RS = """\
+#[test]
+fn uses_native_only_crates() {
+    let _dir = tempfile::tempdir().expect("tempdir");
+    let _ = std::any::type_name::<passband_conformance::link_budget::LinkModel>();
+    drop(_dir);
+}
+"""
+
+EXAMPLE_RS = """\
+fn main() {
+    let _ = ed25519_consensus::SigningKey::from([0u8; 32]);
+}
+"""
+
+BASE_FILES = {
+    "crates/passband-core/Cargo.toml": NATIVE_MANIFEST,
+    "crates/passband-core/src/lib.rs": LIB_RS,
+    "crates/passband-core/src/engine.rs": ENGINE_RS,
+    "crates/passband-core/tests/engine.rs": TESTS_ENGINE_RS,
+    "crates/passband-core/examples/native_demo.rs": EXAMPLE_RS,
+    "browser/core/Cargo.toml": BROWSER_CORE_MANIFEST,
+    "browser/wasm/Cargo.toml": WASM_MANIFEST,
+    "browser/Cargo.lock": LOCKFILE,
+}
+
+
+def write_fixture(root: Path, overrides: dict[str, str] | None = None) -> None:
+    files = dict(BASE_FILES)
+    if overrides:
+        files.update(overrides)
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def run_checker(root: Path, force_fallback: bool) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("PASSBAND_MANIFEST_FORCE_FALLBACK", None)
+    if force_fallback:
+        env["PASSBAND_MANIFEST_FORCE_FALLBACK"] = "1"
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), str(root)],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def browser_with_dev(entries: str) -> str:
+    return BROWSER_CORE_MANIFEST + "\n[dev-dependencies]\n" + entries
+
+
+def edit_fixture(root: Path, rel: str, old: str, new: str) -> None:
+    path = root / rel
+    text = path.read_text(encoding="utf-8")
+    if old not in text:
+        raise AssertionError(f"fixture edit anchor missing in {rel}: {old!r}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+
+class ManifestDriftRegressionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="pb167-manifest-drift-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        write_fixture(self.root)
+
+    def assert_passes(self, root: Path, stdout_needle: str | None = None) -> None:
+        for label, force_fallback in PARSER_VARIANTS:
+            with self.subTest(parser=label):
+                result = run_checker(root, force_fallback)
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    msg=f"[{label}] expected pass\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+                )
+                if stdout_needle is not None:
+                    self.assertIn(stdout_needle, result.stdout)
+
+    def assert_fails(self, root: Path, *stderr_needles: str) -> None:
+        for label, force_fallback in PARSER_VARIANTS:
+            with self.subTest(parser=label):
+                result = run_checker(root, force_fallback)
+                self.assertNotEqual(
+                    result.returncode,
+                    0,
+                    msg=f"[{label}] expected failure but checker passed\nstdout:\n{result.stdout}",
+                )
+                for needle in stderr_needles:
+                    self.assertIn(
+                        needle,
+                        result.stderr,
+                        msg=f"[{label}] missing {needle!r} in stderr:\n{result.stderr}",
+                    )
+
+    def test_baseline_fixture_passes(self) -> None:
+        """Comments, raw strings, byte strings and lifetimes are not references."""
+        self.assert_passes(self.root, stdout_needle="ok    browser/core compiles the real core source")
+
+    def test_165_tempfile_in_shared_unit_tests_fails_then_passes_std_only(self) -> None:
+        """#165 regression: a native-only dev-dep used by shared unit tests fails."""
+        drifted = ENGINE_RS.replace(
+            "    #[test]\n    fn plain() {\n        assert_eq!(super::engine(), 1);\n    }",
+            "    #[test]\n    fn plain() {\n        assert_eq!(super::engine(), 1);\n    }\n\n"
+            "    #[test]\n    fn uses_tempfile() {\n"
+            "        let dir = tempfile::tempdir().expect(\"tempdir\");\n"
+            "        drop(dir);\n"
+            "    }",
+        )
+        self.assertNotEqual(drifted, ENGINE_RS)
+        edit_fixture(self.root, "crates/passband-core/src/engine.rs", ENGINE_RS, drifted)
+        # Failing before: old checker ignored [dev-dependencies] entirely.
+        self.assert_fails(
+            self.root,
+            "tempfile",
+            "native integration-only",
+            "src/engine.rs:",
+        )
+        # Passing after: the std-only TempDir fix removes the reference.
+        edit_fixture(self.root, "crates/passband-core/src/engine.rs", drifted, ENGINE_RS)
+        self.assert_passes(self.root)
+
+    def test_new_unmirrored_dev_dependency_used_by_shared_tests_fails(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nfake-widgets = "1.0"',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "src/engine.rs:",
+            "does not declare it",
+            "browser/core [dev-dependencies]",
+        )
+
+    def test_new_dev_dependency_mirrored_in_browser_dev_dependencies_passes(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nfake-widgets = "1.0"',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_with_dev('fake-widgets = "1.0"\n'),
+            },
+        )
+        self.assert_passes(self.root)
+
+    def test_unclassified_integration_only_dev_dependency_fails(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nintegration-helper = "1"',
+        )
+        tests = TESTS_ENGINE_RS.replace(
+            "    let _dir = tempfile::tempdir().expect(\"tempdir\");",
+            "    let _dir = tempfile::tempdir().expect(\"tempdir\");\n"
+            "    let _ = integration_helper::run;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/tests/engine.rs": tests,
+            },
+        )
+        self.assert_fails(self.root, "integration-helper", "NATIVE_ONLY_DEV")
+
+    def test_mirrored_dev_dependency_alias_passes_and_alias_must_match(self) -> None:
+        alias_line = 'widgetkit = { package = "real-widgets", version = "1.0" }'
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\n' + alias_line,
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = widgetkit::demo();",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_with_dev(alias_line + "\n"),
+            },
+        )
+        self.assert_passes(self.root)
+
+        # Same package under its real name does not provide the `widgetkit`
+        # alias the shared source refers to.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            alias_line,
+            'real-widgets = "1.0"',
+        )
+        self.assert_fails(self.root, "widgetkit")
+
+        # Same alias key pointing at a different package is alias drift.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'real-widgets = "1.0"',
+            'widgetkit = { package = "other-widgets", version = "1.0" }',
+        )
+        self.assert_fails(self.root, "widgetkit", "package drifts", "real-widgets", "other-widgets")
+
+    def test_dev_dependency_subtable_form_passes(self) -> None:
+        native = NATIVE_MANIFEST + (
+            '\n[dev-dependencies.widgetkit]\npackage = "real-widgets"\nversion = "1.0"\n'
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = widgetkit::demo();",
+        )
+        browser = BROWSER_CORE_MANIFEST + (
+            '\n[dev-dependencies.widgetkit]\npackage = "real-widgets"\nversion = "1.0"\n'
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        self.assert_passes(self.root)
+
+    def test_regular_dependency_alias_drift_fails(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'rusqlite = { version = "0.37", features = ["bundled"] }',
+            'rusqlite = { version = "0.37", features = ["bundled"] }\n'
+            'toolkit = { package = "real-toolkit", version = "1.0" }',
+        )
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }',
+            'toolkit = { package = "real-toolkit", version = "1.0" }\n'
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        self.assert_passes(self.root)
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'package = "real-toolkit"',
+            'package = "other-toolkit"',
+        )
+        self.assert_fails(self.root, "toolkit", "package drifts", "real-toolkit", "other-toolkit")
+        # Same package under its real name instead of the native alias key is
+        # still drift: the shared source refers to `toolkit`.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'toolkit = { package = "other-toolkit", version = "1.0" }',
+            'real-toolkit = "1.0"',
+        )
+        self.assert_fails(self.root, "toolkit", "aliased in browser/core as real-toolkit")
+
+    def test_stale_native_only_exception_fails(self) -> None:
+        native = NATIVE_MANIFEST.replace('tempfile = "3.27.0"\n', "")
+        tests = """\
+#[test]
+fn uses_native_only_crates() {
+    let _ = std::any::type_name::<passband_conformance::link_budget::LinkModel>();
+}
+"""
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/tests/engine.rs": tests,
+            },
+        )
+        self.assert_fails(self.root, "tempfile", "NATIVE_ONLY_DEV", "stale exception")
+
+    def test_exception_without_native_only_reference_fails(self) -> None:
+        tests = """\
+#[test]
+fn uses_native_only_crates() {
+    let _ = std::any::type_name::<passband_conformance::link_budget::LinkModel>();
+}
+"""
+        write_fixture(self.root, {"crates/passband-core/tests/engine.rs": tests})
+        self.assert_fails(self.root, "tempfile", "no native-only target")
+
+    def test_exception_also_mirrored_in_browser_fails(self) -> None:
+        write_fixture(
+            self.root,
+            {"browser/core/Cargo.toml": browser_with_dev('tempfile = "3.27.0"\n')},
+        )
+        self.assert_fails(self.root, "tempfile", "native integration-only exception")
+
+    def test_extra_browser_dev_dependency_fails(self) -> None:
+        write_fixture(
+            self.root,
+            {"browser/core/Cargo.toml": browser_with_dev('surprise-tool = "1"\n')},
+        )
+        self.assert_fails(self.root, "surprise-tool", "dev-dependencies")
+
+    def test_real_repo_manifests_pass(self) -> None:
+        self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
+
+    @unittest.skipIf(not HAS_TOMLIB, "tomllib requires Python 3.11+")
+    def test_fixture_manifests_parse_identically_in_both_parsers(self) -> None:
+        for rel in ("crates/passband-core/Cargo.toml", "browser/core/Cargo.toml"):
+            with self.subTest(manifest=rel):
+                text = (self.root / rel).read_text(encoding="utf-8")
+                self.assertEqual(
+                    checker_module.parse_manifest_fallback(text),
+                    checker_module.parse_manifest_tomllib(text),
+                )
+
+    @unittest.skipIf(not HAS_TOMLIB, "tomllib requires Python 3.11+")
+    def test_real_manifests_parse_identically_in_both_parsers(self) -> None:
+        for rel in ("crates/passband-core/Cargo.toml", "browser/core/Cargo.toml"):
+            with self.subTest(manifest=rel):
+                text = (REAL_ROOT / rel).read_text(encoding="utf-8")
+                self.assertEqual(
+                    checker_module.parse_manifest_fallback(text),
+                    checker_module.parse_manifest_tomllib(text),
+                )
+
+    @unittest.skipIf(not HAS_TOMLIB, "tomllib requires Python 3.11+")
+    def test_alias_fixture_parses_identically_in_both_parsers(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nwidgetkit = { package = "real-widgets", version = "1.0" }\n'
+            '\n[dev-dependencies.otherkit]\npackage = "other-widgets"\nversion = "2.0"\n',
+        )
+        browser = browser_with_dev('widgetkit = { package = "real-widgets", version = "1.0" }\n')
+        for label, text in (("native", native), ("browser", browser)):
+            with self.subTest(manifest=label):
+                self.assertEqual(
+                    checker_module.parse_manifest_fallback(text),
+                    checker_module.parse_manifest_tomllib(text),
+                )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

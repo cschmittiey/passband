@@ -4,7 +4,9 @@
 # Repeatable locally and in `.github/workflows/browser-wasm.yml`:
 #
 #   1. manifest drift     browser/core compiles the real core source and its
-#                         dependencies match crates/passband-core
+#                         dependencies + dev-dependencies match
+#                         crates/passband-core (#89, #167); its regression
+#                         suite runs on a temporary fixture in both parser paths
 #   2. fmt                cargo fmt --check inside the browser workspace
 #   3. clippy             default (read-only) build and --features test-ingest
 #   4. release build      both artifacts via scripts/build.sh (locked)
@@ -35,6 +37,12 @@ step() {
 
 step "manifest drift (browser/core vs crates/passband-core)"
 python3 "$BROWSER/scripts/check-manifest-drift.py" "$ROOT"
+
+# The drift check is only useful if a #165-shaped break fails with a named
+# reason instead of passing (the old check ignored [dev-dependencies] entirely).
+# Pure stdlib on a temp fixture, under a second; runs in CI with python3.
+step "manifest drift regression suite (tempfile / dev-deps / aliases / both parsers)"
+python3 "$BROWSER/scripts/test_check_manifest_drift.py"
 
 step "cargo fmt --check (browser workspace)"
 ( cd "$BROWSER" && cargo fmt --all -- --check )

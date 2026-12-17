@@ -112,6 +112,32 @@ and `getrandom` `wasm_js`). Nothing is copied. `scripts/check-manifest-drift.py`
 fails when native core's manifest changes shape without the browser manifest
 following, and when a source copy appears under `browser/core/src/`.
 
+`browser/core` compiles the same `#[cfg(test)] mod tests` blocks as native core,
+and the wasm clippy run builds that lib test target (`--all-targets`), so the
+drift gate also covers `[dev-dependencies]` (#167). Native core's dev-deps are
+split into two kinds:
+
+* **native integration-only** — `NATIVE_ONLY_DEV` in `scripts/check-manifest-drift.py`,
+  an explicit reviewed set (`tempfile`, `passband-conformance`,
+  `ed25519-consensus`) used only by `tests/`, `examples/` or `benches/`. Each
+  entry is re-verified against the source tree on every run: it must exist in
+  native core's `[dev-dependencies]`, be referenced from a native-only target,
+  not be referenced from shared `src/**` code, and not be mirrored in
+  `browser/core`. A stale exception or a shared unit-test reference fails with
+  the file:line cited.
+* **everything else** — must already be available to the browser workspace,
+  either as an ordinary `browser/core` dependency or a matching
+  `browser/core` `[dev-dependencies]` entry (same alias key, effective package,
+  version when native pins one, and features).
+
+Aliases are compared by their effective package (`foo = { package = "bar" }`
+must name `bar` on both sides). The gate deliberately does not claim every dev
+dependency must compile on wasm32: integration-test-only crates stay native-only
+through the reviewed exception list, and the check runs the same logic in both
+Python parser paths (`tomllib` on 3.11+, the line fallback on macOS's 3.9).
+`scripts/test_check_manifest_drift.py` proves a `tempfile` reference in
+`engine.rs` fails before the std-only `TempDir` fix and passes after.
+
 Clearing the conflict for a future *in-tree* wasm feature would require
 realigning openmls (`openmls_sqlite_storage` 0.4.0-rc.2 uses `rusqlite 0.41` but
 needs `openmls` 0.10.0-rc.2 and rustc 1.94); that remains a maintainer
@@ -147,8 +173,10 @@ dependency decision, not something this change smuggles in.
   `run.mjs` drives real Chromium with a persistent profile so each phase is a
   genuine reload from OPFS.
 * **`browser/scripts/`** — `build.sh` (locked release builds + `wasm-bindgen
-  --target web`), `check-manifest-drift.py`, `check-exports.py`, `check.sh`
-  (all gates), and `.github/workflows/browser-wasm.yml` to run them in CI.
+  --target web`), `check-manifest-drift.py` (deps + dev-deps + shared-test
+  reference guard, #89/#167), `test_check_manifest_drift.py` (its temp-fixture
+  regression suite), `check-exports.py`, `check.sh` (all gates), and
+  `.github/workflows/browser-wasm.yml` to run them in CI.
 
 ## Measured results (real Chromium, `browser/tests/run.mjs`)
 
