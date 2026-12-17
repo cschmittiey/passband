@@ -611,9 +611,13 @@ impl SpaceCache {
     ///   renaming a topic to the slug it already has) or permanently skipped (a
     ///   refusal later arrivals cannot undo — every refusal but `UnknownNode`,
     ///   including `UnknownTopic`, which the Hub's recovery replay skips and no
-    ///   later node can resolve). Settled rows are never retried, so an old
-    ///   effect-free op can never time-travel past later history and rewrite the
-    ///   partition.
+    ///   later node can resolve). A waiting `UnknownNode` op in a **complete**
+    ///   Hub-sequenced stream is settled too (see
+    ///   [`SpaceCache::settle_terminal_waiting_ops`]): the client already holds
+    ///   every node the Hub has up to that cursor, so a node it still cannot
+    ///   see is one the Hub skipped the op for, not one still in flight.
+    ///   Settled rows are never retried, so an old effect-free op can never
+    ///   time-travel past later history and rewrite the partition.
     ///
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
@@ -628,7 +632,7 @@ impl SpaceCache {
                 // Stored but waiting for a prerequisite: a new node may have
                 // made it applicable, so retry the waiting set in stored order
                 // rather than dropping the arrival.
-                NamingStatus::Waiting => Ok(if self.retry_waiting_ops(op.space_id)? > 0 {
+                NamingStatus::Waiting => Ok(if self.retry_waiting_ops(op.space_id, false)? > 0 {
                     Ingest::Inserted
                 } else {
                     Ingest::Skipped
@@ -926,7 +930,30 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError`] on a failed read or write.
     pub fn retry_unapplied_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
-        self.retry_waiting_ops(space)
+        self.retry_waiting_ops(space, false)
+    }
+
+    /// Settles `Waiting` ops whose prerequisite node is provably absent, after
+    /// the client has ingested a **complete** Hub-sequenced stream (a delta
+    /// batch up to a cursor, or a converged frontier diff).
+    ///
+    /// A client that has applied every frame the Hub had up to the cursor
+    /// holds every node the Hub holds. So an op that still refuses
+    /// `UnknownNode` at that point references a node the Hub does not have
+    /// either — the Hub's recovery replay skipped that op too (RFC 001 §3.6),
+    /// yet still sequenced it. Settling it and walking on (rather than
+    /// holding the strict barrier forever) is what makes the client converge
+    /// on the Hub's state instead of wedging every later naming op and local
+    /// action behind a refusal nothing can clear.
+    ///
+    /// This is *not* the temporary two-log archive case: a cursorless archive
+    /// log keeps `UnknownNode` ops `Waiting` (`retry_unapplied_ops`) because a
+    /// later log can still supply the node.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] on a failed read or write.
+    pub(crate) fn settle_terminal_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+        self.retry_waiting_ops(space, true)
     }
 
     /// Drops an acknowledged draft, returning `true` when a row was removed.
@@ -1087,7 +1114,14 @@ impl SpaceCache {
     /// `UnknownNode` (including `UnknownTopic`) has no arriving node that can
     /// resolve it — the Hub's recovery replay skips it — so it settles and the
     /// walk continues rather than wedging the stream behind it.
-    fn retry_waiting_ops(&mut self, space: SpaceId) -> Result<u64, CoreError> {
+    ///
+    /// When `complete` is true the caller has ingested a complete Hub-sequenced
+    /// stream (see [`Self::settle_terminal_waiting_ops`]): a missing node is
+    /// then permanent, so an `UnknownNode` op settles and the walk continues
+    /// instead of stopping at the barrier. With `complete` false (a partial or
+    /// cursorless archive log) the missing node may still arrive, so the walk
+    /// stops at the first `UnknownNode` op.
+    fn retry_waiting_ops(&mut self, space: SpaceId, complete: bool) -> Result<u64, CoreError> {
         let ops = self.naming_ops_with_status(space)?;
         let waiting: Vec<&SignedNamingOp> = ops
             .iter()
@@ -1104,6 +1138,13 @@ impl SpaceCache {
             let next = match passband_dag::apply_one(&mut state, op) {
                 Ok(true) => NamingStatus::Applied,
                 Ok(false) => NamingStatus::Settled,
+                Err(passband_proto::RefusalCode::UnknownNode { .. }) if complete => {
+                    // The stream is complete up to the Hub's cursor: this node
+                    // is not on its way. The Hub skipped this op in recovery
+                    // replay and still sequenced it, so settle it and keep
+                    // walking so later ops converge on the Hub's state.
+                    NamingStatus::Settled
+                },
                 Err(passband_proto::RefusalCode::UnknownNode { .. }) => {
                     // Barrier: this op is still missing its prerequisite node,
                     // so every later op must wait behind it rather than run

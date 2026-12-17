@@ -1394,8 +1394,22 @@ impl Core {
                         ));
                     }
                 }
-                // Everything the Hub has is mirrored, so the cursor may move.
-                self.cache.set_cursor(space, cursor.clone())?;
+                // Everything the Hub has is mirrored: the loop only ends on a
+                // round that sent nothing new, so every node the Hub holds up
+                // to `cursor` is in the cache. An op still waiting on an
+                // `UnknownNode` is therefore one the Hub skipped too (round
+                // 10): settle it and keep walking, or it would wedge every
+                // later op and local naming action forever. Each round's
+                // `apply_log` ran with no cursor (a partial batch may have
+                // nodes still on the way), so this is the one complete pass.
+                let (settled, cursor) = self.cache.atomically(|cache| {
+                    let settled = cache.settle_terminal_waiting_ops(space)?;
+                    cache.set_cursor(space, cursor.clone())?;
+                    Ok((settled, cursor.clone()))
+                })?;
+                let settled = usize::try_from(settled).unwrap_or(usize::MAX);
+                outcome.naming_ops = outcome.naming_ops.saturating_add(settled);
+                outcome.skipped_ops = outcome.skipped_ops.saturating_sub(settled);
                 outcome.cursor = Some(cursor.clone());
                 Ok(SpaceSync {
                     space_id: space,
