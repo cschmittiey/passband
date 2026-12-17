@@ -174,12 +174,26 @@ struct CarvePlan: Equatable {
             return .name(topic: topic, source: home, nodes: nodes)
         case .move:
             guard let destination else { return nil }
-            return .move(destination: destination, nodes: nodes)
+            return .move(
+                destination: destination, source: home, nodes: nodes,
+                sourceConsumed: sourceConsumed
+            )
         case .rename:
             return .rename(topic: topic)
         case .unname:
             return nil
         }
+    }
+
+    /// The commit expectation for a dissolve whose `DissolvePreview` showed
+    /// each leaving node's exact destination (#134-5).
+    static func dissolveExpectation(
+        topic: Data, homes: [Data: Data]
+    ) -> FfiApplyExpectation {
+        .unname(
+            topic: topic,
+            homes: homes.map { FfiNodeHomeTarget(node: $0.key, topic: $0.value) }
+        )
     }
 }
 
@@ -313,16 +327,22 @@ struct DissolvePreview: Equatable {
     let destinations: [Data]
     /// Destination topic slugs, sorted, for human-readable display.
     let destinationSlugs: [String]
+    /// Exact destination Preview promised for every leaving node (#134-5), so
+    /// the commit expectation requires the live dissolve to land each node
+    /// where Preview showed.
+    let homes: [Data: Data]
 
     init(
         topic: Data, slug: String, members: [Data],
-        destinations: [Data] = [], destinationSlugs: [String] = []
+        destinations: [Data] = [], destinationSlugs: [String] = [],
+        homes: [Data: Data] = [:]
     ) {
         self.topic = topic
         self.slug = slug
         self.members = members
         self.destinations = destinations
         self.destinationSlugs = destinationSlugs
+        self.homes = homes
     }
 }
 

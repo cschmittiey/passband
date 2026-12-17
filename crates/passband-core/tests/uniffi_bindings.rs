@@ -131,6 +131,7 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "enum FfiMovePreview",
         "func previewUnname(",
         "enum FfiDissolvePreview",
+        "struct FfiNodeHomeTarget",
         // #160 (#134-7/#134-10): verified, whole-topic-capable, atomic
         // restoration for consumed/dissolved topics, and the topic anchor and
         // lens it verifies against.

@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use passband_core::SpaceCache;
 use passband_core::ffi::{
     FfiApplyExpectation, FfiCarvePreview, FfiCursor, FfiError, FfiFrontierReply, FfiLeaf, FfiLens,
-    FfiNamingOp, FfiNamingOutcome, FfiPostTarget, FfiRefusal, FfiRestoreOutcome, FfiRestoreRequest,
-    FfiSigner, FfiSubmitOutcome, FfiSyncReply, FfiTopic, FfiTransport, FfiVisibility, PassbandCore,
+    FfiNamingOp, FfiNamingOutcome, FfiNodeHomeTarget, FfiPostTarget, FfiRefusal, FfiRestoreOutcome,
+    FfiRestoreRequest, FfiSigner, FfiSubmitOutcome, FfiSyncReply, FfiTopic, FfiTransport,
+    FfiVisibility, PassbandCore,
 };
 use passband_proto::SpaceId;
 
@@ -623,4 +624,241 @@ fn apply_naming_op_expecting_refuses_a_stale_effect_and_moves_nothing() {
         !f.topics().iter().any(|t| t.topic_id == a),
         "no topic was created for the stale commit"
     );
+}
+
+// #134-10 nested origins through the FFI: replies 2 and 3 (3 parented by 2);
+// Name T from 3; Move 2 into T; Dissolve T; immediate Undo must be Restored,
+// not Changed, and reproduce the exact topic rows and provenance.
+#[test]
+fn restore_topic_handles_nested_origins_with_an_exact_immediate_inverse() {
+    let f = open("restore_nested");
+    let general = v7(0x15);
+    let t = v7(0x35);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".into(),
+        },
+    );
+    f.open_topic(&general, &g_root, "general");
+    let r2 = f.post(
+        vec![g_root.clone()],
+        "two",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let r3 = f.post(
+        vec![r2.clone()],
+        "three",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![r3.clone()],
+        slug: "t".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r2.clone()],
+        destination: t.clone(),
+    });
+    let topics_before = f.topics();
+    let homes_before = f.homes();
+    let snapshot_before_dissolve = f.persisted();
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: t.clone() })
+        .expect("dissolve captures nested T");
+    assert_eq!(request.runs.len(), 2, "disjoint nested runs captured");
+
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(
+        outcome,
+        FfiRestoreOutcome::Restored { topic: t.clone() },
+        "nested-origin immediate Undo must restore, not report Changed"
+    );
+    assert_eq!(f.topics(), topics_before, "exact topic rows restored");
+    assert_eq!(f.homes(), homes_before, "exact partition restored");
+    let after = f.persisted();
+    assert!(
+        after.naming_ops.len() > snapshot_before_dissolve.naming_ops.len(),
+        "restoration is signed history"
+    );
+    assert_eq!(
+        after.nodes.len(),
+        snapshot_before_dissolve.nodes.len(),
+        "no timeline row added or removed"
+    );
+}
+
+// #134-10 outgoing provenance through the FFI: siblings 2/3/4; Name A from 2;
+// Move 3 to A; Name X from 4; Move 3 to X (recording A -> X); Dissolve A;
+// Undo A.  The restoration must put the outgoing A -> X ledger row back, so a
+// later Dissolve of X returns 3 to A, not to #general.
+#[test]
+fn restore_topic_restores_outgoing_ledger_provenance_used_by_a_later_dissolve() {
+    let f = open("restore_outgoing");
+    let general = v7(0x16);
+    let a = v7(0x26);
+    let x = v7(0x36);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".into(),
+        },
+    );
+    f.open_topic(&general, &g_root, "general");
+    let r2 = f.post(
+        vec![g_root.clone()],
+        "two",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let r3 = f.post(
+        vec![g_root.clone()],
+        "three",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let r4 = f.post(
+        vec![g_root.clone()],
+        "four",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: a.clone(),
+        tops: vec![r2.clone()],
+        slug: "a".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r3.clone()],
+        destination: a.clone(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: x.clone(),
+        tops: vec![r4.clone()],
+        slug: "x".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Move {
+        tops: vec![r3.clone()],
+        destination: x.clone(),
+    });
+
+    let request = f
+        .apply(FfiNamingOp::Unname { topic: a.clone() })
+        .expect("dissolve captures A");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.from_topic == a && row.to_topic == x && row.run_root == r3),
+        "outgoing A -> X provenance captured: {:?}",
+        request.ledger
+    );
+    let outcome = f
+        .core
+        .restore_topic(f.space.clone(), request)
+        .expect("restore");
+    assert_eq!(outcome, FfiRestoreOutcome::Restored { topic: a.clone() });
+    // A later Dissolve of X must send 3 back to A, not fall back to #general.
+    let _ = f.apply(FfiNamingOp::Unname { topic: x.clone() });
+    assert_eq!(
+        f.homes().get(&r3),
+        Some(&a),
+        "outgoing provenance returns 3 to A on a later dissolve"
+    );
+    assert_eq!(f.homes().get(&r4), Some(&general));
+}
+
+// #134-5 (Dissolve destinations): Preview Dissolve T promises each node's home
+// (its run returns to H).  Before the guarded commit, a second handle dissolves
+// H, deleting the H -> T ledger row; the live Dissolve T would now send the run
+// to #general via the parent fallback.  The expectation carrying the previewed
+// homes must refuse with Stale before signing, and nothing moves.
+#[test]
+fn dissolve_expectation_refuses_a_live_destination_redirect_without_signing() {
+    let f = open("dissolve_redirect");
+    let general = v7(0x18);
+    let h = v7(0x28);
+    let t = v7(0x38);
+    let g_root = f.post(
+        Vec::new(),
+        "g root",
+        FfiPostTarget::NewTopic {
+            topic: general.clone(),
+            slug: "general".into(),
+        },
+    );
+    f.open_topic(&general, &g_root, "general");
+    let h_root = f.post(
+        vec![g_root.clone()],
+        "h root",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let t_root = f.post(
+        vec![h_root.clone()],
+        "t root",
+        FfiPostTarget::Topic {
+            topic: general.clone(),
+        },
+    );
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: h.clone(),
+        tops: vec![h_root.clone()],
+        slug: "h".into(),
+    });
+    let _ = f.apply(FfiNamingOp::Name {
+        topic: t.clone(),
+        tops: vec![t_root.clone()],
+        slug: "t".into(),
+    });
+
+    // Preview promised t_root lands in H.
+    let expected = FfiApplyExpectation::Unname {
+        topic: t.clone(),
+        homes: vec![FfiNodeHomeTarget {
+            node: t_root.clone(),
+            topic: h.clone(),
+        }],
+    };
+    // Second-handle dissolve of H, without any reload of the shell.
+    let _ = f.apply(FfiNamingOp::Unname { topic: h.clone() });
+
+    let snapshot = f.persisted();
+    let homes_before = f.homes();
+    let err = f
+        .core
+        .apply_naming_op_expecting(
+            f.space.clone(),
+            FfiNamingOp::Unname { topic: t.clone() },
+            expected,
+        )
+        .expect_err("redirected dissolve must be Stale");
+    assert!(
+        matches!(err, FfiError::Stale { .. }),
+        "expected Stale, got {err:?}"
+    );
+    assert_eq!(f.homes(), homes_before, "nothing moved");
+    assert_eq!(f.homes().get(&t_root), Some(&t), "run did not leave T");
+    assert_eq!(
+        f.persisted(),
+        snapshot,
+        "a stale dissolve must not write anything"
+    );
+    assert!(f.topics().iter().any(|topic| topic.topic_id == t));
 }

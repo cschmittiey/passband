@@ -546,3 +546,166 @@ fn existing_restore_run_constructor_still_matches() {
     assert_eq!(run.destination, b);
     assert_ne!(general, b);
 }
+
+// #134-10 nested origins: replies `2` and `3` (3 parented by 2); Name T from 3;
+// Move 2 into T (T now legally lists origins {2,3} with original origin 3);
+// Dissolve T; immediate Undo must plan the exact inverse (Name T [3] then Move
+// 2 -> T), not report Changed.
+#[test]
+fn nested_legal_origins_plan_an_exact_immediate_inverse() {
+    let (mut space, general, _b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    let t = tid(9);
+    name(&mut space, &[nid(3)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    move_run(&mut space, &[nid(2)], t, opctx()).expect("move 2 into t");
+    assert_eq!(
+        space.topics[&t].origins.iter().copied().collect::<Vec<_>>(),
+        vec![nid(2), nid(3)],
+        "T legally lists nested origins 2 and 3"
+    );
+    let before_topics = space.topics.clone();
+    let before_ledger = space.move_ledger.clone();
+    let before = space.clone();
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved nested T");
+    assert_eq!(request.runs.len(), 2, "two disjoint runs, not overlapping");
+    assert_eq!(
+        request
+            .runs
+            .iter()
+            .map(|run| run.expected_nodes.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            [nid(2)].into_iter().collect(),
+            [nid(3)].into_iter().collect()
+        ]
+    );
+
+    let plan = plan_restore(&space, &request).expect("exact immediate inverse exists");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert!(after.topics.contains_key(&t));
+    assert_eq!(after.topics, before_topics, "exact topic rows restored");
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    assert_eq!(
+        after.move_ledger, before_ledger,
+        "exact provenance restored"
+    );
+}
+
+// #134-10 outgoing ledger: siblings 2/3/4 under G; Name A from 2; Move 3 to A;
+// Name X from 4; Move 3 to X (recording A -> X); Dissolve A; Undo A must restore
+// the outgoing `A -> X` ledger row, so a later Dissolve of X sends 3 back to A.
+#[test]
+fn outgoing_ledger_provenance_is_restored_by_undo_and_used_by_a_later_dissolve() {
+    let (mut space, general, _b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[1], general, 1_200);
+    reply(&mut space, 4, &[1], general, 1_300);
+    let a = tid(7);
+    let x = tid(9);
+    name(&mut space, &[nid(2)], "a", LensKind::Stream, opctx(), a).expect("name a");
+    move_run(&mut space, &[nid(3)], a, opctx()).expect("move 3 to a");
+    name(&mut space, &[nid(4)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    move_run(&mut space, &[nid(3)], x, opctx()).expect("move 3 to x");
+    let before = space.clone();
+    assert!(
+        before
+            .move_ledger
+            .iter()
+            .any(|e| e.from_topic == a && e.to_topic == x),
+        "A -> X row recorded before the dissolve"
+    );
+
+    unname(&mut space, a).expect("dissolve a");
+    let request = capture_removed(&before, &space, a).expect("capture dissolved A");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.from_topic == a && row.to_topic == x && row.run_root == nid(3)),
+        "the outgoing ledger row was captured: {:?}",
+        request.ledger
+    );
+
+    let plan = plan_restore(&space, &request).expect("verified inverse exists");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    let row = after
+        .ledger_entry(&nid(3))
+        .expect("outgoing provenance row restored");
+    assert_eq!(row.from_topic, a);
+    assert_eq!(row.to_topic, x);
+
+    // A later Dissolve of X must send 3 back to A, not fall back to #general.
+    let mut dissolved = after.clone();
+    unname(&mut dissolved, x).expect("dissolve X");
+    assert_eq!(
+        resolve(&dissolved).home.get(&nid(3)),
+        Some(&a),
+        "the restored outgoing provenance returns 3 to A"
+    );
+    assert_eq!(resolve(&dissolved).home.get(&nid(4)), Some(&general));
+}
+
+// #134-10 external merge home: Name T from 2; post merge M into G with parents
+// [3,2]; Name X from M; Dissolve T. Removing T drops M's merge_homes anchor,
+// which lives on a node outside T. The legal inverse Name T [2] recreates it;
+// the planner must not return Unsupported.
+#[test]
+fn external_merge_home_dropped_by_dissolve_is_restored_and_plans() {
+    let (mut space, general, _b) = two_topics();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[1], general, 1_200);
+    let t = tid(7);
+    let x = tid(9);
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    // Merge M into G with parents [3, 2]; 3 and 2 are now split, so M has an anchor.
+    passband_dag::post(
+        &mut space,
+        passband_dag::NodeHeader::topology(
+            nid(4),
+            vec![nid(3), nid(2)],
+            passband_proto::NodeKind::Message,
+            1_500,
+        ),
+        passband_dag::PostTarget::Topic(general),
+    )
+    .expect("merge post");
+    name(&mut space, &[nid(4)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    assert!(
+        space.merge_homes.contains_key(&nid(4)),
+        "M carries a merge_homes anchor: {:?}",
+        space.merge_homes
+    );
+    let before = space.clone();
+    let before_merges = space.merge_homes.clone();
+
+    unname(&mut space, t).expect("dissolve t");
+    assert!(
+        !space.merge_homes.contains_key(&nid(4)),
+        "dissolving T dropped M's external anchor"
+    );
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    assert_eq!(
+        request.expected_merge_homes, before_merges,
+        "full pre-removal merge_homes snapshot captured"
+    );
+
+    let plan = plan_restore(&space, &request).expect("external-anchor inverse must plan");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(
+        after.merge_homes, before_merges,
+        "external merge anchor restored"
+    );
+}

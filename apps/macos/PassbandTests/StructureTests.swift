@@ -1747,4 +1747,68 @@ final class StructureTests: XCTestCase {
         XCTAssertTrue(xMembers.contains(r1.nodeId), "r1 returned to X")
     }
 
+    /// #134-5 (Dissolve destinations): a Dissolve preview binds every leaving
+    /// node's exact home. A second-handle dissolve of an intermediate topic
+    /// changes where Dissolve T would land its run; the commit expectation must
+    /// refuse it as Stale and leave the run in T.
+    func testStaleDissolveDestinationIsRefusedByTheCommitExpectation() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let general = try XCTUnwrap(model.topicsByRoom[room]?.first { $0.slug == "general" }?.topicId)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        // #general root -> h -> t; Name H from h, Name T from t (T's run came
+        // out of H, so Dissolve T returns it to H).
+        let gRoot = try XCTUnwrap(model.rows.first { $0.parents.isEmpty && $0.home == general })
+        let hRoot = try await raw.enqueueText(
+            space: room, parents: [gRoot.id], body: "h root", targetTopic: .topic(topic: general)
+        )
+        _ = try await raw.flush(via: hub, expecting: [hRoot.nodeId])
+        let tRoot = try await raw.enqueueText(
+            space: room, parents: [hRoot.nodeId], body: "t root",
+            targetTopic: .topic(topic: general)
+        )
+        _ = try await raw.flush(via: hub, expecting: [tRoot.nodeId])
+        let h = TopicID.make()
+        let t = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: h, tops: [hRoot.nodeId], slug: "h")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: t, tops: [tRoot.nodeId], slug: "t")
+        )
+        await model.reloadAll()
+
+        // Preview Dissolve T: its run should return to H.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        _ = await model.previewCarve()
+        let dissolve = try XCTUnwrap(model.carveFlow.dissolve)
+        XCTAssertEqual(dissolve.homes[tRoot.nodeId], h, "preview promises t's run returns to H")
+        XCTAssertTrue(model.canCommitCarve)
+
+        // Before the commit lands, another handle dissolves H (no model reload).
+        var hookFired = 0
+        model.coreAwaitHook = { event in
+            guard event == "apply-before", hookFired == 0 else { return }
+            hookFired += 1
+            let second = try! CoreClient(databaseURL: self.database, signer: DemoSigner(name: "You"))
+            _ = try! await second.applyNamingOp(space: room, op: .unname(topic: h))
+        }
+        let outcome = await model.apply(.unname)
+        model.coreAwaitHook = nil
+        XCTAssertEqual(hookFired, 1, "the apply-window race actually happened")
+        XCTAssertNil(outcome, "a dissolve whose destination changed must be refused as Stale")
+        await model.reloadAll()
+        XCTAssertEqual(
+            model.rows.first { $0.id == tRoot.nodeId }?.home, t,
+            "the run never left T"
+        )
+        XCTAssertFalse(
+            model.rows.contains { $0.id == tRoot.nodeId && $0.home == general },
+            "no fallback destination was applied"
+        )
+    }
+
 }

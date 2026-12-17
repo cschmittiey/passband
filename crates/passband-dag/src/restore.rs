@@ -72,10 +72,15 @@ pub struct RestoreRequest {
     pub original_origin: Option<NodeId>,
     /// The exact `origins` set the topic listed in its original state.
     pub expected_origins: BTreeSet<NodeId>,
-    /// The exact `merge_homes` entries the topic's restored nodes had in their
-    /// original state (keys must be members of `expected_nodes`).
+    /// The complete `merge_homes` map the Space held before the topic was
+    /// removed.  Removal can drop or rewrite anchors on nodes outside the
+    /// restored topic, so this is a full snapshot, not only entries keyed by
+    /// `expected_nodes`.
     pub expected_merge_homes: BTreeMap<NodeId, NodeId>,
-    /// The recorded `move_ledger` rows the restored topic's runs had.
+    /// Every recorded `move_ledger` row the removal deleted: rows arriving in
+    /// the removed topic (`to_topic == topic_id`) and rows of other runs that
+    /// left it (`from_topic == topic_id`).  Both directions are provenance a
+    /// later `Dissolve` reads.
     pub ledger: Vec<RestoreLedgerRow>,
     /// Every run that returns to the topic.
     pub runs: Vec<RestoreRun>,
@@ -102,6 +107,10 @@ pub struct RestorePlan {
     pub ops: Vec<NamingOpKind>,
     /// Expected home of every topology node after the plan applies.
     pub expected_homes: BTreeMap<NodeId, TopicId>,
+    /// Exact full `merge_homes` map after the plan applies.
+    expected_merge_homes: BTreeMap<NodeId, NodeId>,
+    /// Exact full move-ledger projection after the plan applies.
+    expected_ledger: BTreeMap<NodeId, LedgerRow>,
 }
 
 /// One active ledger row, projected to the provenance fields a restoration
@@ -267,19 +276,120 @@ fn is_exact(
 
 /// Runs `ops` on a clone of `before` and returns them if the simulated end
 /// state is exactly the requested restoration.
-fn verified_sequence(
+/// Replays `ops` on a clone of `space` and returns the resulting state.
+fn simulate(space: &SpaceState, ops: &[NamingOpKind]) -> Option<SpaceState> {
+    let mut end = space.clone();
+    for op in ops {
+        apply_sim(&mut end, op).ok()?;
+    }
+    Some(end)
+}
+
+/// Tries `base` and, when a legal repair exists, appends `Move`/`Name` steps
+/// that re-create outgoing `move_ledger` provenance a removal deleted.
+///
+/// Removing a topic drops every ledger row mentioning it in both directions
+/// (`ops::unname` / whole-topic `move_run`).  Rows of runs that had already
+/// left the removed topic matter: a later `Dissolve` of the run's new topic
+/// reads them to pick the way home.  The repair walks the run through an
+/// intermediate topic and back so the final row is exactly the recorded
+/// `from_topic -> to_topic`, then `is_exact` verifies the whole state.
+fn verified_with_provenance(
     before: &SpaceState,
     request: &RestoreRequest,
     expected: &Expected,
-    ops: Vec<NamingOpKind>,
+    base: Vec<NamingOpKind>,
 ) -> Option<Vec<NamingOpKind>> {
-    let mut end = before.clone();
-    for op in &ops {
-        if apply_sim(&mut end, op).is_err() {
+    let mut ops = base;
+    let mut end = simulate(before, &ops)?;
+    let outgoing: Vec<&RestoreLedgerRow> = request
+        .ledger
+        .iter()
+        .filter(|row| row.from_topic == request.topic_id && row.to_topic != request.topic_id)
+        .collect();
+    if outgoing.is_empty() {
+        return is_exact(before, &end, request, expected).then_some(ops);
+    }
+    for row in outgoing {
+        let want = (row.from_topic, row.to_topic, row.from_seat, row.to_seat);
+        let current = ledger_projection(&end);
+        if current.get(&row.run_root) == Some(&want) {
+            continue;
+        }
+        let tops = [row.run_root];
+        let repaired = if let Some(bridge) = end
+            .topics
+            .keys()
+            .copied()
+            .find(|topic| *topic != request.topic_id && *topic != row.to_topic)
+        {
+            vec![
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: bridge,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: request.topic_id,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: row.to_topic,
+                },
+            ]
+        } else {
+            // No third topic exists; carve a temporary one from the run and
+            // consume it again on the way back.
+            let counter = request.ledger.len();
+            let temp = fresh_topic_id(&end, request.topic_id)?;
+            vec![
+                NamingOpKind::Name {
+                    topic_id: temp,
+                    tops: tops.to_vec(),
+                    slug: format!("{}-restore-{}", request.slug, counter),
+                    default_lens: request.lens,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: request.topic_id,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: row.to_topic,
+                },
+            ]
+        };
+        // Apply the repair steps only if they reproduce that exact row.
+        let mut trial = end.clone();
+        let mut ok = true;
+        for op in &repaired {
+            if apply_sim(&mut trial, op).is_err() {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || ledger_projection(&trial).get(&row.run_root) != Some(&want) {
             return None;
         }
+        ops.extend(repaired);
+        end = trial;
     }
     is_exact(before, &end, request, expected).then_some(ops)
+}
+
+/// A deterministic UUIDv7 topic id not already present in `space`.
+fn fresh_topic_id(space: &SpaceState, seed: TopicId) -> Option<TopicId> {
+    let mut bytes = *seed.as_bytes();
+    for counter in 1..=255_u8 {
+        bytes[15] = bytes[15].wrapping_add(counter);
+        bytes[6] = 0x70 | (bytes[6] & 0x0f);
+        bytes[8] = 0x80 | (bytes[8] & 0x3f);
+        let candidate = TopicId::from_bytes(bytes);
+        if candidate != seed && !space.topics.contains_key(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Captures the exact state of a topic that `before -> after` removed
@@ -308,24 +418,27 @@ pub fn capture_removed(
     if members.is_empty() {
         return None;
     }
-    let mut runs = Vec::with_capacity(row.origins.len());
-    for origin in &row.origins {
-        let plan = carve::solve(before, &[*origin]).ok()?;
-        if plan.home != topic_id {
-            return None;
-        }
-        let destination = after_owns.home.get(origin).copied()?;
-        if !plan
-            .nodes
+    let origins: BTreeSet<NodeId> = row.origins.iter().copied().collect();
+    if origins.is_empty() || !origins.iter().all(|origin| members.contains(origin)) {
+        return None;
+    }
+    // A topic's origins can nest legally (carve the inner run, then move its
+    // ancestor in).  Solving each origin's descendant closure independently
+    // would then produce overlapping runs; partition by owner origin instead.
+    let partition = partition_members_by_origin(before, &members, &origins)?;
+    let mut runs = Vec::with_capacity(partition.len());
+    for (origin, expected_nodes) in partition {
+        let destination = after_owns.home.get(&origin).copied()?;
+        if !expected_nodes
             .iter()
             .all(|node| after_owns.home.get(node) == Some(&destination))
         {
             return None;
         }
         runs.push(RestoreRun {
-            tops: vec![*origin],
+            tops: vec![origin],
             destination,
-            expected_nodes: plan.nodes.clone(),
+            expected_nodes,
         });
     }
     let covered: BTreeSet<NodeId> = runs
@@ -335,35 +448,102 @@ pub fn capture_removed(
     if covered != members {
         return None;
     }
-    let merge_homes = before
-        .merge_homes
-        .iter()
-        .filter(|(node, _)| members.contains(node))
-        .map(|(node, parent)| (*node, *parent))
-        .collect();
-    let ledger = before
-        .move_ledger
-        .iter()
-        .filter(|entry| entry.to_topic == topic_id)
-        .map(|entry| RestoreLedgerRow {
-            run_root: entry.run_root,
-            from_topic: entry.from_topic,
-            to_topic: entry.to_topic,
-            from_seat: entry.from_seat,
-            to_seat: entry.to_seat,
-        })
-        .collect();
     Some(RestoreRequest {
         topic_id,
         slug: row.slug.clone(),
         lens: row.default_lens,
         original_origin: Some(row.original_origin),
-        expected_origins: row.origins.iter().copied().collect(),
-        expected_merge_homes: merge_homes,
-        ledger,
+        expected_origins: origins,
+        // Full snapshots: removal can drop or rewrite provenance on nodes
+        // outside the removed topic (merge anchors on split parents, ledger
+        // rows of runs that had already left the topic).
+        expected_merge_homes: before.merge_homes.clone(),
+        ledger: before
+            .move_ledger
+            .iter()
+            .filter(|entry| entry.to_topic == topic_id || entry.from_topic == topic_id)
+            .map(|entry| RestoreLedgerRow {
+                run_root: entry.run_root,
+                from_topic: entry.from_topic,
+                to_topic: entry.to_topic,
+                from_seat: entry.from_seat,
+                to_seat: entry.to_seat,
+            })
+            .collect(),
         runs,
         expected_nodes: members,
     })
+}
+
+/// Partitions a removed topic's members into one disjoint run per listed
+/// origin.
+///
+/// Every non-origin member follows its in-topic parents (or its `merge_homes`
+/// anchor) up to the origin that seats it, so nested origins yield disjoint
+/// runs whose union is the whole topic.
+fn partition_members_by_origin(
+    space: &SpaceState,
+    members: &BTreeSet<NodeId>,
+    origins: &BTreeSet<NodeId>,
+) -> Option<BTreeMap<NodeId, BTreeSet<NodeId>>> {
+    let mut runs: BTreeMap<NodeId, BTreeSet<NodeId>> = origins
+        .iter()
+        .map(|origin| (*origin, BTreeSet::from([*origin])))
+        .collect();
+    let mut memo: BTreeMap<NodeId, Option<NodeId>> = BTreeMap::new();
+    for member in members {
+        if origins.contains(member) {
+            continue;
+        }
+        let mut visiting = BTreeSet::new();
+        let origin = root_origin_of(*member, space, members, origins, &mut memo, &mut visiting)?;
+        runs.get_mut(&origin)?.insert(*member);
+    }
+    Some(runs)
+}
+
+fn root_origin_of(
+    node: NodeId,
+    space: &SpaceState,
+    members: &BTreeSet<NodeId>,
+    origins: &BTreeSet<NodeId>,
+    memo: &mut BTreeMap<NodeId, Option<NodeId>>,
+    visiting: &mut BTreeSet<NodeId>,
+) -> Option<NodeId> {
+    if origins.contains(&node) {
+        return Some(node);
+    }
+    if let Some(found) = memo.get(&node) {
+        return *found;
+    }
+    if !visiting.insert(node) {
+        return None;
+    }
+    let header = space.nodes.get(&node)?;
+    let mut parents: Vec<NodeId> = header
+        .parents
+        .iter()
+        .copied()
+        .filter(|parent| members.contains(parent))
+        .collect();
+    if let Some(anchor) = space
+        .merge_homes
+        .get(&node)
+        .copied()
+        .filter(|parent| members.contains(parent))
+    {
+        parents.push(anchor);
+    }
+    let mut found = None;
+    for parent in parents {
+        if let Some(origin) = root_origin_of(parent, space, members, origins, memo, visiting) {
+            found = Some(origin);
+            break;
+        }
+    }
+    visiting.remove(&node);
+    memo.insert(node, found);
+    found
 }
 
 /// Whether `after` satisfies every postcondition `request` recorded, given the
@@ -397,43 +577,13 @@ pub fn verify_restored(after: &SpaceState, request: &RestoreRequest, plan: &Rest
             return false;
         }
     }
-    let restored_merge: BTreeMap<NodeId, NodeId> = after
-        .merge_homes
-        .iter()
-        .filter(|(node, _)| request.expected_nodes.contains(node))
-        .map(|(node, parent)| (*node, *parent))
-        .collect();
-    if restored_merge != request.expected_merge_homes {
+    // Full pre-removal provenance: every merge anchor and every ledger row
+    // (incoming and outgoing) must equal what the plan verified.
+    if after.merge_homes != plan.expected_merge_homes {
         return false;
     }
-    let run_roots: BTreeSet<NodeId> = request
-        .runs
-        .iter()
-        .filter_map(|run| {
-            carve::solve(after, &run.tops)
-                .ok()
-                .map(|plan| plan.run_root)
-        })
-        .collect();
-    let ledger = ledger_projection(after);
-    let recorded: BTreeSet<NodeId> = request.ledger.iter().map(|row| row.run_root).collect();
-    for row in &request.ledger {
-        let want = (row.from_topic, row.to_topic, row.from_seat, row.to_seat);
-        if ledger.get(&row.run_root) != Some(&want) {
-            return false;
-        }
-    }
-    for root in &run_roots {
-        if recorded.contains(root) {
-            continue;
-        }
-        // A restored run that had no recorded row either has none, or one that
-        // names the restored topic (a `Name` always records its source).
-        if let Some(row) = ledger.get(root)
-            && row.1 != request.topic_id
-        {
-            return false;
-        }
+    if ledger_projection(after) != plan.expected_ledger {
+        return false;
     }
     true
 }
@@ -476,18 +626,37 @@ pub fn plan_restore(
         if run.tops.is_empty() {
             return Err(RestorePlanError::Drift);
         }
+        for node in &run.expected_nodes {
+            if !space.is_topology(node) || before_owns.home.get(node) != Some(&run.destination) {
+                return Err(RestorePlanError::Drift);
+            }
+        }
+        // Runs can be nested: a removed topic may list an origin whose
+        // ancestor was moved in (so the ancestor's descendant closure includes
+        // the inner origin).  The closure must stay inside the union of all
+        // returns, and it must contain this run; anything else is drift.
         let closure = carve::closure(space, &run.tops).map_err(RestorePlanError::Refused)?;
-        if closure.home != run.destination || closure.nodes != run.expected_nodes {
+        if closure.home != run.destination {
             return Err(RestorePlanError::Drift);
         }
-        let solved = carve::solve(space, &run.tops).map_err(RestorePlanError::Refused)?;
-        if solved.nodes != run.expected_nodes {
+        if !run.expected_nodes.is_subset(&closure.nodes) {
+            return Err(RestorePlanError::Drift);
+        }
+        if !closure.nodes.is_subset(&request.expected_nodes) {
             return Err(RestorePlanError::Drift);
         }
         if !union.is_disjoint(&run.expected_nodes) {
             return Err(RestorePlanError::Drift);
         }
-        run_roots.push(solved.run_root);
+        let root = carve::solve(space, &run.tops)
+            .map(|solved| solved.run_root)
+            .or_else(|_| {
+                // Nested runs may not solve alone before the inner run leaves;
+                // the captured origin itself is the run's root.
+                run.tops.first().copied().ok_or(RefusalCode::EmptyTops)
+            })
+            .map_err(RestorePlanError::Refused)?;
+        run_roots.push(root);
         union.extend(run.expected_nodes.iter().copied());
     }
     if union != request.expected_nodes {
@@ -515,7 +684,7 @@ pub fn plan_restore(
         return Err(RestorePlanError::Drift);
     }
     for (node, parent) in &request.expected_merge_homes {
-        if !request.expected_nodes.contains(node) {
+        if !space.is_topology(node) {
             return Err(RestorePlanError::Drift);
         }
         let Some(header) = space.nodes.get(node) else {
@@ -526,20 +695,35 @@ pub fn plan_restore(
         }
     }
 
-    // Recorded ledger rows must name this topic as where the run had arrived,
-    // and must belong to one of the returning runs.
+    // Recorded ledger rows are complete pre-removal provenance.  Incoming rows
+    // (`to_topic == topic_id`) belong to returning runs.  Outgoing rows
+    // (`from_topic == topic_id`) belong to runs that had already left the
+    // removed topic for another live topic; the removal deleted them and the
+    // restoration must put them back.
     let mut expected_ledger = ledger_projection(space);
     for root in &run_roots {
         expected_ledger.remove(root);
     }
     let mut seen_rows = BTreeSet::new();
     for row in &request.ledger {
-        if row.to_topic != request.topic_id
-            || row.from_topic == request.topic_id
-            || !space.topics.contains_key(&row.from_topic)
-            || !run_root_set.contains(&row.run_root)
-            || !seen_rows.insert(row.run_root)
-        {
+        if row.from_topic == row.to_topic || !seen_rows.insert(row.run_root) {
+            return Err(RestorePlanError::Drift);
+        }
+        if row.to_topic == request.topic_id {
+            if row.from_topic == request.topic_id
+                || !space.topics.contains_key(&row.from_topic)
+                || !run_root_set.contains(&row.run_root)
+            {
+                return Err(RestorePlanError::Drift);
+            }
+        } else if row.from_topic == request.topic_id {
+            if !space.topics.contains_key(&row.to_topic)
+                || run_root_set.contains(&row.run_root)
+                || !space.is_topology(&row.run_root)
+            {
+                return Err(RestorePlanError::Drift);
+            }
+        } else {
             return Err(RestorePlanError::Drift);
         }
         if row.from_seat.is_some_and(|seat| !space.is_topology(&seat)) {
@@ -558,17 +742,17 @@ pub fn plan_restore(
     for node in &request.expected_nodes {
         expected_homes.insert(*node, request.topic_id);
     }
-    let mut expected_merge = space.merge_homes.clone();
-    for node in &request.expected_nodes {
-        expected_merge.remove(node);
-    }
-    for (node, parent) in &request.expected_merge_homes {
-        expected_merge.insert(*node, *parent);
-    }
+    let expected_merge = request.expected_merge_homes.clone();
     let expected = Expected {
         homes: expected_homes.clone(),
-        merge_homes: expected_merge,
-        ledger: expected_ledger,
+        merge_homes: expected_merge.clone(),
+        ledger: expected_ledger.clone(),
+    };
+    let plan = |ops: Vec<NamingOpKind>| RestorePlan {
+        ops,
+        expected_homes: expected_homes.clone(),
+        expected_merge_homes: expected_merge.clone(),
+        expected_ledger: expected_ledger.clone(),
     };
 
     // Primary order: a run whose root already equals the recorded original
@@ -577,29 +761,39 @@ pub fn plan_restore(
     if let Some(origin) = request.original_origin {
         order.sort_by_key(|index| run_roots[*index] != origin);
     }
+    // For nested runs, take the deepest run first: once an inner run has been
+    // Named out, the outer run's `Move`/`Name` closure is disjoint and legal.
+    order.sort_by_key(|index| std::cmp::Reverse(request.runs[*index].expected_nodes.len()));
+    // A direct `Name` of a run whose whole closure equals the whole of its
+    // home topic is `WholeTopic`; only `Move` can lift such a run.
+    let run_is_whole_home: Vec<bool> = request
+        .runs
+        .iter()
+        .map(|run| before_owns.members(run.destination) == run.expected_nodes)
+        .collect();
 
     // 1. Direct: Name the primary run where it sits, then move the other runs
     //    into the new topic.
     for &primary in &order {
+        if run_is_whole_home[primary] {
+            continue;
+        }
         let mut ops = vec![NamingOpKind::Name {
             topic_id: request.topic_id,
             tops: request.runs[primary].tops.clone(),
             slug: request.slug.clone(),
             default_lens: request.lens,
         }];
-        for (index, run) in request.runs.iter().enumerate() {
+        for &index in &order {
             if index != primary {
                 ops.push(NamingOpKind::Move {
-                    tops: run.tops.clone(),
+                    tops: request.runs[index].tops.clone(),
                     dest_topic: request.topic_id,
                 });
             }
         }
-        if let Some(valid) = verified_sequence(space, request, &expected, ops) {
-            return Ok(RestorePlan {
-                ops: valid,
-                expected_homes,
-            });
+        if let Some(valid) = verified_with_provenance(space, request, &expected, ops) {
+            return Ok(plan(valid));
         }
     }
 
@@ -612,9 +806,9 @@ pub fn plan_restore(
     for &staging in space.topics.keys() {
         for &primary in &order {
             let mut ops: Vec<NamingOpKind> = Vec::new();
-            for run in &request.runs {
+            for &index in &order {
                 ops.push(NamingOpKind::Move {
-                    tops: run.tops.clone(),
+                    tops: request.runs[index].tops.clone(),
                     dest_topic: staging,
                 });
             }
@@ -624,19 +818,16 @@ pub fn plan_restore(
                 slug: request.slug.clone(),
                 default_lens: request.lens,
             });
-            for (index, run) in request.runs.iter().enumerate() {
+            for &index in &order {
                 if index != primary {
                     ops.push(NamingOpKind::Move {
-                        tops: run.tops.clone(),
+                        tops: request.runs[index].tops.clone(),
                         dest_topic: request.topic_id,
                     });
                 }
             }
-            if let Some(valid) = verified_sequence(space, request, &expected, ops) {
-                return Ok(RestorePlan {
-                    ops: valid,
-                    expected_homes,
-                });
+            if let Some(valid) = verified_with_provenance(space, request, &expected, ops) {
+                return Ok(plan(valid));
             }
         }
     }
@@ -659,9 +850,9 @@ pub fn plan_restore(
             slug: request.slug.clone(),
             default_lens: request.lens,
         }];
-        for run in &request.runs {
+        for &index in &order {
             ops.push(NamingOpKind::Move {
-                tops: run.tops.clone(),
+                tops: request.runs[index].tops.clone(),
                 dest_topic: request.topic_id,
             });
         }
@@ -669,11 +860,8 @@ pub fn plan_restore(
             tops: vec![origin],
             dest_topic: origin_home,
         });
-        if let Some(valid) = verified_sequence(space, request, &expected, ops) {
-            return Ok(RestorePlan {
-                ops: valid,
-                expected_homes,
-            });
+        if let Some(valid) = verified_with_provenance(space, request, &expected, ops) {
+            return Ok(plan(valid));
         }
     }
 

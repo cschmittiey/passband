@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use passband_core::ffi::{
     FfiCursor, FfiDissolvePreview, FfiError, FfiFrontierReply, FfiLeaf, FfiMovePreview,
-    FfiNamingOp, FfiNamingOutcome, FfiPostTarget, FfiRefusal, FfiSigner, FfiSubmitOutcome,
-    FfiSyncReply, FfiTransport, FfiVisibility, PassbandCore,
+    FfiNamingOp, FfiNamingOutcome, FfiNodeHomeTarget, FfiPostTarget, FfiRefusal, FfiSigner,
+    FfiSubmitOutcome, FfiSyncReply, FfiTransport, FfiVisibility, PassbandCore,
 };
 
 struct StubSigner {
@@ -465,8 +465,12 @@ fn preview_unname_refuses_top_level_and_previews_carved_destinations_without_mut
             .expect("preview carved"),
         FfiDissolvePreview::Plan {
             topic: carved,
-            nodes: vec![r1],
-            destinations: vec![general],
+            nodes: vec![r1.clone()],
+            destinations: vec![general.clone()],
+            homes: vec![FfiNodeHomeTarget {
+                node: r1,
+                topic: general,
+            }],
         }
     );
 

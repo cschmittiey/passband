@@ -213,13 +213,26 @@ fn expectation_of(
             source: topic_of(source)?,
             nodes: node_ids(nodes)?.into_iter().collect(),
         },
-        FfiApplyExpectation::Move { destination, nodes } => crate::engine::ApplyExpectation::Move {
+        FfiApplyExpectation::Move {
+            destination,
+            source,
+            nodes,
+            source_consumed,
+        } => crate::engine::ApplyExpectation::Move {
             destination: topic_of(destination)?,
+            source: topic_of(source)?,
             nodes: node_ids(nodes)?.into_iter().collect(),
+            source_consumed: *source_consumed,
         },
-        FfiApplyExpectation::Unname { topic, nodes } => crate::engine::ApplyExpectation::Unname {
-            topic_id: topic_of(topic)?,
-            nodes: node_ids(nodes)?.into_iter().collect(),
+        FfiApplyExpectation::Unname { topic, homes } => {
+            let mut map = std::collections::BTreeMap::new();
+            for home in homes {
+                map.insert(node_of(&home.node)?, topic_of(&home.topic)?);
+            }
+            crate::engine::ApplyExpectation::Unname {
+                topic_id: topic_of(topic)?,
+                homes: map,
+            }
         },
         FfiApplyExpectation::Rename { topic } => crate::engine::ApplyExpectation::Rename {
             topic_id: topic_of(topic)?,
@@ -1151,19 +1164,24 @@ pub enum FfiApplyExpectation {
         /// 32-byte nodes that change home.
         nodes: Vec<Vec<u8>>,
     },
-    /// `Move` relocates exactly `nodes` into `destination`.
+    /// `Move` relocates exactly `nodes` into `destination` from `source`,
+    /// and consumes `source` exactly when `source_consumed` is true.
     Move {
         /// 16-byte destination topic.
         destination: Vec<u8>,
+        /// 16-byte source topic the run currently lives in.
+        source: Vec<u8>,
         /// 32-byte nodes that change home.
         nodes: Vec<Vec<u8>>,
+        /// Whether the move empties and consumes `source`.
+        source_consumed: bool,
     },
-    /// `Unname` dissolves `topic`, moving exactly `nodes` out of it.
+    /// `Unname` dissolves `topic`, sending each node to the exact Previewed home.
     Unname {
         /// 16-byte topic being dissolved.
         topic: Vec<u8>,
-        /// 32-byte nodes that change home.
-        nodes: Vec<Vec<u8>>,
+        /// Each leaving node and the exact 16-byte destination Preview showed.
+        homes: Vec<FfiNodeHomeTarget>,
     },
     /// `Rename` changes only `topic`'s slug and moves nothing.
     Rename {
@@ -1288,6 +1306,15 @@ pub enum FfiMovePreview {
     },
 }
 
+/// One leaving node and its exact destination topic, as Preview promised.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiNodeHomeTarget {
+    /// 32-byte node id.
+    pub node: Vec<u8>,
+    /// 16-byte topic it lands in.
+    pub topic: Vec<u8>,
+}
+
 /// The result of a read-only `Unname` (dissolve) preview (RFC 001 §3.3).
 ///
 /// Evaluated by running `passband_dag::unname` on a cloned snapshot of the
@@ -1303,6 +1330,9 @@ pub enum FfiDissolvePreview {
         nodes: Vec<Vec<u8>>,
         /// 16-byte ids of every destination topic receiving nodes, in stable id order.
         destinations: Vec<Vec<u8>>,
+        /// Each leaving node's exact destination topic, so the commit can
+        /// require the live dissolve to land every node where Preview showed.
+        homes: Vec<FfiNodeHomeTarget>,
     },
     /// The dissolve would be refused by `passband_dag::unname`.
     Refused {
@@ -1782,6 +1812,15 @@ impl PassbandCore {
             .iter()
             .filter_map(|node| after.home.get(node).copied())
             .collect();
+        let homes = members
+            .iter()
+            .filter_map(|node| {
+                after.home.get(node).map(|dest| FfiNodeHomeTarget {
+                    node: node.0.to_vec(),
+                    topic: dest.as_bytes().to_vec(),
+                })
+            })
+            .collect();
         Ok(FfiDissolvePreview::Plan {
             topic: topic_id.as_bytes().to_vec(),
             nodes: members.iter().map(|id| id.0.to_vec()).collect(),
@@ -1789,6 +1828,7 @@ impl PassbandCore {
                 .iter()
                 .map(|id| id.as_bytes().to_vec())
                 .collect(),
+            homes,
         })
     }
 

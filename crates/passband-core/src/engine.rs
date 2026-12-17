@@ -23,7 +23,7 @@
 //! [`NodeSigner`], never from globals (AGENTS.md rule 5), so every test is
 //! deterministic.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -93,19 +93,25 @@ pub enum ApplyExpectation {
         nodes: BTreeSet<NodeId>,
     },
     /// `Move` relocates exactly `nodes`, each from another topic into
-    /// `destination`.
+    /// `destination`, and consumes the source topic exactly when
+    /// `source_consumed` says so.
     Move {
         /// The destination topic.
         destination: TopicId,
+        /// The topic the run currently lives in (preview's `home`).
+        source: TopicId,
         /// Exactly the nodes whose home changes (empty for an already-home run).
         nodes: BTreeSet<NodeId>,
+        /// Whether the move empties and consumes `source`.
+        source_consumed: bool,
     },
-    /// `Unname` dissolves exactly `topic_id`, moving exactly `nodes` out of it.
+    /// `Unname` dissolves exactly `topic_id`, sending each listed node to the
+    /// exact home Preview showed for it.
     Unname {
         /// The topic being dissolved.
         topic_id: TopicId,
-        /// Exactly the nodes whose home changes.
-        nodes: BTreeSet<NodeId>,
+        /// Every node that leaves and the exact destination Preview promised.
+        homes: BTreeMap<NodeId, TopicId>,
     },
     /// `Rename` changes only the slug of `topic_id` and moves nothing.
     Rename {
@@ -154,26 +160,50 @@ impl ApplyExpectation {
                         .iter()
                         .all(|node| after_owns.home.get(node) == Some(topic_id))
             },
-            Self::Move { destination, nodes } => {
+            Self::Move {
+                destination,
+                source,
+                nodes,
+                source_consumed,
+            } => {
+                let changed_members: BTreeSet<NodeId> = changed.clone();
                 created.is_empty()
                     && before.topics.contains_key(destination)
-                    && changed == *nodes
+                    && changed_members == *nodes
                     && nodes.iter().all(|node| {
                         before_owns.home.get(node) != Some(destination)
                             && after_owns.home.get(node) == Some(destination)
+                    })
+                    && nodes
+                        .iter()
+                        .all(|node| before_owns.home.contains_key(node))
+                    && nodes
+                        .iter()
+                        .all(|node| before_owns.home.get(node) == Some(source))
+                    // The live op must still leave the previewed source the
+                    // same way: untouched when Preview said it survives, and
+                    // gone (consumed) when Preview said it is consumed.
+                    && (if *source_consumed {
+                        !probe.topics.contains_key(source) && removed.contains(source)
+                    } else {
+                        probe.topics.contains_key(source) && !removed.contains(source)
                     })
                     && removed.iter().all(|topic| {
                         !before_owns.members(*topic).is_empty()
                             && before_owns.members(*topic).is_subset(nodes)
                     })
             },
-            Self::Unname { topic_id, nodes } => {
+            Self::Unname { topic_id, homes } => {
+                let node_set: BTreeSet<NodeId> = homes.keys().copied().collect();
                 created.is_empty()
                     && removed == [*topic_id].into_iter().collect()
-                    && changed == *nodes
-                    && nodes
-                        .iter()
-                        .all(|node| before_owns.home.get(node) == Some(topic_id))
+                    && changed == node_set
+                    && homes.iter().all(|(node, dest)| {
+                        before_owns.home.get(node) == Some(topic_id)
+                            && after_owns.home.get(node) == Some(dest)
+                            && dest != topic_id
+                    })
+                    && homes.values().all(|dest| probe.topics.contains_key(dest))
             },
             Self::Rename { topic_id } => {
                 created.is_empty()
@@ -1769,7 +1799,9 @@ mod tests {
         core.cache_mut().ingest_node(&late).expect("late reply");
         let expected = crate::ApplyExpectation::Move {
             destination: general,
+            source: a,
             nodes: before_nodes.clone(),
+            source_consumed: true,
         };
         let outcome = core.apply_naming_op_expecting(
             SPACE,
@@ -1810,7 +1842,9 @@ mod tests {
         let general = topic(0x10);
         let expected = crate::ApplyExpectation::Move {
             destination: general,
+            source: a,
             nodes: [r1].into_iter().collect(),
+            source_consumed: true,
         };
         let applied = core
             .apply_naming_op_expecting(
@@ -1832,6 +1866,185 @@ mod tests {
                 .iter()
                 .any(|(t, _)| *t == a),
             "the emptied carved source was consumed by the whole-topic move"
+        );
+    }
+
+    /// #134-5 (Dissolve destinations): Preview of Dissolve T promised each
+    /// node's exact home.  A second-handle Dissolve of H between Preview and
+    /// commit deletes the `H -> T` ledger row, so live Dissolve T would send
+    /// the run to G through the parent fallback.  The expectation must refuse
+    /// that with Stale before anything is signed.
+    #[test]
+    fn dissolve_expectation_refuses_a_redirected_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let g = topic(0x10);
+        let h = topic(0x20);
+        let t = topic(0x30);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        let h_root = node(vec![g_root_id], 2, 1_100);
+        let h_root_id = node_id(&h_root.envelope);
+        let t_root = node(vec![h_root_id], 3, 1_200);
+        let t_root_id = node_id(&t_root.envelope);
+        core.cache_mut().ingest_node(&g_root).expect("g root");
+        core.cache_mut().ingest_node(&h_root).expect("h root");
+        core.cache_mut().ingest_node(&t_root).expect("t root");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: g,
+                root: g_root_id,
+                slug: "g".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("g");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: h,
+                tops: vec![h_root_id],
+                slug: "h".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("h");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: t,
+                tops: vec![t_root_id],
+                slug: "t".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("t");
+
+        // Previewed Dissolve T promised t_root_id lands in H.
+        let expected = crate::ApplyExpectation::Unname {
+            topic_id: t,
+            homes: [(t_root_id, h)].into_iter().collect(),
+        };
+        // Second-handle Dissolve H removes the H -> T ledger row.
+        core.apply_naming_op(SPACE, NamingOpKind::Unname { topic_id: h })
+            .expect("dissolve h through the live op");
+        let before = core.cache().snapshot(SPACE).expect("snapshot");
+        let outcome = core.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Unname { topic_id: t },
+            Some(&expected),
+        );
+        assert!(
+            matches!(outcome, Err(CoreError::Stale(_))),
+            "redirected dissolve destination must be Stale: {outcome:?}"
+        );
+        assert_eq!(
+            core.cache().snapshot(SPACE).expect("snapshot"),
+            before,
+            "a stale dissolve signs and stores nothing"
+        );
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(
+            after.home.get(&t_root_id),
+            Some(&t),
+            "the redirected run did not move"
+        );
+    }
+
+    /// #134-5 (Move source consumption): Preview of Move A -> T said A is
+    /// consumed (A owns exactly the run).  Before commit, an unseen reply
+    /// joins A, so the live move would leave A alive.  The expectation must
+    /// refuse with Stale before signing.
+    #[test]
+    fn move_expectation_refuses_a_changed_source_consumption_disposition() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let general = topic(0x10);
+        let a = topic(0x20);
+        let target = topic(0x30);
+        let root = node(Vec::new(), 1, 1_000);
+        let root_id = node_id(&root.envelope);
+        let r1 = node(vec![root_id], 2, 1_100);
+        let r1_id = node_id(&r1.envelope);
+        let t_root = node(Vec::new(), 3, 1_200);
+        let t_root_id = node_id(&t_root.envelope);
+        core.cache_mut().ingest_node(&root).expect("root");
+        core.cache_mut().ingest_node(&r1).expect("r1");
+        core.cache_mut().ingest_node(&t_root).expect("t root");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: general,
+                root: root_id,
+                slug: "general".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("general");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: target,
+                root: t_root_id,
+                slug: "target".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("target");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Name {
+                topic_id: a,
+                tops: vec![r1_id],
+                slug: "a".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("name a");
+        // A owns exactly r1, so moving r1 to target consumes A.
+        let expected = crate::ApplyExpectation::Move {
+            destination: target,
+            source: a,
+            nodes: [r1_id].into_iter().collect(),
+            source_consumed: true,
+        };
+        // An unseen reply lands in A after Preview.
+        let late = node(vec![r1_id], 4, 1_300);
+        let late_id = node_id(&late.envelope);
+        core.cache_mut().ingest_node(&late).expect("late reply");
+        let before = core.cache().snapshot(SPACE).expect("snapshot");
+        let outcome = core.apply_naming_op_expecting(
+            SPACE,
+            NamingOpKind::Move {
+                tops: vec![r1_id],
+                dest_topic: target,
+            },
+            Some(&expected),
+        );
+        assert!(
+            matches!(outcome, Err(CoreError::Stale(_))),
+            "a move whose source would no longer be consumed must be Stale: {outcome:?}"
+        );
+        assert_eq!(
+            core.cache().snapshot(SPACE).expect("snapshot"),
+            before,
+            "a stale move signs and stores nothing"
+        );
+        let after = resolve(&core.cache().space_state(SPACE).expect("state"));
+        assert_eq!(after.home.get(&r1_id), Some(&a), "nothing moved");
+        assert_eq!(
+            after.home.get(&late_id),
+            Some(&a),
+            "the unseen reply stayed home"
+        );
+        assert!(
+            core.topics(SPACE)
+                .expect("topics")
+                .iter()
+                .any(|(t, _)| *t == a)
         );
     }
 }

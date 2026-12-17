@@ -1002,7 +1002,7 @@ final class AppModel {
                 else { return nil }
                 carveFlow.recordDissolveRefusal(refusal, topic: topic, room: space, basis: basis)
                 return .refused(refusal)
-            case let .plan(_, nodes, destinations):
+            case let .plan(_, nodes, destinations, homes):
                 await coreAwaitHook?("dissolve")
                 guard (carveFlow.topic ?? selection.home) == topic,
                       graphBasis(for: space) == basis
@@ -1014,9 +1014,14 @@ final class AppModel {
                 )
                 let slug = slugMap[topic] ?? topic.shortHex
                 let destSlugs = destinations.compactMap { slugMap[$0] }.sorted()
+                let homesByNode = Dictionary(
+                    homes.map { ($0.node, $0.topic) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 let dissolve = DissolvePreview(
                     topic: topic, slug: slug, members: nodes,
-                    destinations: destinations, destinationSlugs: destSlugs
+                    destinations: destinations, destinationSlugs: destSlugs,
+                    homes: homesByNode
                 )
                 carveFlow.record(dissolve, room: space, basis: basis)
                 return .plan(
@@ -1237,10 +1242,15 @@ final class AppModel {
             guard let op = verb.op(
                 topic: home, tops: [], slug: "", destination: nil, minted: nil
             ) else { return nil }
-            let dissolveMembers = carveFlow.dissolve?.members ?? []
+            // The expectation carries every previewed node's exact destination
+            // (#134-5), so a dissolve that would redirect any node is refused.
+            guard let dissolve = carveFlow.dissolve, !dissolve.homes.isEmpty else { return nil }
+            let expected = CarvePlan.dissolveExpectation(
+                topic: home, homes: dissolve.homes
+            )
             guard let outcome = await commit(
                 op,
-                expecting: .unname(topic: home, nodes: dissolveMembers),
+                expecting: expected,
                 in: room
             ) else { return nil }
             if case let .applied(_, removed) = outcome {
