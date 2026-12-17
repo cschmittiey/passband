@@ -94,3 +94,19 @@ Six candidate directions remain open for Ellie's eventual brand pick (M1 apps st
 5. **E2EE DMs, Saved Vault, & Resilience (M1-13e):** Purple-locked E2EE spaces, `HistoryRequest`/`HistoryBundle` verification flow, Hub offline/outbox/Mirror failover banners, local FTS5 search.
 6. **Reader / Discover & Boards (M1-13f):** Top-level Reader/Discover surface, guest mode + Passkey lazy signup, Board lens with serif headlines and source citations, unified AVIF/WebP/WebM reacji/stickers.
 7. **Voice & Mobile (M2):** FaceTime-style voice card, pre-join popover, PiP, menu bar extra, CallKit/Live Activity, native iOS (Salience Tide home) and Android (Jetpack Compose).
+
+---
+
+## 7. Would this still be a good place if it never got bigger?
+
+This section is **non-normative**. It adds no requirements and changes none of the settled decisions in §1–6 or the invariants in `rfcs/000`–`008`. It is a recurring design-review lens: whenever a surface is proposed, ask whether it would still feel worth returning to for a small community with no growth path, not only whether it scales to a large one. A "yes" here should be visible in the UI, not just claimed in a pitch.
+
+| Area | Review question | What to look for in a design review |
+| --- | --- | --- |
+| **Discovery** | Can a stranger become a regular without a vouch? | Public Reader / Discover and the guest-mode + Passkey lazy-signup path let someone read and then join on their own terms (`M1-13f`). No invite-only gate, personal vouch, or follow-back before a newcomer can read a public board or room. |
+| **Shared rooms** | Does personalization change how people find the room rather than silently reorder the conversation? | Recommendation, local reranking, and opt-in feedback (`M2`) act on entry points — Discover, search, suggestions — never on the chronological order of messages inside a room. If a view changes conversation order, it must be an explicit lens the reader chose. |
+| **Identity** | Can someone be known without exposing their contacts? | A Principal (`PrincipalId`) and its profile card carry the recognizable identity — handle, attestation, capabilities. Importing an address book or linking phone/social contacts is never a prerequisite for having a name, profile, or history people can recognize. |
+| **Agents** | Can readers tell when an agent participates without promising AI detection? | Agent status comes from a first-class cryptographic Principal and its `OperatorAttestation`, shown on the profile/identity card, with the inline badge an opt-in display setting (default off). Copy states who posted, never that the app "detects AI" or classifies human authors. |
+| **Absence** | Can an old message lead back to its current room after a carve or rename without exposing unavailable history? | Carve, move, and rename markers are replyable DAG nodes; departure stubs (`"N messages moved to #slug · Show here · Undo"`) keep old links traceable to the current room. The hop must not imply access to content the viewer cannot load — a purged payload stays visibly purged, and an E2EE room does not leak history through the redirect. |
+| **Presence** | Can people quietly hang out without broadcasting last seen? | There is no mandatory last-seen or online-status broadcast. Voice and hanging out are opt-in surfaces (FaceTime-style voice card, pre-join popover, PiP), and a quiet reader can stay a regular without emitting presence to the room. |
+| **Gatherings** | Can people take plans offline without publishing a private location? | Plans and gatherings are arranged in ordinary messages, board posts, and voice rooms. A gathering surface, if added, stays text-first and does not require or expose a map pin, home address, or precise location to be useful; sharing a place is a separate, deliberate act.

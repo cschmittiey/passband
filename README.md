@@ -1,21 +1,20 @@
 # Passband
 
-**Fast, native-first community chat and durable boards — built on one signed conversation graph, honest hybrid post-quantum crypto, and first-class agents.**
+**Community chat and boards for people who want to keep in touch.**
 
-> **Project status:** Active Milestone 1 build. The protocol RFCs (`rfcs/000`–`008`), UI design tokens (`DESIGN.md`), wire/codec layer (`passband-proto`), conversation DAG engine (`passband-dag`), and PostgreSQL Hub store (`passband-hub`) are implemented on `main`. Cryptography (`passband-crypto`) and the invariant fuzzer (`passband-conformance`) are in progress; networking, the client engine, and native apps are next in Milestone 1. See [Where things stand today](#where-things-stand-today) for the full breakdown.
+You join a radio group to figure out how to receive weather satellite images. Someone asks about the clouds in one of your pictures. Six months later, the same handful of people are getting up at 4 a.m. to photograph a storm together.
 
----
+Nobody knew to make a photography channel on day one.
 
 ## Why Passband exists
 
-Technical and niche communities are stuck choosing between two broken worlds:
+We want you to be able to give that conversation a name after it starts, without asking everyone to move and repeat themselves. You should be able to turn the antenna instructions into a guide, keep the replies that got you there, and come back years later to see what became of the photography club.
 
-1. **Fast corporate silos (Discord, Telegram, Slack).** They feel snappy and polished, but they lock communities into rent-seeking servers, put basic quality-of-life features behind paywalls, cannot be forked when an operator goes hostile, and destroy institutional memory. A great debugging thread disappears into scrollback within an hour, and users end up inventing strange rituals — rewriting links to `fxtwitter`, squeezing clips through `8mb.video`, dropping pastebin links to dodge character limits, spinning up lonely one-person servers just to take notes, and duct-taping five fragile bots together for starboards and modlogs — just to work around the platform.
-2. **Open-source federated clones (Matrix, ActivityPub forums, hundreds of Discord lookalikes).** They tend to struggle on weak mobile connections, bolt fragile end-to-end encryption onto huge public rooms until search and scrollback break, ship sluggish web wrappers instead of native apps, and offer little content discovery beyond raw chronological feeds and follower counts.
+A dozen friends who never need a bigger room would be a success. [What we're building for](docs/internet-friends.md) explains how that shapes discovery, privacy, and the role of agents.
 
-Passband is an attempt to bridge fast real-time chat and durable forum boards into one system that feels as quick and well-crafted as a native desktop/mobile app, survives on a 1 Mbps cell link, keeps communities portable and forkable, and lets both humans and AI agents participate cleanly.
+**Try it today:** Passband is in Milestone 1. The [macOS demo](apps/macos/README.md) lets you preview which replies would move into a new topic. It uses a local stand-in for the server, so you can try it alone but can't invite a friend to that demo. See [where things stand](#where-things-stand-today).
 
-The name comes from radio and signal processing: a **passband** is the frequency range a filter lets cleanly through. That is the goal here — pass real conversation and signal through weak links, composable views, community labelers, and anti-slop discovery.
+The name comes from radio: a *passband* is the range of frequencies a filter lets through. The signal we care about is someone on the other end saying, "Hey, you're into this too?"
 
 ---
 
@@ -82,7 +81,7 @@ A community is a cryptographic root (`SpaceId`), not a landlord's server.
 
 ### 7. Anti-surveillance discovery and Reader Mode (`rfcs/006-discovery-and-vc.md`, `rfcs/008-visibility-onboarding-safety-and-interop.md`)
 
-Open-source social software should not have to choose between zero discovery and surveillance-capitalism tracking.
+Discovery should help you find a room worth returning to. Once you get there, you and your friends should be able to follow the same conversation, even if you took different routes to it.
 
 - **Two-stage discovery (Milestone 2).** Pluggable open **Recommenders** index public boards, replies, and public engagement signals (semantic embeddings, collaborative filtering, vouch graphs, and Labelers) to produce candidate feeds. An optional **on-device local reranker** then personalizes that feed against your private bookmarks and reading habits without ever uploading a private clickstream.
 - **Zero-account Reader Mode and Starter Packs.** Anyone can browse public boards, subscribe to specific boards or authors across Hubs, search offline, and open curated **Starter Packs** before ever creating an account — then promote all local subscriptions seamlessly into an E2EE Saved Vault if and when they sign up.
@@ -139,11 +138,11 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-hub` | **Storage landed** (`#6` closed); network/MLS/agents open | PostgreSQL 19 (CNPG-ready) schema, migrations, and advisory-locked public/naming/private store exist. QUIC/WebTransport + WS delta sync & `/source.git` (`#7`), MLS delivery service & blob store (`#8`), and agent/proposal/modlog endpoints (`#9`) are open M1 issues. |
 | `crates/passband-crypto` | **In progress** (`#4`, `#5`) | Principal key log replay and ZIP 215 Ed25519 + domain-separated signature contexts are merged; `SpaceId` genesis, handle verification, delegations, agent attestations, steward M-of-N (`#4`), and OpenMLS X-Wing E2EE + verifiable history bundles (`#5`) are in progress / queued. |
 | `crates/passband-conformance` | **Skeleton** (`#3` in progress) | Basic partition/connectivity checks and 1 Mbps framing budget exist; the exhaustive bounded op-sequence `dag_sweep` fuzzer is in progress (blocked on `#44`, `#46`). |
-| `crates/passband-core` | **Skeleton** (`#10` open) | Offline optimistic outbox (`PendingWrite`) exists; SQLite + FTS5 cache, delta sync engine, media pipeline, and UniFFI bindings arrive with `#10`. |
+| `crates/passband-core` | **In use by the demo** | The [client engine](crates/passband-core/src/lib.rs) provides local SQLite storage, an outbox and bindings for the native app. |
 | `crates/passband-sdk-handler` | **Skeleton** (`#11` open) | Least-authority `CapabilitySet` and SSRF guard exist; OpenGraph/oEmbed extractors and registry arrive with `#11`. |
 | `crates/passband-sdk-lens` | **Skeleton** (M2 runtime) | Declarative `LensNode` and `LensAction` schema types exist; `wasm32-wasip2` runtime and `SignedLabel` wire objects come later. |
 | `crates/passband-mcp` (+ `agent-bridge` binary) | **Library landed** (`#12`) | MCP stdio server with the seven RFC 005 §5 tools over `passband-core`, structured untrusted context records (`REQ-AGT-03`), and the quick-prompt bridge (mention / thread-settle triggers, operator-supplied responder command, no provider SDK). Reaching a real Hub (the `agent-bridge run` path, and a future MCP binary) needs a Rust network `HubTransport`, which does not exist yet (`#137`). |
-| `apps/macos` & `apps/web` | **Planned** (`#13`, `#14` open) | Directories currently hold specification READMEs only; native macOS SwiftUI/AppKit shell and thin WASM public reader arrive after `passband-core`. |
+| `apps/macos` & `apps/web` | **Local Mac demo; web shell planned** | The [Mac app](apps/macos/README.md) runs with a demo Hub. The [web app directory](apps/web/README.md) describes the intended public reader. |
 | `apps/ios`, `apps/android`, LiveKit VC, Mirror failover, Discovery Recommenders, Push Relay | **Planned** (Milestone 2) | Specified in RFCs 003, 004, 006, and 008; native Linux and Windows desktop shells are explicitly deferred until post-M2. |
 
 ---

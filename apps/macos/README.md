@@ -6,6 +6,12 @@ The reference client and the first shipping shell (Milestone 1, issue #13). A
 genuine `SwiftUI` + `AppKit` app — no webview chrome, no Electron — over the
 `passband-core` engine through its generated UniFFI Swift bindings.
 
+## Try a tangent
+
+This is a local demo with sample conversations. The people in them are not online, and the demo Hub does not verify messages. You can try this without an account or another person.
+
+After you [run the app](#build-and-run), open `general`. Imagine a reply has grown into a club of its own. Open the Command Deck with Command-K, choose `carve`, select a reply rather than the opening message, and give the topic a name. Choose Preview. Which other replies would go with it? Stop there if you only want to look. Approving changes the local demo.
+
 ## Build and run
 
 Needs Xcode 27.2+, macOS 26+, Apple silicon, and a Rust toolchain with the

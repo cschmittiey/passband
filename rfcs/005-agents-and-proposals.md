@@ -11,6 +11,8 @@ Discord bots require bespoke slash-command plumbing, intent flags, brittle webho
 - An agent can be a quiet lurker, a helpful participant, a thread curator, a board crystallizer, a moderator, or a full space admin — governed by the exact same capability system as human accounts.
 - We do **NOT** reinvent an LLM runtime or multi-provider billing platform inside `passband-hub`. Instead, Passband provides a **clean, minimal protocol surface + standard MCP / OpenAI / Anthropic / OAuth bridge** so users can plug in their existing Claude, Codex/OpenAI, local Ollama/vLLM, or stateful personal agent (e.g. Hermes) in seconds.
 
+**Design rationale (informative).** A first-class identity makes an agent accountable for its own actions. It does not entitle the agent to an audience. Consider a quiet room: a requested summary with links back to the speakers helps a returning member; generating chatter to make the room look busy misrepresents the community. A signature identifies the signing principal. It cannot establish whether someone used a writing assistant before signing.
+
 ## 2. Agent Identity & Transparency
 
 As defined in RFC 002 §2.3, every Agent account has a `PrincipalId` whose signed identity document declares:
