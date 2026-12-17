@@ -57,12 +57,15 @@ gates:
    Target-specific dependency tables (`[target.'cfg(...)'.dev-dependencies]`)
    are not classified yet, so the gate **fails closed** on any `[target...]`
    table in either manifest rather than letting a native-only entry hide from
-   the checks above. A mirrored dev-dependency must match native core's
-   effective `default-features` as well as its features, and when an ordinary
-   `browser/core` dependency covers a native dev-dependency, that dependency
-   must enable every feature (and default features) the dev entry requires,
-   because native feature unification does not reach the separate browser
-   manifest.
+   the checks above. A mirrored dev-dependency compares its *effective*
+   `default-features`, unified with any ordinary entry for the same package on
+   each side (Cargo enables defaults when either entry leaves them on). When an
+   ordinary `browser/core` dependency covers a native dev-dependency, that
+   dependency must enable every feature (and default features) the dev entry
+   requires, because native feature unification does not reach the separate
+   browser manifest. Dotted dependency fields (`name.package`,
+   `name.version`, `name.default-features`, `name.features`, ...) parse to the
+   same per-dependency shape in both parser paths.
 4. **The lockfile is committed and pinned.** `browser/Cargo.lock` must exist
    and `cargo metadata --locked` must resolve it.
 
@@ -275,11 +278,46 @@ def _bracket_balance(text: str) -> int:
     return depth
 
 
+def _split_dotted_key(raw: str) -> list[str]:
+    """Split a TOML key on dots outside quoted segments (`"a.b".c` -> a.b, c)."""
+    parts: list[str] = []
+    for part in _split_top_level(raw, "."):
+        part = part.strip()
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in {'"', "'"}:
+            part = part[1:-1]
+        parts.append(part)
+    return parts
+
+
+def _parse_dep_value(rest: str):
+    """Scalar, array or inline-table value for a dotted dependency field."""
+    rest = rest.strip()
+    if rest.startswith("{") and rest.endswith("}"):
+        return _parse_inline_table(rest)
+    if rest in {"true", "false"}:
+        return rest == "true"
+    return _parse_scalar(rest)
+
+
+def _assign_nested(table: dict, fields: list[str], value) -> None:
+    node = table
+    for field in fields[:-1]:
+        child = node.get(field)
+        if not isinstance(child, dict):
+            child = {}
+            node[field] = child
+        node = child
+    node[fields[-1]] = value
+
+
 def parse_manifest_fallback(text: str) -> dict:
     """Line-oriented parser for Python 3.9: `[dependencies]` + `[dev-dependencies]`.
 
     Handles shorthand `name = "1.2"`, inline tables (including `package = ...`
-    and multi-item `features = [...]`), `name.workspace = true`, subtables
+    and multi-item `features = [...]`), dotted dependency fields
+    (`name.version = "1.0"`, `name.package = "real"`, `name.workspace = true`,
+    `name.default-features = false`, `name.features = [...]`) merged into the
+    same per-dependency shape `tomllib` produces, subtables
     `[dev-dependencies.name]`, and arrays that span lines. Any `[target...]`
     header is recorded in `target_tables` so the gate can fail closed on it.
     """
@@ -300,10 +338,7 @@ def parse_manifest_fallback(text: str) -> dict:
             continue
         if line.startswith("[") and line.endswith("]"):
             header = line[1:-1].strip()
-            parts = [
-                part.strip().strip('"').strip("'")
-                for part in _split_top_level(header, ".")
-            ]
+            parts = _split_dotted_key(header)
             if parts and parts[0] == "target":
                 target_tables.add(".".join(parts[:3]) if len(parts) >= 3 else ".".join(parts))
                 section_kind = None
@@ -319,29 +354,35 @@ def parse_manifest_fallback(text: str) -> dict:
             continue
         if section_kind is None or "=" not in line:
             continue
-        key, _, rest = line.partition("=")
-        key = key.strip().strip('"').strip("'")
+        raw_key, _, rest = line.partition("=")
         rest = rest.strip()
         # Join a multi-line array/inline table until brackets balance.
         while _bracket_balance(rest) > 0 and idx < len(lines):
             rest = rest + " " + _strip_comment(lines[idx]).strip()
             idx += 1
-        dotted = None
-        if "." in key:
-            key, _, dotted = key.partition(".")
-            key = key.strip().strip('"').strip("'")
-            dotted = dotted.strip().strip('"').strip("'")
+        key_parts = _split_dotted_key(raw_key)
+        if not key_parts or not key_parts[0]:
+            continue
+        dep_name = key_parts[0]
+        dotted_fields = [part for part in key_parts[1:] if part]
 
         if section_dep is not None:
-            if dotted == "workspace" and rest in {"true", "false"}:
-                result[section_kind].setdefault(section_dep, {})["workspace"] = rest == "true"
+            spec = result[section_kind].setdefault(section_dep, {})
+            if not isinstance(spec, dict):
+                spec = {}
+                result[section_kind][section_dep] = spec
+            if dotted_fields:
+                _assign_nested(spec, [dep_name] + dotted_fields, _parse_dep_value(rest))
             else:
-                result[section_kind].setdefault(section_dep, {})[key] = _parse_scalar(rest)
+                spec[dep_name] = _parse_dep_value(rest)
             continue
 
-        dep_name = key
-        if dotted == "workspace" and rest in {"true", "false"}:
-            result[section_kind][dep_name] = {"workspace": rest == "true"}
+        if dotted_fields:
+            spec = result[section_kind].setdefault(dep_name, {})
+            if not isinstance(spec, dict):
+                spec = {}
+                result[section_kind][dep_name] = spec
+            _assign_nested(spec, dotted_fields, _parse_dep_value(rest))
             continue
         if rest.startswith("{") and rest.endswith("}"):
             result[section_kind][dep_name] = _parse_inline_table(rest)
@@ -528,6 +569,16 @@ def effective_default_features(spec: dict) -> bool:
     """Cargo semantics: absent `default-features` means default features on."""
     value = spec.get("default-features", spec.get("default_features"))
     return True if value is None else bool(value)
+
+
+def unified_default_features(ordinary_spec: dict | None, dev_spec: dict | None) -> bool:
+    """Effective default features across ordinary + dev entries for one package.
+
+    Cargo unifies features per package within one build; defaults are enabled
+    if any present entry leaves them on. A missing side is not an entry.
+    """
+    specs = [spec for spec in (ordinary_spec, dev_spec) if spec is not None]
+    return any(effective_default_features(spec) for spec in specs)
 
 
 def main() -> int:
@@ -727,7 +778,9 @@ def main() -> int:
             continue
 
         # Mirrored dev-dependency: exact key, effective package, version and
-        # features must match native core's dev entry.
+        # features must match native core's dev entry. Effective default
+        # features are compared separately below, taking the ordinary entry
+        # on each side into account (Cargo unifies them).
         if browser_dev_spec is not None:
             native_pkg = effective_package(name, native_spec)
             browser_pkg = effective_package(name, browser_dev_spec)
@@ -754,14 +807,20 @@ def main() -> int:
                         f"{native_spec.get('features', [])} vs browser "
                         f"{browser_dev_spec.get('features', [])}"
                     )
-                if effective_default_features(native_spec) != effective_default_features(
-                    browser_dev_spec
-                ):
-                    fail(
-                        f"dev-dependencies {name} default-features drift: native "
-                        f"{effective_default_features(native_spec)} vs browser "
-                        f"{effective_default_features(browser_dev_spec)}"
-                    )
+            # Cargo unifies default features across a package's ordinary and
+            # dev entries, so compare the effective result on each side rather
+            # than the dev entry alone.
+            native_defaults = unified_default_features(
+                native_manifest["dependencies"].get(name), native_spec
+            )
+            browser_defaults = unified_default_features(
+                browser_manifest["dependencies"].get(name), browser_dev_spec
+            )
+            if name not in ALLOWED_DIFFS and native_defaults != browser_defaults:
+                fail(
+                    f"dev-dependencies {name} default-features drift: native "
+                    f"{native_defaults} vs browser {browser_defaults}"
+                )
             continue
 
         # Not in browser dev-deps: an ordinary browser dependency already
@@ -802,9 +861,11 @@ def main() -> int:
                         f"browser {browser_spec.get('features', [])})"
                     )
                 if (
-                    effective_default_features(native_spec)
-                    or effective_default_features(native_manifest["dependencies"].get(name, {}))
-                ) and not effective_default_features(browser_spec):
+                    unified_default_features(
+                        native_manifest["dependencies"].get(name), native_spec
+                    )
+                    and not effective_default_features(browser_spec)
+                ):
                     fail(
                         f"dev-dependencies {name} requires default features "
                         "(native unification enables them) but browser/core's "

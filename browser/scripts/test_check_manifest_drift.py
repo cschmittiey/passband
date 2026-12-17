@@ -637,6 +637,108 @@ fn uses_native_only_crates() {
             "requires default features",
         )
 
+    def test_mirrored_dev_dependency_default_features_include_ordinary_unification(self) -> None:
+        """Cargo unifies ordinary+dev defaults; mirrored dev entries alone are not enough."""
+        shared_engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+
+        def manifests(native_ordinary: str, native_dev: str, browser_ordinary: str, browser_dev: str) -> dict[str, str]:
+            native = NATIVE_MANIFEST.replace(
+                'getrandom = "0.3"',
+                native_ordinary + '\ngetrandom = "0.3"',
+            ).replace(
+                'tempfile = "3.27.0"',
+                native_dev + '\ntempfile = "3.27.0"',
+            )
+            browser = BROWSER_CORE_MANIFEST.replace(
+                'getrandom = { version = "0.3", features = ["wasm_js"] }',
+                browser_ordinary
+                + '\ngetrandom = { version = "0.3", features = ["wasm_js"] }',
+            ) + "\n[dev-dependencies]\n" + browser_dev + "\n"
+            return {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": shared_engine,
+                "browser/core/Cargo.toml": browser,
+            }
+
+        # Native ordinary entry leaves defaults on while its dev entry disables
+        # them; browser disables them on both. Native enables `default`.
+        write_fixture(
+            self.root,
+            manifests(
+                'fake-widgets = { version = "1.0" }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+            ),
+        )
+        self.assert_fails(self.root, "fake-widgets", "default-features drift")
+
+        # Reverse mismatch: native disables defaults on both; browser's ordinary
+        # entry leaves them on even though its dev entry disables them.
+        write_fixture(
+            self.root,
+            manifests(
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0" }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+            ),
+        )
+        self.assert_fails(self.root, "fake-widgets", "default-features drift")
+
+        # Passing after: both sides unify to defaults off.
+        write_fixture(
+            self.root,
+            manifests(
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+                'fake-widgets = { version = "1.0", default-features = false }',
+            ),
+        )
+        self.assert_passes(self.root)
+
+    def test_dotted_dev_dependency_alias_package_drift_fails_in_both_parsers(self) -> None:
+        """`widgetkit.package = ...` dotted syntax must be parsed like tomllib."""
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nwidgetkit.package = "real-widgets"\nwidgetkit.version = "1.0"',
+        )
+        browser = browser_with_dev(
+            'widgetkit.package = "real-widgets"\nwidgetkit.version = "1.0"\n'
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = widgetkit::demo();",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser,
+            },
+        )
+        self.assert_passes(self.root)
+
+        # Same alias key pointing at a different package is alias drift.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'widgetkit.package = "real-widgets"',
+            'widgetkit.package = "other-widgets"',
+        )
+        self.assert_fails(
+            self.root,
+            "widgetkit",
+            "package drifts",
+            "real-widgets",
+            "other-widgets",
+        )
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 
@@ -668,6 +770,28 @@ fn uses_native_only_crates() {
             '\n[dev-dependencies.otherkit]\npackage = "other-widgets"\nversion = "2.0"\n',
         )
         browser = browser_with_dev('widgetkit = { package = "real-widgets", version = "1.0" }\n')
+        for label, text in (("native", native), ("browser", browser)):
+            with self.subTest(manifest=label):
+                self.assertEqual(
+                    checker_module.parse_manifest_fallback(text),
+                    checker_module.parse_manifest_tomllib(text),
+                )
+
+    @unittest.skipIf(not HAS_TOMLIB, "tomllib requires Python 3.11+")
+    def test_dotted_fields_parse_identically_in_both_parsers(self) -> None:
+        native = NATIVE_MANIFEST.replace(
+            'passband-dag.workspace = true\npassband-sdk-handler.workspace = true',
+            'passband-dag.workspace = true\npassband-sdk-handler.workspace = true\n'
+            'topkit.package = "real-topkit"\ntopkit.version = "1.0"\n'
+            'topkit.default-features = false\ntopkit.features = ["a", "b"]',
+        ).replace(
+            'tempfile = "3.27.0"',
+            'tempfile = "3.27.0"\nwidgetkit.package = "real-widgets"\n'
+            'widgetkit.version = "1.0"\nwidgetkit.features = [\n  "x",\n  "y",\n]',
+        )
+        browser = browser_with_dev(
+            'widgetkit.package = "real-widgets"\nwidgetkit.version = "1.0"\n'
+        )
         for label, text in (("native", native), ("browser", browser)):
             with self.subTest(manifest=label):
                 self.assertEqual(
