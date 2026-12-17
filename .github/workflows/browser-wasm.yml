@@ -1,0 +1,82 @@
+name: browser-wasm
+
+# Browser reader gates (#89, #14).
+#
+# The root `ci` workflow's `cargo` jobs point at the root workspace, which
+# deliberately excludes `browser/` (it is a standalone workspace with its own
+# locked dependencies: rusqlite 0.42 + `ffi-sqlite-wasm-rs`, sqlite-wasm-rs
+# 0.6.3, sqlite-wasm-vfs 0.3). This workflow runs the browser workspace's
+# checks, including the real-Chromium persistence harness against the sealed
+# Tier 1 fixture.
+#
+# It exists as its own file rather than a `ci.yml` job because #89's scope is
+# the new browser workspace, its scripts/tests, docs/browser-storage.md and a
+# dedicated browser workflow — existing workflows are not edited.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'browser/**'
+      - 'crates/passband-core/src/**'
+      - 'crates/passband-core/Cargo.toml'
+      - 'crates/passband-dag/src/**'
+      - 'crates/passband-proto/src/**'
+      - 'crates/passband-hub/testdata/tier1/**'
+      - '.github/workflows/browser-wasm.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'browser/**'
+      - 'crates/passband-core/src/**'
+      - 'crates/passband-core/Cargo.toml'
+      - 'crates/passband-dag/src/**'
+      - 'crates/passband-proto/src/**'
+      - 'crates/passband-hub/testdata/tier1/**'
+      - '.github/workflows/browser-wasm.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: browser-wasm-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  browser-wasm:
+    name: browser workspace + Chromium harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy, llvm-tools
+      - name: Install wasm-bindgen-cli 0.2.130 (matches browser/Cargo.lock)
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Put ~/.cargo/bin on PATH for the gate scripts
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Fruitless if a test fails to compile; prebuilt binaries keep the job
+      # well under the 30-minute cap. The runner caches them between runs.
+      - name: Install Node dependencies for the harness
+        working-directory: browser/tests
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@1.61.1
+          npx playwright install chromium
+      - name: Install Chrome shared libraries (Ubuntu)
+        working-directory: browser/tests
+        run: sudo npx playwright install-deps chromium
+      - name: Browser workspace gates + Chromium harness
+        env:
+          PASSBAND_PLAYWRIGHT: ${{ github.workspace }}/browser/tests/node_modules/playwright
+        run: bash browser/scripts/check.sh
+      - name: Reviewer evidence (export surface + wasm size)
+        run: |
+          python3 browser/scripts/check-exports.py \
+            browser/tests/page/pkg browser/tests/page/test-pkg
+          ls -l browser/tests/page/pkg/passband_browser_bg.wasm
+          gzip -9 -c browser/tests/page/pkg/passband_browser_bg.wasm | wc -c

@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Passband browser reader — harness (#89)</title>
+<!--
+  Chromium harness page for browser/tests/run.mjs.
+
+  OPFS sync-access handles exist only in a dedicated worker in a secure
+  context, so the page spawns one `reader-worker.js` and relays its result to
+  `window.__done` / `window.__result` / `window.__error` where the runner reads
+  it. Query parameters:
+
+    artifact  reader | test   which wasm-bindgen output the worker imports
+                              (pkg/ = default read-only build, test-pkg/ =
+                              --features test-ingest harness build)
+    phase     worker phase name (see reader-worker.js)
+    db        OPFS database file name
+    pool      OPFS pool directory (one per database family)
+    capacity  pool slot count
+    plus phase-specific keys: sort, node, q, space, epoch, seq, nonceA, nonceB
+-->
+<script type="module">
+  window.__done = false;
+  window.__result = null;
+  window.__error = null;
+
+  const query = new URLSearchParams(location.search);
+  const artifact = query.get('artifact') || 'test';
+  const pkgPath =
+    artifact === 'reader' ? './pkg/passband_browser.js' : './test-pkg/passband_browser.js';
+  const payload = {};
+  for (const key of ['sort', 'node', 'q', 'space', 'epoch', 'seq', 'nonceA', 'nonceB']) {
+    if (query.has(key)) {
+      const value = query.get(key);
+      payload[key] = ['epoch', 'seq'].includes(key) ? Number(value) : value;
+    }
+  }
+
+  const worker = new Worker('./reader-worker.js', { type: 'module' });
+  worker.onmessage = (event) => {
+    window.__result = event.data.result;
+    window.__error = event.data.error;
+    window.__done = true;
+  };
+  worker.onerror = (event) => {
+    window.__error = `worker: ${event.message || event}`;
+    window.__done = true;
+  };
+  worker.postMessage({
+    artifact: pkgPath,
+    phase: query.get('phase') || 'read.open',
+    db: query.get('db') || 'pb89.db',
+    poolDir: query.get('pool') || '.pb89-pool',
+    capacity: Number(query.get('capacity') || '16'),
+    payload,
+  });
+</script>

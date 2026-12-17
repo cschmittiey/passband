@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Enforces the read-only export surface of the browser reader (#89, #14).
+
+The default `passband_browser` artifact is what `apps/web` (#14) ships. Its
+generated `.d.ts` must export ONLY the read-only surface:
+
+    class Reader      list_board_posts, get_thread, search, free
+    function install_opfs
+    function open_space
+    function list_board_posts, get_thread, search   (the #14 free-function names)
+    (wasm-bindgen's own init/Sync exports)
+
+No authoring, no write, no outbox, no naming-op, no test hook. This script
+fails when a name outside the allow-list appears, and when a required name is
+missing — so a feature-gated hook leaking into the default build is caught in
+CI rather than by review.
+
+Usage: python3 browser/scripts/check-exports.py <reader-dir> [<test-dir>]
+  <reader-dir>  directory holding passband_browser.d.ts for the default build
+  <test-dir>    optional directory holding passband_browser.d.ts for the
+                `test-ingest` build; when given, the test hooks must be
+                present there and absent from the reader.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+READER_FUNCTIONS = {
+    "install_opfs",
+    "open_space",
+    "list_board_posts",
+    "get_thread",
+    "search",
+}
+READER_METHODS = {"list_board_posts", "get_thread", "search", "free"}
+REQUIRED_FUNCTIONS = {"install_opfs", "open_space"}
+REQUIRED_METHODS = {"list_board_posts", "get_thread", "search"}
+# wasm-bindgen boilerplate that is always present.
+INIT_EXPORTS = {"initSync", "__wbg_init", "InitInput", "InitOutput", "SyncInitInput"}
+TEST_HOOKS = {
+    "test_journal_mode",
+    "test_ingest_fixture",
+    "test_core_timeline",
+    "test_atomically_rollback",
+    "test_cursor",
+    "test_register_space",
+    "test_outbox_enqueue",
+    "test_outbox",
+}
+
+FUNCTION_RE = re.compile(r"^export function ([A-Za-z0-9_]+)\s*\(")
+CLASS_RE = re.compile(r"^export class ([A-Za-z0-9_]+)")
+METHOD_RE = re.compile(r"^\s+([A-Za-z0-9_]+)\s*\(")
+
+
+def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
+    """Returns ({class: methods}, top-level functions)."""
+    classes: dict[str, set[str]] = {}
+    functions: set[str] = set()
+    current: str | None = None
+    for line in path.read_text().splitlines():
+        m = FUNCTION_RE.match(line)
+        if m:
+            functions.add(m.group(1))
+            current = None
+            continue
+        m = CLASS_RE.match(line)
+        if m:
+            current = m.group(1)
+            classes.setdefault(current, set())
+            continue
+        if current is not None:
+            if line.startswith("}"):
+                current = None
+                continue
+            m = METHOD_RE.match(line)
+            if m and m.group(1) not in {"private", "constructor"}:
+                classes[current].add(m.group(1))
+    return classes, functions
+
+
+def fail(message: str) -> int:
+    print(f"FAIL  {message}", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    reader_dir = Path(sys.argv[1])
+    test_dir = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+    failures = 0
+
+    reader = reader_dir / "passband_browser.d.ts"
+    if not reader.is_file():
+        return fail(f"missing {reader}")
+
+    classes, functions = parse_dts(reader)
+    if set(classes) != {"Reader"}:
+        failures += fail(f"reader exports classes {sorted(classes)}, expected only Reader")
+        return 1
+
+    methods = classes["Reader"]
+    unknown_methods = methods - READER_METHODS
+    if unknown_methods:
+        failures += fail(f"Reader exposes non-reader methods: {sorted(unknown_methods)}")
+    missing_methods = REQUIRED_METHODS - methods
+    if missing_methods:
+        failures += fail(f"Reader is missing read methods: {sorted(missing_methods)}")
+
+    expected_functions = READER_FUNCTIONS | {"initSync", "__wbg_init"}
+    unknown_functions = functions - expected_functions
+    if unknown_functions:
+        failures += fail(f"reader exports unexpected functions: {sorted(unknown_functions)}")
+    missing_functions = REQUIRED_FUNCTIONS - functions
+    if missing_functions:
+        failures += fail(f"reader is missing required functions: {sorted(missing_functions)}")
+
+    leaked_hooks = (functions | methods) & TEST_HOOKS
+    if leaked_hooks:
+        failures += fail(f"test hooks leaked into the default reader: {sorted(leaked_hooks)}")
+
+    # Any stray export type (other than wasm-bindgen's init types) is a surface
+    # change worth failing on.
+    for line in reader.read_text().splitlines():
+        m = re.match(r"^export (?:type|interface|const|enum) ([A-Za-z0-9_]+)", line)
+        if m and m.group(1) not in INIT_EXPORTS:
+            failures += fail(f"unexpected reader export: {m.group(0)}")
+
+    # Textual guard on the generated JS too: no `test_*` binding anywhere.
+    js = reader_dir / "passband_browser.js"
+    if js.is_file():
+        leaked = sorted(set(re.findall(r"\btest_[a-z_]+", js.read_text())))
+        leaked = [name for name in leaked if name in TEST_HOOKS]
+        if leaked:
+            failures += fail(f"test hooks present in reader JS: {leaked}")
+
+    if test_dir is not None:
+        test_dts = test_dir / "passband_browser.d.ts"
+        if not test_dts.is_file():
+            failures += fail(f"missing {test_dts}")
+        else:
+            _, test_functions = parse_dts(test_dts)
+            missing = TEST_HOOKS - test_functions
+            if missing:
+                failures += fail(f"test-ingest build is missing hooks: {sorted(missing)}")
+
+    if failures:
+        return 1
+    print(
+        "ok    reader surface is read-only: functions{"
+        + ", ".join(sorted(functions & READER_FUNCTIONS))
+        + "} + Reader{"
+        + ", ".join(sorted(methods - {"free"}))
+        + "}"
+    )
+    if test_dir is not None:
+        print(f"ok    test-ingest separate: {len(TEST_HOOKS)} hooks present only there")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

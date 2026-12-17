@@ -1,0 +1,10 @@
+# Generated browser artifacts (wasm-bindgen output, fixture JSON, build dirs)
+/tests/page/pkg/
+/tests/page/test-pkg/
+/tests/page/fixture.json
+/.build/
+
+# Harness node_modules (CI installs Playwright; local runs may symlink)
+/tests/node_modules/
+/tests/package.json
+/tests/package-lock.json
