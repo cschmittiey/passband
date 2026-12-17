@@ -101,7 +101,7 @@ impl Moderation {
 /// rather than failing the read, or one malicious labeler could break a board.
 /// The result is a `Result` only so a caller can inspect *why* a label was
 /// dropped while still rendering.
-// r[impl req-rdr-06+2]
+// r[impl req-rdr-06+3]
 #[must_use]
 pub fn resolve(labels: &[SignedLabel], devices: &dyn DeviceResolver, now_ms: i64) -> Moderation {
     let (moderation, _dropped) = resolve_with_denials(labels, devices, now_ms);

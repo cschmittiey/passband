@@ -353,9 +353,11 @@ impl<'b, C> Decode<'b, C> for BoardEntry {
 ///
 /// `next` is present exactly when more entries exist, so hydrating `n` posts
 /// costs `ceil(n / MAX_PAGE_POSTS)` page requests and never one request per post
-/// (`REQ-RDR-01`). `evidence` names one `(principal, head)` per distinct author
-/// among `entries`, so the per-author term is paid once and shared across every
-/// page and every reader behind the same cache.
+/// (`REQ-RDR-01`). `evidence` names one `(principal, head)` per distinct signer
+/// among the served entries' authors and the labelers of the labels embedded in
+/// those entries, so the per-signer term is paid once and shared across every
+/// page and every reader behind the same cache. A signer who both authored an
+/// entry and labelled one on the same page appears once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardPage {
     /// The Space this page belongs to.
@@ -373,7 +375,8 @@ pub struct BoardPage {
     pub topics: Vec<TopicIndex>,
     /// This page's entries.
     pub entries: Vec<BoardEntry>,
-    /// References to the evidence for `entries`' authors.
+    /// References to the evidence for `entries`' authors and the labelers of
+    /// the labels embedded in `entries`.
     pub evidence: Vec<EvidenceRef>,
     /// `policy_seq` the labels were resolved against.
     pub policy_seq: u64,
@@ -446,6 +449,12 @@ impl<'b, C> Decode<'b, C> for BoardPage {
 /// reply cannot unbound the response; `replies` is an ordinary bounded page, so a
 /// long thread pages exactly like a board. A permalink that resolves to a purged
 /// node still returns its ancestors and its position (`REQ-RDR-05`).
+///
+/// `evidence` is the union a reader needs for the whole permalink result: the
+/// target's author, every ancestor's author, every served reply author, and the
+/// labelers of labels embedded in `ancestors` and `replies`. The target's author
+/// is named even when that author signed no ancestor or reply, which is what
+/// makes a cold permalink verifiable without a board scan (`REQ-RDR-02`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadView {
     /// The node the permalink named.
@@ -454,6 +463,9 @@ pub struct ThreadView {
     pub ancestors: Vec<BoardEntry>,
     /// First page of replies.
     pub replies: BoardPage,
+    /// References to the evidence for the target, its ancestors, its served
+    /// replies, and the labels embedded in those entries.
+    pub evidence: Vec<EvidenceRef>,
 }
 
 impl<C> Encode<C> for ThreadView {
@@ -462,24 +474,27 @@ impl<C> Encode<C> for ThreadView {
         e: &mut Encoder<W>,
         _ctx: &mut C,
     ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        e.array(3)?;
+        e.array(4)?;
         e.encode(self.root)?;
         e.encode(&self.ancestors)?;
         e.encode(&self.replies)?;
+        e.encode(&self.evidence)?;
         Ok(())
     }
 }
 
 impl<'b, C> Decode<'b, C> for ThreadView {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        expect_array(d, 3)?;
+        expect_array(d, 4)?;
         let root = d.decode()?;
         let ancestors = d.decode()?;
         let replies = d.decode()?;
+        let evidence = d.decode()?;
         Ok(Self {
             root,
             ancestors,
             replies,
+            evidence,
         })
     }
 }
@@ -691,6 +706,11 @@ impl<'b, C> Decode<'b, C> for BoardPolicy {
 /// with `neg` withdrawing and expiry dropping (`REQ-RDR-06`). `entries` is a
 /// tagged list so a label carries the Space `seq` it was sequenced at, which is
 /// what makes `after=` an exact resume point rather than a timestamp comparison.
+///
+/// `evidence` names one `(labeler, head_log_seq)` per distinct labeler in
+/// `entries` — for a delta, only the signers of records newer than `after` — so
+/// a guest verifies independent labelers from HTTP responses alone without a
+/// board scan (`REQ-RDR-02`, `REQ-RDR-06`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelFeed {
     /// The Space whose labels these are.
@@ -699,6 +719,8 @@ pub struct LabelFeed {
     pub seq: u64,
     /// Labels sequenced after the requested `after`, in ascending `seq`.
     pub entries: Vec<SequencedLabel>,
+    /// References to the evidence for the labelers of `entries`.
+    pub evidence: Vec<EvidenceRef>,
 }
 
 /// One label plus the Space `seq` it was sequenced at.
@@ -738,24 +760,27 @@ impl<C> Encode<C> for LabelFeed {
         e: &mut Encoder<W>,
         _ctx: &mut C,
     ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        e.array(3)?;
+        e.array(4)?;
         e.encode(self.space)?;
         e.u64(self.seq)?;
         e.encode(&self.entries)?;
+        e.encode(&self.evidence)?;
         Ok(())
     }
 }
 
 impl<'b, C> Decode<'b, C> for LabelFeed {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        expect_array(d, 3)?;
+        expect_array(d, 4)?;
         let space = d.decode()?;
         let seq = d.u64()?;
         let entries = d.decode()?;
+        let evidence = d.decode()?;
         Ok(Self {
             space,
             seq,
             entries,
+            evidence,
         })
     }
 }

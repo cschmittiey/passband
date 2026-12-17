@@ -188,7 +188,7 @@ mod tests {
         );
     }
 
-    // r[verify req-rdr-06+2]
+    // r[verify req-rdr-06+3]
     #[test]
     fn board_policy_roundtrips_with_its_governance_chain() {
         // The policy document carries its own chain evidence (`PolicyChainEntry`),
@@ -240,6 +240,106 @@ mod tests {
         assert!(
             canonical_decode::<BoardPolicy>(&old_shape).is_err(),
             "a policy without the chain must not decode"
+        );
+    }
+
+    // r[verify req-rdr-02+2]
+    #[test]
+    fn thread_view_and_label_feed_roundtrip_with_evidence() {
+        // A thread carries its own `evidence` union (target, ancestors, replies)
+        // and a label feed carries its labelers' references; both shapes must
+        // round-trip canonically, and the pre-#169 arities must be refused so a
+        // reader can never accept a response that could not name its signers.
+        let entry = BoardEntry {
+            node: NodeId([1; 32]),
+            wire_node: vec![0x82, 0xa0, 0xa0],
+            home_topic: TopicId::from_bytes([
+                0x01, 0x9A, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01,
+            ]),
+            payload_state: PayloadState::Present,
+            labels: Vec::new(),
+            advisory_reply_count: None,
+        };
+        let page = BoardPage {
+            space: SpaceId([2; 32]),
+            epoch: 1,
+            seq: 7,
+            topic: None,
+            next: None,
+            topics: Vec::new(),
+            entries: vec![entry.clone()],
+            evidence: vec![EvidenceRef {
+                principal: PrincipalId([3; 32]),
+                head_log_seq: 4,
+            }],
+            policy_seq: 7,
+            labels_seq: 7,
+        };
+        let thread = ThreadView {
+            root: NodeId([1; 32]),
+            ancestors: vec![entry],
+            replies: page,
+            evidence: vec![
+                EvidenceRef {
+                    principal: PrincipalId([3; 32]),
+                    head_log_seq: 4,
+                },
+                EvidenceRef {
+                    principal: PrincipalId([4; 32]),
+                    head_log_seq: 2,
+                },
+            ],
+        };
+        let encoded = canonical_cbor(&thread);
+        assert_eq!(encoded[0], 0x84, "ThreadView is a 4-element array");
+        assert_eq!(
+            canonical_decode::<ThreadView>(&encoded).expect("decode"),
+            thread,
+            "the thread and its evidence union survive a canonical round trip"
+        );
+        // The pre-#169 3-element thread shape (no evidence) is refused.
+        let old_thread = {
+            let mut e = Encoder::new(Vec::new());
+            e.array(3).unwrap();
+            e.encode(thread.root).unwrap();
+            e.encode(&thread.ancestors).unwrap();
+            e.encode(&thread.replies).unwrap();
+            e.into_writer()
+        };
+        assert!(
+            canonical_decode::<ThreadView>(&old_thread).is_err(),
+            "a thread without top-level evidence must not decode"
+        );
+
+        let feed = LabelFeed {
+            space: SpaceId([2; 32]),
+            seq: 9,
+            entries: Vec::new(),
+            evidence: vec![EvidenceRef {
+                principal: PrincipalId([5; 32]),
+                head_log_seq: 3,
+            }],
+        };
+        let encoded = canonical_cbor(&feed);
+        assert_eq!(encoded[0], 0x84, "LabelFeed is a 4-element array");
+        assert_eq!(
+            canonical_decode::<LabelFeed>(&encoded).expect("decode"),
+            feed,
+            "the label feed and its evidence survive a canonical round trip"
+        );
+        // The pre-#169 3-element feed shape (no evidence) is refused.
+        let old_feed = {
+            let mut e = Encoder::new(Vec::new());
+            e.array(3).unwrap();
+            e.encode(feed.space).unwrap();
+            e.u64(feed.seq).unwrap();
+            e.encode(&feed.entries).unwrap();
+            e.into_writer()
+        };
+        assert!(
+            canonical_decode::<LabelFeed>(&old_feed).is_err(),
+            "a label feed without evidence must not decode"
         );
     }
 }

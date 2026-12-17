@@ -24,8 +24,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use passband_dag::SpaceState;
 use passband_proto::{
     BoardEntry, BoardPage, BoardPolicy, EvidenceRef, GovernanceApproval, LabelTarget,
-    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, NodeId, PayloadState, PolicyAuthority, ReaderCursor,
-    SignedLabel, SpaceId, SpaceVisibility, ThreadView, TopicId, TopicIndex, canonical_decode,
+    MAX_PAGE_POSTS, MAX_THREAD_DEPTH, NodeId, PayloadState, PolicyAuthority, PrincipalId,
+    ReaderCursor, SignedLabel, SpaceId, SpaceVisibility, ThreadView, TopicId, TopicIndex,
+    canonical_decode,
 };
 
 use crate::store::{
@@ -184,7 +185,7 @@ impl Reader {
     ///
     /// # Errors
     /// As [`Self::public_space`], plus [`ReaderError::BadRequest`].
-    // r[impl req-rdr-01]
+    // r[impl req-rdr-01+2]
     // r[impl req-rdr-04]
     // r[impl req-rdr-08]
     pub async fn board_page(
@@ -210,7 +211,7 @@ impl Reader {
     ///
     /// # Errors
     /// As [`Self::board_page`].
-    // r[impl req-rdr-05]
+    // r[impl req-rdr-05+2]
     // r[impl req-rdr-04]
     pub async fn thread(
         &self,
@@ -269,17 +270,41 @@ impl Reader {
                 query.limit.saturating_add(1),
             )
             .await?;
-        // The ancestors are not a page, so their own authors need evidence too.
-        // `build_page` truncates the over-fetched reply rows first and computes
-        // their evidence from the rows it actually serves (REQ-RDR-01: one
-        // reference per distinct author among `entries`), then adds these.
-        let reply_page = self
-            .build_page(space, &state, query, replies, &entries)
-            .await?;
+        // The evidence a permalink needs is the union over the whole result:
+        // the target's own author (`REQ-RDR-02` — the target need not sign any
+        // ancestor or reply), the ancestors' authors and label signers, and the
+        // reply page's served evidence. One key-log-heads statement serves the
+        // whole union, so this is per signer, never per post or per label.
+        let target_author = self
+            .store
+            .entry_row(space, node)
+            .await?
+            .map(|row| row.author);
+        let ancestor_authors: Vec<PrincipalId> = entries.iter().map(|row| row.author).collect();
+        let ancestors = self.decorate(space, entries, &state).await?;
+        // The reply page's own `evidence` names only signers its served reply
+        // rows need (their authors and embedded label signers); the thread-level
+        // `evidence` below is the union over target, ancestors, and replies.
+        let reply_page = self.build_page(space, &state, query, replies).await?;
+        let mut principals = ancestor_authors;
+        for entry in &ancestors {
+            principals.extend(entry.labels.iter().map(|label| label.labeler));
+        }
+        principals.extend(
+            reply_page
+                .evidence
+                .iter()
+                .map(|reference| reference.principal),
+        );
+        if let Some(author) = target_author {
+            principals.push(author);
+        }
+        let evidence = self.evidence_for_principals(&principals).await?;
         Ok(ThreadView {
             root: node,
-            ancestors: self.decorate(space, entries, &state).await?,
+            ancestors,
             replies: reply_page,
+            evidence,
         })
     }
 
@@ -378,7 +403,7 @@ impl Reader {
     /// # Errors
     /// [`ReaderError::NotFound`] for an unknown principal, or a head this Hub does
     /// not hold.
-    // r[impl req-rdr-02]
+    // r[impl req-rdr-02+2]
     pub async fn evidence(
         &self,
         principal: passband_proto::PrincipalId,
@@ -398,9 +423,14 @@ impl Reader {
 
     /// The label feed for a public Space (`REQ-RDR-06`, `REQ-RDR-09`).
     ///
+    /// `evidence` names one `(labeler, head_log_seq)` per distinct labeler in
+    /// the returned `entries` — for a delta, only the records newer than
+    /// `after` — so an independent labeler is verifiable from HTTP alone
+    /// (`REQ-RDR-02`).
+    ///
     /// # Errors
     /// As [`Self::public_space`].
-    // r[impl req-rdr-06+2]
+    // r[impl req-rdr-06+3]
     pub async fn labels(
         &self,
         space: SpaceId,
@@ -408,10 +438,13 @@ impl Reader {
     ) -> Result<passband_proto::LabelFeed, ReaderError> {
         self.public_space(space).await?;
         let (seq, entries) = self.store.label_feed(space, after).await?;
+        let labelers: Vec<PrincipalId> = entries.iter().map(|entry| entry.label.labeler).collect();
+        let evidence = self.evidence_for_principals(&labelers).await?;
         Ok(passband_proto::LabelFeed {
             space,
             seq,
             entries,
+            evidence,
         })
     }
 
@@ -436,7 +469,7 @@ impl Reader {
     /// # Errors
     /// As [`Self::public_space`], or [`ReaderError::NotFound`] for a Space with no
     /// governance head.
-    // r[impl req-rdr-06+2]
+    // r[impl req-rdr-06+3]
     pub async fn policy(&self, space: SpaceId) -> Result<BoardPolicy, ReaderError> {
         self.public_space(space).await?;
         let head = self
@@ -470,7 +503,7 @@ impl Reader {
     /// detached approvals, and the key-log heads of every signer it is checked
     /// against (the node's author and each approval's steward), so a guest
     /// verifies the chain the way it verifies a board page (`REQ-RDR-06`).
-    // r[impl req-rdr-06+2]
+    // r[impl req-rdr-06+3]
     async fn policy_chain(
         &self,
         chain: &[GovernanceChainNode],
@@ -569,12 +602,12 @@ impl Reader {
                 query.limit.saturating_add(1),
             )
             .await?;
-        self.build_page(space, state, query, rows, &[]).await
+        self.build_page(space, state, query, rows).await
     }
 
     /// Truncates an over-fetched row set into a page, computes the page's
-    /// authorship evidence from the rows it actually **serves**, and decorates
-    /// them.
+    /// evidence from the rows it actually **serves** (authors and the labelers
+    /// of labels embedded in those entries), and decorates them.
     ///
     /// Split out because a thread's reply page is drawn from a descendant set
     /// rather than a topic's members but is otherwise an ordinary page: same
@@ -582,16 +615,21 @@ impl Reader {
     ///
     /// Evidence is computed **after** truncation. The extra row exists only to
     /// answer "is there another page"; an author who appears solely on that
-    /// unserved row must not appear in `evidence`, because RFC 008 defines it as
-    /// one reference per distinct author among the returned `entries`, and a
-    /// reader would otherwise pay a key-log request for an author it never sees.
+    /// unserved row must not appear in `evidence`, because a reader would
+    /// otherwise pay a key-log request for an author it never sees. One
+    /// key-log-heads statement serves the whole set, so the labelers add at
+    /// most one reference each, never one per label.
+    ///
+    /// A `BoardPage` and a thread's reply page name only the signers they
+    /// serve: their entries' authors and the labelers of labels embedded in
+    /// those entries. The thread's top-level `evidence` is the union over the
+    /// target, ancestors, and replies (`REQ-RDR-02`).
     async fn build_page(
         &self,
         space: SpaceId,
         state: &SpaceState,
         query: &PageQuery,
         mut rows: Vec<EntryBytes>,
-        extra_evidence_entries: &[EntryBytes],
     ) -> Result<BoardPage, ReaderError> {
         let more = rows.len() > query.limit as usize;
         rows.truncate(query.limit as usize);
@@ -601,14 +639,15 @@ impl Reader {
         } else {
             None
         };
-        // Served rows first, then any extra entries the caller needs evidence for
-        // (a thread's ancestors), deduplicated by `distinct_authors`.
-        let mut evidence = self.authorship(&rows).await?;
-        for reference in self.authorship(extra_evidence_entries).await? {
-            if !evidence.contains(&reference) {
-                evidence.push(reference);
-            }
+        let mut principals: Vec<PrincipalId> = rows.iter().map(|row| row.author).collect();
+        let entries = self.decorate(space, rows, state).await?;
+        // Labelers of labels actually embedded in the served entries: the
+        // independent-labeler term that `REQ-RDR-02` requires to be
+        // discoverable without a board scan.
+        for entry in &entries {
+            principals.extend(entry.labels.iter().map(|label| label.labeler));
         }
+        let evidence = self.evidence_for_principals(&principals).await?;
         let cursor = self.store.space_cursor(space).await?;
         Ok(BoardPage {
             space,
@@ -620,7 +659,7 @@ impl Reader {
             topic: query.topic,
             next,
             topics: Vec::new(),
-            entries: self.decorate(space, rows, state).await?,
+            entries,
             evidence,
             policy_seq: cursor.seq,
             labels_seq: cursor.seq,
@@ -673,23 +712,31 @@ impl Reader {
             .collect::<Vec<_>>())
     }
 
-    /// One `(principal, head_log_seq)` per distinct author among `entries`: the
-    /// `d` in `ceil(n / limit) + 2 + d` (`REQ-RDR-01`, `REQ-RDR-02`).
+    /// One `(principal, head_log_seq)` per distinct principal among
+    /// `principals`, at that principal's current key-log head. Used for every
+    /// evidence set the Tier 1 responses name: entry authors, embedded label
+    /// signers, the permalink target's author, and the label feed's labelers
+    /// (`REQ-RDR-01`, `REQ-RDR-02`, `REQ-RDR-06`).
     ///
-    /// One statement serves every distinct author on the page, because a key-log
-    /// head is per author and never per post — the cost term `REQ-RDR-01` forbids
-    /// is the one that scales with posts, not the one that scales with authors.
-    async fn authorship(&self, entries: &[EntryBytes]) -> Result<Vec<EvidenceRef>, ReaderError> {
-        let principals: Vec<passband_proto::PrincipalId> =
-            entries.iter().map(|entry| entry.author).collect();
-        let heads = self.store.key_log_heads(&principals).await?;
-        let mut pairs: Vec<(passband_proto::PrincipalId, u64)> = Vec::new();
+    /// One statement serves the whole set, because a key-log head is per
+    /// principal and never per post or per label — the cost term
+    /// `REQ-RDR-01` forbids is the one that scales with posts or labels, not
+    /// the one that scales with distinct signers. `head_log_seq` is read from
+    /// the store per read, so a rotation or new `DeviceCertIssue` is named on
+    /// the first response after it happens (`REQ-RDR-09`); no relationship
+    /// between `device_seq` and the head is assumed.
+    async fn evidence_for_principals(
+        &self,
+        principals: &[PrincipalId],
+    ) -> Result<Vec<EvidenceRef>, ReaderError> {
+        let heads = self.store.key_log_heads(principals).await?;
+        let mut pairs: Vec<(PrincipalId, u64)> = Vec::new();
         for principal in principals {
-            if pairs.iter().any(|(existing, _)| *existing == principal) {
+            if pairs.iter().any(|(existing, _)| existing == principal) {
                 continue;
             }
-            if let Some(head) = heads.get(&principal).copied() {
-                pairs.push((principal, head));
+            if let Some(head) = heads.get(principal).copied() {
+                pairs.push((*principal, head));
             }
         }
         Ok(distinct_authors(&pairs)
