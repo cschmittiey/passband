@@ -21,7 +21,7 @@ pub mod state;
 pub use carve::{CarveClosure, CarvePlan, closure, preview, solve};
 pub use ops::{PostTarget, create_topic, move_run, name, new_topic_id, post, rename, unname};
 pub use ownership::{Ownership, OwnershipDefect, Resolution, is_top_level, resolve};
-pub use replay::{ReplayReport, replay};
+pub use replay::{ReplayReport, apply_one, deterministic_order, replay};
 pub use restore::{
     RestoreLedgerRow, RestorePlan, RestorePlanError, RestoreRequest, RestoreRun, capture_removed,
     plan_restore, verify_restored,

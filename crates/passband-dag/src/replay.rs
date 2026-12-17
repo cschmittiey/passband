@@ -21,6 +21,11 @@ use crate::state::{OpContext, SpaceState};
 pub struct ReplayReport {
     /// Op ids applied to the state, in the order they were applied.
     pub applied: Vec<[u8; 32]>,
+    /// Op ids whose effect was already present in the state (a same-slug
+    /// `Rename`, an `Unname` of an already-dissolved topic, a duplicate
+    /// `CreateTopic`/`Name`), so replay changed nothing for them. Distinct from
+    /// `skipped`: these are permanently settled, not waiting for a missing node.
+    pub unchanged: Vec<[u8; 32]>,
     /// Op ids skipped because the state no longer satisfies §3.4 for them (or
     /// because replaying them would duplicate work already present).
     pub skipped: Vec<[u8; 32]>,
@@ -57,23 +62,52 @@ pub fn replay(
             continue;
         }
         let ctx = OpContext::new(op.actor, op.authored_at_ms);
-        match apply(space, op, ctx) {
+        match apply_step(space, op, ctx) {
             Ok(true) => {
                 report.applied.push(op_id);
                 if let Some(proposal) = op.proposal_ref {
                     report.proposals.insert(op_id, proposal);
                 }
             },
-            Ok(false) => {},
+            Ok(false) => report.unchanged.push(op_id),
             Err(_) => report.skipped.push(op_id),
         }
     }
     Ok(report)
 }
 
+/// Applies one verified op to `space` using the op's own actor and clock.
+///
+/// `Ok(true)` means the state changed; `Ok(false)` means it already matched
+/// the op's postcondition (an idempotent replay or a legitimately effect-free
+/// op such as renaming a topic to the slug it already has); `Err` carries the
+/// typed [`RefusalCode`] the live operation would have refused with.
+///
+/// Exposed so a storage layer that applies a naming log incrementally can run
+/// the exact same single-op transition `replay` runs, in whatever order it
+/// determines, without a second implementation.
+///
+/// # Errors
+/// The refusal code of the pure operation (`UnknownNode`, `UnknownTopic`,
+/// `DuplicateSlug`, `WholeTopic`, ...).
+pub fn apply_one(space: &mut SpaceState, op: &SignedNamingOp) -> Result<bool, RefusalCode> {
+    // A refusal must leave `space` byte-identical (`REQ-DAG-08`), and each
+    // operation checks everything before mutating; still, probing on a clone is
+    // what makes that a property of this function, not of each op.
+    let mut probe = space.clone();
+    let ctx = OpContext::new(op.actor, op.authored_at_ms);
+    let changed = apply_step(&mut probe, op, ctx)?;
+    *space = probe;
+    Ok(changed)
+}
+
 /// Applies one op. `Ok(false)` means the state already matched its
 /// postcondition, which is what makes replaying a log idempotent.
-fn apply(space: &mut SpaceState, op: &SignedNamingOp, ctx: OpContext) -> Result<bool, RefusalCode> {
+fn apply_step(
+    space: &mut SpaceState,
+    op: &SignedNamingOp,
+    ctx: OpContext,
+) -> Result<bool, RefusalCode> {
     match &op.op {
         NamingOpKind::CreateTopic {
             topic_id,
@@ -128,9 +162,13 @@ fn apply(space: &mut SpaceState, op: &SignedNamingOp, ctx: OpContext) -> Result<
     }
 }
 
-/// Deterministic order: `prev_op_id` edges first, then `authored_at_ms`, then
-/// `op_id` (RFC 001 §3.6).
-fn deterministic_order(ops_log: &[SignedNamingOp]) -> Vec<usize> {
+/// The deterministic replay order (RFC 001 §3.6) of `ops_log`, as indices.
+///
+/// `prev_op_id` causal edges first, then `(authored_at_ms, op_id)`. Exposed so
+/// storage layers that replay incrementally can place a newly-arrived op at its
+/// canonical position instead of at its arrival position.
+#[must_use]
+pub fn deterministic_order(ops_log: &[SignedNamingOp]) -> Vec<usize> {
     let mut positions: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     for (index, op) in ops_log.iter().enumerate() {
         positions.entry(*op.op_id).or_insert(index);

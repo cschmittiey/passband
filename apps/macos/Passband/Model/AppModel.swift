@@ -892,9 +892,12 @@ final class AppModel {
     @discardableResult
     func previewCarve(space: Data? = nil) async -> CarvePreviewAnswer? {
         guard let room = space ?? selectedRoomID else { return nil }
+        // #134-4: every Preview verb is single-flight. A Dissolve preview that
+        // ran alongside a Name/Move preview (or another Dissolve) would race it
+        // and record whichever answer landed last.
+        guard !previewInFlight else { return nil }
         switch carveFlow.verb {
         case .name, .move:
-            guard !previewInFlight else { return nil }
             let request = carveRequest(room: room)
             guard !request.tops.isEmpty else { return nil }
             if request.verb == .move, request.destination == nil { return nil }
@@ -926,6 +929,8 @@ final class AppModel {
                 return nil
             }
         case .unname:
+            previewInFlight = true
+            defer { previewInFlight = false }
             return await previewDissolve(space: room)
         case .rename:
             // RFC 001 §3.3: a rename is structurally unable to alter a topic's
@@ -993,25 +998,31 @@ final class AppModel {
     /// top-level topics are refused at preview time with `TopLevelTopic` instead
     /// of showing a false dissolve plan (#134 finding 2).
     ///
-    /// #134-4: the topic/room/basis are captured before the await and the
-    /// answer is discarded if the flow's topic or the graph moved meanwhile.
+    /// #134-4: the complete request (room, verb, topic, graph basis) is
+    /// captured before the await and revalidated after it. Switching to Rename
+    /// or another verb leaves `carveFlow.topic` intact, so the verb is compared
+    /// explicitly — an answer for a Dissolve must never be recorded into a
+    /// Rename flow or write `.unname` refusals into the wrong verb.
     private func previewDissolve(space: Data) async -> CarvePreviewAnswer? {
+        guard carveFlow.verb == .unname else { return nil }
         guard let topic = carveFlow.topic ?? selection.home else { return nil }
         let basis = graphBasis(for: space)
+        func stillCurrent() -> Bool {
+            carveFlow.verb == .unname
+                && (carveFlow.topic ?? selection.home) == topic
+                && selectedRoomID == space
+                && graphBasis(for: space) == basis
+        }
         do {
             switch try await client.previewUnname(space: space, topic: topic) {
             case let .refused(refusal):
                 await coreAwaitHook?("dissolve")
-                guard (carveFlow.topic ?? selection.home) == topic,
-                      graphBasis(for: space) == basis
-                else { return nil }
+                guard stillCurrent() else { return nil }
                 carveFlow.recordDissolveRefusal(refusal, topic: topic, room: space, basis: basis)
                 return .refused(refusal)
             case let .plan(_, nodes, destinations, homes):
                 await coreAwaitHook?("dissolve")
-                guard (carveFlow.topic ?? selection.home) == topic,
-                      graphBasis(for: space) == basis
-                else { return nil }
+                guard stillCurrent() else { return nil }
                 let topics = topicsByRoom[space] ?? []
                 let slugMap = Dictionary(
                     topics.map { ($0.topicId, $0.slug) },

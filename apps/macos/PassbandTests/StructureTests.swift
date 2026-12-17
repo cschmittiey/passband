@@ -2028,4 +2028,145 @@ final class StructureTests: XCTestCase {
         )
     }
 
+    /// #134-10 (review round 5 item 2): immediate Dissolve Undo when the
+    /// dissolved topic has a carved child X that owns only the moved run.
+    /// G holds 1 -> 2 -> 3; Name T [2]; Name X [3]; Unname T; immediately Undo.
+    /// The exact inverse (Name T [2], Move [3] -> T consuming X, Name X [3])
+    /// must restore T and X with exact rows, members and partition.
+    func testDissolveUndoRestoresWhenACarvedChildIsConsumed() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let raw = try client(of: model)
+        let hub = DemoHub()
+
+        let g = TopicID.make()
+        let gRoot = try await raw.enqueueText(
+            space: room, parents: [], body: "child-consumed g root",
+            targetTopic: .newTopic(topic: g, slug: "cc-g")
+        )
+        _ = try await raw.flush(via: hub, expecting: [gRoot.nodeId])
+        _ = try await raw.applyNamingOp(
+            space: room, op: .createTopic(topic: g, root: gRoot.nodeId, slug: "cc-g")
+        )
+        let r2 = try await raw.enqueueText(
+            space: room, parents: [gRoot.nodeId], body: "cc two", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [r2.nodeId])
+        let r3 = try await raw.enqueueText(
+            space: room, parents: [r2.nodeId], body: "cc three", targetTopic: .topic(topic: g)
+        )
+        _ = try await raw.flush(via: hub, expecting: [r3.nodeId])
+
+        let t = TopicID.make()
+        let x = TopicID.make()
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: t, tops: [r2.nodeId], slug: "cc-t")
+        )
+        _ = try await raw.applyNamingOp(
+            space: room, op: .name(topic: x, tops: [r3.nodeId], slug: "cc-x")
+        )
+        await model.reloadAll()
+        let membersBefore = Set(model.rows.filter { $0.home == t || $0.home == x }.map(\.id))
+
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        _ = await model.previewCarve()
+        guard case .applied? = await model.apply(.unname) else {
+            return XCTFail("dissolving T must land")
+        }
+        let stub = try XCTUnwrap(model.departureStubs(for: room).first { $0.kind == .dissolved })
+        let undone = await model.undo(stub)
+        XCTAssertTrue(undone, "immediate Undo must restore T with its carved child X consumed")
+        let topicsAfter = try await client(of: model).topics(space: room)
+        XCTAssertTrue(
+            topicsAfter.contains { $0.topicId == t && $0.slug == "cc-t" },
+            "T restored with exact id and slug"
+        )
+        XCTAssertTrue(
+            topicsAfter.contains { $0.topicId == x && $0.slug == "cc-x" },
+            "X recreated with exact id and slug"
+        )
+        XCTAssertEqual(model.rows.first { $0.id == r2.nodeId }?.home, t)
+        XCTAssertEqual(model.rows.first { $0.id == r3.nodeId }?.home, x)
+        XCTAssertEqual(
+            Set(model.rows.filter { $0.home == t || $0.home == x }.map(\.id)),
+            membersBefore,
+            "exact membership restored"
+        )
+    }
+
+    /// #134-4 (review round 5 item 3): Dissolve Preview is single-flight and
+    /// bound to its verb. Switching to Rename while `preview_unname` is
+    /// suspended must discard the Dissolve answer rather than record a
+    /// `previewedVerb = .unname` into a Rename flow, and an overlapping
+    /// Dissolve preview while one is in flight must be ignored.
+    func testDissolvePreviewIsSingleFlightAndBoundToItsVerb() async throws {
+        let model = try await modelWithTopics()
+        let room = try roomID(of: model)
+        let origin = try XCTUnwrap(try XCTUnwrap(model.rows.first { $0.parents.isEmpty }).home)
+
+        // Carve #t out of rows[1] so there is something dissolvable.
+        model.toggleSelectionMode()
+        let tip = model.rows[1]
+        _ = await model.select(tip)
+        model.carveFlow.slug = "tangent"
+        _ = await model.previewCarve()
+        guard case let .applied(minted, _)? = await model.apply(.name, slug: "tangent") else {
+            return XCTFail("carve must land")
+        }
+        let t = try XCTUnwrap(minted)
+
+        // Start Dissolve Preview, then switch to Rename while preview_unname is
+        // suspended. The Dissolve answer must be discarded.
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        var verbHook = 0
+        model.coreAwaitHook = { event in
+            guard event == "dissolve", verbHook == 0 else { return }
+            verbHook += 1
+            model.carveFlow.verb = .rename
+        }
+        let stale = await model.previewCarve()
+        model.coreAwaitHook = nil
+        XCTAssertEqual(verbHook, 1, "the verb switch happened during the dissolve await")
+        XCTAssertNil(stale, "a dissolve answer must be discarded after switching to Rename")
+        XCTAssertNil(model.carveFlow.dissolve, "no dissolve preview may land in a Rename flow")
+        XCTAssertNotEqual(
+            model.carveFlow.previewedVerb, .unname,
+            "Rename flow must not carry .unname as its previewed verb"
+        )
+        XCTAssertFalse(model.canCommitCarve)
+
+        // A rename with a valid slug must still be usable (not blocked by a
+        // stray .unname previewedVerb).
+        model.carveFlow.slug = "tangent-renamed"
+        let renameCheck = await model.slugCheck(room)
+        XCTAssertTrue(
+            model.carveFlow.canRename(renameCheck),
+            "Rename must stay possible after a discarded Dissolve preview"
+        )
+
+        // Overlapping Dissolve previews: the second call while the first is in
+        // flight must be ignored (isCarveInFlight stays true for the first).
+        model.carveFlow.verb = .unname
+        model.carveFlow.topic = t
+        XCTAssertFalse(model.isCarveInFlight)
+        var overlapHook = 0
+        model.coreAwaitHook = { event in
+            guard event == "dissolve", overlapHook == 0 else { return }
+            overlapHook += 1
+            XCTAssertTrue(model.isCarveInFlight, "in-flight Dissolve must gate the UI")
+            let second = await model.previewCarve()
+            XCTAssertNil(second, "a second Dissolve preview during an in-flight one is refused")
+        }
+        guard case .plan? = await model.previewCarve() else {
+            model.coreAwaitHook = nil
+            return XCTFail("the first Dissolve preview must still land")
+        }
+        model.coreAwaitHook = nil
+        XCTAssertEqual(overlapHook, 1)
+        let dissolve = try XCTUnwrap(model.carveFlow.dissolve)
+        XCTAssertEqual(dissolve.destinations, [origin])
+    }
+
 }

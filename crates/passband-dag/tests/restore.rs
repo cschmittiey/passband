@@ -924,3 +924,60 @@ fn outgoing_provenance_with_inherited_destination_seat_uses_fallback_and_is_exac
     assert_eq!(resolve(&dissolved).home.get(&nid(2)), Some(&general));
     assert_eq!(resolve(&dissolved).home.get(&nid(3)), Some(&general));
 }
+
+// #134-10 (review round 5 item 2): immediate Dissolve Undo when the dissolved
+// topic has a carved child X that owns only the moved run.  Top-level G holds
+// 1 -> 2 -> 3; Name T [2]; Name X [3]; Unname T; immediately Undo.  The exact
+// legal inverse is Name T [2], Move [3] -> T (consuming carved X), then Name X
+// [3] (recreating X with the same id, slug, anchor and ledger provenance).
+#[test]
+fn dissolved_topic_with_a_consumed_carved_child_restores_immediately() {
+    let (mut space, general) = seeded();
+    reply(&mut space, 2, &[1], general, 1_100);
+    reply(&mut space, 3, &[2], general, 1_200);
+    let t = tid(7);
+    let x = tid(9);
+    name(&mut space, &[nid(2)], "t", LensKind::Stream, opctx(), t).expect("name t");
+    name(&mut space, &[nid(3)], "x", LensKind::Stream, opctx(), x).expect("name x");
+    assert_eq!(
+        space.topics[&x].origins.iter().copied().collect::<Vec<_>>(),
+        vec![nid(3)]
+    );
+    let before = space.clone();
+
+    unname(&mut space, t).expect("dissolve t");
+    let request = capture_removed(&before, &space, t).expect("capture dissolved T");
+    assert!(
+        request
+            .ledger
+            .iter()
+            .any(|row| row.run_root == nid(3) && row.from_topic == t && row.to_topic == x),
+        "outgoing T -> X provenance captured: {:?}",
+        request.ledger
+    );
+
+    let plan = plan_restore(&space, &request)
+        .expect("immediate Undo must plan an exact inverse even when X is consumed");
+    assert_legal_ops(&plan.ops);
+    let after = apply_plan(&space, &plan.ops);
+    assert_invariants(&after);
+    assert_eq!(
+        after.topics, before.topics,
+        "exact topic rows restored, including X"
+    );
+    assert_eq!(
+        resolve(&after),
+        resolve(&before),
+        "exact partition restored"
+    );
+    for row in &before.move_ledger {
+        let got = after
+            .ledger_entry(&row.run_root)
+            .expect("restored ledger row");
+        assert_eq!(got.from_topic, row.from_topic, "run {:?}", row.run_root);
+        assert_eq!(got.to_topic, row.to_topic, "run {:?}", row.run_root);
+        assert_eq!(got.from_seat, row.from_seat, "run {:?}", row.run_root);
+        assert_eq!(got.to_seat, row.to_seat, "run {:?}", row.run_root);
+    }
+    assert_eq!(after.merge_homes, before.merge_homes);
+}

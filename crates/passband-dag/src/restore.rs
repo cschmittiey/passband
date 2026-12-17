@@ -367,6 +367,37 @@ fn verified_with_provenance(
                 },
             ]);
         }
+        // Direct route through the restored topic: `Move r -> T` records the
+        // row with `from_topic = T` (or drops a stale one when it consumes the
+        // carved source), then `Move r -> Y` puts it back — except when that
+        // first Move consumes Y itself (Y is a carved topic holding only this
+        // run, e.g. `Name T [2]`, `Name X [3]`, `Unname T`).  In that case the
+        // exact legal inverse recreates Y with `Name Y [r]`: same id, slug,
+        // lens and `original_origin`, which restores Y's row and identity.
+        if let Some(y) = before.topics.get(&row.to_topic) {
+            candidates.push(vec![
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: request.topic_id,
+                },
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: row.to_topic,
+                },
+            ]);
+            candidates.push(vec![
+                NamingOpKind::Move {
+                    tops: tops.to_vec(),
+                    dest_topic: request.topic_id,
+                },
+                NamingOpKind::Name {
+                    topic_id: row.to_topic,
+                    tops: tops.to_vec(),
+                    slug: y.slug.clone(),
+                    default_lens: y.default_lens,
+                },
+            ]);
+        }
         // Apply the first repair sequence that reproduces that exact row.
         let mut repaired: Option<(SpaceState, Vec<NamingOpKind>)> = None;
         for candidate in candidates {

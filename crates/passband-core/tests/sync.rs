@@ -137,6 +137,89 @@ fn replaying_the_same_log_twice_changes_nothing() {
     );
 }
 
+/// #134-5 review round 5 item 1: the reviewer's same-slug repro through the
+/// real sync path. Create G with slug `g`; Rename G -> `g` (accepted,
+/// effect-free); Rename G -> `general` (applies); then another sync batch
+/// retries pending ops. The older effect-free Rename must NOT re-run against
+/// `general` and flip the slug back to `g`, and no unrelated local op may fail
+/// `Corrupt` afterwards.
+#[test]
+fn a_settled_effect_free_rename_does_not_time_travel_through_apply_log() {
+    use passband_proto::{LensKind, NamingOpKind};
+
+    let mut cache = cache();
+    let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
+    let root_id = common::id(&root);
+    let topic_id = topic(0x77);
+
+    // Batch 1: the root node and a CreateTopic with slug `g`.
+    let mut first = FrameLog::new(SPACE);
+    first.push(Frame::Node(root.clone()));
+    first.push(Frame::NamingOp(common::naming_op(
+        None,
+        1_100,
+        NamingOpKind::CreateTopic {
+            topic_id,
+            root: root_id,
+            slug: "g".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    )));
+    apply_log(&mut cache, &first).expect("create G");
+    assert_eq!(
+        cache.layer2(SPACE).expect("layer2").topics[&topic_id].slug,
+        "g"
+    );
+
+    // Batch 2: Rename G -> `g` (effect-free), then Rename G -> `general`.
+    let mut second = FrameLog::new(SPACE);
+    second.push(Frame::NamingOp(common::naming_op(
+        None,
+        1_200,
+        NamingOpKind::Rename {
+            topic_id,
+            slug: "g".to_owned(),
+        },
+    )));
+    second.push(Frame::NamingOp(common::naming_op(
+        None,
+        1_300,
+        NamingOpKind::Rename {
+            topic_id,
+            slug: "general".to_owned(),
+        },
+    )));
+    apply_log(&mut cache, &second).expect("same-slug + general");
+    assert_eq!(
+        cache.layer2(SPACE).expect("layer2").topics[&topic_id].slug,
+        "general",
+        "the later rename wins"
+    );
+    assert_eq!(
+        cache.unapplied_op_count(SPACE).expect("count"),
+        0,
+        "the effect-free Rename must settle, not stay pending for a retry"
+    );
+
+    // Batch 3: another sync batch that carries a fresh op. The retry path runs
+    // after the batch; it must leave the slug at `general`, never flip it back
+    // to `g` by replaying the older effect-free Rename.
+    let mut third = FrameLog::new(SPACE);
+    third.push(Frame::NamingOp(common::naming_op(
+        None,
+        1_400,
+        NamingOpKind::Rename {
+            topic_id,
+            slug: "general-two".to_owned(),
+        },
+    )));
+    apply_log(&mut cache, &third).expect("later rename still applies");
+    assert_eq!(
+        cache.layer2(SPACE).expect("layer2").topics[&topic_id].slug,
+        "general-two"
+    );
+}
+
 #[test]
 fn causal_order_rescues_a_batch_that_arrives_child_first() {
     // A transport delivers by `seq`, but two authors' frames interleave, so a

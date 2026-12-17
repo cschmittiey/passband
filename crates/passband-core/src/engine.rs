@@ -2488,4 +2488,162 @@ mod tests {
             "now H is dissolved, so t_root falls back to G through its parent"
         );
     }
+
+    /// #134-5 (review round 5 item 1): a same-slug `Rename` is legitimately
+    /// effect-free and settles immediately. A later `Rename` changes the slug;
+    /// a sync retry pass must NOT re-run the older effect-free op against the
+    /// new slug and flip it back.
+    #[test]
+    fn a_same_slug_rename_settles_and_cannot_time_travel_on_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let g = topic(0x10);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        core.cache_mut().ingest_node(&g_root).expect("root");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: g,
+                root: g_root_id,
+                slug: "g".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("create g");
+
+        // Rename G to the slug it already has: accepted, effect-free.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: g,
+                slug: "g".to_owned(),
+            },
+        )
+        .expect("same-slug rename is accepted");
+        assert_eq!(
+            core.cache().unapplied_op_count(SPACE).expect("count"),
+            0,
+            "an effect-free op must not stay waiting forever"
+        );
+
+        // Then rename it to a genuinely different slug.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: g,
+                slug: "general".to_owned(),
+            },
+        )
+        .expect("rename to general");
+        assert_eq!(
+            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
+            "general"
+        );
+
+        // A sync retry pass (the sync path calls this whenever it sees an op it
+        // considers pending) must leave the slug at `general`, not flip it
+        // back to `g` by re-running the old effect-free op.
+        let _ = core.cache_mut().retry_unapplied_ops(SPACE).expect("retry");
+        assert_eq!(
+            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
+            "general",
+            "the older same-slug Rename must never replay after the later Rename"
+        );
+        // And a subsequent unrelated local op must not fail `Corrupt` from a
+        // stale baseline either.
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::Rename {
+                topic_id: g,
+                slug: "general-two".to_owned(),
+            },
+        )
+        .expect("subsequent rename commits");
+        assert_eq!(
+            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
+            "general-two"
+        );
+    }
+
+    /// #134-5 (review round 5 item 1): an older valid op delivered AFTER a newer
+    /// one must still apply in deterministic log order (RFC 001 §3.6), not at
+    /// arrival order. Rename G -> `a` (authored earlier) arrives after Rename
+    /// G -> `a-final` (authored later, causally later) has already applied.
+    #[test]
+    fn an_older_op_delivered_late_applies_in_deterministic_log_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("core.sqlite");
+        let mut core = fresh_core(&db);
+        let g = topic(0x10);
+        let g_root = node(Vec::new(), 1, 1_000);
+        let g_root_id = node_id(&g_root.envelope);
+        core.cache_mut().ingest_node(&g_root).expect("root");
+        core.apply_naming_op(
+            SPACE,
+            NamingOpKind::CreateTopic {
+                topic_id: g,
+                root: g_root_id,
+                slug: "g".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )
+        .expect("create g");
+
+        // Build two signed ops as two peers racing from the same causal head:
+        // the earlier-authored rename and the later-authored rename both chain
+        // onto CreateTopic, so deterministic order is `(authored_at_ms, op_id)`.
+        let create_head = core.cache().snapshot(SPACE).expect("snapshot").naming_ops;
+        let create_op: passband_proto::SignedNamingOp =
+            passband_proto::canonical_decode(&create_head[0].1).expect("create body");
+        let mut earlier = passband_proto::SignedNamingOp {
+            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
+            space_id: SPACE,
+            actor: PrincipalId([0x44; 32]),
+            device_seq: 1,
+            prev_op_id: Some(minicbor::bytes::ByteArray::from(*create_op.op_id)),
+            authored_at_ms: 2_000,
+            op: NamingOpKind::Rename {
+                topic_id: g,
+                slug: "a".to_owned(),
+            },
+            proposal_ref: None,
+            signature: Signature::Ed25519([0xAB; 64]),
+        };
+        earlier.op_id = minicbor::bytes::ByteArray::from(earlier.compute_op_id());
+        let mut later = passband_proto::SignedNamingOp {
+            op_id: minicbor::bytes::ByteArray::from([0u8; 32]),
+            space_id: SPACE,
+            actor: PrincipalId([0x44; 32]),
+            device_seq: 1,
+            prev_op_id: Some(minicbor::bytes::ByteArray::from(*create_op.op_id)),
+            authored_at_ms: 3_000,
+            op: NamingOpKind::Rename {
+                topic_id: g,
+                slug: "a-final".to_owned(),
+            },
+            proposal_ref: None,
+            signature: Signature::Ed25519([0xAB; 64]),
+        };
+        later.op_id = minicbor::bytes::ByteArray::from(later.compute_op_id());
+
+        // The newer-authored op arrives and applies first.
+        core.cache_mut().ingest_naming_op(&later).expect("later op");
+        assert_eq!(
+            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
+            "a-final"
+        );
+        // The older-authored op arrives late. Deterministic log order replays
+        // it BEFORE `later` (same head, earlier authored_at_ms), so the final
+        // state is still `a-final`, never `a`.
+        core.cache_mut()
+            .ingest_naming_op(&earlier)
+            .expect("earlier op");
+        assert_eq!(
+            core.cache().space_state(SPACE).expect("state").topics[&g].slug,
+            "a-final",
+            "deterministic replay order keeps the later authored rename as the final slug"
+        );
+    }
 }
