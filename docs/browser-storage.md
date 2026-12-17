@@ -1,14 +1,17 @@
 # Browser storage for the shared reader core (#89)
 
-**Status: spike complete, implementation blocked on a workspace dependency
-realignment.** This document records the storage decision, the evidence behind
-it, and the exact remaining work. `#89` stays open.
+**Status: implemented in a standalone browser workspace.** The same
+`crates/passband-core/src/lib.rs` source now compiles for
+`wasm32-unknown-unknown` against SQLite-on-wasm, and a read-only `#14`
+`wasm-bindgen` surface runs in real Chromium against the sealed Tier 1
+fixture. `#89` stays open until its PR lands; `#14` stays blocked until then.
 
-Why this exists: `apps/web` (M1-14, #14) needs the same reader the native shells
-use — the timeline, a thread's ancestors, search, and the durable outbox — but it
-runs in a browser, where the bundled SQLite that `passband-core` links on
-macOS/iOS/Android cannot be compiled. The work is therefore a second storage
-backend behind the cache's existing queries, not a `#[wasm_bindgen]` wrapper.
+Why this exists: `apps/web` (M1-14, #14) needs the same reader the native
+shells use — the timeline, a thread's ancestors, search, and the durable
+outbox — but it runs in a browser, where the bundled SQLite that
+`passband-core` links on macOS/iOS/Android cannot be compiled. The work is
+therefore a browser build of the cache core behind its existing queries, not
+a `#[wasm_bindgen]` wrapper over a different storage engine.
 
 ## The constraint, measured
 
@@ -56,27 +59,19 @@ on wasm that path is a file in OPFS.
 ## What was proved, not assumed
 
 Everything below was executed here, against `wasm32-unknown-unknown` and in real
-Chromium (`chrome-headless-shell` 1255 via Playwright). The reproducible harness
-lives in `spikes/wasm-reader-probe/`.
+Chromium (`chrome-headless-shell` via Playwright). The reproducible harness
+lives in `browser/tests/` and the earlier spike remains in
+`spikes/wasm-reader-probe/` as the storage-decision record.
 
 * `rusqlite` 0.42 + `ffi-sqlite-wasm-rs` compiles for `wasm32-unknown-unknown`.
   It needs `AR=llvm-ar` from `rustup component add llvm-tools`: Apple `ar` writes
   an empty archive for wasm objects (`ranlib: warning: archive member ... not a
   mach-o file`, 96-byte archive), so the link fails on every `sqlite3_*` symbol.
+  (`browser/scripts/build.sh` finds the toolchain's `llvm-ar` and sets it.)
 * The consuming crate must also enable `sqlite-wasm-rs`'s `wasm-bindgen`
   feature, which supplies the host hooks (`..._host_sleep`, `_random`,
   `_epoch_timestamp_in_ms`, `_fill_entropy`, `_localtime`) that are otherwise
   undefined symbols.
-* In Chromium, the cache's schema subset and its real statements run against
-  OPFS: `CREATE VIRTUAL TABLE ... USING fts5`,
-  `snippet(nodes_fts, 2, '<b>', '</b>', '…', 12)`, `bm25(nodes_fts)` ordering,
-  both savepoint spellings the cache uses (`savepoint()`+`commit()`, and
-  `SAVEPOINT … / RELEASE … / ROLLBACK TO …; RELEASE …`), `optional()`,
-  `INSERT OR IGNORE` into `outbox` with a duplicate nonce ignored, and drain in
-  `ORDER BY ord`. A real page navigation (persistent profile, same origin) then
-  returned the same rows, the same FTS index, the same outbox order, and the
-  same ranked hits — including a payload written inside a released savepoint and
-  an FTS row a rolled-back savepoint had deleted.
 * OPFS sync-access handles require a **dedicated worker** in a secure context.
   Installing on the main thread fails: "OPFS sync access handles require a
   supported dedicated worker in a secure context".
@@ -86,71 +81,153 @@ lives in `spikes/wasm-reader-probe/`.
 `PRAGMA journal_mode = WAL` **silently degrades to `delete`** on the OPFS VFS
 (shared-memory WAL is unsupported there). `SpaceCache::init` ignores the pragma's
 return value, so nothing breaks — but a browser build must not claim WAL
-durability. The probe reports and asserts `delete` on wasm; native still reports
-`wal`, unchanged.
+durability. The harness reports and asserts `delete` on wasm with the pragma's
+own answer; native still reports `wal`, unchanged.
 
-## Why the implementation is blocked
+## Why the workspace is standalone
 
-Adopting (3) inside the workspace is currently impossible for a Cargo reason, not
-a design one:
+Adopting (3) inside the root workspace is a Cargo dependency conflict, not a
+design one:
 
 ```
 openmls 0.9.2 ──> openmls_sqlite_storage 0.3.0 ──> rusqlite 0.37 ──> libsqlite3-sys 0.35
                                                                     links = "sqlite3"
-passband-core (wanted) ──> rusqlite 0.42 ──> libsqlite3-sys 0.40    links = "sqlite3"
+passband-core (wanted) ──> rusqlite 0.41+ ──> libsqlite3-sys 0.40   links = "sqlite3"
 ```
 
 Cargo permits **one** package per `links` value in a resolve graph, and the
 resolver considers all targets, so `[target.'cfg(...)'.dependencies]` does not
-dodge it — verified with a minimal two-target crate, which fails identically.
-`openmls_sqlite_storage` is an *optional* openmls dependency but is still
-resolved into `Cargo.lock`, which is enough to trip the constraint.
+dodge it. `openmls_sqlite_storage` is an *optional* openmls dependency but is
+still resolved into `Cargo.lock`, which is enough to trip the constraint.
 
-This is exactly what the issue anticipated ("either `sqlite-wasm-rs`
-(OPFS-backed) or IndexedDB"). Note that naming **`sqlite-wasm-rs` directly**
-does *not* conflict — it declares `links = "wsqlite3"`, a different value — which
-is why the probe builds. What cannot be added is `rusqlite`'s wasm backend, and
-that is the only option that keeps the existing queries unchanged.
+Naming **`sqlite-wasm-rs` directly** does *not* conflict — it declares
+`links = "wsqlite3"`, a different value — which is why a standalone workspace
+can name `rusqlite` 0.42 without touching the native lockfile or OpenMLS.
 
-Clearing it requires realigning openmls, which touches `passband-crypto` and
-`passband-hub` and raises those crates' MSRV:
+So `browser/` is its own workspace with its own pinned `Cargo.lock`, and
+`browser/core/Cargo.toml` sets `[lib] path = "../../crates/passband-core/src/lib.rs"`.
+That compiles the **exact** core source — every module, migration, SQL
+statement and DAG call — with two documented substitutions (`rusqlite` backend
+and `getrandom` `wasm_js`). Nothing is copied. `scripts/check-manifest-drift.py`
+fails when native core's manifest changes shape without the browser manifest
+following, and when a source copy appears under `browser/core/src/`.
 
-* `openmls_sqlite_storage` 0.4.0-rc.2 uses `rusqlite 0.41` (compatible with the
-  wasm backend's range) but needs `openmls` 0.10.0-rc.2 and rustc 1.94.
-  `crates/passband-hub` already declares `rust-version = "1.94"`; the workspace
-  floor is 1.85.
+Clearing the conflict for a future *in-tree* wasm feature would require
+realigning openmls (`openmls_sqlite_storage` 0.4.0-rc.2 uses `rusqlite 0.41` but
+needs `openmls` 0.10.0-rc.2 and rustc 1.94); that remains a maintainer
+dependency decision, not something this change smuggles in.
 
-That is a deliberate dependency decision for the maintainer, not something to
-smuggle into a `crates/passband-core` card.
+## What was implemented
 
-## What this change does
+* **`browser/core`** — `passband-core-browser`: the real core source for
+  `wasm32-unknown-unknown` (rusqlite 0.42 `ffi-sqlite-wasm-rs`, sqlite-wasm-rs
+  0.6.3 `wasm-bindgen`, getrandom 0.3 `wasm_js`, sdk-handler default features
+  off).
+* **`browser/wasm`** — `passband-browser`, the read-only `#14` surface behind
+  `wasm-bindgen`:
+  * `install_opfs(directory?, capacity?)` — awaits the OPFS `sahpool` install
+    once per dedicated worker;
+  * `open_space(path, space)` — opens a `PublicSigned` Space or refuses
+    malformed/unknown/unlisted/E2EE with one identical message (`REQ-RDR-07`);
+  * `list_board_posts(sort)`, `get_thread(node)`, `search(q)` — JSON over the
+    real `SpaceCache` (`new`/`top`/`unanswered`/`hot` sorts from
+    `ownership::resolve` + `rhythm`; the permalink's causal ancestors capped at
+    64 and its **placed** descendants; FTS5 `snippet`+`bm25`). Both the free
+    functions (the #14 contract names) and the matching `Reader` methods
+    exist and share one implementation.
+  * The default artifact exports **no** write path. A separate
+    `--features test-ingest` build adds harness hooks (fixture ingestion,
+    outbox enqueue, `atomically` rollback, `journal_mode`, visibility
+    registration); `scripts/check-exports.py` fails if any leaks into the
+    reader `.d.ts` or JS.
+* **`browser/tests/`** — the harness: the sealed Tier 1 fixture is converted
+  (`prepare-fixture.mjs`) from `crates/passband-hub/testdata/tier1/` and
+  ingested through production cache APIs. The purged post is ingested
+  header-only (`payload: null`), matching the wire a Tier 1 reader receives.
+  `run.mjs` drives real Chromium with a persistent profile so each phase is a
+  genuine reload from OPFS.
+* **`browser/scripts/`** — `build.sh` (locked release builds + `wasm-bindgen
+  --target web`), `check-manifest-drift.py`, `check-exports.py`, `check.sh`
+  (all gates), and `.github/workflows/browser-wasm.yml` to run them in CI.
 
-* `crates/passband-proto` now builds for `wasm32-unknown-unknown` (target-gated
-  `uuid` `js` randomness). `passband-dag` already did once this is in place;
-  `zstd` and `passband-sdk-handler` build as-is. Native output is unchanged
-  because the dependency is target-gated.
-* `spikes/wasm-reader-probe/` — an excluded, standalone crate plus a Chromium
-  harness that reproduces every claim above. It exercises search, both savepoint
-  branches, and the outbox. It does **not** run the timeline query or thread
-  ancestor reads: the probe schema contains `spaces`, `nodes`, `outbox`, and
-  `nodes_fts` only, and those reads need the `topics`/`naming`/`merge`/`move`
-  tables. They remain acceptance gaps (below).
+## Measured results (real Chromium, `browser/tests/run.mjs`)
 
-## Remaining acceptance gaps for #89
+`node browser/tests/run.mjs` — **116/116 checks, exit 0**, headless Chromium
+with a persistent profile:
 
-1. **Storage backend in `passband-core`.** Blocked on the openmls realignment
-   above. Then: `browser.rs` (a `wasm_bindgen` reader surface over
-   `SpaceCache`) and `wasm.rs` (OPFS install) behind a `wasm` feature.
-2. **Timeline and thread reads, unproven in a browser.** The probe never ran
-   `timeline` or `thread_ancestors`; those need the
-   `topics`/`naming`/`merge`/`move` tables and the full `nodes` query set. Proving
-   them is part of the backend work, not the spike.
-3. **`SpaceCache::journal_mode()`** — a small accessor so a shell can report what
-   durability it actually has, instead of assuming WAL.
-4. **Worker packaging.** The reader must run in a dedicated worker; #14 owns the
-   page and worker split.
-5. **HTTP contract.** Still pending (#106). The browser surface ingests
-   already-verified frames through `apply_log`; it does not fetch them, and no
-   client for the public-reader contract is invented here.
-6. **`apps/web` wiring** (#14) and its 1.5 MiB gzip budget, which the measured
-   probe — 1.29 MiB raw, 0.52 MiB gzipped — already fits.
+* `journal_mode` reports **`delete`** (not WAL); `ENABLE_FTS5` is present.
+* Ingesting the sealed fixture through `SpaceCache`: **500 nodes**, 3 naming
+  ops, timeline 500, **390 placed / 110 unplaced**, FTS 499 rows, 1 purged
+  entry header-only.
+* After reloads, the default read-only artifact serves:
+  * all four board sorts over the 390 placed posts; `new` starts at the
+    rotated post (`d8af0c42…`) and ends at the first root (`5e3ab570…`); `top`
+    starts at the most-replied placed post (`e78e5e18…`, 2 replies);
+    `unanswered` holds 2 rows; `hot` starts in the most recently active topic.
+  * topic index with slugs, leaves and raw rhythm: `general` gaps 57, `q-and-a`
+    gaps 166, `release-notes` gaps 164, all `basis: author_clamped`.
+  * a thread's causal ancestors: root0 has 0 ancestors and 57 placed
+    descendants; the purged post keeps its 29 ancestors and 137 placed
+    descendants with `payload_state: "purged"`; the unplaced merge reports
+    `placed: false`, `entry: null`, its ancestor chain capped at 64, and 0
+    placed replies (all 109 descendants are the #88 unreachable set).
+  * FTS5 search: `Merging` → the merge post with `<b>Merging</b>` snippet and
+    bm25 rank; `arithmetic` → 50 capped hits; `opener` → the three openers;
+    `identical` → only the body-bearing post (the purged one is absent);
+    `"unclosed` → an error, not empty results.
+* `Core::timeline` after reload: 500 confirmed rows in causal order, both merge
+  parents (`8bcc6209…`, `e78e5e18…`) at indices 171–172 before the merge at 173.
+* Outbox: enqueue A, duplicate A (ignored), enqueue B → 2 rows in enqueue
+  order `abab…`, `cdcd…`; the same two rows with bodies survive a reload.
+* `atomically()` over the 500th post in a 499-node database: the failed batch
+  leaves the node and cursor absent (timeline 499); the committed retry leaves
+  node + cursor `{epoch:7, seq:42}` present (timeline 500), both surviving a
+  reload.
+* Fail-closed: unlisted, E2EE, unknown and malformed Space ids all refused with
+  the same message (`space is not a public Space in this cache`).
+* Persistence failure: a 1-slot OPFS pool fails with `sqlite: unable to open
+  database file` surfaced to the caller, not swallowed.
+
+### Bundle size (#14 budget)
+
+The **default reader** wasm (read-only surface) is:
+
+* **~2.13 MB raw (~2.03 MiB)**
+* **~688–691 KB gzipped `-9` (0.66 MiB)** (moves by a few bytes between builds)
+
+inside #14's **1.5 MiB gzipped** budget. The `--features test-ingest` artifact
+is larger (≈0.74 MiB gzipped) and is harness-only; it is not shipped and is not
+a budget input. `run.mjs` asserts the reader gzip figure against the budget on
+every run.
+
+## Trust boundary with #106
+
+The browser surface **reads a cache it does not fill**. Ingestion of verified
+Tier 1 bytes is the host's job: it fetches `/v1/keylogs/{principal}/{head_log_seq}`,
+replays the key log, verifies `passband:v1:node`, checks the served
+`home_topic` against `ownership::resolve` (`REQ-RDR-04`), and only then feeds
+the cache through production code (`SpaceCache::ingest_node` /
+`ingest_naming_op` / `Core::replay`). `SpaceCache::ingest_node` trusts its
+caller's verification by design — a Hub verified nothing into the native client
+either — so signature verification must not be assumed from this adapter.
+Nothing here invents a client for the HTTP contract.
+
+## Remaining acceptance gaps for #89 / follow-ups
+
+1. **Label rendering.** `SpaceCache` has no `SignedLabel` table; the board
+   feed carries no label fields. `apps/web` (#14) must resolve verified labels
+   from `/labels` and `/policy` (layering, `neg`, expiry, blur/collapse per
+   RFC 004 §3.2) itself until a shared labels cache exists.
+2. **`SpaceCache::journal_mode()`** — a native-core accessor so any shell can
+   report the durability it actually has. Out of this card's write scope
+   (no edits to `crates/*`); the harness reads the pragma directly.
+3. **Tier 1 ingestion client** — decoding `BoardPage`/`ThreadView` and feeding
+   the cache (including a `home_topic` disagreement check) belongs to `apps/web`
+   (#14) or a shared client module, not this card.
+4. **`apps/web` wiring** (#14): page, worker split, DOM rendering, the 1.5 MiB
+   gzip budget gate on the built artifact, and the throttled 500-post
+   load/render timing.
+5. **Merge placement (#88)** — 110 of the fixture's 500 posts are unplaced
+   because the cross-topic merge anchor is not on the wire. When #88 lands,
+   `ownership::resolve` places them and this adapter needs no change: it already
+   renders only what `resolve` places and reports the defects.

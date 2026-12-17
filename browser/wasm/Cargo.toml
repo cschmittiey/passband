@@ -1,0 +1,39 @@
+# Read-only wasm-bindgen adapter over the real SpaceCache (#89, #14).
+#
+# The default build exports only the read-only #14 surface: `install_opfs`,
+# `open_space`, and `Reader::{list_board_posts, get_thread, search}`. The
+# `test-ingest` feature adds the browser test harness's write/seeding hooks
+# (fixture ingestion, outbox probes, rollback probes); it is never part of the
+# reader artifact — see scripts/check-exports.py.
+[package]
+name = "passband-browser"
+description = "wasm-bindgen reader adapter over passband-core's SpaceCache (#89)"
+license = "Apache-2.0 OR MIT"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+test-ingest = ["dep:rusqlite"]
+
+[dependencies]
+js-sys = "0.3"
+passband-core-browser = { path = "../core" }
+passband-dag = { path = "../../crates/passband-dag" }
+passband-proto = { path = "../../crates/passband-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+sqlite-wasm-vfs = { version = "0.3", features = ["sahpool"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[dependencies.rusqlite]
+version = "0.42"
+default-features = false
+features = ["ffi-sqlite-wasm-rs"]
+optional = true

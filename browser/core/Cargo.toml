@@ -1,0 +1,42 @@
+# Compiles the real client engine for wasm32-unknown-unknown.
+#
+# `[lib] path` points at `crates/passband-core/src/lib.rs` itself — not a copy —
+# so every module, SQL statement, migration and DAG call is the one the native
+# shells use. The dependency list mirrors `crates/passband-core/Cargo.toml`
+# with exactly two documented substitutions for the browser target:
+#
+#   * `rusqlite` 0.37 + `bundled` -> 0.42 + `ffi-sqlite-wasm-rs` (there is no
+#     libc to compile the C amalgamation against on wasm32-unknown-unknown);
+#   * `getrandom` gains the `wasm_js` feature (Web Crypto as the CSPRNG).
+#
+# `scripts/check-manifest-drift.py` fails when `crates/passband-core/Cargo.toml`
+# changes shape without this manifest following.
+[package]
+name = "passband-core-browser"
+description = "passband-core compiled for wasm32-unknown-unknown with the sqlite-wasm-rs backend (#89)"
+license = "Apache-2.0 OR MIT"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "passband_core"
+path = "../../crates/passband-core/src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+# Mirrors the native crate's feature name so `#[cfg(feature = "uniffi")]` in
+# lib.rs is a known feature; the UniFFI bridge is native-only and never built
+# here (there is no `uniffi` dependency).
+uniffi = []
+
+[dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+minicbor = { version = "2", features = ["std"] }
+passband-dag = { path = "../../crates/passband-dag" }
+passband-proto = { path = "../../crates/passband-proto" }
+passband-sdk-handler = { path = "../../crates/passband-sdk-handler", default-features = false }
+rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }
+sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+thiserror = "2"
+zstd = "0.13"

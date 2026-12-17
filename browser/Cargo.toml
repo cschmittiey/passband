@@ -1,0 +1,17 @@
+# Standalone browser storage workspace for the shared reader (#89).
+#
+# Deliberately its own workspace: `passband-core` links `rusqlite` with
+# `bundled`, which compiles the SQLite C amalgamation and cannot build for
+# `wasm32-unknown-unknown` (docs/browser-storage.md). `core/` compiles the
+# *same* `crates/passband-core/src/lib.rs` source against rusqlite 0.42's
+# `ffi-sqlite-wasm-rs` backend; `wasm/` is the `wasm-bindgen` adapter. Nothing
+# here is a copy of core's sources, SQL, DAG or storage semantics.
+[workspace]
+resolver = "3"
+members = ["core", "wasm"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
