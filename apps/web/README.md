@@ -38,7 +38,12 @@ Source link should resolve to the corresponding source of the deployed reader.
 ## Verification boundary
 
 The four application bindings are `open_space`, `list_board_posts`, `get_thread`,
-and `search`. The guest WASM uses the shared `passband-core` search/display helpers,
+and `search`. `list_board_posts(sort, notify)` takes an optional second
+argument: a callback that receives each verified batch as JSON while the first
+New-sorted board load is still hydrating, so the first viewport can paint before
+all 500 posts are checked. It is display-only (it gets the same projected,
+moderated rows the final snapshot returns) and is ignored for other sorts, Stream
+topics and later refreshes. The guest WASM uses the shared `passband-core` search/display helpers,
 `passband-proto` codecs, and the original public verification modules from
 `passband-crypto`. The verifier facade selects those sources without resolving
 native OpenMLS and its incompatible SQLite link dependency. The web reader has
@@ -77,3 +82,23 @@ navigation and full 500-post verification at the same throttle, the gzip body
 bytes, label schemes, and cumulative layout shift. A `Hide` contributes to the
 verified count but never to the displayed post count. CI also checks causal
 permalinks, guest visibility, label handling, and local search/sort.
+
+A final tamper phase, separate from the timing runs, proves the verifier fails
+closed. For each case the proxy passes one genuine router response to the
+fixture process, which decodes it with `passband-proto`, checks it re-encodes
+to the exact served bytes, changes one field, and returns the canonical result.
+The page must then refuse with the reason from the check that case targets:
+
+| Case | Mutation | Expected result |
+|---|---|---|
+| `entry-signature` | One byte of a board entry's node signature | Board refused (signature) |
+| `entry-node` | Entry `node` names another entry's id | Board refused (entry/envelope) |
+| `forged-hide` | A real labeler's effective label copied onto a visible post as `Hide`; the Hub resolver confirms it is refused for its signature only | Post still visible, label not listed |
+| `keylog-principal` / `keylog-head` | Key-log wrapper names another principal / head | Refused (reference mismatch) |
+| `keylog-rollback` | Last key-log entry dropped, wrapper unchanged | Refused (replayed head mismatch) |
+| `keylog-entry` | One byte of a key-log entry signature | Refused (key-log authentication) |
+| `node-substituted` | `/v1/nodes/X` serves node Y's bytes | Permalink refused (id mismatch) |
+| `node-signature` | One byte of the permalink node's signature | Permalink refused (signature) |
+
+The page exposes the refusal as `#posts[data-reason]` for diagnosis; the user
+only sees "Could not verify or load this public view."

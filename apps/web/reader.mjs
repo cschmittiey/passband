@@ -172,6 +172,8 @@ function showError(error) {
   const retry = el('p');
   retry.append(link('Reload this page', location.pathname));
   feed.append(retry);
+  // The verifier's refusal, for diagnosis. It names a check, never a secret.
+  feed.dataset.reason = String(error?.message ?? error);
   feed.dataset.state = 'error';
 }
 

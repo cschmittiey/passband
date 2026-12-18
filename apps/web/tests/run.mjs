@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Playwright observes the shipped page. Only the local reverse proxy adds
-// compression; it never decodes, constructs, or substitutes Tier 1 CBOR.
+// Playwright observes the shipped page. In the timing, permalink and guest
+// phases the local reverse proxy only adds compression; it never decodes,
+// constructs, or substitutes Tier 1 CBOR. The separate final tamper phase
+// substitutes exactly one response per case with a one-field mutation of the
+// router's genuine bytes, made by the fixture process with passband-proto.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -26,8 +29,20 @@ const browserErrors = [];
 const proxyErrors = [];
 let phase = 'starting';
 let holdLabels;
+let tamper;
 let proxy;
 let browser;
+// One request/reply at a time over the fixture's stdin/stdout control lines.
+let controlQueue = Promise.resolve();
+const control = (line) => {
+  const result = controlQueue.then(async () => {
+    const reply = once(output, 'line', { signal: AbortSignal.timeout(10000) });
+    hub.stdin.write(`${line}\n`);
+    return JSON.parse((await reply)[0]);
+  });
+  controlQueue = result.catch(() => {});
+  return result;
+};
 
 try {
   const fixture = await Promise.race([
@@ -59,7 +74,17 @@ try {
         const reply = await fetch(url, { headers, redirect: 'error' });
         const forwarded = Object.fromEntries(['cache-control', 'content-type', 'etag']
           .map((key) => [key, reply.headers.get(key)]).filter(([, value]) => value !== null));
-        const bytes = Buffer.from(await reply.arrayBuffer());
+        let bytes = Buffer.from(await reply.arrayBuffer());
+        const armed = activePhase === 'tamper' ? tamper : undefined;
+        if (armed && !armed.applied && reply.status === 200 && armed.match(path)) {
+          const result = await armed.mutate(bytes);
+          assert(!result.error, `${armed.case}: ${result.error}`);
+          if (result.tampered !== null) {
+            armed.applied = { path, target: result.target };
+            bytes = Buffer.from(result.tampered, 'hex');
+            delete forwarded.etag;
+          }
+        }
         const body = bytes.length ? gzipSync(bytes, { level: 9 }) : bytes;
         if (body.length) forwarded['content-encoding'] = 'gzip';
         return send(reply.status, forwarded, body, true);
@@ -197,9 +222,7 @@ try {
       // the existing browser view must pick up a genuine signed label delta.
       const target = page.locator(`[data-node="${fixture.refreshTarget}"]`);
       assert.equal(await target.locator('.label-details').getByText(fixture.refreshLabel, { exact: true }).count(), 0);
-      const ack = once(output, 'line', { signal: AbortSignal.timeout(10000) });
-      hub.stdin.end('refresh\n');
-      assert.deepEqual(JSON.parse((await ack)[0]), { refreshed: true });
+      assert.deepEqual(await control('refresh'), { refreshed: true });
       const refresh = page.waitForResponse((r) => r.url().includes('/labels?after='));
       await page.locator('#sort').selectOption('top');
       assert.match((await refresh).url(), /labels\?after=[1-9]\d*$/);
@@ -276,9 +299,68 @@ try {
       assert.equal(await page.locator('article').count(), 0);
     }
   });
+
+  // r[verify req-rdr-02+3] r[verify req-rdr-03] r[verify req-rdr-06+3]
+  // Negative controls, kept apart from timing. Each case arms one mutation of
+  // the next matching genuine response, in a fresh context with a cold cache.
+  // The expected refusal names the one check responsible, so removing that
+  // check fails this phase even when a later check would also refuse.
+  phase = 'tamper';
+  const viaFixture = (name) => (bytes) => control(`tamper ${name} ${bytes.toString('hex')}`);
+  const board = (path) => path.includes('/board?');
+  const keylog = (path) => path.startsWith('/v1/keylogs/');
+  const permalink = `/n/${fixture.mergeChild}`;
+  const nodePath = `/v1/nodes/${fixture.mergeChild}`;
+  const otherNode = fixture.mergeParents[0];
+  const cases = [
+    // (a) the envelope signature, and the entry's claimed id
+    { case: 'entry-signature', route: boardPath, match: board, refused: /^Ed25519 signature fails the ZIP 215 validation rule$/ },
+    { case: 'entry-node', route: boardPath, match: board, refused: /^Entry disagrees with its signed envelope or payload$/ },
+    // (b) a device-authorized labeler's Hide whose signature is not over it
+    { case: 'forged-hide', route: boardPath, match: board },
+    // (c) the key log named by the URL, its head, and its entries
+    { case: 'keylog-principal', route: boardPath, match: keylog, refused: /^Key log does not match its reference$/ },
+    { case: 'keylog-head', route: boardPath, match: keylog, refused: /^Key log does not match its reference$/ },
+    { case: 'keylog-rollback', route: boardPath, match: keylog, refused: /^Replayed key log does not match its reference$/ },
+    { case: 'keylog-entry', route: boardPath, match: keylog, refused: /^entry [1-9]\d* is not signed by the keys RFC 002 §2\.5\.3 names for its operation$/ },
+    // (d) the permalink's envelope must hash to the linked id and verify
+    { case: 'node-substituted', route: permalink, match: (path) => path === nodePath,
+      mutate: async () => ({ tampered: Buffer.from(await (await fetch(`${fixture.origin}/v1/nodes/${otherNode}`)).arrayBuffer()).toString('hex'), target: fixture.mergeChild }),
+      refused: /^Permalink does not match its signed envelope$/ },
+    { case: 'node-signature', route: permalink, match: (path) => path === nodePath, refused: /^Ed25519 signature fails the ZIP 215 validation rule$/ },
+  ];
+  const outcomes = [];
+  for (const spec of cases) {
+    tamper = { mutate: viaFixture(spec.case), ...spec, applied: null };
+    await withContext(async (context) => {
+      const page = await open(context);
+      await page.goto(origin + spec.route);
+      await page.locator('#posts[data-state]').waitFor({ timeout: 30000 });
+      assert(tamper.applied, `${spec.case}: no genuine response was tampered ${proxyErrors.join('; ')}`);
+      const state = await page.locator('#posts').getAttribute('data-state');
+      const reason = await page.locator('#posts').getAttribute('data-reason');
+      outcomes.push({ case: spec.case, path: tamper.applied.path, state, reason });
+      const target = tamper.applied.target && page.locator(`article[data-node="${tamper.applied.target}"]`);
+      if (spec.refused) {
+        assert.equal(state, 'error', `${spec.case} must fail closed, got ${state}`);
+        assert.match(reason, spec.refused, `${spec.case} refused by the wrong check`);
+        assert.equal(await page.locator('article').count(), 0, `${spec.case} renders nothing`);
+        assert.equal(await page.locator('#status').textContent(), 'Could not verify or load this public view.');
+      } else {
+        assert.equal(state, 'ready', `${spec.case}: ${reason}`);
+        assert.equal(await page.locator('#posts').getAttribute('data-verified'), String(fixture.postCount));
+        assert.equal(await target.count(), 1, 'a forged Hide does not remove its target');
+        assert.equal(await target.getAttribute('data-moderation'), 'visible', 'a forged Hide is ignored');
+        assert.equal(await target.locator('.label-details').count(), 0, 'and is not listed as a verified label');
+        assert(await target.locator('h2').isVisible());
+      }
+    });
+  }
+  tamper = undefined;
+  console.log(JSON.stringify({ case: 'tamper', outcomes }));
   assert.deepEqual(browserErrors, []);
   assert.deepEqual(proxyErrors, []);
-  console.log('Chromium verified board, topic, moderation, search/sort, guest visibility, and causal permalinks.');
+  console.log('Chromium verified board, topic, moderation, search/sort, guest visibility, causal permalinks, and 9 fail-closed tamper controls.');
 } finally {
   if (browser) await browser.close();
   if (proxy) proxy.close();
