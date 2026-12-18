@@ -904,6 +904,186 @@ fn uses_native_only_crates() {
             "vs browser ['std', 'extra']",
         )
 
+    def test_second_ordinary_alias_for_existing_package_fails(self) -> None:
+        """Round-4: a same-package native ordinary entry must not excuse a new alias key."""
+        browser = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'getrandom = { version = "0.3", features = ["wasm_js"] }\n'
+            'gr02 = { package = "getrandom", version = "0.2", features = ["custom"] }',
+        )
+        write_fixture(self.root, {"browser/core/Cargo.toml": browser})
+        self.assert_fails(
+            self.root,
+            "browser/core adds dependencies native core does not have",
+            "gr02",
+        )
+        # Passing control: only the documented alias-less key remains.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            '\ngr02 = { package = "getrandom", version = "0.2", features = ["custom"] }',
+            "",
+        )
+        self.assert_passes(self.root)
+
+    def test_allowed_diffs_do_not_exempt_native_dev_feature_requirements(self) -> None:
+        """Round-4: rusqlite dev `functions` must be covered, not swallowed by ALLOWED_DIFFS."""
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'rusqlite = { version = "0.37", features = ["functions"] }\ntempfile = "3.27.0"',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n"
+            "        let _ = rusqlite::functions::FunctionFlags::SQLITE_UTF8;",
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+            },
+        )
+        # Browser's ordinary rusqlite substitution lacks the native dev `functions`.
+        self.assert_fails(
+            self.root,
+            "rusqlite",
+            "functions",
+        )
+        # Passing after: the browser ordinary substitution carries the dev feature.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }',
+            'rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs", "functions"] }',
+        )
+        self.assert_passes(self.root)
+        # Mirrored dev entry is also compared: native dev features minus the
+        # documented substitution delta must match the browser dev entry.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs", "functions"] }',
+            'rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }',
+        )
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }',
+            'sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }\n'
+            '\n[dev-dependencies]\n'
+            'rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }',
+        )
+        self.assert_fails(self.root, "dev-dependencies rusqlite features drift", "functions")
+
+    def test_grouped_use_rename_reference_to_native_only_dev_fails(self) -> None:
+        """Round-4: `use {tempfile as tf};` and `use ::{std::io, tempfile as tf};`."""
+        forms = {
+            "braced": "    use {tempfile as tf};\n    let _d = tf::tempdir();",
+            "absolute-braced": "    use ::{std::io, tempfile as tf};\n    let _d = tf::tempdir();",
+            "multiline-braced": "    use {\n        std::io,\n        tempfile as tf,\n    };\n    let _d = tf::tempdir();",
+        }
+        for label, body in forms.items():
+            with self.subTest(form=label):
+                engine = ENGINE_RS.replace(
+                    "        assert_eq!(super::engine(), 1);",
+                    "        assert_eq!(super::engine(), 1);\n        let _ = std::any::type_name::<std::io::Error>();\n" + body,
+                )
+                write_fixture(self.root, {"crates/passband-core/src/engine.rs": engine})
+                self.assert_fails(
+                    self.root,
+                    "tempfile",
+                    "native integration-only",
+                    "src/engine.rs:",
+                )
+        # Control: a grouped use that does not name the crate passes.
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n"
+            "        use ::{std::io, std::fmt as fm};\n"
+            "        let _ = (std::any::type_name::<std::io::Error>(), fm::Error);",
+        )
+        write_fixture(self.root, {"crates/passband-core/src/engine.rs": engine})
+        self.assert_passes(self.root)
+
+    def test_dev_only_ordinary_coverage_rejects_unjustified_extra_features(self) -> None:
+        """Round-4: native dev-only crate covered by an ordinary dep needs feature equality."""
+        native = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'fake-widgets = "1.0"\ntempfile = "3.27.0"',
+        )
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = fake_widgets::Widget;",
+        )
+        browser_extra = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = { version = "1.0", features = ["native-tls"] }\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_extra,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets",
+            "features drift",
+            "native-tls",
+        )
+        # Passing control: exact-match ordinary coverage still passes.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'fake-widgets = { version = "1.0", features = ["native-tls"] }',
+            'fake-widgets = "1.0"',
+        )
+        self.assert_passes(self.root)
+
+    def test_root_dotted_browser_dev_table_parse_and_mirror_fail(self) -> None:
+        """Round-4: valid root-dotted `dev-dependencies.tempfile = ...` must fail on both parsers."""
+        prefixed = 'dev-dependencies.tempfile = "3.27.0"\n' + BROWSER_CORE_MANIFEST
+        write_fixture(self.root, {"browser/core/Cargo.toml": prefixed})
+        self.assert_fails(
+            self.root,
+            "tempfile",
+            "native integration-only exception",
+        )
+        for label, text in (("browser-root-dotted", prefixed),):
+            with self.subTest(manifest=label):
+                parsed = checker_module.parse_manifest_fallback(text)
+                self.assertEqual(parsed["dev_dependencies"], {"tempfile": {"version": "3.27.0"}})
+                if HAS_TOMLIB:
+                    self.assertEqual(
+                        parsed,
+                        checker_module.parse_manifest_tomllib(text),
+                    )
+        # Root-dotted `dependencies.<name>.<field>` also parses the same shape
+        # as tomllib.
+        root_dotted = (
+            'dependencies.widgetkit.package = "real-widgets"\n'
+            'dependencies.widgetkit.version = "1.0"\n'
+            'dependencies.widgetkit.default-features = false\n'
+            'dependencies.widgetkit.features = ["a", "b"]\n'
+            '[package]\nname = "root-dotted"\nversion = "0.1.0"\n'
+        )
+        parsed = checker_module.parse_manifest_fallback(root_dotted)
+        self.assertEqual(
+            parsed["dependencies"]["widgetkit"],
+            {
+                "package": "real-widgets",
+                "version": "1.0",
+                "default-features": False,
+                "features": ["a", "b"],
+            },
+        )
+        if HAS_TOMLIB:
+            self.assertEqual(parsed, checker_module.parse_manifest_tomllib(root_dotted))
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 

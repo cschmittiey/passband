@@ -56,19 +56,29 @@ gates:
    exception list plus the actual source-reference check.
    Target-specific dependency tables (`[target.'cfg(...)'.dev-dependencies]`)
    are not classified yet, so the gate **fails closed** on any `[target...]`
-   table in either manifest rather than letting a native-only entry hide from
-   the checks above. A mirrored dev-dependency compares its *effective*
-   `default-features`, unified with any ordinary entry for the same package on
-   each side (Cargo enables defaults when either entry leaves them on). When an
-   ordinary `browser/core` dependency covers a native dev-dependency, that
-   dependency must enable every feature (and default features) the dev entry
-   requires, because native feature unification does not reach the separate
-   browser manifest; the ordinary+dev unified default-features are compared for
-   equality in both directions, and a native dev-only crate may be covered by
-   an ordinary browser dependency instead of a mirrored dev entry. Dotted
-   dependency fields (`name.package`,
-   `name.version`, `name.default-features`, `name.features`, ...) parse to the
-   same per-dependency shape in both parser paths.
+   table (header or root-dotted) in either manifest rather than letting a
+   native-only entry hide from the checks above. A mirrored dev-dependency
+   compares its *effective* `default-features`, unified with any ordinary entry
+   for the same package on each side (Cargo enables defaults when either entry
+   leaves them on). When an ordinary `browser/core` dependency covers a native
+   dev-dependency, that dependency must enable every feature (and default
+   features) the dev entry requires, because native feature unification does
+   not reach the separate browser manifest; the ordinary+dev unified
+   default-features are compared for equality in both directions, and a native
+   dev-only crate may be covered by an ordinary browser dependency instead of a
+   mirrored dev entry, with exact feature equality outside the substitution
+   delta. `ALLOWED_DIFFS` packages (`SUBSTITUTION_DELTAS`) exempt only their
+   documented per-package delta (e.g. rusqlite `bundled` ->
+   `ffi-sqlite-wasm-rs` and version/defaults change); every other native dev
+   feature/default requirement on a substituted package is still compared.
+   Grouped `use` trees with renames (`use {tempfile as tf};`,
+   `use ::{std::io, tempfile as tf};`) are scanned for shared unit-test crate
+   references. Dotted dependency fields (`name.package`, `name.version`,
+   `name.default-features`, `name.features`, ...) and root-level
+   `dependencies.*` / `dev-dependencies.*` parse to the same shape in both
+   parser paths. A second browser alias of a package native core already names
+   ordinarily is still an extra dependency unless the alias-key mismatch itself
+   is being reported.
 4. **The lockfile is committed and pinned.** `browser/Cargo.lock` must exist
    and `cargo metadata --locked` must resolve it.
 
@@ -95,12 +105,34 @@ try:
 except ModuleNotFoundError:  # Python < 3.11 — the repo's /usr/bin/python3 is 3.9
     tomllib = None  # type: ignore[assignment]
 
-# package -> allowed differences from native core's manifest.
-ALLOWED_DIFFS = {
-    "rusqlite",
-    "getrandom",
-    "passband-sdk-handler",
+# Exact per-package detail of the documented wasm substitutions. The key set
+# is the only set of packages whose ordinary entries may differ from native
+# core; the per-package deltas below are the ONLY exemptions allowed when a
+# native dev-dependency also names one of them (#167). A native dev feature or
+# default requirement outside these named deltas still has to be covered by
+# the browser entry.
+SUBSTITUTION_DELTAS: dict[str, dict[str, object]] = {
+    "rusqlite": {
+        "native_only_features": {"bundled"},
+        "browser_only_features": {"ffi-sqlite-wasm-rs"},
+        "version_differs": True,
+        "default_features_exempt": True,
+    },
+    "getrandom": {
+        "native_only_features": set(),
+        "browser_only_features": {"wasm_js"},
+        "version_differs": False,
+        "default_features_exempt": False,
+    },
+    "passband-sdk-handler": {
+        "native_only_features": set(),
+        "browser_only_features": set(),
+        "version_differs": False,
+        "default_features_exempt": True,
+    },
 }
+# package -> allowed differences from native core's manifest.
+ALLOWED_DIFFS = set(SUBSTITUTION_DELTAS)
 # Dependencies native core does not name at all, permitted only in the browser
 # workspace. `sqlite-wasm-rs` is named directly to switch on its `wasm-bindgen`
 # feature, which supplies the host hooks (sleep, randomness, clock) the C code
@@ -136,6 +168,50 @@ _SECTION_KINDS = {
     "dev-dependencies": "dev_dependencies",
     "dev_dependencies": "dev_dependencies",
 }
+
+# Feature costs of a wasm substitution that are sanctioned by the docs. When a
+# native dev-dependency names one of these packages, the exemption is limited to
+# the exact documented delta: every other native feature/default requirement
+# (e.g. rusqlite `functions`) must still be covered by the browser entry.
+# Derived from each package's own published feature table plus the docs:
+#   * rusqlite 0.37 has no `default` feature; 0.42's `default = ["cache",
+#     "ffi-sqlite-wasm-rs"]` is why browser/core disables defaults and enables
+#     `ffi-sqlite-wasm-rs`.
+#   * getrandom gains `wasm_js`; defaults are not changed.
+#   * passband-sdk-handler turns defaults off for wasm.
+
+
+def _strip_native_sub_features(name: str, features) -> set[str]:
+    """Drop native-only substitution features from a native requirement set."""
+    out = set(features)
+    delta = SUBSTITUTION_DELTAS.get(name)
+    if delta is not None:
+        native_only = delta["native_only_features"]
+        assert isinstance(native_only, set)
+        out = out - native_only
+    return out
+
+
+def _strip_browser_sub_features(name: str, features) -> set[str]:
+    """Drop browser-only substitution features from a browser feature set."""
+    out = set(features)
+    delta = SUBSTITUTION_DELTAS.get(name)
+    if delta is not None:
+        browser_only = delta["browser_only_features"]
+        assert isinstance(browser_only, set)
+        out = out - browser_only
+    return out
+
+
+def _default_features_exempt(name: str) -> bool:
+    """Whether a substitution deliberately changes default features."""
+    delta = SUBSTITUTION_DELTAS.get(name)
+    return bool(delta and delta["default_features_exempt"])
+
+
+def _version_differs_allowed(name: str) -> bool:
+    delta = SUBSTITUTION_DELTAS.get(name)
+    return bool(delta and delta["version_differs"])
 
 
 # --- TOML parsers -----------------------------------------------------------
@@ -332,6 +408,7 @@ def parse_manifest_fallback(text: str) -> dict:
     target_tables: set[str] = set()
     section_kind: str | None = None
     section_dep: str | None = None
+    at_root = True
     lines = text.splitlines()
     idx = 0
     while idx < len(lines):
@@ -340,6 +417,7 @@ def parse_manifest_fallback(text: str) -> dict:
         if not line:
             continue
         if line.startswith("[") and line.endswith("]"):
+            at_root = False
             header = line[1:-1].strip()
             parts = _split_dotted_key(header)
             if parts and parts[0] == "target":
@@ -355,7 +433,7 @@ def parse_manifest_fallback(text: str) -> dict:
                 section_kind = None
                 section_dep = None
             continue
-        if section_kind is None or "=" not in line:
+        if "=" not in line:
             continue
         raw_key, _, rest = line.partition("=")
         rest = rest.strip()
@@ -365,6 +443,34 @@ def parse_manifest_fallback(text: str) -> dict:
             idx += 1
         key_parts = _split_dotted_key(raw_key)
         if not key_parts or not key_parts[0]:
+            continue
+        if section_kind is None:
+            if not at_root:
+                continue
+            # Valid root-level dotted dependency tables:
+            # `dev-dependencies.tempfile = "3.27.0"` or
+            # `dependencies.foo.version = "1.0"` before any [table] header.
+            root_kind = _SECTION_KINDS.get(key_parts[0])
+            if root_kind is not None and len(key_parts) >= 2 and key_parts[1]:
+                dep_name = key_parts[1]
+                dotted_fields = [part for part in key_parts[2:] if part]
+                spec = result[root_kind].setdefault(dep_name, {})
+                if not isinstance(spec, dict):
+                    spec = {}
+                    result[root_kind][dep_name] = spec
+                if dotted_fields:
+                    _assign_nested(spec, dotted_fields, _parse_dep_value(rest))
+                elif rest.startswith("{") and rest.endswith("}"):
+                    result[root_kind][dep_name] = _parse_inline_table(rest)
+                elif rest in {"true", "false"}:
+                    result[root_kind][dep_name] = {"workspace": rest == "true"}
+                else:
+                    spec["version"] = _parse_scalar(rest)
+                continue
+            # Root-dotted `target.'cfg(...)'.dev-dependencies.foo = ...` is
+            # also a target table; fail closed like the header form.
+            if key_parts[0] == "target" and len(key_parts) >= 3:
+                target_tables.add(".".join(key_parts[:3]))
             continue
         dep_name = key_parts[0]
         dotted_fields = [part for part in key_parts[1:] if part]
@@ -511,6 +617,55 @@ def strip_rust_noncode(text: str) -> str:
     return "".join(out)
 
 
+_USE_KEYWORDS = {"crate", "self", "super", "Self"}
+
+
+def _use_tree_crates(tree: str) -> set[str]:
+    """Top-level crate names in a Rust `use` tree (`use {a, b as c};` etc.)."""
+    crates: set[str] = set()
+    for part in _split_top_level(tree):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith("::"):
+            part = part[2:].strip()
+        if part.startswith("{"):
+            inner = part[1:]
+            if inner.endswith("}"):
+                inner = inner[:-1]
+            crates |= _use_tree_crates(inner)
+            continue
+        # Leading identifier is the crate (or a keyword/local path).
+        m = re.match(r"([A-Za-z_][A-Za-z0-9_]*)", part)
+        if m and m.group(1) not in _USE_KEYWORDS:
+            crates.add(m.group(1))
+    return crates
+
+
+def _use_statements(code: str) -> list[tuple[int, set[str]]]:
+    """(line, crate names) for every `use ...;` statement in stripped code."""
+    found: list[tuple[int, set[str]]] = []
+    for m in re.finditer(r"\buse\b", code):
+        start = m.end()
+        depth = 0
+        i = start
+        while i < len(code):
+            ch = code[i]
+            if ch in "{(":
+                depth += 1
+            elif ch in "})":
+                depth -= 1
+            elif ch == ";" and depth <= 0:
+                break
+            i += 1
+        if i >= len(code):
+            continue
+        tree = code[start:i]
+        line = code.count("\n", 0, m.start()) + 1
+        found.append((line, _use_tree_crates(tree)))
+    return found
+
+
 def references_crate_line(line: str, name: str) -> bool:
     """Does a stripped Rust line name the crate `name` as a path/use/extern crate?"""
     for ident in {name, name.replace("-", "_")}:
@@ -521,16 +676,26 @@ def references_crate_line(line: str, name: str) -> bool:
             return True
         if re.search(rf"\bextern\s+crate\s+{pat}\b", line):
             return True
+        # Grouped use trees and renames: `use {name as x};`,
+        # `use ::{std::io, name as x};`, `use a::{b, name};`.
+        if re.search(rf"[{{,]\s*(?:::)?{pat}\s*(?:::|,|\}}|\bas\b)", line):
+            if re.search(rf"\buse\b[^;]*\b{pat}\b", line):
+                return True
     return False
 
 
 def references_in_file(path: Path, name: str) -> list[int]:
     code = strip_rust_noncode(path.read_text(encoding="utf-8"))
-    return [
+    idents = {name, name.replace("-", "_")}
+    lines: set[int] = {
         lineno
         for lineno, line in enumerate(code.splitlines(), start=1)
         if references_crate_line(line, name)
-    ]
+    }
+    for line, crates in _use_statements(code):
+        if crates & idents:
+            lines.add(line)
+    return sorted(lines)
 
 
 def _rel(root: Path, path: Path) -> str:
@@ -664,10 +829,13 @@ def main() -> int:
     browser_names = set(browser)
     missing = native_names - browser_names
     extra = browser_names - native_names - ALLOWED_EXTRA
+    alias_mismatch_browser_keys: set[str] = set()
     if missing:
         # If a missing native key's package is present under a different key
         # (an alias on one side only), say so: the shared source names the
-        # alias, so a same-package rename is still drift.
+        # alias, so a same-package rename is still drift. Only that renamed
+        # browser key is excused from the `extra` gate, and only because the
+        # alias mismatch is already failed here.
         browser_by_package = {
             effective_package(key, spec): key for key, spec in browser.items()
         }
@@ -679,6 +847,7 @@ def main() -> int:
                     f"native core dependency {name} (package {pkg}) is aliased in "
                     f"browser/core as {other}: the alias key must match"
                 )
+                alias_mismatch_browser_keys.add(other)
         remaining = [
             name
             for name in sorted(missing)
@@ -687,10 +856,6 @@ def main() -> int:
         if remaining:
             fail(f"native core dependencies missing from browser/core: {remaining}")
     if extra:
-        native_by_package = {
-            effective_package(key, spec): key for key, spec in native.items()
-        }
-
         def _covered_by_native_dev(name: str) -> bool:
             """A native dev-only crate may be covered by an ordinary browser dep.
 
@@ -698,6 +863,10 @@ def main() -> int:
             features and unified default-features. NATIVE_ONLY_DEV entries are
             excluded (they must not compile in the browser workspace at all) and
             a browser dev entry is excluded (then it is mirrored, not covered).
+            The browser key must still be native core's dev key for that
+            package: a second arbitrary alias of a package native core already
+            has as an ordinary dependency does NOT explain an extra key (that
+            would weaken the pre-#167 extra-dependency gate).
             """
             if name in NATIVE_ONLY_DEV or name in browser_dev_names:
                 return False
@@ -711,7 +880,7 @@ def main() -> int:
         unexplained = [
             name
             for name in sorted(extra)
-            if native_by_package.get(effective_package(name, browser[name])) is None
+            if name not in alias_mismatch_browser_keys
             and not _covered_by_native_dev(name)
         ]
         if unexplained:
@@ -740,31 +909,46 @@ def main() -> int:
                 f"dependencies {name} package drifts: native {native_pkg} "
                 f"vs browser {browser_pkg}"
             )
-        if name in ALLOWED_DIFFS:
+        has_native_dev = (
+            name in native_dev_names
+            and name not in browser_dev_names
+            and name not in NATIVE_ONLY_DEV
+        )
+        if name in ALLOWED_DIFFS and not has_native_dev:
+            # The ordinary entry is a documented wasm substitution with no
+            # native dev-dependency riding on it; the substitution delta was
+            # validated by REQUIRED and the documented version bump (rusqlite).
             continue
         if native_spec.get("workspace"):
             continue  # path dep in the native workspace; the browser names a path too
-        if str(native_spec.get("version")) != str(browser_spec.get("version")):
+        # A documented substitution may change only the versions/defaults/
+        # features its delta names; everything else, including a native dev
+        # entry's requirements on a substituted package, is still compared.
+        if not _version_differs_allowed(name) and str(
+            native_spec.get("version")
+        ) != str(browser_spec.get("version")):
             fail(
                 f"{name} version drifts: native {native_spec.get('version')} "
                 f"vs browser {browser_spec.get('version')}"
             )
-        expected_features = sorted(native_spec.get("features", []))
-        if (
-            name in native_dev_names
-            and name not in browser_dev_names
-            and name not in NATIVE_ONLY_DEV
-        ):
+        expected_features = _strip_native_sub_features(
+            name, native_spec.get("features", [])
+        )
+        if has_native_dev:
             # The ordinary browser dependency is the only browser entry covering
             # a native dev-dependency, so it carries the unified ordinary+dev
-            # feature requirements of native `cargo test`. Extra features with
-            # no dev requirement behind them still fail.
-            expected_features = sorted(
-                set(expected_features) | set(native_dev[name].get("features", []))
+            # feature requirements of native `cargo test`. Substitution-only
+            # native features are not requirements; extra features with no
+            # native ordinary or dev requirement behind them still fail.
+            expected_features = expected_features | _strip_native_sub_features(
+                name, native_dev[name].get("features", [])
             )
-        if sorted(browser_spec.get("features", [])) != expected_features:
+        browser_features = _strip_browser_sub_features(
+            name, browser_spec.get("features", [])
+        )
+        if sorted(browser_features) != sorted(expected_features):
             fail(
-                f"{name} features drift: native {expected_features} "
+                f"{name} features drift: native {sorted(expected_features)} "
                 f"vs browser {browser_spec.get('features', [])}"
             )
 
@@ -813,8 +997,9 @@ def main() -> int:
             continue
 
         # Mirrored dev-dependency: exact key, effective package, version and
-        # features must match native core's dev entry. Effective default
-        # features are compared separately below, taking the ordinary entry
+        # features must match native core's dev entry, except for the exact
+        # documented substitution delta of an ALLOWED_DIFFS package. Effective
+        # default features are compared separately, taking the ordinary entry
         # on each side into account (Cargo unifies them).
         if browser_dev_spec is not None:
             native_pkg = effective_package(name, native_spec)
@@ -824,7 +1009,7 @@ def main() -> int:
                     f"dev-dependencies {name} package drifts: native {native_pkg} "
                     f"vs browser {browser_pkg}"
                 )
-            if name not in ALLOWED_DIFFS:
+            if not _version_differs_allowed(name):
                 if (
                     not native_spec.get("workspace")
                     and str(native_spec.get("version")) != str(browser_dev_spec.get("version"))
@@ -834,39 +1019,50 @@ def main() -> int:
                         f"{native_spec.get('version')} vs browser "
                         f"{browser_dev_spec.get('version')}"
                     )
-                if sorted(native_spec.get("features", [])) != sorted(
-                    browser_dev_spec.get("features", [])
-                ):
-                    fail(
-                        f"dev-dependencies {name} features drift: native "
-                        f"{native_spec.get('features', [])} vs browser "
-                        f"{browser_dev_spec.get('features', [])}"
-                    )
+            expected_dev_features = _strip_native_sub_features(
+                name, native_spec.get("features", [])
+            )
+            actual_dev_features = _strip_browser_sub_features(
+                name, browser_dev_spec.get("features", [])
+            )
+            if sorted(expected_dev_features) != sorted(actual_dev_features):
+                fail(
+                    f"dev-dependencies {name} features drift: native "
+                    f"{native_spec.get('features', [])} vs browser "
+                    f"{browser_dev_spec.get('features', [])}"
+                )
             # Cargo unifies default features across a package's ordinary and
             # dev entries, so compare the effective result on each side rather
-            # than the dev entry alone.
-            native_defaults = unified_default_features(
-                native_manifest["dependencies"].get(name), native_spec
-            )
-            browser_defaults = unified_default_features(
-                browser_manifest["dependencies"].get(name), browser_dev_spec
-            )
-            if name not in ALLOWED_DIFFS and native_defaults != browser_defaults:
-                fail(
-                    f"dev-dependencies {name} default-features drift: native "
-                    f"{native_defaults} vs browser {browser_defaults}"
+            # than the dev entry alone. A substitution that intentionally
+            # changes defaults (rusqlite 0.42, passband-sdk-handler) is the
+            # only exemption.
+            if not _default_features_exempt(name):
+                native_defaults = unified_default_features(
+                    native_manifest["dependencies"].get(name), native_spec
                 )
+                browser_defaults = unified_default_features(
+                    browser_manifest["dependencies"].get(name), browser_dev_spec
+                )
+                if native_defaults != browser_defaults:
+                    fail(
+                        f"dev-dependencies {name} default-features drift: native "
+                        f"{native_defaults} vs browser {browser_defaults}"
+                    )
             continue
 
         # Not in browser dev-deps: an ordinary browser dependency already
-        # covers it (minicbor, passband-dag), as long as the alias/package,
-        # any native version pin, and the dev entry's feature/default-feature
+        # covers it (minicbor, passband-dag, or a native dev-only crate the
+        # browser uses ordinarily), as long as the alias/package, any native
+        # version pin, and the dev entry's feature/default-feature
         # requirements agree. Native's ordinary dependency unified its features
         # with the dev entry in the native resolve, but that unification does
         # not reach the separate browser manifest, so the browser spec must
-        # enable every feature (and default features) the dev entry needs.
+        # enable every feature (and default features) the dev entry needs, and
+        # for a native dev-only crate it must not add features the native
+        # requirement does not justify (outside intentional substitutions).
         if name in browser_names:
             browser_spec = browser[name]
+            native_ordinary_spec = native_manifest["dependencies"].get(name)
             native_pkg = effective_package(name, native_spec)
             browser_pkg = effective_package(name, browser_spec)
             if native_pkg != browser_pkg:
@@ -875,7 +1071,7 @@ def main() -> int:
                     f"vs browser {browser_pkg}"
                 )
             if (
-                name not in ALLOWED_DIFFS
+                not _version_differs_allowed(name)
                 and not native_spec.get("workspace")
                 and str(native_spec.get("version")) != str(browser_spec.get("version"))
             ):
@@ -883,20 +1079,40 @@ def main() -> int:
                     f"dev-dependencies {name} version drifts: native "
                     f"{native_spec.get('version')} vs browser {browser_spec.get('version')}"
                 )
-            if name not in ALLOWED_DIFFS:
-                missing_features = sorted(
-                    set(native_spec.get("features", []))
-                    - set(browser_spec.get("features", []))
+            expected_features = set()
+            if native_ordinary_spec is not None:
+                expected_features |= _strip_native_sub_features(
+                    name, native_ordinary_spec.get("features", [])
                 )
+            expected_features |= _strip_native_sub_features(
+                name, native_spec.get("features", [])
+            )
+            actual_features = _strip_browser_sub_features(
+                name, browser_spec.get("features", [])
+            )
+            if native_ordinary_spec is None:
+                # Native dev-only crate covered by an ordinary browser dep:
+                # exact equality outside the substitution delta keeps
+                # wasm-incompatible extra features from silently riding in.
+                if sorted(actual_features) != sorted(expected_features):
+                    fail(
+                        f"dev-dependencies {name} features drift: native dev-only "
+                        f"requirement {sorted(expected_features)} vs browser "
+                        f"{browser_spec.get('features', [])} (browser/core's ordinary "
+                        "dependency must match the native requirement exactly)"
+                    )
+            else:
+                missing_features = sorted(expected_features - actual_features)
                 if missing_features:
                     fail(
                         f"dev-dependencies {name} requires features {missing_features} "
                         "but browser/core's ordinary dependency does not enable "
-                        f"them (native {native_spec.get('features', [])} vs "
+                        f"them (native {sorted(expected_features)} vs "
                         f"browser {browser_spec.get('features', [])})"
                     )
+            if not _default_features_exempt(name):
                 native_defaults = unified_default_features(
-                    native_manifest["dependencies"].get(name), native_spec
+                    native_ordinary_spec, native_spec
                 )
                 browser_defaults = effective_default_features(browser_spec)
                 if native_defaults != browser_defaults:
