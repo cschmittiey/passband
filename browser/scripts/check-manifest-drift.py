@@ -58,9 +58,10 @@ gates:
    are not classified yet, so the gate **fails closed** on any `[target...]`
    table (header or root-dotted) in either manifest rather than letting a
    native-only entry hide from the checks above. A mirrored dev-dependency
-   compares its *effective* `default-features`, unified with any ordinary entry
-   for the same package on each side (Cargo enables defaults when either entry
-   leaves them on). When an ordinary `browser/core` dependency covers a native
+   compares its *effective* `default-features`, unified with every ordinary and
+   dev entry for the same *effective package* on each side — including entries
+   under different alias keys, because Cargo unifies by package, not by key
+   (it enables defaults when any matching entry leaves them on). When an ordinary `browser/core` dependency covers a native
    dev-dependency, that dependency must enable every feature (and default
    features) the dev entry requires, because native feature unification does
    not reach the separate browser manifest; the ordinary+dev unified
@@ -756,13 +757,23 @@ def effective_default_features(spec: dict) -> bool:
     return True if value is None else bool(value)
 
 
-def unified_default_features(ordinary_spec: dict | None, dev_spec: dict | None) -> bool:
-    """Effective default features across ordinary + dev entries for one package.
+def package_default_features(
+    dependencies: dict, dev_dependencies: dict, package: str
+) -> bool:
+    """Effective default features Cargo unifies for `package` in one manifest.
 
-    Cargo unifies features per package within one build; defaults are enabled
-    if any present entry leaves them on. A missing side is not an entry.
+    Cargo unifies features per *effective package* within one build, across
+    every ordinary and dev entry in the manifest — including entries under
+    different alias keys (`native-alias = { package = "fake-widgets" }` vs
+    `dev-alias = { package = "fake-widgets" }`). Defaults are enabled if any
+    matching entry leaves them on. A missing side contributes no entry.
     """
-    specs = [spec for spec in (ordinary_spec, dev_spec) if spec is not None]
+    specs = [
+        spec
+        for table in (dependencies, dev_dependencies)
+        for key, spec in table.items()
+        if effective_package(key, spec) == package
+    ]
     return any(effective_default_features(spec) for spec in specs)
 
 
@@ -1060,11 +1071,15 @@ def main() -> int:
             # changes defaults (rusqlite 0.42, passband-sdk-handler) is the
             # only exemption.
             if not _default_features_exempt(name):
-                native_defaults = unified_default_features(
-                    native_manifest["dependencies"].get(name), native_spec
+                native_defaults = package_default_features(
+                    native_manifest["dependencies"],
+                    native_manifest["dev_dependencies"],
+                    native_pkg,
                 )
-                browser_defaults = unified_default_features(
-                    browser_manifest["dependencies"].get(name), browser_dev_spec
+                browser_defaults = package_default_features(
+                    browser_manifest["dependencies"],
+                    browser_manifest["dev_dependencies"],
+                    browser_pkg,
                 )
                 if native_defaults != browser_defaults:
                     fail(
@@ -1132,10 +1147,16 @@ def main() -> int:
                         f"browser {browser_spec.get('features', [])})"
                     )
             if not _default_features_exempt(name):
-                native_defaults = unified_default_features(
-                    native_ordinary_spec, native_spec
+                native_defaults = package_default_features(
+                    native_manifest["dependencies"],
+                    native_manifest["dev_dependencies"],
+                    native_pkg,
                 )
-                browser_defaults = effective_default_features(browser_spec)
+                browser_defaults = package_default_features(
+                    browser_manifest["dependencies"],
+                    browser_manifest["dev_dependencies"],
+                    browser_pkg,
+                )
                 if native_defaults != browser_defaults:
                     if native_defaults:
                         fail(

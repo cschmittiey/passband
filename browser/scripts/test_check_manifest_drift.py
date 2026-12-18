@@ -1171,6 +1171,148 @@ fn uses_native_only_crates() {
             "vs browser 0.42",
         )
 
+    def test_default_features_unify_by_effective_package_across_aliases(self) -> None:
+        """Round-7: ordinary+dev defaults unify by effective package, not alias key."""
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = dev_alias::Widget;",
+        )
+        native_base = NATIVE_MANIFEST.replace(
+            'getrandom = \"0.3\"',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\" }\ngetrandom = \"0.3\"',
+        ).replace(
+            'tempfile = \"3.27.0\"',
+            'dev-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\ntempfile = \"3.27.0\"',
+        )
+
+        # Mirrored-dev path: native ordinary alias leaves defaults ON while
+        # native dev alias disables them (Cargo unifies by package -> ON).
+        # Browser disables defaults on both aliases (-> OFF). Must fail.
+        browser_mirrored_off = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = \"0.3\", features = [\"wasm_js\"] }',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\n'
+            'getrandom = { version = \"0.3\", features = [\"wasm_js\"] }',
+        ) + (
+            "\n[dev-dependencies]\n"
+            'dev-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\n'
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native_base,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_mirrored_off,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "dev-dependencies dev-alias default-features drift",
+            "native True vs browser False",
+        )
+        # Matching control: browser ordinary alias leaves defaults ON too, so
+        # both sides unify to ON and pass.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\n',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\" }\n',
+        )
+        self.assert_passes(self.root)
+        # Matching all-defaults-off control: native ordinary alias also turns
+        # defaults off, so both sides unify to OFF and pass.
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\" }',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }',
+        )
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\" }\n',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\n',
+        )
+        self.assert_passes(self.root)
+
+        # Ordinary-coverage path: browser has only an ordinary dep (no dev
+        # entry); the native dev alias is covered by browser's ordinary alias.
+        native_on = NATIVE_MANIFEST.replace(
+            'getrandom = \"0.3\"',
+            'native-alias = { package = \"fake-widgets\", version = \"1.0\" }\ngetrandom = \"0.3\"',
+        ).replace(
+            'tempfile = \"3.27.0\"',
+            'dev-alias = { package = \"fake-widgets\", version = \"1.0\", '
+            'default-features = false }\ntempfile = \"3.27.0\"',
+        )
+        browser_ordinary_off = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'native-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n'
+            'dev-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native_on,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": browser_ordinary_off,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "dev-dependencies dev-alias requires default features",
+            "native True vs browser False",
+        )
+        # Matching all-defaults-on control: browser ordinary aliases also leave
+        # defaults on -> both sides unify to ON and pass.
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'native-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n',
+            'native-alias = { package = "fake-widgets", version = "1.0" }\n',
+        )
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'dev-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n',
+            'dev-alias = { package = "fake-widgets", version = "1.0" }\n',
+        )
+        self.assert_passes(self.root)
+        # Matching all-defaults-off control: native ordinary alias also turns
+        # defaults off -> both sides unify to OFF and pass.
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'native-alias = { package = "fake-widgets", version = "1.0" }',
+            'native-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }',
+        )
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'native-alias = { package = "fake-widgets", version = "1.0" }\n',
+            'native-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n',
+        )
+        edit_fixture(
+            self.root,
+            "browser/core/Cargo.toml",
+            'dev-alias = { package = "fake-widgets", version = "1.0" }\n',
+            'dev-alias = { package = "fake-widgets", version = "1.0", '
+            'default-features = false }\n',
+        )
+        self.assert_passes(self.root)
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 

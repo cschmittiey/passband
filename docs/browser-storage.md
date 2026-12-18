@@ -129,8 +129,9 @@ split into two kinds:
   either as an ordinary `browser/core` dependency or a matching
   `browser/core` `[dev-dependencies]` entry (same alias key, effective package,
   version when native pins one, and features). Effective `default-features` are
-  compared after unifying the ordinary and dev entries for the package on each
-  side, because Cargo enables defaults when either entry leaves them on.
+  compared after unifying the ordinary and dev entries for the package's
+  effective package on each side — across all matching aliases, because Cargo
+  enables defaults when any matching entry leaves them on.
   When an ordinary `browser/core` dependency covers a native dev-dependency,
   the browser spec must also enable every feature the dev entry requires and
   not disable default features it needs — native feature unification does not
