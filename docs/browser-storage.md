@@ -108,9 +108,16 @@ So `browser/` is its own workspace with its own pinned `Cargo.lock`, and
 `browser/core/Cargo.toml` sets `[lib] path = "../../crates/passband-core/src/lib.rs"`.
 That compiles the **exact** core source — every module, migration, SQL
 statement and DAG call — with two documented substitutions (`rusqlite` backend
-and `getrandom` `wasm_js`). Nothing is copied. `scripts/check-manifest-drift.py`
-fails when native core's manifest changes shape without the browser manifest
-following, and when a source copy appears under `browser/core/src/`.
+and `getrandom` `wasm_js`). Nothing is copied. Native-only features are mirrored
+as empty features and never enabled: `uniffi` (the UniFFI bridge) and, since
+#168, `e2ee` (native core's default feature that pulls in
+`passband-crypto`/OpenMLS for MLS and history). `passband-crypto` is therefore
+named as an optional native-only dependency in `crates/passband-core/Cargo.toml`,
+absent from `browser/core` and from `browser/Cargo.lock`; the shared source
+guards every E2EE path with `#[cfg(feature = "e2ee")]`.
+`scripts/check-manifest-drift.py` fails when native core's manifest changes
+shape without the browser manifest following, and when a source copy appears
+under `browser/core/src/`.
 
 `browser/core` compiles the same `#[cfg(test)] mod tests` blocks as native core,
 and the wasm clippy run builds that lib test target (`--all-targets`), so the
@@ -119,7 +126,8 @@ split into two kinds:
 
 * **native integration-only** — `NATIVE_ONLY_DEV` in `scripts/check-manifest-drift.py`,
   an explicit reviewed set (`tempfile`, `passband-conformance`,
-  `ed25519-consensus`) used only by `tests/`, `examples/` or `benches/`. Each
+  `ed25519-consensus`, and `ml-dsa` for the E2EE key-log fixtures) used only by
+  `tests/`, `examples/` or `benches/`. Each
   entry is re-verified against the source tree on every run: it must exist in
   native core's `[dev-dependencies]`, be referenced from a native-only target,
   not be referenced from shared `src/**` code, and not be mirrored in

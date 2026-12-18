@@ -74,4 +74,12 @@ pub enum CoreError {
     /// atomic step as the apply, never against a shell's cached view.
     #[error("the graph changed since the preview: {0}")]
     Stale(String),
+
+    /// An E2EE operation or trust check was refused (#168). The typed cause is
+    /// [`crate::E2eeError`]; the `Display` of the wrapped error already names
+    /// it, and [`crate::E2eeError`] is also reachable directly from
+    /// [`crate::Core`]'s E2EE methods.
+    #[cfg(feature = "e2ee")]
+    #[error("{0}")]
+    E2ee(crate::e2ee::E2eeError),
 }

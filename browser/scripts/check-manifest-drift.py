@@ -150,8 +150,11 @@ ALLOWED_DIFFS = set(SUBSTITUTION_DELTAS)
 # links against; without it the wasm link fails on `rust_sqlite_wasm_host_*`.
 ALLOWED_EXTRA = {"sqlite-wasm-rs"}
 # Optional native-only dependencies: the browser workspace mirrors the feature
-# name (`uniffi = []`) so `#[cfg(feature = "uniffi")]` stays a known feature.
-OPTIONAL_NATIVE = {"uniffi"}
+# name (`uniffi = []`, `e2ee = []`) so `#[cfg(feature = "...")]` stays a known
+# feature, and never enables them. `passband-crypto` (#168) is native-only for
+# the same reason `uniffi` is: OpenMLS + `getrandom` 0.2 do not build for
+# `wasm32-unknown-unknown`, and the read-only web reader has no E2EE surface.
+OPTIONAL_NATIVE = {"uniffi", "passband-crypto"}
 
 # Substitutions that must hold, not merely be tolerated.
 REQUIRED = {
@@ -171,6 +174,7 @@ NATIVE_ONLY_DEV = {
     "tempfile": "integration tests (`tests/**`) only; shared unit tests use a std-only TempDir",
     "passband-conformance": "integration tests (`tests/**`) only (link-budget simulation)",
     "ed25519-consensus": "examples (`examples/native_demo.rs`) only (fixture key generation)",
+    "ml-dsa": "E2EE integration tests (`tests/e2ee.rs`) only (hybrid key-log fixtures, #168)",
 }
 
 # Cargo accepts both spellings for the table name.
