@@ -191,6 +191,109 @@ impl Principal {
         }
     }
 
+    /// Two valid sibling branches at head 2 for the same principal rooted at
+    /// `seed`: `revoke_device1` is `genesis, issue(1), revoke(1)`, and
+    /// `issue_device2` is `genesis, issue(1), issue(2)`. They share the genesis
+    /// and the first device, then diverge at `log_seq` 2 (RFC 002 §2.5.3 fork).
+    fn sibling_branches(seed: u8, revoked_at_ms: i64) -> (Vec<u8>, Vec<u8>) {
+        let revoking = Self::build(seed, EXPIRES, Some(revoked_at_ms), false);
+        let issuing = Self::build(seed, EXPIRES, None, true);
+        (revoking.evidence, issuing.evidence)
+    }
+
+    /// One branch at head 2 that rotates the root at `log_seq` 2 (signed by the
+    /// pre-committed standby key, which is the same key pair the fixture's
+    /// genesis committed to) plus a sibling that revokes device 1 at `log_seq`
+    /// 2. RFC 002 §2.5.3: the branch carrying a valid RootRotate at or after
+    /// the fork point wins.
+    fn rotate_versus_revoke(seed: u8, revoked_at_ms: i64) -> (Vec<u8>, Vec<u8>) {
+        let rotated = Principal::rotating_branch(seed, NOW - 500);
+        let revoked = Principal::build(seed, EXPIRES, Some(revoked_at_ms), false);
+        (rotated, revoked.evidence)
+    }
+
+    /// Two distinct valid RootRotate branches for the same principal (different
+    /// `rotated_at_ms`, both signed by the pre-committed standby key). Both
+    /// carry a valid rotation at the fork point, so RFC 002 §2.5.3 keeps the
+    /// log frozen.
+    fn two_rotating_branches(seed: u8) -> (Vec<u8>, Vec<u8>) {
+        (
+            Principal::rotating_branch(seed, NOW - 500),
+            Principal::rotating_branch(seed, NOW - 400),
+        )
+    }
+
+    /// The canonical `AuthorEvidence` of one branch that is `genesis, issue(1),
+    /// RootRotate` at `log_seq` 2.
+    fn rotating_branch(seed: u8, rotated_at_ms: i64) -> Vec<u8> {
+        let device_seed = [seed.wrapping_mul(3).wrapping_add(1); 32];
+        let device = SigningKey::from(device_seed);
+        let root_ed = SigningKey::from([seed.wrapping_mul(5).wrapping_add(7); 32]);
+        let root_ml =
+            ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed.wrapping_add(9); 32].into());
+        let root_pubkeys = RootPubKeys {
+            ed25519: ByteArray::from(root_ed.verification_key().to_bytes()),
+            ml_dsa_65: MlDsa65PublicKey::new(root_ml.verifying_key().encode().to_vec())
+                .expect("1952-byte key"),
+        };
+        let mut genesis = KeyLogEntry {
+            log_seq: 0,
+            prev_entry_hash: None,
+            op: KeyLogOp::Genesis {
+                next_rotation_digest: ByteArray::from(next_rotation_digest(&root_pubkeys)),
+                root_pubkeys: root_pubkeys.clone(),
+                kind: passband_proto::PrincipalKind::Human,
+                created_at_ms: NOW - 1000,
+            },
+            signature: Signature::Ed25519([0; 64]),
+        };
+        hybrid_sign(&mut genesis, &root_ed, &root_ml);
+        let mut issue = KeyLogEntry {
+            log_seq: 1,
+            prev_entry_hash: Some(ByteArray::from(genesis.entry_digest())),
+            op: KeyLogOp::DeviceCertIssue {
+                device_seq: DEVICE_SEQ,
+                device_ed25519: ByteArray::from(device.verification_key().to_bytes()),
+                device_ml_dsa_65: None,
+                expires_at_ms: EXPIRES,
+            },
+            signature: Signature::Ed25519([0; 64]),
+        };
+        hybrid_sign(&mut issue, &root_ed, &root_ml);
+        let log = PrincipalKeyLog::new(vec![genesis.clone(), issue.clone()]).expect("prefix");
+        let principal = log.principal_id();
+        let mut rotate = KeyLogEntry {
+            log_seq: 2,
+            prev_entry_hash: Some(ByteArray::from(issue.entry_digest())),
+            op: KeyLogOp::RootRotate {
+                new_root_pubkeys: root_pubkeys.clone(),
+                next_rotation_digest: ByteArray::from(next_rotation_digest(&root_pubkeys)),
+                rotated_at_ms,
+            },
+            signature: Signature::Ed25519([0; 64]),
+        };
+        hybrid_sign(&mut rotate, &root_ed, &root_ml);
+        let evidence = AuthorEvidence {
+            principal,
+            head_log_seq: 2,
+            entries: vec![genesis, issue, rotate],
+        };
+        canonical_cbor(&evidence)
+    }
+
+    /// The device-1 branch of the fork and its head-1 prefix (genesis + issue).
+    fn head1_prefix(seed: u8) -> Vec<u8> {
+        let full = Self::build(seed, EXPIRES, None, true);
+        let evidence: AuthorEvidence =
+            passband_proto::canonical_decode(&full.evidence).expect("evidence");
+        let prefix = AuthorEvidence {
+            principal: evidence.principal,
+            head_log_seq: 1,
+            entries: evidence.entries[..2].to_vec(),
+        };
+        canonical_cbor(&prefix)
+    }
+
     fn ffi_device(&self) -> FfiDeviceIdentity {
         FfiDeviceIdentity {
             cert: FfiDeviceCert {
@@ -1416,4 +1519,521 @@ fn expired_and_revoked_devices_are_refused_with_typed_faults() {
         .expect("a live device's package verifies");
     assert_eq!(leaf.principal, live.id.0.to_vec());
     assert_eq!(leaf.device_seq, DEVICE_SEQ);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Key-log forks and cross-handle rollback (RFC 002 §2.5.3, review round 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn same_head_fork_is_resolved_by_the_rfc_not_by_arrival_order() {
+    let base = Principal::new(0xa1);
+    let (revoking, issuing) = Principal::sibling_branches(0xa1, NOW - 10);
+
+    // Order 1: revoke(device 1) first, then the sibling that issues device 2.
+    let (core_a, path_a) = open_core("fork-a", &base);
+    let first = core_a
+        .install_key_log(revoking.clone())
+        .expect("first branch");
+    assert_eq!(first.head_log_seq, 2);
+    assert!(!first.frozen_at_fork, "one branch alone is not a fork");
+    let second = core_a
+        .install_key_log(issuing.clone())
+        .expect("sibling branch");
+    assert_eq!(
+        second.head_log_seq, 1,
+        "frozen before the fork at log_seq 2"
+    );
+    assert!(second.frozen_at_fork, "neither branch carries a RootRotate");
+    assert_eq!(second.fork_log_seq, Some(2));
+    assert_eq!(
+        core_a.key_log_head(base.id.0.to_vec()).expect("head"),
+        Some(1),
+        "the frozen state stops at the last entry before the fork"
+    );
+    let fork = core_a
+        .key_log_fork(base.id.0.to_vec())
+        .expect("fork query")
+        .expect("a fork is reported, not silently resolved");
+    assert!(fork.frozen);
+    assert_eq!(fork.at_seq, 2);
+
+    // Order 2: the same two branches reversed must reach the same state.
+    let (core_b, path_b) = open_core("fork-b", &base);
+    let first = core_b.install_key_log(issuing).expect("first branch");
+    assert_eq!(first.head_log_seq, 2);
+    let second = core_b.install_key_log(revoking).expect("sibling branch");
+    assert_eq!(second.head_log_seq, 1);
+    assert_eq!(
+        core_b.key_log_head(base.id.0.to_vec()).expect("head"),
+        core_a.key_log_head(base.id.0.to_vec()).expect("head"),
+        "arrival order must not choose the branch"
+    );
+
+    // A reopen replays the fork resolution from the stored branch set.
+    for (core, path) in [(&core_a, &path_a), (&core_b, &path_b)] {
+        let reopened = PassbandCore::open(path.to_str().expect("utf8").to_owned(), base.signer())
+            .expect("reopen");
+        assert_eq!(
+            reopened.key_log_head(base.id.0.to_vec()).expect("head"),
+            Some(1),
+            "the frozen head survives a reopen"
+        );
+        let fork = reopened
+            .key_log_fork(base.id.0.to_vec())
+            .expect("fork")
+            .expect("the fork is still reported after reopen");
+        assert!(fork.frozen);
+        assert_eq!(fork.at_seq, 2);
+        let _ = core;
+    }
+
+    // A third branch that extends the fork with a RootRotate now resolves the
+    // fork in favour of that branch (unique valid RootRotate at/after the fork).
+    let (rotated, _revoked_sibling) = Principal::rotate_versus_revoke(0xa1, NOW - 10);
+    let resolved = core_a.install_key_log(rotated).expect("Rotate branch");
+    assert_eq!(resolved.head_log_seq, 2, "the rotated branch wins");
+    assert!(
+        !resolved.frozen_at_fork,
+        "a unique RootRotate resolves the fork"
+    );
+    let fork = core_a
+        .key_log_fork(base.id.0.to_vec())
+        .expect("fork")
+        .expect("the conflict stays visible");
+    assert!(!fork.frozen);
+    assert_eq!(fork.at_seq, 2);
+}
+
+#[test]
+fn a_forked_log_with_a_unique_root_rotate_lets_that_branch_win() {
+    let base = Principal::new(0xa1);
+    let (rotated, revoked) = Principal::rotate_versus_revoke(0xa1, NOW - 10);
+
+    // Either arrival order must pick the rotated branch.
+    for order in [0, 1] {
+        let (core, _) = open_core(&format!("rotate-{order}"), &base);
+        let (first, second) = if order == 0 {
+            (rotated.clone(), revoked.clone())
+        } else {
+            (revoked.clone(), rotated.clone())
+        };
+        core.install_key_log(first).expect("first branch");
+        let resolved = core.install_key_log(second).expect("second branch");
+        assert_eq!(
+            resolved.head_log_seq, 2,
+            "the branch with a valid RootRotate wins (order {order})"
+        );
+        assert!(!resolved.frozen_at_fork, "not frozen when a branch wins");
+        // The winning branch rotated the root, so the log's active root is its
+        // own (still the pre-committed standby key in this fixture).
+        assert_eq!(
+            core.key_log_head(base.id.0.to_vec()).expect("head"),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn a_stale_second_handle_cannot_roll_the_durable_key_log_back() {
+    let base = Principal::new(0xa1);
+    let (revoking, issuing) = Principal::sibling_branches(0xa1, NOW - 10);
+    let prefix = Principal::head1_prefix(0xa1);
+
+    // Both handles open the same database at head 1 and load the same snapshot.
+    let dir = std::env::temp_dir().join(format!(
+        "passband-e2ee-rollback-{}-{NOW}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("core.sqlite");
+    let path_str = path.to_str().expect("utf8").to_owned();
+    let core_a = PassbandCore::open(path_str.clone(), base.signer()).expect("open A");
+    let core_b = PassbandCore::open(path_str.clone(), base.signer()).expect("open B");
+    // Both hold head 1 and the two valid sibling branches through their own
+    // memory snapshots.
+    core_a.install_key_log(prefix.clone()).expect("A head 1");
+    core_b.install_key_log(prefix.clone()).expect("B head 1");
+    core_a.install_key_log(revoking).expect("A head 2");
+
+    // B still believes the head is 1; reinstalling head 1 must not overwrite
+    // the newer durable evidence.
+    let stale = core_b
+        .install_key_log(prefix)
+        .expect_err("an older prefix of the held chain is refused");
+    assert!(
+        matches!(
+            stale,
+            FfiE2eeError::StaleKeyLog { .. } | FfiE2eeError::Device { .. }
+        ),
+        "got {stale:?}"
+    );
+    let reopened = PassbandCore::open(path_str, base.signer()).expect("reopen");
+    assert_eq!(
+        reopened.key_log_head(base.id.0.to_vec()).expect("head"),
+        Some(2),
+        "the durable row stayed at head 2; a stale handle cannot roll it back"
+    );
+    // And B's own view did not roll back either.
+    assert_eq!(
+        core_b.key_log_head(base.id.0.to_vec()).expect("head"),
+        Some(2),
+        "B refreshed its view from the durable branch set"
+    );
+    let _ = issuing;
+}
+
+#[test]
+fn key_log_fork_after_both_branches_carry_a_rotation_stays_frozen() {
+    // Both branches rotate the root at the fork point: the standby key was
+    // compromised too, so RFC 002 §2.5.3 keeps the log frozen at head 1.
+    let base = Principal::new(0xa1);
+    let (rotated_a, rotated_b) = Principal::two_rotating_branches(0xa1);
+    let (core, path) = open_core("both-rotate", &base);
+    core.install_key_log(rotated_a.clone())
+        .expect("first rotation");
+    let resolved = core.install_key_log(rotated_b).expect("second rotation");
+    assert_eq!(
+        resolved.head_log_seq, 1,
+        "two valid rotations freeze at the entry before the fork"
+    );
+    assert!(resolved.frozen_at_fork);
+    assert_eq!(resolved.fork_log_seq, Some(2));
+    let fork = core
+        .key_log_fork(base.id.0.to_vec())
+        .expect("fork")
+        .expect("a fork is reported");
+    assert!(fork.frozen);
+    assert_eq!(fork.at_seq, 2);
+
+    // Repeating one of the frozen branches is an idempotent success, not a new
+    // fork, and does not unfreeze or advance the head.
+    let again = core.install_key_log(rotated_a).expect("repeat");
+    assert_eq!(again.head_log_seq, 1);
+    assert!(again.frozen_at_fork);
+
+    // The frozen resolution comes back on reopen.
+    let reopened =
+        PassbandCore::open(path.to_str().expect("utf8").to_owned(), base.signer()).expect("reopen");
+    assert_eq!(
+        reopened.key_log_head(base.id.0.to_vec()).expect("head"),
+        Some(1)
+    );
+    assert!(
+        reopened
+            .key_log_fork(base.id.0.to_vec())
+            .expect("fork")
+            .is_some_and(|fork| fork.frozen && fork.at_seq == 2)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Round-1 fixes: envelope space validation, renderable projection,
+//    EphemeralDeniable parse ordering, e2ee_draft parent validation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decrypt_refuses_a_relabelled_or_malformed_envelope_space_without_touching_state() {
+    let alice = Principal::new(0xa1);
+    let bob = Principal::new(0xb0);
+    let all = [&alice, &bob];
+    let a = Dev::open("env-a", Principal::new(0xa1), &all);
+    let b = Dev::open("env-b", Principal::new(0xb0), &all);
+    let mut alice_state = a
+        .core
+        .create_group(default_config(), a.device())
+        .expect("create");
+    let bob_state = add(&a, &mut alice_state, &b, &default_config());
+
+    let node = a
+        .core
+        .e2ee_draft_text(space().0.to_vec(), vec![], "routed by space".to_owned())
+        .expect("draft");
+    let encrypted = a
+        .core
+        .encrypt_node(alice_state.clone(), node, a.device())
+        .expect("encrypt");
+    assert_eq!(encrypted.envelope.space_id, space().0.to_vec());
+
+    // A valid envelope whose space_id is changed to another space is refused as
+    // GroupIdMismatch, not re-labelled into correctness.
+    let mut relabelled = encrypted.envelope.clone();
+    relabelled.space_id = vec![0x77; 32];
+    let refused = b
+        .core
+        .decrypt_message(bob_state.clone(), relabelled, b.device())
+        .expect_err("a foreign space_id is refused");
+    assert!(
+        matches!(
+            refused,
+            FfiE2eeError::Mls {
+                fault: FfiMlsFault::GroupIdMismatch
+            }
+        ),
+        "got {refused:?}"
+    );
+
+    // Empty or wrong-width space_id is malformed input, never accepted.
+    for malformed in [Vec::new(), vec![0x5a; 31], vec![0x5a; 33]] {
+        let mut torn = encrypted.envelope.clone();
+        torn.space_id = malformed;
+        let refused = b
+            .core
+            .decrypt_message(bob_state.clone(), torn, b.device())
+            .expect_err("a malformed space_id is refused");
+        assert!(
+            matches!(refused, FfiE2eeError::InvalidInput { .. }),
+            "got {refused:?}"
+        );
+    }
+
+    // Every refusal left the caller's persisted state untouched: the same bytes
+    // still decrypt the genuine envelope, and the body projects renderably.
+    let ok = b
+        .core
+        .decrypt_message(bob_state, encrypted.envelope, b.device())
+        .expect("the untouched state decrypts the genuine envelope");
+    assert_eq!(ok.entry.text.as_deref(), Some("routed by space"));
+}
+
+#[test]
+fn decrypted_and_forwarded_nodes_come_back_renderable_without_cbor() {
+    // Live path: Bob receives Alice's exact body through FfiDecrypted.entry,
+    // with author, id, parents, and plain text — no CBOR decoding in the shell.
+    let alice = Principal::new(0xa1);
+    let bob = Principal::new(0xb0);
+    let all = [&alice, &bob];
+    let a = Dev::open("proj-a", Principal::new(0xa1), &all);
+    let b = Dev::open("proj-b", Principal::new(0xb0), &all);
+    let mut alice_state = a
+        .core
+        .create_group(default_config(), a.device())
+        .expect("create");
+    let mut bob_state = add(&a, &mut alice_state, &b, &default_config());
+    let first = a
+        .core
+        .e2ee_draft_text(space().0.to_vec(), vec![], "first body".to_owned())
+        .expect("draft");
+    let enc1 = a
+        .core
+        .encrypt_node(alice_state.clone(), first, a.device())
+        .expect("encrypt");
+    alice_state = enc1.state;
+    let dec1 = b
+        .core
+        .decrypt_message(bob_state.clone(), enc1.envelope, b.device())
+        .expect("decrypt");
+    bob_state = dec1.state;
+    assert_eq!(dec1.entry.text.as_deref(), Some("first body"));
+    assert_eq!(dec1.entry.author, alice.id.0.to_vec());
+    assert_eq!(dec1.entry.node_id, dec1.node_id);
+    assert_eq!(dec1.entry.kind, passband_proto::NodeKind::Message as u16);
+    assert!(dec1.entry.parents.is_empty());
+    assert!(dec1.entry.payload_present);
+
+    // A reply names the decrypted node as its parent (verified on this device).
+    let reply = a
+        .core
+        .e2ee_draft_text(
+            space().0.to_vec(),
+            vec![dec1.node_id.clone()],
+            "a reply".to_owned(),
+        )
+        .expect("reply to a verified parent");
+    let enc2 = a
+        .core
+        .encrypt_node(alice_state.clone(), reply, a.device())
+        .expect("encrypt reply");
+    let dec2 = b
+        .core
+        .decrypt_message(bob_state, enc2.envelope, b.device())
+        .expect("decrypt reply");
+    assert_eq!(dec2.entry.text.as_deref(), Some("a reply"));
+    assert_eq!(dec2.entry.parents, vec![dec1.node_id.clone()]);
+
+    // History path: every verified bundle node projects its exact body too.
+    let s = history_scene(default_config());
+    let recipient = s
+        .alice
+        .core
+        .history_recipient(vec![0x4a; 32])
+        .expect("recipient");
+    let request = s.request(&recipient);
+    let sealed = s
+        .alice
+        .core
+        .seal_history_bundle(
+            s.alice_state.clone(),
+            s.alice.device(),
+            false,
+            request.clone(),
+            vec![s.first.clone(), s.second.clone()],
+        )
+        .expect("seal");
+    let bundle = s
+        .carol
+        .core
+        .open_history_bundle(sealed, recipient, request)
+        .expect("open");
+    let nodes = s
+        .carol
+        .core
+        .verify_history_bundle(bundle, s.membership())
+        .expect("verify");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].entry.text.as_deref(), Some("the plan is on"));
+    assert_eq!(nodes[1].entry.text.as_deref(), Some("bring snacks"));
+    assert_eq!(nodes[0].entry.author, s.alice.who.id.0.to_vec());
+    assert_eq!(nodes[1].entry.author, s.bob.who.id.0.to_vec());
+    assert_eq!(nodes[0].entry.node_id, nodes[0].node_id);
+}
+
+#[test]
+fn ephemeral_deniable_refuses_before_parsing_even_malformed_request_bytes() {
+    // RFC 002 §3.2.1: the room refuses history before reading the request, so
+    // malformed/empty bytes must still come back as EphemeralDeniable for both
+    // approve and seal.
+    let s = history_scene(config(
+        FfiRoomPolicy::AnyMember,
+        FfiRoomSecurityMode::EphemeralDeniable,
+    ));
+    for garbage in [Vec::new(), vec![0xff, 0x00], b"not cbor at all".to_vec()] {
+        let approve_err = s
+            .alice
+            .core
+            .approve_history_request(
+                s.alice_state.clone(),
+                s.alice.device(),
+                false,
+                garbage.clone(),
+            )
+            .expect_err("ephemeral approve refuses before parsing");
+        assert!(
+            matches!(
+                approve_err,
+                FfiE2eeError::HistoryRefused {
+                    reason: FfiHistoryRefusal::EphemeralDeniable
+                }
+            ),
+            "approve got {approve_err:?}"
+        );
+        let seal_err = s
+            .alice
+            .core
+            .seal_history_bundle(
+                s.alice_state.clone(),
+                s.alice.device(),
+                false,
+                garbage,
+                vec![s.first.clone()],
+            )
+            .expect_err("ephemeral seal refuses before parsing");
+        assert!(
+            matches!(
+                seal_err,
+                FfiE2eeError::HistoryRefused {
+                    reason: FfiHistoryRefusal::EphemeralDeniable
+                }
+            ),
+            "seal got {seal_err:?}"
+        );
+    }
+
+    // The same ordering holds for a Disabled room: policy wins over parse errors.
+    let s = history_scene(config(
+        FfiRoomPolicy::Disabled,
+        FfiRoomSecurityMode::VerifiableAuthorship,
+    ));
+    let refused = s
+        .alice
+        .core
+        .approve_history_request(s.alice_state.clone(), s.alice.device(), false, Vec::new())
+        .expect_err("disabled policy refuses before parsing");
+    assert!(
+        matches!(
+            refused,
+            FfiE2eeError::HistoryRefused {
+                reason: FfiHistoryRefusal::PolicyDisabled
+            }
+        ),
+        "got {refused:?}"
+    );
+}
+
+#[test]
+fn e2ee_draft_refuses_a_dangling_parent_until_it_is_verified() {
+    let alice = Principal::new(0xa1);
+    let bob = Principal::new(0xb0);
+    let all = [&alice, &bob];
+    let a = Dev::open("dangling-a", Principal::new(0xa1), &all);
+    let b = Dev::open("dangling-b", Principal::new(0xb0), &all);
+    let mut alice_state = a
+        .core
+        .create_group(default_config(), a.device())
+        .expect("create");
+    let mut bob_state = add(&a, &mut alice_state, &b, &default_config());
+
+    // A parent this device has never seen in this E2EE Space is refused, the
+    // same way `Core::enqueue` refuses an unknown parent.
+    let unknown = vec![0x11; 32];
+    let err = a
+        .core
+        .e2ee_draft_text(
+            space().0.to_vec(),
+            vec![unknown.clone()],
+            "dangling".to_owned(),
+        )
+        .expect_err("a dangling parent is refused");
+    assert!(
+        matches!(err, FfiE2eeError::InvalidInput { ref message } if message.contains("parent")),
+        "got {err:?}"
+    );
+
+    // Once Bob's device has verified that node (via decrypt), a reply to it
+    // signs — and so does replying to a node this device authored itself.
+    let root = a
+        .core
+        .e2ee_draft_text(space().0.to_vec(), vec![], "root body".to_owned())
+        .expect("root draft");
+    let enc = a
+        .core
+        .encrypt_node(alice_state.clone(), root, a.device())
+        .expect("encrypt");
+    alice_state = enc.state;
+    let dec = b
+        .core
+        .decrypt_message(bob_state.clone(), enc.envelope, b.device())
+        .expect("decrypt");
+    bob_state = dec.state;
+
+    // Bob can reply to the verified node.
+    let bob_reply = b
+        .core
+        .e2ee_draft_text(
+            space().0.to_vec(),
+            vec![dec.node_id.clone()],
+            "bob replies".to_owned(),
+        )
+        .expect("reply to a verified parent");
+    let enc2 = b
+        .core
+        .encrypt_node(bob_state, bob_reply, b.device())
+        .expect("encrypt bob reply");
+    let dec2 = a
+        .core
+        .decrypt_message(alice_state, enc2.envelope, a.device())
+        .expect("alice decrypts bob's reply");
+    assert_eq!(dec2.entry.text.as_deref(), Some("bob replies"));
+
+    // Alice's own signed root is known to Alice, so Alice may reply to it too.
+    let alice_reply = a
+        .core
+        .e2ee_draft_text(
+            space().0.to_vec(),
+            vec![dec2.entry.parents[0].clone()],
+            "alice replies".to_owned(),
+        )
+        .expect("reply to own signed node");
+    assert!(!alice_reply.is_empty());
 }

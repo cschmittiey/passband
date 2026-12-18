@@ -24,11 +24,12 @@ use std::collections::BTreeMap;
 
 use passband_crypto::{
     Commit, CommitOutcome, CryptoError, DeviceCert, DeviceIdentity, Group, HistoryBundle,
-    HistoryRecipientKey, HistoryRequest, IdentityState, KeyLogResolver, KeyPackage,
-    KeyPackageBytes, LeafIdentity, MembershipAt, MlsGroupConfig, NodeVerifier, PendingJoin,
-    RuleOneOnly, SealedHistoryBundle, SignedHistoryRequest, SinceSpec, SpaceId, Welcome,
-    XWingPubKey, add_member, approve_history_request, create_group, decrypt, encrypt, join_group,
-    new_key_package, open_history_bundle, remove_member, replay_key_log, seal_history_bundle,
+    HistoryRecipientKey, HistoryRefusal, HistoryRequest, IdentityState, KeyLogEntry, KeyLogOp,
+    KeyLogResolver, KeyPackage, KeyPackageBytes, LeafIdentity, MembershipAt, MlsGroupConfig,
+    NodeVerifier, PendingJoin, RoomPolicy, RoomSecurityMode, RuleOneOnly, SealedHistoryBundle,
+    SignedHistoryRequest, SinceSpec, SpaceId, Welcome, XWingPubKey, add_member,
+    approve_history_request, create_group, decrypt, encrypt, join_group, new_key_package,
+    open_history_bundle, remove_member, replay_key_log_entries, seal_history_bundle,
     verify_history_bundle,
 };
 use passband_proto::{
@@ -36,6 +37,7 @@ use passband_proto::{
 };
 
 use crate::SpaceCache;
+use crate::engine::{EntryStatus, TimelineEntry};
 use crate::error::CoreError;
 
 /// Why an E2EE operation or trust check was refused.
@@ -76,11 +78,24 @@ pub enum E2eeError {
     /// width, inconsistent evidence).
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    /// The local cache could not be read or written while recording verified
+    /// E2EE state.
+    #[error("cache: {0}")]
+    Cache(String),
 }
 
 impl From<E2eeError> for CoreError {
     fn from(error: E2eeError) -> Self {
         CoreError::E2ee(error)
+    }
+}
+
+impl From<CoreError> for E2eeError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::E2ee(e2ee) => e2ee,
+            other => E2eeError::Cache(other.to_string()),
+        }
     }
 }
 
@@ -154,6 +169,9 @@ pub struct Decrypted {
     pub node_id: NodeId,
     /// The verified inner node's exact canonical `WireNode` bytes.
     pub bytes: Vec<u8>,
+    /// A renderable projection of the verified inner node, so a shell does not
+    /// need a CBOR codec to show the message (RFC 001 §2.2, RFC 002 §3.1).
+    pub entry: TimelineEntry,
 }
 
 /// One verified node out of a `HistoryBundle`.
@@ -163,16 +181,274 @@ pub struct VerifiedNode {
     pub node_id: NodeId,
     /// The exact signed `WireNode` bytes from the bundle (never re-encoded).
     pub bytes: Vec<u8>,
+    /// A renderable projection of the verified node.
+    pub entry: TimelineEntry,
 }
 
-/// The trust state for E2EE operations: one replayed key log per principal
+/// A fork between two validly signed branches of one principal's key log
 /// (RFC 002 §2.5.3).
 ///
+/// A fork needs the active root key, so it is evidence of root compromise. No
+/// branch is chosen by arrival order: a unique branch carrying a valid
+/// `RootRotate` at or after `at_seq` wins, and otherwise the log is frozen at
+/// the last entry before the fork (`frozen = true`) and the conflict is
+/// surfaced here for the caller to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLogFork {
+    /// The principal whose log forked.
+    pub principal: PrincipalId,
+    /// The first `log_seq` where two held branches disagree.
+    pub at_seq: u64,
+    /// `true` when the log is frozen at the last entry before the fork; `false`
+    /// when one branch won by revealing the pre-committed standby root.
+    pub frozen: bool,
+}
+
+/// The branches currently held for `principal`, from the durable branch table,
+/// falling back to the legacy single effective row for a cache written before
+/// branches were kept.
+fn held_branches(
+    cache: &SpaceCache,
+    principal: &PrincipalId,
+) -> Result<Vec<AuthorEvidence>, CoreError> {
+    if let Some(branches) = cache.stored_key_log_branches()?.remove(principal) {
+        return Ok(branches);
+    }
+    let mut out = Vec::new();
+    for (stored_principal, body) in cache.stored_key_logs()? {
+        if stored_principal == *principal {
+            out.push(
+                passband_proto::canonical_decode::<AuthorEvidence>(&body).map_err(|e| {
+                    CoreError::Corrupt(format!("stored key log does not decode: {e}"))
+                })?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Validates one key-log branch as an `AuthorEvidence` document: canonical
+/// decode happened before, and this checks the head names the last entry, the
+/// chain is hash-linked, every entry replays (signatures and key eligibility),
+/// and the principal it names is the one its genesis derives.
+fn validate_branch(evidence: &AuthorEvidence) -> Result<IdentityState, CoreError> {
+    if evidence.head_log_seq != AuthorEvidence::head_of(&evidence.entries) {
+        return Err(E2eeError::InvalidInput(
+            "key log evidence head_log_seq disagrees with its entries".to_owned(),
+        )
+        .into());
+    }
+    let log = PrincipalKeyLog::new(evidence.entries.clone())
+        .map_err(|e| E2eeError::InvalidInput(format!("key log is not hash-linked: {e}")))?;
+    let state = replay_key_log_entries(log.entries()).map_err(E2eeError::from)?;
+    if state.principal_id() != evidence.principal {
+        return Err(CoreError::E2ee(E2eeError::Crypto(
+            CryptoError::WrongPrincipal {
+                expected: evidence.principal,
+                found: state.principal_id(),
+            },
+        )));
+    }
+    Ok(state)
+}
+
+/// The leading entries two branches share, as entry digests.
+fn common_prefix_len(a: &AuthorEvidence, b: &AuthorEvidence) -> usize {
+    a.entries
+        .iter()
+        .zip(&b.entries)
+        .take_while(|(left, right)| left.entry_digest() == right.entry_digest())
+        .count()
+}
+
+/// `true` when `prefix` is an entry-for-entry prefix of `branch`.
+fn is_prefix(prefix: &AuthorEvidence, branch: &AuthorEvidence) -> bool {
+    prefix.entries.len() <= branch.entries.len()
+        && prefix
+            .entries
+            .iter()
+            .zip(&branch.entries)
+            .all(|(left, right)| left.entry_digest() == right.entry_digest())
+}
+
+/// The same evidence restricted to its first `len` entries.
+fn truncate(evidence: &AuthorEvidence, len: usize) -> AuthorEvidence {
+    let entries = evidence.entries[..len].to_vec();
+    AuthorEvidence {
+        principal: evidence.principal,
+        head_log_seq: AuthorEvidence::head_of(&entries),
+        entries,
+    }
+}
+
+/// Drops exact duplicates and strict prefixes: a longer branch already holds
+/// every entry of a prefix of it, so keeping both would double-count one chain.
+/// Sorted deterministically so the stored set never reflects arrival order.
+fn dedupe_branches(branches: &mut Vec<AuthorEvidence>) {
+    branches.sort_by(|a, b| {
+        b.entries.len().cmp(&a.entries.len()).then_with(|| {
+            a.entries
+                .last()
+                .map(KeyLogEntry::entry_digest)
+                .cmp(&b.entries.last().map(KeyLogEntry::entry_digest))
+        })
+    });
+    let mut kept: Vec<AuthorEvidence> = Vec::with_capacity(branches.len());
+    for branch in branches.drain(..) {
+        if kept.iter().any(|longer| is_prefix(&branch, longer)) {
+            continue;
+        }
+        kept.push(branch);
+    }
+    *branches = kept;
+}
+
+/// Merges the held branches with an offered one (RFC 002 §2.5.3).
+///
+/// The set of branches stored depends only on the set of documents offered, so
+/// arrival order cannot change what is held. An offered document that is the
+/// same as a held branch is an idempotent success; one that is a strict prefix
+/// of a held branch is refused with [`E2eeError::StaleKeyLog`] (evidence never
+/// rolls back).
+fn merge_offered(
+    principal: PrincipalId,
+    held: Vec<AuthorEvidence>,
+    offered: AuthorEvidence,
+) -> Result<ResolvedLog, CoreError> {
+    if held.is_empty() {
+        let state = validate_branch(&offered)?;
+        return Ok(ResolvedLog {
+            branches: vec![offered.clone()],
+            effective: offered,
+            state,
+            fork: None,
+        });
+    }
+    if held
+        .iter()
+        .any(|branch| is_prefix(&offered, branch) && offered.entries.len() == branch.entries.len())
+    {
+        // Repeating an already-held document changes nothing.
+        return resolve_branches(principal, held).map_err(|e| CoreError::E2ee(E2eeError::from(e)));
+    }
+    if held
+        .iter()
+        .any(|branch| is_prefix(&offered, branch) && offered.entries.len() < branch.entries.len())
+    {
+        let held_head = held
+            .iter()
+            .map(|branch| branch.head_log_seq)
+            .max()
+            .unwrap_or(0);
+        return Err(CoreError::E2ee(E2eeError::StaleKeyLog {
+            principal,
+            held: held_head,
+            offered: offered.head_log_seq,
+        }));
+    }
+    let mut branches = held;
+    branches.push(offered);
+    dedupe_branches(&mut branches);
+    // The effective state is whatever the merged set resolves to, never what
+    // `offered` alone would give: another handle could have added a branch in
+    // the meantime, and the durable set just read is what we resolved.
+    resolve_branches(principal, branches).map_err(|e| CoreError::E2ee(E2eeError::from(e)))
+}
+
+/// Resolves a principal's set of validated branches to one effective state and
+/// zero or one fork, purely from the set held (RFC 002 §2.5.3 "Forks").
+///
+/// * One branch left after prefix-dedup: that branch is effective, no fork.
+/// * Several branches: the fork is the first `log_seq` where any two differ.
+///   If exactly one branch carries a valid `RootRotate` at or after the fork
+///   point it wins (only the pre-committed standby key can produce one).
+///   Otherwise, including when two or more branches each carry one, the log is
+///   frozen at the common prefix before the fork.
+fn resolve_branches(
+    principal: PrincipalId,
+    mut branches: Vec<AuthorEvidence>,
+) -> Result<ResolvedLog, CryptoError> {
+    dedupe_branches(&mut branches);
+    if branches.len() == 1 {
+        let only = branches.pop().expect("one branch");
+        let state = replay_key_log_entries(&only.entries)?;
+        return Ok(ResolvedLog {
+            branches: vec![only.clone()],
+            effective: only,
+            state,
+            fork: None,
+        });
+    }
+    if branches.is_empty() {
+        unreachable!("a valid key log set always holds at least one branch");
+    }
+    // The first seq where any two held branches disagree.
+    let mut prefix_len = branches[0].entries.len();
+    for (index, left) in branches.iter().enumerate() {
+        for right in &branches[index + 1..] {
+            prefix_len = prefix_len.min(common_prefix_len(left, right));
+        }
+    }
+    let at_seq = u64::try_from(prefix_len).unwrap_or(u64::MAX);
+    let rotated: Vec<&AuthorEvidence> = branches
+        .iter()
+        .filter(|branch| {
+            branch.entries.iter().any(|entry| {
+                entry.log_seq >= at_seq && matches!(entry.op, KeyLogOp::RootRotate { .. })
+            })
+        })
+        .collect();
+    if rotated.len() == 1 {
+        let winner = rotated[0].clone();
+        let state = replay_key_log_entries(&winner.entries)?;
+        return Ok(ResolvedLog {
+            branches,
+            effective: winner,
+            state,
+            fork: Some(KeyLogFork {
+                principal,
+                at_seq,
+                frozen: false,
+            }),
+        });
+    }
+    let effective = truncate(&branches[0], prefix_len);
+    let state = replay_key_log_entries(&effective.entries)?;
+    Ok(ResolvedLog {
+        branches,
+        effective,
+        state,
+        fork: Some(KeyLogFork {
+            principal,
+            at_seq,
+            frozen: true,
+        }),
+    })
+}
+
+/// The trust state for E2EE operations: one effective replayed key log per
+/// principal (RFC 002 §2.5.3).
+///
 /// Every leaf check, signature check, and history verification resolves through
-/// this table, so nothing acts on a device no replayed log certified.
+/// this table, so nothing acts on a device no replayed log certified. All held
+/// branches are persisted, so the effective state depends only on the set of
+/// entries held and never on arrival order.
 #[derive(Debug, Clone, Default)]
 pub struct E2ee {
     identities: BTreeMap<PrincipalId, IdentityState>,
+    forks: BTreeMap<PrincipalId, KeyLogFork>,
+}
+
+/// The outcome of merging and resolving a principal's held key-log branches
+/// (RFC 002 §2.5.3 fork rule).
+#[derive(Debug, Clone)]
+struct ResolvedLog {
+    /// Every distinct held branch, so a later `RootRotate` can still win.
+    branches: Vec<AuthorEvidence>,
+    /// The branch (or frozen prefix) the effective state is derived from.
+    effective: AuthorEvidence,
+    state: IdentityState,
+    fork: Option<KeyLogFork>,
 }
 
 impl E2ee {
@@ -182,28 +458,41 @@ impl E2ee {
         Self::default()
     }
 
-    /// Rebuilds the trust state from the key logs the cache holds.
+    /// Rebuilds the trust state from the key-log branches the cache holds.
     ///
     /// A stored log was replayed before it was accepted; a replay failure here
     /// means the cache was modified underneath us, so it is reported as
     /// corruption rather than silently dropping the principal.
     pub(crate) fn load(cache: &SpaceCache) -> Result<Self, CoreError> {
-        let mut identities = BTreeMap::new();
+        let mut stored = cache.stored_key_log_branches()?;
         for (principal, body) in cache.stored_key_logs()? {
+            if stored.contains_key(&principal) {
+                continue;
+            }
+            // A cache written before branches were kept: its single effective
+            // document is the one held branch.
             let evidence: AuthorEvidence = passband_proto::canonical_decode(&body)
                 .map_err(|e| CoreError::Corrupt(format!("stored key log does not decode: {e}")))?;
-            let log = PrincipalKeyLog::new(evidence.entries.clone())
-                .map_err(|e| CoreError::Corrupt(format!("stored key log is malformed: {e}")))?;
-            let state = replay_key_log(&log)
-                .map_err(|e| CoreError::Corrupt(format!("stored key log does not replay: {e}")))?;
-            if evidence.principal != principal || state.principal_id() != principal {
-                return Err(CoreError::Corrupt(
-                    "stored key log names another principal".to_owned(),
-                ));
-            }
-            identities.insert(principal, state);
+            stored.insert(principal, vec![evidence]);
         }
-        Ok(Self { identities })
+        let mut e2ee = Self::default();
+        for (principal, branches) in stored {
+            for branch in &branches {
+                validate_branch(branch).map_err(|e| match e {
+                    CoreError::E2ee(other) => {
+                        CoreError::Corrupt(format!("stored key log does not replay: {other}"))
+                    },
+                    other => other,
+                })?;
+            }
+            let resolved = resolve_branches(principal, branches)
+                .map_err(|e| CoreError::Corrupt(format!("stored key log does not replay: {e}")))?;
+            e2ee.identities.insert(principal, resolved.state);
+            if let Some(fork) = resolved.fork {
+                e2ee.forks.insert(principal, fork);
+            }
+        }
+        Ok(e2ee)
     }
 
     /// The replayed identity of `principal`, when a key log is held.
@@ -218,6 +507,12 @@ impl E2ee {
         self.identities.get(principal).map(IdentityState::head_seq)
     }
 
+    /// The fork recorded for `principal`'s key log, when one was observed.
+    #[must_use]
+    pub fn fork(&self, principal: &PrincipalId) -> Option<&KeyLogFork> {
+        self.forks.get(principal)
+    }
+
     fn resolver(&self) -> KeyLogResolver<'_> {
         KeyLogResolver(&self.identities)
     }
@@ -228,8 +523,17 @@ impl E2ee {
     /// The document is refused as a whole when it does not decode canonically,
     /// its `head_log_seq` disagrees with its entries, the hash-linked chain is
     /// broken, any signature fails, or the principal it names is not the one
-    /// its genesis derives. An older head than the one already held is refused:
-    /// trust evidence never rolls back.
+    /// its genesis derives. An older head of the held chain is refused: trust
+    /// evidence never rolls back.
+    ///
+    /// A validly signed chain that diverges from the held branch is a **fork**
+    /// (RFC 002 §2.5.3), never resolved by arrival order. A branch carrying a
+    /// valid `RootRotate` at or after the fork point wins when it is the only
+    /// one; otherwise the log is frozen at the last entry before the fork and
+    /// the conflict is reported by [`Self::fork`]. The decision is made against
+    /// the branches in the cache inside one IMMEDIATE transaction, so two
+    /// handles on the same database can neither roll the evidence back nor
+    /// leave the in-memory state disagreeing with what was stored.
     ///
     /// # Errors
     ///
@@ -240,40 +544,63 @@ impl E2ee {
         cache: &SpaceCache,
         evidence: &[u8],
     ) -> Result<AuthorEvidence, CoreError> {
-        let evidence: AuthorEvidence = passband_proto::canonical_decode(evidence).map_err(|e| {
+        let offered: AuthorEvidence = passband_proto::canonical_decode(evidence).map_err(|e| {
             CoreError::from(E2eeError::InvalidInput(format!(
                 "key log evidence is not canonical AuthorEvidence CBOR: {e}"
             )))
         })?;
-        if evidence.head_log_seq != AuthorEvidence::head_of(&evidence.entries) {
-            return Err(E2eeError::InvalidInput(
-                "key log evidence head_log_seq disagrees with its entries".to_owned(),
-            )
-            .into());
-        }
-        let log = PrincipalKeyLog::new(evidence.entries.clone())
-            .map_err(|e| E2eeError::InvalidInput(format!("key log is not hash-linked: {e}")))?;
-        let state = replay_key_log(&log).map_err(E2eeError::from)?;
-        if state.principal_id() != evidence.principal {
-            return Err(CoreError::E2ee(E2eeError::Crypto(
-                CryptoError::WrongPrincipal {
-                    expected: evidence.principal,
-                    found: state.principal_id(),
+        validate_branch(&offered)?;
+        let principal = offered.principal;
+        // The transaction commits only when the merge succeeded; a refusal
+        // rolls back (nothing written) and still hands back the durable set it
+        // read, so a stale handle refreshes its view to whatever another
+        // handle already installed instead of keeping its out-of-date head.
+        let outcome: Result<ResolvedLog, CoreError> = cache.immediately_shared(|cache| {
+            // Durable branches are the source of truth: another handle may have
+            // installed a newer head or a fork since this one last loaded.
+            let held = held_branches(cache, &principal)?;
+            match merge_offered(principal, held.clone(), offered.clone()) {
+                Ok(merged) => {
+                    cache.put_key_log_branches(&principal, &merged.branches)?;
+                    cache.put_key_log(&merged.effective)?;
+                    Ok(Ok(merged))
                 },
-            )));
+                Err(error) => {
+                    if let Ok(resolved) = resolve_branches(principal, held) {
+                        self.identities.insert(principal, resolved.state.clone());
+                        match &resolved.fork {
+                            Some(fork) => {
+                                self.forks.insert(principal, fork.clone());
+                            },
+                            None => {
+                                self.forks.remove(&principal);
+                            },
+                        }
+                    }
+                    Ok(Err(error))
+                },
+            }
+        })?;
+        match outcome {
+            Ok(resolved) => {
+                self.apply_resolved(principal, &resolved);
+                Ok(resolved.effective)
+            },
+            Err(error) => Err(error),
         }
-        if let Some(held) = self.head(&evidence.principal)
-            && held > evidence.head_log_seq
-        {
-            return Err(CoreError::E2ee(E2eeError::StaleKeyLog {
-                principal: evidence.principal,
-                held,
-                offered: evidence.head_log_seq,
-            }));
+    }
+
+    /// Installs one resolved branch set into this handle's in-memory view.
+    fn apply_resolved(&mut self, principal: PrincipalId, resolved: &ResolvedLog) {
+        self.identities.insert(principal, resolved.state.clone());
+        match &resolved.fork {
+            Some(fork) => {
+                self.forks.insert(principal, fork.clone());
+            },
+            None => {
+                self.forks.remove(&principal);
+            },
         }
-        cache.put_key_log(&evidence)?;
-        self.identities.insert(evidence.principal, state);
-        Ok(evidence)
     }
 
     /// Binds a shell-supplied device certificate and Ed25519 seed to a
@@ -562,6 +889,12 @@ impl E2ee {
 
     /// Decrypts one application message and returns the verified inner node.
     ///
+    /// `space_id` is the routing Space the caller's envelope named; it is put
+    /// into the envelope handed to `passband-crypto`, which refuses a mismatch
+    /// with the group's `SpaceId` as `GroupIdMismatch` (RFC 002 §3.1.1). The
+    /// group's own id is never substituted for the caller's claim — otherwise a
+    /// misrouted envelope would be re-labelled into correctness.
+    ///
     /// The inner node must decode canonically, match the MLS sender's leaf, and
     /// verify its author signature against the replayed key log.
     ///
@@ -573,14 +906,16 @@ impl E2ee {
     /// and the device/signature refusals of the replayed key log.
     pub fn decrypt(
         &self,
+        cache: &SpaceCache,
         state: &[u8],
+        space_id: SpaceId,
         epoch: u64,
         ciphertext: &[u8],
         device: &DeviceIdentity,
     ) -> Result<Decrypted, E2eeError> {
         let mut group = self.restore(state, device)?;
         let envelope = passband_crypto::CiphertextEnvelope {
-            space_id: group.space_id(),
+            space_id,
             topic_id: None,
             epoch,
             ciphertext_bytes: ciphertext.to_vec(),
@@ -590,10 +925,16 @@ impl E2ee {
         let verifier = NodeVerifier::new(&resolver);
         let node = decrypt(&mut group, &envelope, &verifier)?;
         let bytes = passband_proto::canonical_cbor(&node);
+        let node_id = passband_proto::node_id(&node.envelope);
+        let entry = crate::engine::timeline_entry(node_id, &node, EntryStatus::Confirmed);
+        cache
+            .remember_e2ee_nodes(group.space_id(), &[node_id])
+            .map_err(E2eeError::from)?;
         Ok(Decrypted {
             state: group.to_bytes(),
-            node_id: passband_proto::node_id(&node.envelope),
+            node_id,
             bytes,
+            entry,
         })
     }
 
@@ -624,6 +965,11 @@ impl E2ee {
     /// §3.2 step 2): room security mode, room policy, space, requesting leaf,
     /// and the request's device signature. Returns the request unchanged.
     ///
+    /// The room's security mode and policy are checked **before** the request
+    /// bytes are parsed: an `EphemeralDeniable` room refuses outright without
+    /// reading them (RFC 002 §3.2.1), so malformed bytes there are
+    /// `HistoryRefused(EphemeralDeniable)`, never `HistoryBundleUnreadable`.
+    ///
     /// # Errors
     ///
     /// [`passband_crypto::HistoryRefusal`] reasons, the device rules of the
@@ -637,6 +983,7 @@ impl E2ee {
         request_bytes: &[u8],
     ) -> Result<SignedHistoryRequest, E2eeError> {
         let group = self.restore(state, device)?;
+        precheck_history_policy(&group, approver_is_steward)?;
         let request = SignedHistoryRequest::from_bytes(request_bytes)?;
         let approved =
             approve_history_request(&group, approver_is_steward, &request, &self.resolver())?;
@@ -649,6 +996,8 @@ impl E2ee {
     ///
     /// `nodes` are the exact `WireNode` bytes the approver holds; each must
     /// belong to the request's space or the whole call refuses before sealing.
+    /// The room's security mode and policy are checked before the request bytes
+    /// are parsed, exactly as in [`Self::approve_history_request`].
     ///
     /// # Errors
     ///
@@ -664,6 +1013,7 @@ impl E2ee {
         nodes: &[Vec<u8>],
     ) -> Result<SealedHistoryBundle, E2eeError> {
         let group = self.restore(state, device)?;
+        precheck_history_policy(&group, approver_is_steward)?;
         let request = SignedHistoryRequest::from_bytes(request_bytes)?;
         let approved =
             approve_history_request(&group, approver_is_steward, &request, &self.resolver())?;
@@ -720,20 +1070,30 @@ impl E2ee {
     /// and `HistoryBundleUnreadable` when the bundle bytes are not canonical.
     pub fn verify_history_bundle(
         &self,
+        cache: &SpaceCache,
         bundle: &HistoryBundle,
         membership: &MembershipAt,
     ) -> Result<Vec<VerifiedNode>, E2eeError> {
         let resolver = self.resolver();
         let verifier = NodeVerifier::with_admission(&resolver, &RuleOneOnly);
-        verify_history_bundle(bundle, membership, &verifier)?;
+        let nodes = verify_history_bundle(bundle, membership, &verifier)?;
+        cache
+            .remember_e2ee_nodes(
+                bundle.space_id,
+                &bundle.entries.iter().map(|e| e.node_id).collect::<Vec<_>>(),
+            )
+            .map_err(E2eeError::from)?;
         // `verify_history_bundle` decodes every entry but re-encodes nothing, so
-        // pair each verified node's id with the exact bytes the bundle carried.
+        // pair each verified node's id and exact bytes with the same renderable
+        // projection a live decrypt returns — a shell never decodes CBOR.
         Ok(bundle
             .entries
             .iter()
-            .map(|entry| VerifiedNode {
+            .zip(nodes)
+            .map(|(entry, node)| VerifiedNode {
                 node_id: entry.node_id,
                 bytes: entry.bytes.clone(),
+                entry: crate::engine::timeline_entry(entry.node_id, &node, EntryStatus::Confirmed),
             })
             .collect())
     }
@@ -747,11 +1107,12 @@ impl E2ee {
     /// the bytes are not exact canonical `HistoryBundle`.
     pub fn verify_history_bundle_bytes(
         &self,
+        cache: &SpaceCache,
         bundle_bytes: &[u8],
         membership: &MembershipAt,
     ) -> Result<Vec<VerifiedNode>, E2eeError> {
         let bundle = HistoryBundle::from_bytes(bundle_bytes)?;
-        self.verify_history_bundle(&bundle, membership)
+        self.verify_history_bundle(cache, &bundle, membership)
     }
 }
 
@@ -775,14 +1136,41 @@ pub fn wire_node_bytes(node: &WireNode) -> Vec<u8> {
     passband_proto::canonical_cbor(node)
 }
 
+/// Checks the room-level history policy that `passband-crypto`'s
+/// `approve_history_request` also enforces, in the same order, so the caller
+/// can refuse **before** the request bytes are parsed (RFC 002 §3.2.1:
+/// `EphemeralDeniable` refuses before reading the request).
+fn precheck_history_policy(group: &Group, approver_is_steward: bool) -> Result<(), E2eeError> {
+    if !group.is_active() {
+        return Err(CryptoError::HistoryRefused(HistoryRefusal::ApproverNotMember).into());
+    }
+    let config = group.config();
+    if config.security_mode == RoomSecurityMode::EphemeralDeniable {
+        return Err(CryptoError::HistoryRefused(HistoryRefusal::EphemeralDeniable).into());
+    }
+    match config.room_policy {
+        RoomPolicy::Disabled => {
+            return Err(CryptoError::HistoryRefused(HistoryRefusal::PolicyDisabled).into());
+        },
+        RoomPolicy::StewardsOnly if !approver_is_steward => {
+            return Err(CryptoError::HistoryRefused(HistoryRefusal::ApproverNotSteward).into());
+        },
+        RoomPolicy::StewardsOnly | RoomPolicy::AnyMember => {},
+    }
+    Ok(())
+}
+
 impl crate::engine::Core {
     /// Installs a replayed key log (`AuthorEvidence` CBOR, as served by the Hub
     /// at `/v1/keylogs/{principal}/{head}`, RFC 008 §4.1.1) into this core's
     /// trust state and cache (#168).
     ///
     /// The document is replayed and authenticated here; a log that does not
-    /// replay, names another principal, disagrees with its own head, or is
-    /// older than the head already held is refused and changes nothing.
+    /// replay, names another principal, disagrees with its own head, or is an
+    /// older prefix of a head already held is refused and changes nothing. A
+    /// validly signed fork is resolved by RFC 002 §2.5.3's rule (a unique
+    /// branch carrying a `RootRotate` wins, otherwise the log freezes at the
+    /// fork) and reported by [`Self::key_log_fork`].
     ///
     /// # Errors
     /// [`CoreError::E2ee`] with [`E2eeError::InvalidInput`],
@@ -801,6 +1189,13 @@ impl crate::engine::Core {
         self.e2ee.head(principal)
     }
 
+    /// The fork recorded for `principal`'s key log, when two valid branches
+    /// disagreed (RFC 002 §2.5.3).
+    #[must_use]
+    pub fn key_log_fork(&self, principal: &PrincipalId) -> Option<&crate::e2ee::KeyLogFork> {
+        self.e2ee.fork(principal)
+    }
+
     /// Checks that `space` is a registered E2EE Space for an MLS operation.
     fn require_e2ee_space(&self, space: SpaceId) -> Result<(), CoreError> {
         match self.cache.visibility(space)? {
@@ -813,21 +1208,40 @@ impl crate::engine::Core {
     /// Signs an inner `WireNode` for an E2EE Space without touching the public
     /// outbox or the FTS index (#168).
     ///
-    /// The same draft validation `Core::enqueue` runs applies (parents,
-    /// kind/target, payload/kind agreement, `Node::validate`, and the encoded
-    /// node's size); the difference is what happens after signing: an E2EE node
-    /// is returned as exact canonical `WireNode` bytes for the caller to encrypt
-    /// with [`E2ee::encrypt`], never queued for the public outbox and never
-    /// written to the plaintext FTS index. An E2EE Space's text is decrypted by
-    /// the shell and indexed on-device only (AGENTS.md rule 3, `REQ-ECO-09`).
+    /// The draft validation `Core::enqueue` runs applies where it can: the
+    /// Space is a registered E2EE Space, kind/target agreement, duplicate
+    /// parents, payload/kind agreement, `Node::validate` (including
+    /// `MAX_PARENTS` and the annotation shape), the encoded node's size, and —
+    /// the E2EE half of the parent rule — every parent must be a node this
+    /// device has already verified here (a decrypted message or a verified
+    /// history node) or one it signed itself. Core holds no E2EE plaintext
+    /// mirror, so that known-id set (`e2ee_known_nodes`, 32-byte addresses
+    /// only) stands in for `Core::enqueue`'s "mirrored or queued" check.
+    ///
+    /// A `target_topic` is refused: E2EE Layer 2 naming replay is not
+    /// implemented (RFC 002 OQ-CRY-5), so a topic request cannot be validated
+    /// here; it is refused rather than passed through unchecked.
+    ///
+    /// After signing, an E2EE node is returned as exact canonical `WireNode`
+    /// bytes for the caller to encrypt with [`E2ee::encrypt`], never queued for
+    /// the public outbox and never written to the plaintext FTS index. An E2EE
+    /// Space's text is decrypted by the shell and indexed on-device only
+    /// (AGENTS.md rule 3, `REQ-ECO-09`).
     ///
     /// # Errors
     /// [`CoreError::UnknownSpace`], [`CoreError::E2ee`] with
     /// [`E2eeError::NotE2eeSpace`] for a non-E2EE Space,
-    /// [`CoreError::InvalidDraft`], and [`CoreError::Signer`].
+    /// [`CoreError::InvalidDraft`] (including a parent this device has not
+    /// verified in this Space), and [`CoreError::Signer`].
     pub fn e2ee_draft(&mut self, draft: crate::engine::Draft) -> Result<Vec<u8>, CoreError> {
         let space = draft.space_id;
         self.require_e2ee_space(space)?;
+        if draft.target_topic.is_some() {
+            return Err(CoreError::InvalidDraft(
+                "E2EE drafts carry no target_topic: E2EE Layer 2 naming replay is not implemented (RFC 002 OQ-CRY-5), so a topic request cannot be validated"
+                    .to_owned(),
+            ));
+        }
         if draft.kind.is_annotation() != draft.target.is_some() {
             return Err(CoreError::InvalidDraft(format!(
                 "{:?} {} a target",
@@ -842,6 +1256,13 @@ impl crate::engine::Core {
         let unique: std::collections::BTreeSet<NodeId> = draft.parents.iter().copied().collect();
         if unique.len() != draft.parents.len() {
             return Err(CoreError::InvalidDraft("duplicate parent".to_owned()));
+        }
+        for parent in &draft.parents {
+            if !self.cache.knows_e2ee_node(space, *parent)? {
+                return Err(CoreError::InvalidDraft(format!(
+                    "parent {parent} has not been verified by this device in this E2EE Space"
+                )));
+            }
         }
         if let Ok(payload) =
             passband_proto::canonical_decode::<passband_proto::NodePayload>(&draft.payload)
@@ -886,8 +1307,13 @@ impl crate::engine::Core {
         let bytes = passband_proto::canonical_cbor(&wire);
         // Same decoder the receiver and the wire use; a node it would refuse
         // must never reach the encryption step.
-        passband_proto::decode_wire_node(&bytes)
+        let decoded = passband_proto::decode_wire_node(&bytes)
             .map_err(|error| CoreError::InvalidDraft(error.to_string()))?;
+        // This node was authored here, so it is a known parent for a later
+        // draft in the same Space (the E2EE half of `enqueue`'s queued-parent
+        // allowance).
+        self.cache
+            .remember_e2ee_nodes(space, &[passband_proto::node_id(&decoded.envelope)])?;
         Ok(bytes)
     }
 }

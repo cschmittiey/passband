@@ -1646,6 +1646,19 @@ fn entry(node_id: NodeId, wire: WireNode, status: EntryStatus) -> TimelineEntry 
     }
 }
 
+/// Projects one already-verified `WireNode` into a renderable
+/// [`TimelineEntry`]: the same projection [`Core::timeline`] uses for a
+/// mirrored row, so an E2EE message decrypted or forwarded through core is
+/// rendered with one code path and a shell needs no CBOR codec (#168).
+#[cfg(feature = "e2ee")]
+pub(crate) fn timeline_entry(
+    node_id: NodeId,
+    wire: &WireNode,
+    status: EntryStatus,
+) -> TimelineEntry {
+    entry(node_id, wire.clone(), status)
+}
+
 /// The partial quotes a text payload carries, or none for any other payload.
 ///
 /// This decodes what the signer encoded (RFC 001 §2.2) rather than keeping a

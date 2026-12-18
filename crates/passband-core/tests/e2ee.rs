@@ -8,6 +8,7 @@
 //! Everything is real: hybrid-signed key logs replayed through
 //! `passband-crypto`, real Ed25519 device keys, real MLS epochs, and real
 //! history bundles. No mock stands in for acceptance.
+#![cfg(feature = "e2ee")]
 
 mod common;
 
@@ -193,7 +194,9 @@ fn send_and_receive(
         .core
         .e2ee()
         .decrypt(
+            receiver.core.cache(),
             receiver_state,
+            encrypted.envelope.space_id,
             encrypted.envelope.epoch,
             &encrypted.envelope.ciphertext_bytes,
             &receiver_identity,
@@ -384,7 +387,9 @@ fn core_e2ee_draft_never_enters_the_public_outbox_or_fts() {
         .core
         .e2ee()
         .decrypt(
+            bob.core.cache(),
             &bob_state,
+            encrypted.envelope.space_id,
             encrypted.envelope.epoch,
             &encrypted.envelope.ciphertext_bytes,
             &bob_identity,
@@ -486,7 +491,7 @@ fn history_flow_and_rejection_over_core_rust_api() {
     let nodes = carol
         .core
         .e2ee()
-        .verify_history_bundle_bytes(&bundle_bytes, &membership)
+        .verify_history_bundle_bytes(carol.core.cache(), &bundle_bytes, &membership)
         .expect("verify");
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].bytes, first, "exact signed bytes");
@@ -500,7 +505,7 @@ fn history_flow_and_rejection_over_core_rust_api() {
     let refused = carol
         .core
         .e2ee()
-        .verify_history_bundle_bytes(&bundle.to_bytes(), &membership)
+        .verify_history_bundle_bytes(carol.core.cache(), &bundle.to_bytes(), &membership)
         .expect_err("tampered");
     assert!(
         matches!(
@@ -657,6 +662,103 @@ fn typed_failures_over_core_rust_api() {
         .expect_err("unknown device");
     assert!(
         matches!(err, E2eeError::Crypto(CryptoError::UnknownDevice { .. })),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn decrypt_refuses_a_relabelled_envelope_space_at_the_core_layer() {
+    let alice_p = Principal::new(0xa1);
+    let bob_p = Principal::new(0xb0);
+    let all = [&alice_p, &bob_p];
+    let mut alice = Device::open("space-a", Principal::new(0xa1), &all);
+    let bob = Device::open("space-b", Principal::new(0xb0), &all);
+    let alice_identity = alice.identity();
+    let mut alice_state = alice
+        .core
+        .e2ee()
+        .create_group(config(), &alice_identity)
+        .expect("create");
+    let mut bob_state = add(&mut alice, &mut alice_state, &bob);
+    let node = alice
+        .core
+        .e2ee_draft(Draft::text(space(), vec![], "routed"))
+        .expect("draft");
+    let encrypted = alice
+        .core
+        .e2ee()
+        .encrypt(&alice_state, &node, &alice_identity)
+        .expect("encrypt");
+    assert_eq!(encrypted.envelope.space_id, space());
+
+    // A foreign space id in the envelope is GroupIdMismatch; the caller's
+    // persisted state is unchanged and still decrypts the genuine envelope.
+    let bob_identity = bob.identity();
+    let refused = bob
+        .core
+        .e2ee()
+        .decrypt(
+            bob.core.cache(),
+            &bob_state,
+            SpaceId([0x77; 32]),
+            encrypted.envelope.epoch,
+            &encrypted.envelope.ciphertext_bytes,
+            &bob_identity,
+        )
+        .expect_err("a relabelled space is refused");
+    assert!(
+        matches!(
+            refused,
+            E2eeError::Crypto(CryptoError::Mls(MlsFault::GroupIdMismatch))
+        ),
+        "got {refused:?}"
+    );
+    let ok = bob
+        .core
+        .e2ee()
+        .decrypt(
+            bob.core.cache(),
+            &bob_state,
+            space(),
+            encrypted.envelope.epoch,
+            &encrypted.envelope.ciphertext_bytes,
+            &bob_identity,
+        )
+        .expect("the untouched state decrypts the genuine envelope");
+    bob_state = ok.state;
+    assert!(ok.entry.payload.as_deref().is_some());
+    assert_eq!(ok.entry.parents.len(), 0);
+    let _ = bob_state;
+}
+
+#[test]
+fn e2ee_draft_refuses_unknown_parent_at_the_core_layer() {
+    let alice_p = Principal::new(0xa1);
+    let bob_p = Principal::new(0xb0);
+    let all = [&alice_p, &bob_p];
+    let alice = Device::open("parent-a", Principal::new(0xa1), &all);
+    let err = {
+        let mut core = Core::open(
+            &alice.dir.join("fresh.sqlite"),
+            std::sync::Arc::new(DeviceSigner {
+                seed: alice.principal.seed,
+                principal: alice.principal.id,
+            }),
+            std::sync::Arc::new(SigningEnv),
+        )
+        .expect("open");
+        core.register_space(SpaceConfig {
+            space_id: space(),
+            visibility: SpaceVisibility::E2eePrivate,
+        })
+        .expect("register");
+        core.install_key_log(&alice.principal.evidence)
+            .expect("log");
+        core.e2ee_draft(Draft::text(space(), vec![NodeId([0x11; 32])], "dangling"))
+            .expect_err("dangling parent refused")
+    };
+    assert!(
+        matches!(err, CoreError::InvalidDraft(ref message) if message.contains("parent")),
         "got {err:?}"
     );
 }

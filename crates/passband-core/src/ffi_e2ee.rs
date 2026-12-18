@@ -31,7 +31,7 @@ use passband_proto::PrincipalId;
 use uniffi::{Enum, Record};
 
 use crate::e2ee::{E2eeError, VerifiedNode};
-use crate::ffi::{FfiError, PassbandCore};
+use crate::ffi::{FfiEntry, FfiError, PassbandCore};
 
 // ---------------------------------------------------------------------------
 // Fault mirror of `passband-crypto`'s typed refusals
@@ -437,6 +437,7 @@ impl From<E2eeError> for FfiE2eeError {
                 space: space.0.to_vec(),
             },
             E2eeError::InvalidInput(message) => Self::InvalidInput { message },
+            E2eeError::Cache(message) => Self::Core { message },
         }
     }
 }
@@ -448,6 +449,7 @@ impl From<crate::CoreError> for FfiE2eeError {
             crate::CoreError::UnknownSpace(space) => Self::UnknownSpace {
                 space: space.0.to_vec(),
             },
+            crate::CoreError::InvalidDraft(message) => Self::InvalidInput { message },
             other => Self::Core {
                 message: other.to_string(),
             },
@@ -926,6 +928,9 @@ pub struct FfiDecrypted {
     pub node_id: Vec<u8>,
     /// Exact canonical `WireNode` bytes of the verified inner node.
     pub bytes: Vec<u8>,
+    /// Renderable projection of the verified inner node (author, kind,
+    /// parents, text, quotes), so a shell never decodes CBOR.
+    pub entry: FfiEntry,
 }
 
 /// What a joiner asks for (RFC 002 §3.2 step 1).
@@ -971,6 +976,9 @@ pub struct FfiVerifiedNode {
     pub node_id: Vec<u8>,
     /// The exact signed `WireNode` bytes (never re-encoded).
     pub bytes: Vec<u8>,
+    /// Renderable projection of the verified node, so a shell never decodes
+    /// CBOR to show forwarded history.
+    pub entry: FfiEntry,
 }
 
 /// The joiner's ephemeral X-Wing recipient key for one history catch-up.
@@ -990,6 +998,18 @@ impl FfiHistoryRecipient {
     }
 }
 
+/// A fork between valid key-log branches (RFC 002 §2.5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Record)]
+pub struct FfiKeyLogFork {
+    /// 32-byte principal whose log forked.
+    pub principal: Vec<u8>,
+    /// First `log_seq` where two held branches disagree.
+    pub at_seq: u64,
+    /// `true` when the log is frozen at the entry before the fork; `false`
+    /// when one branch won by revealing the pre-committed standby root.
+    pub frozen: bool,
+}
+
 /// The head of a key log just installed (#168).
 #[derive(Debug, Clone, PartialEq, Eq, Record)]
 pub struct FfiKeyLogHead {
@@ -997,6 +1017,12 @@ pub struct FfiKeyLogHead {
     pub principal: Vec<u8>,
     /// `log_seq` of the last entry installed.
     pub head_log_seq: u64,
+    /// `true` when two valid branches disagreed and the log is frozen at the
+    /// last entry before the fork (RFC 002 §2.5.3); the shell should surface
+    /// the conflict.
+    pub frozen_at_fork: bool,
+    /// The first `log_seq` where two held branches disagree, when forked.
+    pub fork_log_seq: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,6 +1158,7 @@ fn verified_of(node: VerifiedNode) -> FfiVerifiedNode {
     FfiVerifiedNode {
         node_id: node.node_id.0.to_vec(),
         bytes: node.bytes,
+        entry: node.entry.into(),
     }
 }
 
@@ -1167,10 +1194,28 @@ impl PassbandCore {
     pub fn install_key_log(&self, evidence: Vec<u8>) -> Result<FfiKeyLogHead, FfiE2eeError> {
         let mut core = self.core()?;
         let installed = core.install_key_log(&evidence)?;
+        let fork = core.e2ee().fork(&installed.principal).cloned();
         Ok(FfiKeyLogHead {
             principal: installed.principal.0.to_vec(),
             head_log_seq: installed.head_log_seq,
+            frozen_at_fork: fork.as_ref().is_some_and(|f| f.frozen),
+            fork_log_seq: fork.map(|f| f.at_seq),
         })
+    }
+
+    /// The key-log fork recorded for `principal`, if any (#168, RFC 002
+    /// §2.5.3). `None` means the log resolved to one branch with no conflict.
+    ///
+    /// # Errors
+    /// [`FfiE2eeError::InvalidInput`] when the principal is not 32 bytes.
+    pub fn key_log_fork(&self, principal: Vec<u8>) -> Result<Option<FfiKeyLogFork>, FfiE2eeError> {
+        let principal = principal_of(&principal, "principal")?;
+        let core = self.core()?;
+        Ok(core.e2ee().fork(&principal).map(|fork| FfiKeyLogFork {
+            principal: fork.principal.0.to_vec(),
+            at_seq: fork.at_seq,
+            frozen: fork.frozen,
+        }))
     }
 
     /// The key-log head held for `principal`, if any (#168).
@@ -1475,13 +1520,20 @@ impl PassbandCore {
     ) -> Result<FfiDecrypted, FfiE2eeError> {
         let core = self.core()?;
         let identity = identity_of(&core, &device)?;
-        let decrypted =
-            core.e2ee()
-                .decrypt(&state, envelope.epoch, &envelope.ciphertext, &identity)?;
+        let space_id = space_of(&envelope.space_id, "envelope space id")?;
+        let decrypted = core.e2ee().decrypt(
+            &core.cache,
+            &state,
+            space_id,
+            envelope.epoch,
+            &envelope.ciphertext,
+            &identity,
+        )?;
         Ok(FfiDecrypted {
             state: decrypted.state,
             node_id: decrypted.node_id.0.to_vec(),
             bytes: decrypted.bytes,
+            entry: decrypted.entry.into(),
         })
     }
 
@@ -1631,7 +1683,7 @@ impl PassbandCore {
         let membership = spans_of(&spans)?;
         let nodes = core
             .e2ee()
-            .verify_history_bundle_bytes(&bundle, &membership)?;
+            .verify_history_bundle_bytes(&core.cache, &bundle, &membership)?;
         Ok(nodes.into_iter().map(verified_of).collect())
     }
 }

@@ -164,6 +164,9 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "struct FfiJoinResult",
         "struct FfiEncrypted",
         "struct FfiDecrypted",
+        "var entry: FfiEntry",
+        "struct FfiKeyLogFork",
+        "func keyLogFork(",
         "struct FfiGroupInfo",
         "struct FfiHistorySpan",
         "struct FfiVerifiedNode",
@@ -322,10 +325,18 @@ fn swift_bindings_generate_and_drive_the_engine() {
         "e2ee_keylog head=1 principal=32",
         "e2ee_created epoch=0 members=1",
         "e2ee_joined epoch=1 invitedBy=32",
+        "e2ee_decrypted body=hello from swift e2ee author=32 parents=0 entryNode=32",
+        "e2ee_reply body=swift reply parentMatches=true",
+        "e2ee_dangling=refused typed",
         "e2ee_tampered=refused typed",
-        "e2ee_removed epoch=2 selfRemoved=true",
         "e2ee_recipient key=1216",
         "e2ee_history verified=1 bytes=",
+        "e2ee_history_body=hello from swift e2ee author=32",
+        "e2ee_history_rejected=typed index=0",
+        "e2ee_ephemeral=refused typed",
+        "e2ee_restart head=1 epoch=1 members=2",
+        "e2ee_restart_body=after restart",
+        "e2ee_removed epoch=2 selfRemoved=true",
     ] {
         assert!(
             stdout.contains(expected),
@@ -676,11 +687,13 @@ let bobDevice = deviceIdentity("bob")
 let aliceHead = try aliceCore.installKeyLog(evidence: fixture("alice", "evidence"))
 print("e2ee_keylog head=\(aliceHead.headLogSeq) principal=\(aliceHead.principal.count)")
 
-// A second core for Bob, with both key logs installed.
-// Bob's core only needs a signer for the non-E2EE surface; every E2EE call
-// names the device explicitly.
+// A second core for Bob, with both key logs installed. Bob's signer is his
+// real Ed25519 device key too, so Bob's inner nodes pass the MLS sender check.
 let bobPath = CommandLine.arguments[1] + ".bob.sqlite"
-let bobCore = try PassbandCore.open(path: bobPath, signer: Signer())
+let bobCore = try PassbandCore.open(
+    path: bobPath,
+    signer: SeedSigner(principal: fixture("bob", "principal"), seed: fixture("bob", "seed"))
+)
 try bobCore.registerSpace(space: e2eeSpace, visibility: .e2eePrivate)
 _ = try bobCore.installKeyLog(evidence: fixture("bob", "evidence"))
 _ = try bobCore.installKeyLog(evidence: fixture("alice", "evidence"))
@@ -703,13 +716,32 @@ let joined = try bobCore.joinGroup(
 var bobState = joined.state
 print("e2ee_joined epoch=\(merged.outcome.epoch) invitedBy=\(joined.invitedBy?.principal.count ?? 0)")
 
-// Alice sends; Bob receives the exact body.
+// Alice sends; Bob receives the exact body through the renderable projection
+// `FfiDecrypted.entry` — Swift never decodes CBOR.
 let node = try aliceCore.e2eeDraftText(space: e2eeSpace, parents: [], body: "hello from swift e2ee")
 let enc = try aliceCore.encryptNode(state: aliceState, node: node, device: aliceDevice)
 aliceState = enc.state
 let dec = try bobCore.decryptMessage(state: bobState, envelope: enc.envelope, device: bobDevice)
 bobState = dec.state
 print("e2ee_sent nodeId=\(dec.nodeId.count) ciphertext=\(enc.envelope.ciphertext.count) plaintext=\(dec.bytes.count)")
+print("e2ee_decrypted body=\(dec.entry.text ?? "nil") author=\(dec.entry.author.count) parents=\(dec.entry.parents.count) entryNode=\(dec.entry.nodeId.count)")
+
+// A reply names the decrypted node as its parent: Bob's device has verified it.
+let replyNode = try bobCore.e2eeDraftText(space: e2eeSpace, parents: [dec.entry.nodeId], body: "swift reply")
+let replyEnc = try bobCore.encryptNode(state: bobState, node: replyNode, device: bobDevice)
+bobState = replyEnc.state
+let replyDec = try aliceCore.decryptMessage(state: aliceState, envelope: replyEnc.envelope, device: aliceDevice)
+aliceState = replyDec.state
+print("e2ee_reply body=\(replyDec.entry.text ?? "nil") parentMatches=\(replyDec.entry.parents.first == dec.entry.nodeId)")
+
+// A dangling parent is refused as a typed InvalidInput, not signed.
+do {
+    _ = try aliceCore.e2eeDraftText(space: e2eeSpace, parents: [Data(repeating: 0x11, count: 32)], body: "dangling")
+    print("e2ee_dangling=accepted")
+} catch let error as FfiE2eeError {
+    if case .InvalidInput = error { print("e2ee_dangling=refused typed") }
+    else { print("e2ee_dangling=other \(error)") }
+}
 
 // A tampered ciphertext is a typed refusal, not a string.
 var torn = enc.envelope
@@ -746,6 +778,70 @@ let spans = [
 ]
 let verified = try bobCore.verifyHistoryBundle(bundle: bundle, spans: spans)
 print("e2ee_history verified=\(verified.count) bytes=\(verified.first?.bytes.count ?? 0)")
+print("e2ee_history_body=\(verified.first?.entry.text ?? "nil") author=\(verified.first?.entry.author.count ?? 0)")
+
+// History rejection is a typed refusal across the bindings: a span set that
+// says Alice was not a member at the message's timestamp rejects the bundle.
+// Alice's span starts in the far future, so at the message's own
+// `authored_at_ms` she was not yet a member.
+let wrongSpans = [
+    FfiHistorySpan(principal: fixture("alice", "principal"), joinedMs: 8_000_000_000_000, leftMs: nil),
+    FfiHistorySpan(principal: fixture("bob", "principal"), joinedMs: 1_759_999_999_990, leftMs: nil),
+]
+do {
+    _ = try bobCore.verifyHistoryBundle(bundle: bundle, spans: wrongSpans)
+    print("e2ee_history_rejected=accepted")
+} catch let error as FfiE2eeError {
+    if case let .HistoryNodeRejected(index, _, fault) = error {
+        if case .notAMember = fault { print("e2ee_history_rejected=typed index=\(index)") }
+        else { print("e2ee_history_rejected=other fault \(fault)") }
+    } else {
+        print("e2ee_history_rejected=other \(error)")
+    }
+}
+
+// History authorization refusal: an EphemeralDeniable room refuses before it
+// reads the request, even when the request bytes are garbage.
+let ephemeralCfg = FfiMlsGroupConfig(spaceId: e2eeSpace, roomPolicy: .anyMember, securityMode: .ephemeralDeniable)
+var aliceEphemeral = try aliceCore.createGroup(config: ephemeralCfg, device: aliceDevice)
+let bobEphemeralKp = try bobCore.newKeyPackage(device: bobDevice)
+let ephStaged = try aliceCore.addMember(state: aliceEphemeral, package: bobEphemeralKp.bytes, device: aliceDevice, nowMs: 1_760_000_000_000)
+let ephMerged = try aliceCore.commitAccepted(state: ephStaged.state, device: aliceDevice)
+aliceEphemeral = ephMerged.state
+let _ = try bobCore.joinGroup(
+    pendingJoin: bobEphemeralKp.pendingJoin, welcome: ephStaged.welcome.bytes,
+    config: ephemeralCfg, device: bobDevice, nowMs: 1_760_000_000_000
+)
+do {
+    _ = try aliceCore.approveHistoryRequest(state: aliceEphemeral, device: aliceDevice, approverIsSteward: false, request: Data())
+    print("e2ee_ephemeral=accepted")
+} catch let error as FfiE2eeError {
+    if case let .HistoryRefused(reason) = error, case .ephemeralDeniable = reason {
+        print("e2ee_ephemeral=refused typed")
+    } else {
+        print("e2ee_ephemeral=other \(error)")
+    }
+}
+
+// Restart across the bindings: open the SAME database as a new handle,
+// install nothing by hand, and prove the replayed trust state and the
+// persisted group state both came back from disk.
+let aliceReopened = try PassbandCore.open(
+    path: alicePath,
+    signer: SeedSigner(principal: fixture("alice", "principal"), seed: fixture("alice", "seed"))
+)
+let restartedHead = try aliceReopened.keyLogHead(principal: fixture("alice", "principal")) ?? 0
+let restartedInfo = try aliceReopened.groupInfo(state: aliceState, device: aliceDevice)
+print("e2ee_restart head=\(restartedHead) epoch=\(restartedInfo.epoch) members=\(restartedInfo.members.count)")
+
+// ...and the restarted handle keeps the conversation going: Bob sends, the
+// reopened Alice decrypts the exact body.
+let afterRestart = try bobCore.e2eeDraftText(space: e2eeSpace, parents: [], body: "after restart")
+let afterRestartEnc = try bobCore.encryptNode(state: bobState, node: afterRestart, device: bobDevice)
+bobState = afterRestartEnc.state
+let afterRestartDec = try aliceReopened.decryptMessage(state: aliceState, envelope: afterRestartEnc.envelope, device: aliceDevice)
+aliceState = afterRestartDec.state
+print("e2ee_restart_body=\(afterRestartDec.entry.text ?? "nil")")
 
 // Bob is removed afterwards, and his removal is a commit he processes.
 let rm = try aliceCore.removeMember(state: aliceState, principal: fixture("bob", "principal"), device: aliceDevice)
