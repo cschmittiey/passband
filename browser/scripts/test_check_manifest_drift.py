@@ -1084,6 +1084,93 @@ fn uses_native_only_crates() {
         if HAS_TOMLIB:
             self.assertEqual(parsed, checker_module.parse_manifest_tomllib(root_dotted))
 
+    def test_rusqlite_version_substitution_limited_to_documented_pair(self) -> None:
+        """Round-6: only native 0.37 -> browser 0.42/0.42.0 is exempt on both paths."""
+        engine = ENGINE_RS.replace(
+            "        assert_eq!(super::engine(), 1);",
+            "        assert_eq!(super::engine(), 1);\n        let _ = rusqlite::Connection;",
+        )
+
+        # Ordinary-coverage path: native dev 0.38 against browser ordinary 0.42
+        # must fail; native dev 0.37 is the documented substitution control.
+        native_038 = NATIVE_MANIFEST.replace(
+            'tempfile = "3.27.0"',
+            'rusqlite = { version = "0.38" }\ntempfile = "3.27.0"',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native_038,
+                "crates/passband-core/src/engine.rs": engine,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "dev-dependencies rusqlite version drifts",
+            "native 0.38",
+            "vs browser 0.42",
+        )
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'rusqlite = { version = "0.38" }',
+            'rusqlite = { version = "0.37" }',
+        )
+        self.assert_passes(self.root)
+
+        # Mirrored-dev path: native dev 0.38 against browser dev 0.42 must fail;
+        # a mirrored native dev 0.37 is the documented substitution control.
+        mirrored_browser = browser_with_dev(
+            'rusqlite = { version = "0.42", default-features = false, '
+            'features = ["ffi-sqlite-wasm-rs"] }\n'
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native_038,
+                "crates/passband-core/src/engine.rs": engine,
+                "browser/core/Cargo.toml": mirrored_browser,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "dev-dependencies rusqlite version drifts",
+            "native 0.38",
+            "vs browser 0.42",
+        )
+        edit_fixture(
+            self.root,
+            "crates/passband-core/Cargo.toml",
+            'rusqlite = { version = "0.38" }',
+            'rusqlite = { version = "0.37" }',
+        )
+        self.assert_passes(self.root)
+
+        # Non-substitution version drift still fails.
+        write_fixture(self.root)
+        native_widgets = NATIVE_MANIFEST.replace(
+            'getrandom = "0.3"',
+            'fake-widgets = "0.38"\ngetrandom = "0.3"',
+        )
+        browser_widgets = BROWSER_CORE_MANIFEST.replace(
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+            'fake-widgets = "0.42"\n'
+            'getrandom = { version = "0.3", features = ["wasm_js"] }',
+        )
+        write_fixture(
+            self.root,
+            {
+                "crates/passband-core/Cargo.toml": native_widgets,
+                "browser/core/Cargo.toml": browser_widgets,
+            },
+        )
+        self.assert_fails(
+            self.root,
+            "fake-widgets version drifts",
+            "native 0.38",
+            "vs browser 0.42",
+        )
+
     def test_real_repo_manifests_pass(self) -> None:
         self.assert_passes(REAL_ROOT, stdout_needle="ok    browser/core compiles the real core source")
 

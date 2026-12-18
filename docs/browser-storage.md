@@ -144,6 +144,10 @@ split into two kinds:
   `default-features = false`); every other native dev feature or default
   requirement on a substituted package (for example a dev-only rusqlite
   `functions`) is still compared and must be covered by the browser entry.
+  The version exemption is the exact documented pair — native `0.37` (or
+  `0.37.0`) against browser `0.42`/`0.42.0` — not a blanket flag: a native
+  dev-dependency pinned at any other version (for example `0.38`) fails with
+  `version drifts` in both the ordinary-coverage and mirrored-dev paths.
 * **target-specific dependency tables** — the gate fails closed on any
   `[target.'cfg(...)'.dev-dependencies]` (or `.dependencies`) table in either
   manifest until `check-manifest-drift.py` learns to classify them, so a

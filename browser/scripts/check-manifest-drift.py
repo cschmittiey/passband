@@ -69,8 +69,11 @@ gates:
    mirrored dev entry, with exact feature equality outside the substitution
    delta. `ALLOWED_DIFFS` packages (`SUBSTITUTION_DELTAS`) exempt only their
    documented per-package delta (e.g. rusqlite `bundled` ->
-   `ffi-sqlite-wasm-rs` and version/defaults change); every other native dev
-   feature/default requirement on a substituted package is still compared.
+   `ffi-sqlite-wasm-rs`, the exact native 0.37 -> browser 0.42/0.42.0 version
+   pair, and the defaults change); every other native dev feature/default/
+   version requirement on a substituted package is still compared. Any other
+   pinned-version difference (e.g. a native dev rusqlite 0.38) fails as version
+   drift in both the ordinary-coverage and mirrored-dev paths.
    Grouped `use` trees with renames (`use {tempfile as tf};`,
    `use ::{std::io, tempfile as tf};`) are scanned for shared unit-test crate
    references. Dotted dependency fields (`name.package`, `name.version`,
@@ -115,19 +118,26 @@ SUBSTITUTION_DELTAS: dict[str, dict[str, object]] = {
     "rusqlite": {
         "native_only_features": {"bundled"},
         "browser_only_features": {"ffi-sqlite-wasm-rs"},
-        "version_differs": True,
+        # Only the documented native 0.37 -> browser 0.42/0.42.0 substitution;
+        # any other pinned-version difference (e.g. a native dev 0.38) is drift.
+        "allowed_version_pairs": {
+            ("0.37", "0.42"),
+            ("0.37", "0.42.0"),
+            ("0.37.0", "0.42"),
+            ("0.37.0", "0.42.0"),
+        },
         "default_features_exempt": True,
     },
     "getrandom": {
         "native_only_features": set(),
         "browser_only_features": {"wasm_js"},
-        "version_differs": False,
+        "allowed_version_pairs": set(),
         "default_features_exempt": False,
     },
     "passband-sdk-handler": {
         "native_only_features": set(),
         "browser_only_features": set(),
-        "version_differs": False,
+        "allowed_version_pairs": set(),
         "default_features_exempt": True,
     },
 }
@@ -209,9 +219,16 @@ def _default_features_exempt(name: str) -> bool:
     return bool(delta and delta["default_features_exempt"])
 
 
-def _version_differs_allowed(name: str) -> bool:
+def _version_matches(name: str, native_version, browser_version) -> bool:
+    """Versions match, except for an explicitly documented substitution pair."""
+    if str(native_version) == str(browser_version):
+        return True
     delta = SUBSTITUTION_DELTAS.get(name)
-    return bool(delta and delta["version_differs"])
+    if delta is None:
+        return False
+    allowed = delta["allowed_version_pairs"]
+    assert isinstance(allowed, set)
+    return (str(native_version), str(browser_version)) in allowed
 
 
 # --- TOML parsers -----------------------------------------------------------
@@ -917,16 +934,24 @@ def main() -> int:
         if name in ALLOWED_DIFFS and not has_native_dev:
             # The ordinary entry is a documented wasm substitution with no
             # native dev-dependency riding on it; the substitution delta was
-            # validated by REQUIRED and the documented version bump (rusqlite).
+            # validated by REQUIRED, but the version transition must still be
+            # the documented pair (rusqlite 0.37 -> 0.42/0.42.0).
+            if not native_spec.get("workspace") and not _version_matches(
+                name, native_spec.get("version"), browser_spec.get("version")
+            ):
+                fail(
+                    f"{name} version drifts: native {native_spec.get('version')} "
+                    f"vs browser {browser_spec.get('version')}"
+                )
             continue
         if native_spec.get("workspace"):
             continue  # path dep in the native workspace; the browser names a path too
-        # A documented substitution may change only the versions/defaults/
+        # A documented substitution may change only the version pair/defaults/
         # features its delta names; everything else, including a native dev
         # entry's requirements on a substituted package, is still compared.
-        if not _version_differs_allowed(name) and str(
-            native_spec.get("version")
-        ) != str(browser_spec.get("version")):
+        if not _version_matches(
+            name, native_spec.get("version"), browser_spec.get("version")
+        ):
             fail(
                 f"{name} version drifts: native {native_spec.get('version')} "
                 f"vs browser {browser_spec.get('version')}"
@@ -1009,16 +1034,14 @@ def main() -> int:
                     f"dev-dependencies {name} package drifts: native {native_pkg} "
                     f"vs browser {browser_pkg}"
                 )
-            if not _version_differs_allowed(name):
-                if (
-                    not native_spec.get("workspace")
-                    and str(native_spec.get("version")) != str(browser_dev_spec.get("version"))
-                ):
-                    fail(
-                        f"dev-dependencies {name} version drifts: native "
-                        f"{native_spec.get('version')} vs browser "
-                        f"{browser_dev_spec.get('version')}"
-                    )
+            if not native_spec.get("workspace") and not _version_matches(
+                name, native_spec.get("version"), browser_dev_spec.get("version")
+            ):
+                fail(
+                    f"dev-dependencies {name} version drifts: native "
+                    f"{native_spec.get('version')} vs browser "
+                    f"{browser_dev_spec.get('version')}"
+                )
             expected_dev_features = _strip_native_sub_features(
                 name, native_spec.get("features", [])
             )
@@ -1070,10 +1093,8 @@ def main() -> int:
                     f"dev-dependencies {name} package drifts: native {native_pkg} "
                     f"vs browser {browser_pkg}"
                 )
-            if (
-                not _version_differs_allowed(name)
-                and not native_spec.get("workspace")
-                and str(native_spec.get("version")) != str(browser_spec.get("version"))
+            if not native_spec.get("workspace") and not _version_matches(
+                name, native_spec.get("version"), browser_spec.get("version")
             ):
                 fail(
                     f"dev-dependencies {name} version drifts: native "
