@@ -36,6 +36,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Apache-2.0 OR MIT vs AGPL-3.0-only boundary
         run: bash scripts/check-licenses.sh
+      # Validates the checked-out tree, not a future merge against a newer base.
+      - name: Reject duplicate Hub migration versions
+        run: |
+          python3 scripts/check-hub-migrations.py
+          python3 scripts/test-check-hub-migrations.py
 
   mls-vectors:
     name: RFC 002 MLS vectors
