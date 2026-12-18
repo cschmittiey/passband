@@ -688,7 +688,7 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-01+2]
+// r[verify req-rdr-01+3]
 #[sqlx::test(migrations = false)]
 async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
@@ -924,7 +924,7 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     );
     assert!(before <= 38, "one name per author at most");
 }
-// r[verify req-rdr-02+2]
+// r[verify req-rdr-02+3]
 #[sqlx::test(migrations = false)]
 async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
     let (store, fixture) = before_rotation(&pool).await;
@@ -2498,7 +2498,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-01+2]
+// r[verify req-rdr-01+3]
 #[sqlx::test(migrations = false)]
 async fn page_evidence_names_only_the_served_rows(pool: PgPool) {
     // A board whose 51st row (in descending page order) is by a new author:
@@ -3858,6 +3858,14 @@ struct DiscoveryProbe {
     author_b: PrincipalId,
     target_author: PrincipalId,
     labeler: PrincipalId,
+    /// A principal who only labels an ancestor (`mid`), never the target or a
+    /// reply: proves `ThreadView.evidence` carries ancestor labelers
+    /// independently of the target's own moderation signer.
+    ancestor_labeler: PrincipalId,
+    /// A principal who only labels the purged target: proves a purged target's
+    /// own moderation signer is named by the thread response itself, not
+    /// masked by an ancestor's or reply's labeler.
+    target_labeler: PrincipalId,
     /// The labeler's next key-log entry and replayed state, for the refresh
     /// control: appending this moves the labeler's head from 2 to 3.
     labeler_rotation: Option<(
@@ -3893,7 +3901,16 @@ impl DiscoveryProbe {
         let author_b = tier1::generator::Author::new(0x62, false, false, false);
         let target_author = tier1::generator::Author::new(0x63, true, false, false);
         let labeler = tier1::generator::Author::with_rotation(0x64);
-        for author in [&author_a, &author_b, &target_author, &labeler] {
+        let ancestor_labeler = tier1::generator::Author::new(0x65, false, false, false);
+        let target_labeler = tier1::generator::Author::new(0x66, false, false, false);
+        for author in [
+            &author_a,
+            &author_b,
+            &target_author,
+            &labeler,
+            &ancestor_labeler,
+            &target_labeler,
+        ] {
             store
                 .store_key_log(&author.state, &author.log)
                 .await
@@ -4099,8 +4116,12 @@ impl DiscoveryProbe {
 
         // Independent labeler applies a Hide to the purged target and a Blur
         // to the target. Neither author_a, author_b, nor target_author is this
-        // principal, and it signs no policy.
-        let hide = labeler.label(
+        // principal, and it signs no policy. The purged target's Hide is
+        // signed by `target_labeler`, a separate principal who labels nothing
+        // else — so the thread response must name its own moderation signer,
+        // not inherit one from an ancestor or reply. `ancestor_labeler` signs
+        // only a Collapse on `mid`, an ancestor.
+        let hide = target_labeler.label(
             fixture::DEVICE_SEQ,
             LabelTarget::Node { id: purged_target },
             "abuse",
@@ -4120,6 +4141,16 @@ impl DiscoveryProbe {
         );
         store.append_label(space, &hide).await.unwrap();
         store.append_label(space, &blur).await.unwrap();
+        let collapse = ancestor_labeler.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: mid },
+            "long",
+            LabelSeverity::Collapse,
+            fixture::T0 + 14,
+            None,
+            false,
+        );
+        store.append_label(space, &collapse).await.unwrap();
         // A label from author B too, so a single delta carries two labelers
         // when the resumed feed is read.
         let warn = author_b.label(
@@ -4132,11 +4163,14 @@ impl DiscoveryProbe {
             false,
         );
         store.append_label(space, &warn).await.unwrap();
-        // A second label from the independent labeler, so dedupe by principal
-        // is exercised: the feed must name it once, not twice.
+        // A second label from the independent labeler on the same target, so
+        // dedupe by principal is exercised (the feed must name it once, not
+        // twice) without placing that labeler on any ancestor: the target
+        // thread's reference to this labeler can then come only from the
+        // target's own moderation.
         let note = labeler.label(
             fixture::DEVICE_SEQ,
-            LabelTarget::Node { id: root },
+            LabelTarget::Node { id: target },
             "context",
             LabelSeverity::Inform,
             fixture::T0 + 13,
@@ -4158,6 +4192,8 @@ impl DiscoveryProbe {
             author_b: author_b.id,
             target_author: target_author.id,
             labeler: labeler.id,
+            ancestor_labeler: ancestor_labeler.id,
+            target_labeler: target_labeler.id,
             labeler_rotation,
             labeler_head,
             labeler_rotated_head,
@@ -4165,7 +4201,7 @@ impl DiscoveryProbe {
     }
 }
 
-// r[verify req-rdr-02+2]
+// r[verify req-rdr-02+3]
 // r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn independent_labelers_are_discoverable_over_http_alone(pool: PgPool) {
@@ -4317,10 +4353,10 @@ async fn independent_labelers_are_discoverable_over_http_alone(pool: PgPool) {
         .entries
         .iter()
         .find(|entry| {
-            entry.label.labeler == probe.labeler
+            entry.label.labeler == probe.target_labeler
                 && entry.label.severity == passband_proto::LabelSeverity::Hide
         })
-        .expect("the independent labeler's Hide is served");
+        .expect("the target-only labeler's Hide is served");
     let hidden = passband_hub::moderation::resolve(
         std::slice::from_ref(&hide_entry.label),
         &feed_devices,
@@ -4369,17 +4405,22 @@ async fn independent_labelers_are_discoverable_over_http_alone(pool: PgPool) {
         "delta evidence names exactly the labelers of its returned records"
     );
     let delta_devices = fetch_named_evidence(&probe.app, &delta_set).await;
-    let delta_hide = delta
+    let delta_labels = delta
         .entries
         .iter()
         .filter(|entry| entry.label.labeler == probe.labeler)
         .map(|entry| entry.label.clone())
         .collect::<Vec<_>>();
-    let delta_outcome = passband_hub::moderation::resolve(&delta_hide, &delta_devices, now);
+    assert_eq!(
+        delta_labels.len(),
+        2,
+        "the delta carries both of the independent labeler's target labels"
+    );
+    let delta_outcome = passband_hub::moderation::resolve(&delta_labels, &delta_devices, now);
     assert_eq!(
         delta_outcome.outcome,
-        passband_hub::moderation::RenderOutcome::Hidden,
-        "a reference-only guest resolves the delta's Hide too"
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "a reference-only guest resolves the delta's independent labeler labels"
     );
 
     // ---- The independent labeler is not a post author or policy signer ----
@@ -4492,7 +4533,7 @@ async fn independent_labelers_are_discoverable_over_http_alone(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-02+2]
+// r[verify req-rdr-02+3]
 // r[verify req-rdr-05+2]
 #[sqlx::test(migrations = false)]
 async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPool) {
@@ -4601,27 +4642,31 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
         "without the thread naming the target's author, no device resolves — the permalink gap"
     );
 
-    // The thread's evidence also names the embedded labeler for the target's
-    // Blur, so moderation resolves from the same response: a reference-only
-    // guest with just `thread.evidence` resolves the Blur to Blurred.
+    // The thread's evidence also names the labelers the root's own moderation
+    // needs — the Blur signer — and the ancestor labeler who signed `mid`'s
+    // Collapse. A reference-only guest with just `thread.evidence` resolves
+    // both from the same response, and the target's own moderation signer is
+    // named even though it signed no ancestor or reply.
     assert!(
         refs.iter()
             .any(|(principal, _)| *principal == probe.labeler),
-        "the thread's evidence names the independent labeler"
+        "the thread's evidence names the independent labeler for the target's own labels"
     );
-    let target_labels: Vec<_> = thread
-        .replies
-        .entries
-        .iter()
-        .flat_map(|entry| entry.labels.iter().cloned())
-        .chain(
-            thread
-                .ancestors
-                .iter()
-                .flat_map(|entry| entry.labels.iter().cloned()),
-        )
-        .collect();
-    let _: Vec<_> = target_labels; // the target is the root, so its labels come from `/labels`
+    assert!(
+        refs.iter()
+            .any(|(principal, _)| *principal == probe.ancestor_labeler),
+        "the thread's evidence names the ancestor labeler"
+    );
+    // The Blur signer labels only the target (no ancestor, no reply), so the
+    // thread's reference to it can come only from the target's own moderation.
+    assert_ne!(
+        probe.labeler, probe.ancestor_labeler,
+        "the target Blur signer labels no ancestor"
+    );
+    assert_ne!(
+        probe.labeler, probe.author_b,
+        "the target Blur signer is not a reply author"
+    );
     let thread_feed: LabelFeed = body(
         get(
             &probe.app,
@@ -4644,6 +4689,15 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
         thread_outcome.outcome,
         passband_hub::moderation::RenderOutcome::Blurred,
         "the same HTTP-only evidence table resolves the target's Blur"
+    );
+    // And a thread-evidence-only guest (no `/labels`-named evidence) can
+    // resolve the target's Blur too.
+    let refs_only = fetch_named_evidence(&probe.app, &refs).await;
+    let refs_outcome = passband_hub::moderation::resolve(&target_labels, &refs_only, now);
+    assert_eq!(
+        refs_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "the thread response alone names the Blur signer"
     );
 
     // ---- Purged target: position, ancestors, envelope evidence, moderation ----
@@ -4681,8 +4735,18 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
         "the purged target's thread names its envelope author's evidence"
     );
     assert!(
-        purged_thread_refs.iter().any(|(p, _)| *p == probe.labeler),
-        "the purged target's thread names the independent labeler's evidence"
+        purged_thread_refs
+            .iter()
+            .any(|(p, _)| *p == probe.target_labeler),
+        "the purged target's thread names the Hide signer — a labeler distinct from every ancestor and reply labeler"
+    );
+    assert_ne!(
+        probe.target_labeler, probe.labeler,
+        "the target moderation signer is distinct from the Blur signer"
+    );
+    assert_ne!(
+        probe.target_labeler, probe.ancestor_labeler,
+        "the target moderation signer labels no ancestor or reply"
     );
     let purged_devices = fetch_named_evidence(&probe.app, &purged_thread_refs).await;
     let purged_device = passband_crypto::DeviceResolver::device(
@@ -4700,9 +4764,11 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
     )
     .expect("a purged target's envelope signature still verifies from evidence");
 
-    // Moderation of the purged target, whose Hide is on the target's own (root)
-    // labels — read from `/labels`, which names their labelers — resolves
-    // Hidden from HTTP-only evidence.
+    // Moderation of the purged target: its Hide targets the root itself and is
+    // signed by `target_labeler`, which labels nothing else. The thread
+    // response names that signer, so a guest holding only the thread's
+    // evidence resolves the Hide to Hidden — without reading `/labels`, and
+    // without the signer being masked by an ancestor's or reply's labeler.
     let feed_response = get(
         &probe.app,
         &format!("/v1/spaces/{space_hex}/labels?after=0"),
@@ -4714,10 +4780,9 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
     assert!(
         feed_refs(&feed)
             .iter()
-            .any(|(principal, _)| *principal == probe.labeler),
-        "the label feed names the independent labeler for the purged target's Hide"
+            .any(|(principal, _)| *principal == probe.target_labeler),
+        "the label feed names the target moderation signer for the purged target's Hide"
     );
-    let purged_feed_devices = fetch_named_evidence(&probe.app, &feed_refs(&feed)).await;
     let purged_labels: Vec<_> = feed
         .entries
         .iter()
@@ -4726,11 +4791,26 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
         })
         .map(|entry| entry.label.clone())
         .collect();
-    let outcome = passband_hub::moderation::resolve(&purged_labels, &purged_feed_devices, now);
+    let outcome = passband_hub::moderation::resolve(&purged_labels, &purged_devices, now);
     assert_eq!(
         outcome.outcome,
         passband_hub::moderation::RenderOutcome::Hidden,
-        "moderation of a purged target resolves from HTTP-only evidence"
+        "moderation of a purged target resolves from the thread's HTTP-only evidence alone"
+    );
+    // Negative control: without the target moderation signer in the thread
+    // evidence, the Hide cannot be verified and the purged target renders
+    // Visible — so the assertion above depends on the thread naming it.
+    let without_target_labeler: BTreeSet<_> = purged_thread_refs
+        .iter()
+        .copied()
+        .filter(|(p, _)| *p != probe.target_labeler)
+        .collect();
+    let blind_thread = fetch_named_evidence(&probe.app, &without_target_labeler).await;
+    let blind_outcome = passband_hub::moderation::resolve(&purged_labels, &blind_thread, now);
+    assert_eq!(
+        blind_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "without the thread naming the target moderation signer, the purged target's Hide is unverifiable"
     );
 
     // ---- Non-public / unknown Spaces stay indistinguishable ----
@@ -4783,4 +4863,172 @@ async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPoo
             "{uri} must be indistinguishable"
         );
     }
+}
+
+// r[verify req-rdr-02+3]
+#[sqlx::test(migrations = false)]
+async fn missing_required_key_log_fails_closed_on_every_evidence_path(pool: PgPool) {
+    // Round-1 review defect: `Reader::evidence_for_principals` used to skip a
+    // required signer whose key-log head the Hub did not hold, still answering
+    // `200` with an incomplete evidence set. An HTTP-only guest would then be
+    // unable to verify that signer's label and could render a verified `Hide`
+    // as `Visible`. The read must fail closed as unavailable (`REQ-RDR-02`):
+    // `503`, `no-store`, empty body — never a narrowed `200`, and never a
+    // cacheable absence or a `304` against a previously valid ETag.
+    let probe = DiscoveryProbe::build(&pool).await;
+    let space_hex = probe.space.to_hex();
+    let topic_board = format!(
+        "/v1/spaces/{space_hex}/board?topic={}&limit=50",
+        probe.topic.to_hex()
+    );
+    let labels_uri = format!("/v1/spaces/{space_hex}/labels?after=0");
+    let target_thread = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.target.to_hex()
+    );
+    let purged_thread = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.purged_target.to_hex()
+    );
+
+    // Healthy baseline, and the ETag a cache would hold for the target thread.
+    let baseline_thread = get(&probe.app, &target_thread, None).await;
+    assert_eq!(baseline_thread.status(), StatusCode::OK);
+    let thread_etag = header_of(&baseline_thread, header::ETAG);
+    for uri in [&topic_board, &labels_uri, &target_thread, &purged_thread] {
+        assert_eq!(
+            get(&probe.app, uri, None).await.status(),
+            StatusCode::OK,
+            "{uri} is healthy before the key log is removed"
+        );
+    }
+
+    // Producer-side setup: drop the independent labeler's key log. It signs
+    // the target's Blur and the note on the target, so the snapshot, the label
+    // feed, and the target's thread all require its head; the purged target's
+    // thread requires none of its labels, so that read stays healthy.
+    sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(probe.labeler.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for uri in [&topic_board, &labels_uri, &target_thread] {
+        let response = get(&probe.app, uri, None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must fail closed when a required signer has no key-log head"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "{uri} unavailable must not be cached"
+        );
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty(),
+            "{uri} unavailable carries no body"
+        );
+        // Not a 304 against the ETag from when the response was complete, and
+        // not the cacheable absence 404.
+        assert_eq!(
+            get(&probe.app, uri, Some(&thread_etag)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must not revalidate to 304 while a required signer is missing"
+        );
+        assert_ne!(
+            get(&probe.app, uri, None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{uri} must not collapse into a hiding decision"
+        );
+    }
+    // The purged target's thread does not serve the missing labeler's records,
+    // so it is unaffected: the failure is tied to the read that requires it.
+    assert_eq!(
+        get(&probe.app, &purged_thread, None).await.status(),
+        StatusCode::OK,
+        "a read that does not require the missing signer stays healthy"
+    );
+
+    // Now drop the purged target's own moderation signer: its thread requires
+    // that signer, so the purged permalink fails closed too.
+    sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(probe.target_labeler.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let purged_response = get(&probe.app, &purged_thread, None).await;
+    assert_eq!(
+        purged_response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the purged permalink fails closed when its moderation signer has no head"
+    );
+    assert_eq!(purged_response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+// r[verify req-rdr-02+3]
+// r[verify req-rdr-06+3]
+#[sqlx::test(migrations = false)]
+async fn missing_policy_signer_head_fails_closed_at_policy_and_board(pool: PgPool) {
+    // Same rule on the sealed fixture: `/policy` names the governance chain's
+    // author and approving steward (authors[0]); if the Hub holds no key-log
+    // head for that steward, the policy fails closed as unavailable instead of
+    // serving a chain whose evidence is incomplete (`REQ-RDR-02`,
+    // `REQ-RDR-06`).
+    let (store, fixture) = loaded(&pool).await;
+    let app = app(&store);
+    let policy_uri = format!("/v1/spaces/{}/policy", fixture.space.to_hex());
+    let board_uri = format!("/v1/spaces/{}/board?limit=50", fixture.space.to_hex());
+    assert_eq!(
+        get(&app, &policy_uri, None).await.status(),
+        StatusCode::OK,
+        "the policy is healthy before the steward key log is removed"
+    );
+    // The governance chain names its own author and approving steward; read
+    // that principal from the stored chain rather than assuming an index.
+    let chain = store.governance_chain(fixture.space).await.unwrap();
+    let steward = chain
+        .first()
+        .expect("a stored governance chain")
+        .wire
+        .envelope
+        .author;
+    let deleted = sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(steward.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        deleted.rows_affected() > 0,
+        "the steward's log rows are deleted"
+    );
+    let policy = get(&app, &policy_uri, None).await;
+    assert_eq!(
+        policy.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "/policy must fail closed when a governance signer has no key-log head"
+    );
+    assert_eq!(policy.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        policy
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    // The same steward authored fixture posts, so the board that requires its
+    // head fails closed too rather than serving an incomplete evidence set.
+    assert_eq!(
+        get(&app, &board_uri, None).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the board must fail closed when an entry author has no key-log head"
+    );
 }

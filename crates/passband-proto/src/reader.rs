@@ -451,10 +451,13 @@ impl<'b, C> Decode<'b, C> for BoardPage {
 /// node still returns its ancestors and its position (`REQ-RDR-05`).
 ///
 /// `evidence` is the union a reader needs for the whole permalink result: the
-/// target's author, every ancestor's author, every served reply author, and the
-/// labelers of labels embedded in `ancestors` and `replies`. The target's author
-/// is named even when that author signed no ancestor or reply, which is what
-/// makes a cold permalink verifiable without a board scan (`REQ-RDR-02`).
+/// target's author, every ancestor's author, every served reply author, the
+/// labelers of labels embedded in `ancestors` and `replies`, and the labelers
+/// of labels targeting the target itself. The target's author is named even
+/// when that author signed no ancestor or reply, and the target's moderation
+/// labelers are named even when those labelers signed no ancestor or reply,
+/// which is what makes a cold permalink (including a purged target's
+/// moderation) verifiable without a board scan (`REQ-RDR-02`, `REQ-RDR-05`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadView {
     /// The node the permalink named.
@@ -464,7 +467,8 @@ pub struct ThreadView {
     /// First page of replies.
     pub replies: BoardPage,
     /// References to the evidence for the target, its ancestors, its served
-    /// replies, and the labels embedded in those entries.
+    /// replies, the labels embedded in those entries, and the labelers of
+    /// labels targeting the target itself.
     pub evidence: Vec<EvidenceRef>,
 }
 

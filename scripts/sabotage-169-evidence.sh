@@ -12,8 +12,12 @@
 # Requires PostgreSQL (DATABASE_URL) because the guest tests are `#[sqlx::test]`.
 #
 # Usage: scripts/sabotage-169-evidence.sh   (from anywhere; it cds to the repo root)
-set -uo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+#
+# `-e` stays on (AGENTS.md requires `set -euo pipefail`); the one command whose
+# non-zero exit is *expected* — the test run that should fail — is captured with
+# an explicit `if ! out="$(...)"; then` so a genuine setup failure still aborts.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 if [ -z "${DATABASE_URL:-}" ]; then
   printf 'DATABASE_URL is unset; set it to the disposable PostgreSQL test database\n' >&2
@@ -44,7 +48,12 @@ check() {
     restore
     return
   fi
-  out="$(cargo test -p passband-hub --test tier1_reader "$test" -- --exact 2>&1)"
+  # A non-zero exit is expected here (the sabotaged test must fail); capture it
+  # rather than letting `-e` abort the sweep, and still treat a compile error or
+  # a 0-tested filter as BROKEN below.
+  if ! out="$(cargo test -p passband-hub --test tier1_reader "$test" -- --exact 2>&1)"; then
+    :
+  fi
   if printf '%s' "$out" | grep -q '^test result: FAILED'; then
     printf 'CAUGHT       %s\n' "$label"
   elif printf '%s' "$out" | grep -q '^test result: ok\. 0 passed'; then
@@ -80,10 +89,7 @@ check "#169: snapshot omits embedded labeler evidence" \
 mutate <<'PY'
 p = "crates/passband-hub/src/reader.rs"
 s = open(p).read()
-old = """        let labelers: Vec<PrincipalId> = entries
-            .iter()
-            .map(|entry| entry.label.labeler)
-            .collect();
+old = """        let labelers: Vec<PrincipalId> = entries.iter().map(|entry| entry.label.labeler).collect();
         let evidence = self.evidence_for_principals(&labelers).await?;
 """
 assert old in s, "labels evidence block not found"
@@ -125,7 +131,24 @@ PY
 check "#169: thread omits ancestor labeler evidence" \
   sole_author_and_purged_permalinks_name_the_target_over_http
 
-# 5. Evidence references are named from a stale head (one below the current
+# 5. The thread stops naming the labelers of labels targeting the root itself
+#    (the purged target's own moderation signer).
+mutate <<'PY'
+p = "crates/passband-hub/src/reader.rs"
+s = open(p).read()
+old = """        let target_labels = labels_for(&self.store, space, &[node]).await?;
+        if let Some(labels) = target_labels.get(&node) {
+            principals.extend(labels.iter().map(|label| label.labeler));
+        }
+"""
+assert old in s, "thread target-labeler block not found"
+s = s.replace(old, "")
+open(p, "w").write(s)
+PY
+check "#169: thread omits the target's own moderation labeler evidence" \
+  sole_author_and_purged_permalinks_name_the_target_over_http
+
+# 6. Evidence references are named from a stale head (one below the current
 #    key-log head): the reader gets a URL that cannot resolve the device.
 mutate <<'PY2'
 p = "crates/passband-hub/src/reader.rs"
@@ -152,6 +175,41 @@ open(p, "w").write(s)
 PY2
 check "#169: evidence names a stale head instead of the current one" \
   independent_labelers_are_discoverable_over_http_alone
+
+# 7. A required signer's missing key-log head is silently skipped again (the
+#    round-1 defect): the response stays a 200 with an incomplete evidence set.
+mutate <<'PY'
+p = "crates/passband-hub/src/reader.rs"
+s = open(p).read()
+old = """        let heads = self.store.key_log_heads(principals).await?;
+        for principal in principals {
+            if !heads.contains_key(principal) {
+                return Err(ReaderError::Unavailable);
+            }
+        }
+        Ok(heads)
+"""
+new = """        let heads = self.store.key_log_heads(principals).await?;
+        Ok(heads)
+"""
+assert old in s, "required_heads block not found"
+s = s.replace(old, new)
+old2 = """            let head = heads
+                .get(principal)
+                .copied()
+                .ok_or(ReaderError::Unavailable)?;
+            pairs.push((*principal, head));
+"""
+new2 = """            if let Some(head) = heads.get(principal).copied() {
+                pairs.push((*principal, head));
+            }
+"""
+assert old2 in s, "evidence_for_principals fail-closed block not found"
+s = s.replace(old2, new2)
+open(p, "w").write(s)
+PY
+check "#169: missing required key-log head is silently skipped" \
+  missing_required_key_log_fails_closed_on_every_evidence_path
 
 restore
 printf 'sabotage sweep complete; %s restored\n' "$FILE"

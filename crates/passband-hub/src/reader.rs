@@ -30,8 +30,8 @@ use passband_proto::{
 };
 
 use crate::store::{
-    EntryBytes, GovernanceChainNode, HubStore, KeyLogDevices, StoreError, distinct_authors,
-    labels_for, wire_node_cbor,
+    EntryBytes, GovernanceChainNode, HubStore, KeyLogDevices, KeyLogHeads, StoreError,
+    distinct_authors, labels_for, wire_node_cbor,
 };
 
 /// How a reader request failed.
@@ -46,8 +46,9 @@ pub enum ReaderError {
     /// `limit` above [`MAX_PAGE_POSTS`], or a malformed `after` cursor
     /// (`REQ-RDR-01`).
     BadRequest,
-    /// A storage failure. Distinct from `NotFound` on purpose: an outage is not a
-    /// hiding decision and must not be cached as one.
+    /// A storage failure, or a required signer's key-log head being absent.
+    /// Distinct from `NotFound` on purpose: neither an outage nor a missing
+    /// evidence head is a hiding decision, and neither may be cached as one.
     Unavailable,
 }
 
@@ -185,7 +186,7 @@ impl Reader {
     ///
     /// # Errors
     /// As [`Self::public_space`], plus [`ReaderError::BadRequest`].
-    // r[impl req-rdr-01+2]
+    // r[impl req-rdr-01+3]
     // r[impl req-rdr-04]
     // r[impl req-rdr-08]
     pub async fn board_page(
@@ -272,9 +273,12 @@ impl Reader {
             .await?;
         // The evidence a permalink needs is the union over the whole result:
         // the target's own author (`REQ-RDR-02` — the target need not sign any
-        // ancestor or reply), the ancestors' authors and label signers, and the
-        // reply page's served evidence. One key-log-heads statement serves the
-        // whole union, so this is per signer, never per post or per label.
+        // ancestor or reply), the ancestors' authors and label signers, the
+        // reply page's served evidence, and the labelers of labels targeting
+        // the root itself — the target's moderation, which the thread result
+        // must still resolve even for a purged target (`REQ-RDR-05`). One
+        // key-log-heads statement serves the whole union, so this is per
+        // signer, never per post or per label.
         let target_author = self
             .store
             .entry_row(space, node)
@@ -298,6 +302,16 @@ impl Reader {
         );
         if let Some(author) = target_author {
             principals.push(author);
+        }
+        // The target's own moderation: labels targeting the root are not
+        // embedded on `ThreadView` (the root is a `NodeId`, not a
+        // `BoardEntry`), but their labelers must be named so a guest reading
+        // the root's labels from `/labels` — or a purged target's surviving
+        // moderation — can verify them from this response's evidence union
+        // without a board scan (`REQ-RDR-05`).
+        let target_labels = labels_for(&self.store, space, &[node]).await?;
+        if let Some(labels) = target_labels.get(&node) {
+            principals.extend(labels.iter().map(|label| label.labeler));
         }
         let evidence = self.evidence_for_principals(&principals).await?;
         Ok(ThreadView {
@@ -403,7 +417,7 @@ impl Reader {
     /// # Errors
     /// [`ReaderError::NotFound`] for an unknown principal, or a head this Hub does
     /// not hold.
-    // r[impl req-rdr-02+2]
+    // r[impl req-rdr-02+3]
     pub async fn evidence(
         &self,
         principal: passband_proto::PrincipalId,
@@ -515,21 +529,26 @@ impl Reader {
                 principals.push(approval.steward);
             }
         }
-        let heads = self.store.key_log_heads(&principals).await?;
+        let heads = self.required_heads(&principals).await?;
         let mut entries = Vec::with_capacity(chain.len());
         for node in chain {
             let mut signers = vec![node.wire.envelope.author];
             signers.extend(node.approvals.iter().map(|approval| approval.steward));
             let mut evidence: Vec<passband_proto::EvidenceRef> = Vec::new();
             for principal in signers {
-                if let Some(head_log_seq) = heads.get(&principal).copied() {
-                    let reference = passband_proto::EvidenceRef {
-                        principal,
-                        head_log_seq,
-                    };
-                    if !evidence.contains(&reference) {
-                        evidence.push(reference);
-                    }
+                // `required_heads` already proved every signer has a head; a
+                // missing one is refused there rather than dropped here
+                // (`REQ-RDR-02`).
+                let head_log_seq = heads
+                    .get(&principal)
+                    .copied()
+                    .ok_or(ReaderError::Unavailable)?;
+                let reference = passband_proto::EvidenceRef {
+                    principal,
+                    head_log_seq,
+                };
+                if !evidence.contains(&reference) {
+                    evidence.push(reference);
                 }
             }
             entries.push(passband_proto::PolicyChainEntry {
@@ -725,19 +744,27 @@ impl Reader {
     /// the store per read, so a rotation or new `DeviceCertIssue` is named on
     /// the first response after it happens (`REQ-RDR-09`); no relationship
     /// between `device_seq` and the head is assumed.
+    ///
+    /// If any required principal has no stored key log, the whole set is
+    /// refused as [`ReaderError::Unavailable`]: a response that silently
+    /// omitted that signer would be an incomplete `200`, and an HTTP-only
+    /// guest would then be unable to verify a label or entry the response
+    /// still serves (`REQ-RDR-02`).
     async fn evidence_for_principals(
         &self,
         principals: &[PrincipalId],
     ) -> Result<Vec<EvidenceRef>, ReaderError> {
-        let heads = self.store.key_log_heads(principals).await?;
-        let mut pairs: Vec<(PrincipalId, u64)> = Vec::new();
+        let heads = self.required_heads(principals).await?;
+        let mut pairs: Vec<(PrincipalId, u64)> = Vec::with_capacity(principals.len());
         for principal in principals {
             if pairs.iter().any(|(existing, _)| existing == principal) {
                 continue;
             }
-            if let Some(head) = heads.get(principal).copied() {
-                pairs.push((*principal, head));
-            }
+            let head = heads
+                .get(principal)
+                .copied()
+                .ok_or(ReaderError::Unavailable)?;
+            pairs.push((*principal, head));
         }
         Ok(distinct_authors(&pairs)
             .into_iter()
@@ -746,6 +773,27 @@ impl Reader {
                 head_log_seq,
             })
             .collect())
+    }
+
+    /// The current key-log head of every principal in `principals`, failing
+    /// closed when any of them has no stored log.
+    ///
+    /// A signer this Hub cannot produce a head for cannot be verified by a
+    /// reader, so a response cannot name the evidence it requires. Omitting
+    /// the signer instead would serve a `200` with an incomplete evidence set
+    /// — the shape that lets an HTTP-only guest drop a moderation label and
+    /// render a hidden post as visible (`REQ-RDR-02`). The read is therefore
+    /// refused as [`ReaderError::Unavailable`] (`503`, `no-store`), never
+    /// silently narrowed. One statement serves the whole set, keeping the
+    /// cost per distinct signer rather than per post or per label.
+    async fn required_heads(&self, principals: &[PrincipalId]) -> Result<KeyLogHeads, ReaderError> {
+        let heads = self.store.key_log_heads(principals).await?;
+        for principal in principals {
+            if !heads.contains_key(principal) {
+                return Err(ReaderError::Unavailable);
+            }
+        }
+        Ok(heads)
     }
 
     /// Fills in the labels and the advisory reply count for a page.

@@ -121,7 +121,7 @@ async fn get_source_git(State(state): State<Arc<HttpState>>, Path(path): Path<St
 /// `limit` above `MAX_PAGE_POSTS` is refused, never silently clamped
 /// (`REQ-RDR-01`).
 // r[impl req-eco-01]
-// r[impl req-rdr-01+2]
+// r[impl req-rdr-01+3]
 // r[impl req-rdr-07]
 async fn get_board_snapshot(
     State(state): State<Arc<HttpState>>,
@@ -260,7 +260,7 @@ async fn get_envelope(
 /// The head is in the path so it is in the cache key: a key log is only immutable
 /// *per head*, and a URL keyed by principal alone could let an edge keep serving a
 /// pre-rotation log for a year (`REQ-RDR-02`, `REQ-RDR-09`).
-// r[impl req-rdr-02+2]
+// r[impl req-rdr-02+3]
 // r[impl req-rdr-09]
 async fn get_key_log(
     State(state): State<Arc<HttpState>>,

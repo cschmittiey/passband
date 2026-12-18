@@ -243,7 +243,7 @@ mod tests {
         );
     }
 
-    // r[verify req-rdr-02+2]
+    // r[verify req-rdr-02+3]
     #[test]
     fn thread_view_and_label_feed_roundtrip_with_evidence() {
         // A thread carries its own `evidence` union (target, ancestors, replies)
