@@ -7,7 +7,7 @@ use std::process::Command;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use common::{key, message, post_root, sign_op, store, submit, topic};
+use common::{key, message, sign_op, store, submit, topic};
 use http_body_util::BodyExt;
 use passband_hub::fanout::{
     Delivery, EphemeralFrame, Fanout, GuestConfig, GuestGate, GuestRefusal, LaneConfig,
@@ -152,8 +152,61 @@ async fn unlisted_and_private_spaces_refuse_guests_and_never_reach_the_firehose(
 #[sqlx::test(migrations = false)]
 async fn guest_tier1_is_cacheable_and_tier2_sheds_to_it(pool: PgPool) {
     let store = spaces(&pool).await;
-    let root = message(PUBLIC, 0, vec![], "hello world");
-    post_root(&store, PUBLIC, &root, topic(1), "general").await;
+    // A real identity with a stored key log: the Tier 1 board names each
+    // served entry's author as an evidence reference, and a principal with no
+    // key-log head makes the read fail closed (`REQ-RDR-02`).
+    let identity = common::seed::Identity::new(7);
+    store
+        .store_key_log(&identity.state, identity.log())
+        .await
+        .unwrap();
+    let root = identity.message(PUBLIC, 0, vec![], "hello world");
+    let root_id = node_id(&root.envelope);
+    let root_verifier = common::seed::LogVerifier::new(vec![identity.state.clone()]);
+    let root_bytes = passband_proto::canonical_cbor(&root);
+    let verified = passband_hub::store::VerifiedNode::verify(&root_bytes, &root_verifier).unwrap();
+    let create = identity.naming(
+        PUBLIC,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(1),
+            root: root_id,
+            slug: "general".into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+    );
+    let signed = passband_hub::store::VerifiedNamingOp::verify(
+        &passband_proto::canonical_cbor(&create),
+        &common::seed::LogVerifier::new(vec![identity.state.clone()]),
+    )
+    .unwrap();
+    let refs = passband_hub::store::RefChanges {
+        topics: [(
+            topic(1),
+            Some(passband_proto::Topic {
+                topic_id: topic(1),
+                slug: "general".into(),
+                default_lens: passband_proto::LensKind::Stream,
+                original_origin: root_id,
+                origins: [root_id].into(),
+                leaves: [root_id].into(),
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let base = store.space_cursor(PUBLIC).await.unwrap();
+    store
+        .append_post(
+            PUBLIC,
+            &verified,
+            passband_hub::store::PostPlan {
+                base,
+                refs: &refs,
+                create_topic: Some(&signed),
+            },
+        )
+        .await
+        .unwrap();
     let app = http(&store);
 
     // Tier 1: ETag + short Cache-Control, then 304 on revalidation.
@@ -170,13 +223,13 @@ async fn guest_tier1_is_cacheable_and_tier2_sheds_to_it(pool: PgPool) {
     let topic_uri = format!("{uri}?topic={}", topic(1).to_hex());
     assert_eq!(get(&app, &topic_uri, None).await.status(), StatusCode::OK);
     // A new event changes the board, so the old ETag no longer matches.
-    submit(
-        &store,
-        PUBLIC,
-        &message(PUBLIC, 1, vec![node_id(&root.envelope)], "reply"),
-    )
-    .await
-    .unwrap();
+    // A Layer 1 reply by the same identity: moves the cursor so the old ETag
+    // no longer matches, verified against the identity's own key log.
+    let reply = identity.message(PUBLIC, 1, vec![node_id(&root.envelope)], "reply");
+    let reply_bytes = passband_proto::canonical_cbor(&reply);
+    let reply_verified =
+        passband_hub::store::VerifiedNode::verify(&reply_bytes, &root_verifier).unwrap();
+    store.append_node(PUBLIC, &reply_verified).await.unwrap();
     // Leaves are Layer 2 refs, unchanged by a Layer 1-only append, but the
     // cursor in the index moved.
     assert_eq!(get(&app, &uri, Some(&etag)).await.status(), StatusCode::OK);

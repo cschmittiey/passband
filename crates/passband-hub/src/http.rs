@@ -121,7 +121,7 @@ async fn get_source_git(State(state): State<Arc<HttpState>>, Path(path): Path<St
 /// `limit` above `MAX_PAGE_POSTS` is refused, never silently clamped
 /// (`REQ-RDR-01`).
 // r[impl req-eco-01]
-// r[impl req-rdr-01]
+// r[impl req-rdr-01+3]
 // r[impl req-rdr-07]
 async fn get_board_snapshot(
     State(state): State<Arc<HttpState>>,
@@ -149,7 +149,7 @@ async fn get_board_snapshot(
 /// `/v1/spaces/{space}/threads/{node}`: ancestors plus a bounded reply page
 /// (RFC 008 §4.1.1). A permalink that resolves to a purged node still returns its
 /// ancestors and its position (`REQ-RDR-05`).
-// r[impl req-rdr-05]
+// r[impl req-rdr-05+2]
 // r[impl req-rdr-07]
 async fn get_thread(
     State(state): State<Arc<HttpState>>,
@@ -176,7 +176,7 @@ async fn get_thread(
 /// Resume is on the **Space's own global `seq`**, the same counter a board page
 /// and its cursor use, so a label issued between two page reads is never skipped
 /// (`REQ-RDR-09`).
-// r[impl req-rdr-06+2]
+// r[impl req-rdr-06+3]
 // r[impl req-rdr-07]
 async fn get_labels(
     State(state): State<Arc<HttpState>>,
@@ -199,7 +199,7 @@ async fn get_labels(
 
 /// `/v1/spaces/{space}/policy`: the served moderation policy document
 /// (RFC 008 §4.1.1).
-// r[impl req-rdr-06+2]
+// r[impl req-rdr-06+3]
 // r[impl req-rdr-07]
 async fn get_policy(
     State(state): State<Arc<HttpState>>,
@@ -260,7 +260,7 @@ async fn get_envelope(
 /// The head is in the path so it is in the cache key: a key log is only immutable
 /// *per head*, and a URL keyed by principal alone could let an edge keep serving a
 /// pre-rotation log for a year (`REQ-RDR-02`, `REQ-RDR-09`).
-// r[impl req-rdr-02]
+// r[impl req-rdr-02+3]
 // r[impl req-rdr-09]
 async fn get_key_log(
     State(state): State<Arc<HttpState>>,

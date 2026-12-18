@@ -32,8 +32,8 @@ use passband_hub::reader::{PageQuery, Reader};
 use passband_hub::store::PurgeReason;
 use passband_proto::{
     AuthorEvidence, BoardEntry, BoardPage, BoardPolicy, LabelFeed, LabelTarget, MAX_PAGE_POSTS,
-    NodeId, PayloadState, ReaderCursor, RhythmBasis, RhythmWindow, SpaceId, ThreadView,
-    canonical_cbor, canonical_decode,
+    NodeId, PayloadState, PrincipalId, ReaderCursor, RhythmBasis, RhythmWindow, SpaceId,
+    ThreadView, canonical_cbor, canonical_decode,
 };
 use sqlx::PgPool;
 use tier1::fixture;
@@ -253,26 +253,28 @@ async fn page_entries(reader: &Reader, space: SpaceId) -> Vec<BoardEntry> {
     out
 }
 
-/// A reader's device table built **only** from evidence fetched over HTTP:
-/// for each principal, request `/v1/keylogs/{principal}/{head}` for its stored
-/// head, decode the served `AuthorEvidence`, and replay the key log into an
-/// `IdentityState`. The store is used for nothing here except the head number
-/// to ask for — the bytes and the identity they establish come from the route.
-async fn fetch_evidence(
+/// A reader's device table built **only** from evidence references a response
+/// named over HTTP: for each `(principal, head)` the reader requests
+/// `/v1/keylogs/{principal}/{head}`, decodes the served `AuthorEvidence`, and
+/// replays the key log into an `IdentityState`. Nothing here reads the store or
+/// any fixture index — a head that a response failed to name is a head the
+/// guest cannot fetch, which is the bug these tests exist to catch.
+async fn fetch_named_evidence(
     app: &axum::Router,
-    store: &passband_hub::store::HubStore,
-    principals: &BTreeSet<passband_proto::PrincipalId>,
+    refs: &BTreeSet<(passband_proto::PrincipalId, u64)>,
 ) -> passband_hub::store::KeyLogDevices {
     let mut states = Vec::new();
-    for principal in principals {
-        let Some(head) = store.key_log_head(*principal).await.unwrap() else {
-            continue;
-        };
+    for (principal, head) in refs {
         let uri = format!("/v1/keylogs/{}/{head}", principal.to_hex());
         let response = get(app, &uri, None).await;
-        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "an evidence reference must resolve over HTTP: {uri}"
+        );
         let evidence: AuthorEvidence = body(response).await;
         assert_eq!(evidence.principal, *principal);
+        assert_eq!(evidence.head_log_seq, *head);
         let log = passband_proto::PrincipalKeyLog::new(evidence.entries)
             .expect("the served key log is well-formed");
         let state = passband_crypto::replay_key_log(&log).expect("the served log replays");
@@ -280,6 +282,31 @@ async fn fetch_evidence(
         states.push(state);
     }
     passband_hub::store::KeyLogDevices::new(states)
+}
+
+/// The `(principal, head)` pairs a [`LabelFeed`] names.
+fn feed_refs(feed: &LabelFeed) -> BTreeSet<(passband_proto::PrincipalId, u64)> {
+    feed.evidence
+        .iter()
+        .map(|reference| (reference.principal, reference.head_log_seq))
+        .collect()
+}
+
+/// The `(principal, head)` pairs a [`BoardPage`] names.
+fn page_refs(page: &BoardPage) -> BTreeSet<(passband_proto::PrincipalId, u64)> {
+    page.evidence
+        .iter()
+        .map(|reference| (reference.principal, reference.head_log_seq))
+        .collect()
+}
+
+/// The `(principal, head)` pairs a [`ThreadView`] names.
+fn thread_refs(thread: &ThreadView) -> BTreeSet<(passband_proto::PrincipalId, u64)> {
+    thread
+        .evidence
+        .iter()
+        .map(|reference| (reference.principal, reference.head_log_seq))
+        .collect()
 }
 
 /// A guest's independent verification of a `/policy` document's authority
@@ -661,7 +688,7 @@ async fn tier1_fixture_imports_cleanly(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-01]
+// r[verify req-rdr-01+3]
 #[sqlx::test(migrations = false)]
 async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
@@ -897,7 +924,7 @@ async fn board_page_is_bounded_and_cursor_stable(pool: PgPool) {
     );
     assert!(before <= 38, "one name per author at most");
 }
-// r[verify req-rdr-02]
+// r[verify req-rdr-02+3]
 #[sqlx::test(migrations = false)]
 async fn every_entry_authorship_verifies_from_evidence(pool: PgPool) {
     let (store, fixture) = before_rotation(&pool).await;
@@ -1356,7 +1383,7 @@ async fn merge_and_causal_order(pool: PgPool) {
     }
 }
 
-// r[verify req-rdr-05]
+// r[verify req-rdr-05+2]
 #[sqlx::test(migrations = false)]
 async fn purged_payload_keeps_its_place(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
@@ -1458,7 +1485,7 @@ async fn purged_payload_keeps_its_place(pool: PgPool) {
         IMMUTABLE_CACHE_CONTROL
     );
 }
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn labels_honor_and_fail_closed(pool: PgPool) {
     let (store, fixture) = loaded(&pool).await;
@@ -1543,12 +1570,24 @@ async fn labels_honor_and_fail_closed(pool: PgPool) {
     let labelers: BTreeSet<_> = feed
         .entries
         .iter()
-        .filter_map(|entry| match &entry.label.target {
-            LabelTarget::Node { .. } => Some(entry.label.labeler),
-            _ => None,
-        })
+        .map(|entry| entry.label.labeler)
         .collect();
-    let served_devices = fetch_evidence(&app, &store, &labelers).await;
+    // HTTP-only discovery: the guest reads heads from the served `LabelFeed`
+    // itself, never from `store.key_log_head`. Every labeler must be named or
+    // the reference-only guest below could not verify its records.
+    let refs = feed_refs(&feed);
+    for labeler in &labelers {
+        assert!(
+            refs.iter().any(|(principal, _)| principal == labeler),
+            "the served label feed must name every labeler's evidence"
+        );
+    }
+    assert_eq!(
+        refs.len(),
+        labelers.len(),
+        "one evidence reference per distinct labeler, not one per label"
+    );
+    let served_devices = fetch_named_evidence(&app, &refs).await;
 
     // Every label on the served feed verifies from served evidence.
     for entry in &feed.entries {
@@ -2459,7 +2498,7 @@ async fn cache_headers_match_purge_and_moderation(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-01]
+// r[verify req-rdr-01+3]
 #[sqlx::test(migrations = false)]
 async fn page_evidence_names_only_the_served_rows(pool: PgPool) {
     // A board whose 51st row (in descending page order) is by a new author:
@@ -2744,7 +2783,7 @@ async fn storage_outage_is_503_not_a_cacheable_404(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn imported_governance_chain_is_what_policy_serves(pool: PgPool) {
     // End to end through the production seeding path: a surviving client's
@@ -2884,7 +2923,7 @@ async fn fetch_policy_evidence(
     passband_hub::store::KeyLogDevices::new(states)
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn policy_chain_is_independently_verifiable_by_a_guest(pool: PgPool) {
     // Round-1 review blocker: `/policy` used to serve only the head's approvals,
@@ -2997,7 +3036,7 @@ async fn policy_chain_is_independently_verifiable_by_a_guest(pool: PgPool) {
         .unwrap();
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn policy_chain_walks_a_rotated_steward_keyset(pool: PgPool) {
     // A depth-three chain where the **prior** keyset changes at every link:
@@ -3191,7 +3230,7 @@ async fn policy_chain_walks_a_rotated_steward_keyset(pool: PgPool) {
     );
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn accepted_governance_chain_persists_the_verified_wire_bytes(pool: PgPool) {
     // Round-2 finding 1: verification rejects an invalid-signature clone and
@@ -3343,7 +3382,7 @@ async fn accepted_governance_chain_persists_the_verified_wire_bytes(pool: PgPool
     assert_eq!(links, 2);
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn a_retried_seed_repairs_a_missing_head_and_an_atomic_import_lands_both(pool: PgPool) {
     // Round-2 finding 2: chain and head installation must be atomic, and an
@@ -3564,7 +3603,7 @@ async fn governance_node_permalink_and_envelope_agree(pool: PgPool) {
     }
 }
 
-// r[verify req-rdr-06+2]
+// r[verify req-rdr-06+3]
 #[sqlx::test(migrations = false)]
 async fn a_quorate_governance_fork_is_not_resolved_by_node_id(pool: PgPool) {
     // Round-3 finding: two distinct threshold-signed successors of one parent
@@ -3801,4 +3840,1195 @@ async fn a_quorate_governance_fork_is_not_resolved_by_node_id(pool: PgPool) {
         assert_eq!(policy.governance_head, id_a);
         assert_eq!(policy.governance_chain.len(), 2);
     }
+}
+
+/// A small public Space built through the real write paths, for the two
+/// evidence-discovery cases the sealed fixture does not isolate: an
+/// independent labeler (neither post author nor policy signer) and a permalink
+/// target whose author signed no ancestor or reply.
+struct DiscoveryProbe {
+    app: axum::Router,
+    space: SpaceId,
+    topic: passband_proto::TopicId,
+    root: NodeId,
+    mid: NodeId,
+    target: NodeId,
+    purged_target: NodeId,
+    author_a: PrincipalId,
+    author_b: PrincipalId,
+    target_author: PrincipalId,
+    labeler: PrincipalId,
+    /// A principal who only labels an ancestor (`mid`), never the target or a
+    /// reply: proves `ThreadView.evidence` carries ancestor labelers
+    /// independently of the target's own moderation signer.
+    ancestor_labeler: PrincipalId,
+    /// A principal who only labels the purged target: proves a purged target's
+    /// own moderation signer is named by the thread response itself, not
+    /// masked by an ancestor's or reply's labeler.
+    target_labeler: PrincipalId,
+    /// The labeler's next key-log entry and replayed state, for the refresh
+    /// control: appending this moves the labeler's head from 2 to 3.
+    labeler_rotation: Option<(
+        passband_crypto::IdentityState,
+        passband_proto::PrincipalKeyLog,
+    )>,
+    /// The labeler's original stored head (`2`: genesis + two devices), which
+    /// differs from its `device_seq` (`1`) so the evidence reference cannot be
+    /// derived from `labeler_device_seq`.
+    labeler_head: u64,
+    /// The labeler's head after the rotation is stored (`3`).
+    labeler_rotated_head: Option<u64>,
+}
+
+impl DiscoveryProbe {
+    async fn build(pool: &PgPool) -> Self {
+        use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp, VerifiedNode};
+        use passband_proto::{
+            GovernancePayload, LabelSeverity, LabelTarget, NodeKind, NodePayload, SpaceVisibility,
+            Topic, WireNode, node_id, wire_node,
+        };
+
+        let store = passband_hub::store::HubStore::new(pool.clone());
+        store.migrate().await.unwrap();
+
+        // Three post authors plus one principal who only ever labels.
+        // `target_author` and `labeler` each have two devices, so their
+        // stored head is 2 while their signing device is `device_seq = 1`:
+        // the evidence head must come from the response, never from
+        // `device_seq`/`labeler_device_seq`. The labeler also ships a longer
+        // log so a test can advance its head for real.
+        let author_a = tier1::generator::Author::new(0x61, false, false, false);
+        let author_b = tier1::generator::Author::new(0x62, false, false, false);
+        let target_author = tier1::generator::Author::new(0x63, true, false, false);
+        let labeler = tier1::generator::Author::with_rotation(0x64);
+        let ancestor_labeler = tier1::generator::Author::new(0x65, false, false, false);
+        let target_labeler = tier1::generator::Author::new(0x66, false, false, false);
+        for author in [
+            &author_a,
+            &author_b,
+            &target_author,
+            &labeler,
+            &ancestor_labeler,
+            &target_labeler,
+        ] {
+            store
+                .store_key_log(&author.state, &author.log)
+                .await
+                .unwrap();
+        }
+        let labeler_head = labeler.head();
+        let labeler_rotated_head = labeler
+            .rotated_log
+            .as_ref()
+            .and_then(|log| log.entries().last())
+            .map(|entry| entry.log_seq);
+        let labeler_rotation = labeler
+            .rotated_state
+            .clone()
+            .zip(labeler.rotated_log.clone());
+        let devices = tier1::hub::StoreVerifier::load(&store).await;
+
+        // The Space identity is derived from a governance genesis signed by
+        // author_a (the policy signer), so the labeler is independent of the
+        // policy too.
+        let governance_payload = NodePayload::Governance(GovernancePayload {
+            visibility: SpaceVisibility::PublicSigned,
+            steward_threshold: 1,
+            stewards: vec![author_a.id],
+            active_hubs: vec!["https://probe.example".to_owned()],
+            mirror_hubs: vec![],
+            forked_from: None,
+        });
+        let mut genesis = wire_node(
+            passband_proto::Node {
+                version: passband_proto::PROTOCOL_VERSION,
+                space_id: SpaceId([0; 32]),
+                author: author_a.id,
+                parents: vec![],
+                device_seq: fixture::DEVICE_SEQ,
+                authored_at_ms: fixture::T0,
+                kind: NodeKind::Governance,
+                target: None,
+                payload_digest: [0; 32],
+                payload_len: 0,
+                client_nonce: [0x44; 16],
+                signature: passband_proto::Signature::Ed25519([0; 64]),
+            },
+            &governance_payload,
+        )
+        .expect("valid governance genesis");
+        genesis.envelope.signature = author_a.sign_node(&genesis.envelope, fixture::DEVICE_SEQ);
+        let space = SpaceId(node_id(&genesis.envelope).0);
+        store
+            .create_space(space, SpaceVisibility::PublicSigned, 1)
+            .await
+            .unwrap();
+
+        let topic_id = passband_proto::TopicId::from_bytes([
+            0x01, 0x9A, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x88,
+        ]);
+
+        async fn admit_wire(
+            store: &passband_hub::store::HubStore,
+            devices: &tier1::hub::StoreVerifier,
+            space: SpaceId,
+            wire: &WireNode,
+        ) -> NodeId {
+            let bytes = canonical_cbor(wire);
+            let verified = VerifiedNode::verify(&bytes, devices).unwrap();
+            let state = store.space_state(space).await.unwrap();
+            let admission = passband_hub::layer2::admit(
+                &state,
+                verified.node_id(),
+                wire.envelope.parents.clone(),
+                wire.envelope.kind,
+                None,
+                wire.envelope.authored_at_ms,
+            )
+            .unwrap();
+            let base = store.space_cursor(space).await.unwrap();
+            store
+                .append_post(
+                    space,
+                    &verified,
+                    PostPlan {
+                        base,
+                        refs: &admission.refs,
+                        create_topic: None,
+                    },
+                )
+                .await
+                .unwrap();
+            verified.node_id()
+        }
+
+        // Root post opens the topic (author A).
+        let root_wire = author_a.post(
+            space,
+            0,
+            vec![],
+            fixture::DEVICE_SEQ,
+            fixture::T0,
+            "root",
+            "root body",
+        );
+        let root_bytes = canonical_cbor(&root_wire);
+        let root_verified = VerifiedNode::verify(&root_bytes, &devices).unwrap();
+        let root = root_verified.node_id();
+        let create = tier1::generator::create_topic(space, topic_id, root, "general", &author_a);
+        let signed = VerifiedNamingOp::verify(&canonical_cbor(&create), &devices).unwrap();
+        let refs = RefChanges {
+            topics: [(
+                topic_id,
+                Some(Topic {
+                    topic_id,
+                    slug: "general".into(),
+                    default_lens: passband_proto::LensKind::Board,
+                    original_origin: root,
+                    origins: [root].into(),
+                    leaves: [root].into(),
+                }),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let base = store.space_cursor(space).await.unwrap();
+        store
+            .append_post(
+                space,
+                &root_verified,
+                PostPlan {
+                    base,
+                    refs: &refs,
+                    create_topic: Some(&signed),
+                },
+            )
+            .await
+            .unwrap();
+
+        // A reply by author B (so the chain has a second author).
+        let mid_wire = author_b.post(
+            space,
+            1,
+            vec![root],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + 1,
+            "mid",
+            "mid body",
+        );
+        let mid = admit_wire(&store, &devices, space, &mid_wire).await;
+
+        // The sole-author target: authored by `target_author`, parented on
+        // `mid`, with no replies of its own.
+        let target_wire = target_author.post(
+            space,
+            2,
+            vec![mid],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + 2,
+            "target",
+            "target body",
+        );
+        let target = admit_wire(&store, &devices, space, &target_wire).await;
+
+        // A purged target, authored by `target_author`, parented on `mid`,
+        // with a reply by `author_b`.
+        let purged_wire = target_author.post(
+            space,
+            3,
+            vec![mid],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + 3,
+            "to be purged",
+            "purged body",
+        );
+        let purged_target = admit_wire(&store, &devices, space, &purged_wire).await;
+        let purged_reply_wire = author_b.post(
+            space,
+            4,
+            vec![purged_target],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + 4,
+            "reply to purged",
+            "reply body",
+        );
+        let _purged_reply = admit_wire(&store, &devices, space, &purged_reply_wire).await;
+
+        // A reply on the target so the target's thread has a non-empty reply
+        // page whose author differs from the target's author.
+        let reply_wire = author_b.post(
+            space,
+            5,
+            vec![target],
+            fixture::DEVICE_SEQ,
+            fixture::T0 + 5,
+            "reply",
+            "reply body",
+        );
+        let _reply = admit_wire(&store, &devices, space, &reply_wire).await;
+
+        // Purge the purged target.
+        store
+            .purge_payload(purged_target, PurgeReason::Redaction)
+            .await
+            .unwrap();
+
+        // Independent labeler applies a Hide to the purged target and a Blur
+        // to the target. Neither author_a, author_b, nor target_author is this
+        // principal, and it signs no policy. The purged target's Hide is
+        // signed by `target_labeler`, a separate principal who labels nothing
+        // else — so the thread response must name its own moderation signer,
+        // not inherit one from an ancestor or reply. `ancestor_labeler` signs
+        // only a Collapse on `mid`, an ancestor.
+        let hide = target_labeler.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: purged_target },
+            "abuse",
+            LabelSeverity::Hide,
+            fixture::T0 + 10,
+            None,
+            false,
+        );
+        let blur = labeler.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: target },
+            "spoiler",
+            LabelSeverity::Blur,
+            fixture::T0 + 11,
+            None,
+            false,
+        );
+        store.append_label(space, &hide).await.unwrap();
+        store.append_label(space, &blur).await.unwrap();
+        let collapse = ancestor_labeler.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: mid },
+            "long",
+            LabelSeverity::Collapse,
+            fixture::T0 + 14,
+            None,
+            false,
+        );
+        store.append_label(space, &collapse).await.unwrap();
+        // A label from author B too, so a single delta carries two labelers
+        // when the resumed feed is read.
+        let warn = author_b.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: target },
+            "off-topic",
+            LabelSeverity::Warn,
+            fixture::T0 + 12,
+            None,
+            false,
+        );
+        store.append_label(space, &warn).await.unwrap();
+        // A second label from the independent labeler on the same target, so
+        // dedupe by principal is exercised (the feed must name it once, not
+        // twice) without placing that labeler on any ancestor: the target
+        // thread's reference to this labeler can then come only from the
+        // target's own moderation.
+        let note = labeler.label(
+            fixture::DEVICE_SEQ,
+            LabelTarget::Node { id: target },
+            "context",
+            LabelSeverity::Inform,
+            fixture::T0 + 13,
+            None,
+            false,
+        );
+        store.append_label(space, &note).await.unwrap();
+
+        let app = app(&store);
+        Self {
+            app,
+            space,
+            topic: topic_id,
+            root,
+            mid,
+            target,
+            purged_target,
+            author_a: author_a.id,
+            author_b: author_b.id,
+            target_author: target_author.id,
+            labeler: labeler.id,
+            ancestor_labeler: ancestor_labeler.id,
+            target_labeler: target_labeler.id,
+            labeler_rotation,
+            labeler_head,
+            labeler_rotated_head,
+        }
+    }
+}
+
+// r[verify req-rdr-02+3]
+// r[verify req-rdr-06+3]
+#[sqlx::test(migrations = false)]
+async fn independent_labelers_are_discoverable_over_http_alone(pool: PgPool) {
+    // The defect this pins: an independent labeler (neither post author nor
+    // policy signer) applied a Hide, and the snapshot / delta embedded it with
+    // no evidence reference. A reference-only guest could not verify it and saw
+    // the entry as Visible, while an out-of-band head turned the same record
+    // into Hidden. This test's guest reads ONLY HTTP responses — no
+    // `store.key_log_head`, no fixture label index — so an omitted reference is
+    // a failed assertion, not a verification that silently skips the labeler.
+    let probe = DiscoveryProbe::build(&pool).await;
+    let space_hex = probe.space.to_hex();
+    let now = fixture::T0 + 1_000_000;
+
+    // ---- A topic-limited snapshot names the independent labeler ----
+    let topic_uri = format!(
+        "/v1/spaces/{space_hex}/board?topic={}&limit=50",
+        probe.topic.to_hex()
+    );
+    let snapshot_response = get(&probe.app, &topic_uri, None).await;
+    assert_eq!(
+        snapshot_response.status(),
+        StatusCode::OK,
+        "topic page: {topic_uri}"
+    );
+    let snapshot: BoardPage = body(snapshot_response).await;
+    let target_entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.node == probe.target)
+        .expect("the target is on the topic page");
+    assert!(
+        target_entry
+            .labels
+            .iter()
+            .any(|label| label.labeler == probe.labeler
+                && label.severity == passband_proto::LabelSeverity::Blur),
+        "the snapshot embeds the independent labeler's Blur"
+    );
+    let snapshot_refs = page_refs(&snapshot);
+    assert!(
+        snapshot_refs
+            .iter()
+            .any(|(principal, _)| *principal == probe.labeler),
+        "the snapshot must name the independent labeler's evidence head"
+    );
+    let labeler_head_in_snapshot = snapshot_refs
+        .iter()
+        .find(|(principal, _)| *principal == probe.labeler)
+        .map(|(_, head)| *head)
+        .expect("the labeler is named");
+    assert_eq!(
+        labeler_head_in_snapshot, probe.labeler_head,
+        "the named head is the labeler's key-log head, not its device_seq"
+    );
+    assert_ne!(
+        labeler_head_in_snapshot,
+        u64::from(fixture::DEVICE_SEQ),
+        "head 2 != device_seq 1: a reader must not infer one from the other"
+    );
+
+    // A reference-only guest — nothing but HTTP — resolves the snapshot's Blur.
+    let snapshot_devices = fetch_named_evidence(&probe.app, &snapshot_refs).await;
+    let blur = passband_hub::moderation::resolve(&target_entry.labels, &snapshot_devices, now);
+    assert_eq!(
+        blur.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "a guest holding only the named evidence resolves the independent labeler's Blur"
+    );
+
+    // Negative control: drop the labeler's reference and the same records no
+    // longer constrain the render tree. If the snapshot had not named the
+    // labeler, this is the Visible outcome the guest would have gotten.
+    let without_labeler: BTreeSet<_> = snapshot_refs
+        .iter()
+        .copied()
+        .filter(|(principal, _)| *principal != probe.labeler)
+        .collect();
+    let blind_devices = fetch_named_evidence(&probe.app, &without_labeler).await;
+    let blind = passband_hub::moderation::resolve(&target_entry.labels, &blind_devices, now);
+    assert_eq!(
+        blind.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "without the labeler's reference the Blur is unverifiable — the exact gap this contract closes"
+    );
+
+    // ---- Forged evidence is rejected even when the response names it ----
+    // Mutating the signed label's severity changes its digest, so the served
+    // signature no longer fits: verification fails and moderation drops it.
+    let mut forged = target_entry
+        .labels
+        .iter()
+        .find(|label| label.labeler == probe.labeler)
+        .expect("the labeler's Blur")
+        .clone();
+    forged.severity = passband_proto::LabelSeverity::Warn;
+    let (forged_outcome, dropped) =
+        passband_hub::moderation::resolve_with_denials(&[forged], &snapshot_devices, now);
+    assert_eq!(
+        forged_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "a forged severity cannot apply even with valid evidence for its labeler"
+    );
+    assert_eq!(dropped.len(), 1, "the forged record is dropped");
+    assert!(matches!(dropped[0].1, LabelDenial::Signature(_)));
+
+    // A labeler's device_seq tampered on the served record is refused too.
+    let mut wrong_device = target_entry
+        .labels
+        .iter()
+        .find(|label| label.labeler == probe.labeler)
+        .expect("the labeler's Blur")
+        .clone();
+    wrong_device.labeler_device_seq = 77;
+    let (wrong_outcome, dropped) =
+        passband_hub::moderation::resolve_with_denials(&[wrong_device], &snapshot_devices, now);
+    assert_eq!(
+        wrong_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "an unissued device_seq cannot apply a label"
+    );
+    assert!(matches!(dropped[0].1, LabelDenial::Device(_)));
+
+    // ---- The full feed and a delta both name their own labelers ----
+    let labels_uri = format!("/v1/spaces/{space_hex}/labels?after=0");
+    let labels_response = get(&probe.app, &labels_uri, None).await;
+    assert_eq!(
+        labels_response.status(),
+        StatusCode::OK,
+        "labels: {labels_uri}"
+    );
+    let feed: LabelFeed = body(labels_response).await;
+    let feed_set = feed_refs(&feed);
+    assert!(
+        feed_set.iter().any(|(p, _)| *p == probe.labeler),
+        "the label feed names the independent labeler"
+    );
+    assert_eq!(
+        feed_set.len(),
+        feed.entries
+            .iter()
+            .map(|entry| entry.label.labeler)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        "one evidence reference per distinct labeler, not one per label"
+    );
+    let feed_devices = fetch_named_evidence(&probe.app, &feed_set).await;
+    let hide_entry = feed
+        .entries
+        .iter()
+        .find(|entry| {
+            entry.label.labeler == probe.target_labeler
+                && entry.label.severity == passband_proto::LabelSeverity::Hide
+        })
+        .expect("the target-only labeler's Hide is served");
+    let hidden = passband_hub::moderation::resolve(
+        std::slice::from_ref(&hide_entry.label),
+        &feed_devices,
+        now,
+    );
+    assert_eq!(
+        hidden.outcome,
+        passband_hub::moderation::RenderOutcome::Hidden,
+        "Hide never reaches the render tree"
+    );
+
+    // A delta resumed before the two labels the independent labeler issued
+    // must name the labeler and nothing whose contribution it does not serve.
+    let before_new = feed
+        .entries
+        .iter()
+        .find(|entry| entry.label.labeler == probe.labeler)
+        .map(|entry| entry.seq)
+        .unwrap()
+        - 1;
+    let delta_uri = format!("/v1/spaces/{space_hex}/labels?after={before_new}");
+    let delta_response = get(&probe.app, &delta_uri, None).await;
+    assert_eq!(
+        delta_response.status(),
+        StatusCode::OK,
+        "delta: {delta_uri}"
+    );
+    let delta: LabelFeed = body(delta_response).await;
+    assert!(!delta.entries.is_empty(), "the delta carries newer labels");
+    let delta_set = feed_refs(&delta);
+    let delta_labelers: BTreeSet<_> = delta
+        .entries
+        .iter()
+        .map(|entry| entry.label.labeler)
+        .collect();
+    assert!(
+        delta_labelers.contains(&probe.labeler),
+        "the delta names the independent labeler"
+    );
+    assert_eq!(
+        delta_set
+            .iter()
+            .map(|(principal, _)| *principal)
+            .collect::<BTreeSet<_>>(),
+        delta_labelers,
+        "delta evidence names exactly the labelers of its returned records"
+    );
+    let delta_devices = fetch_named_evidence(&probe.app, &delta_set).await;
+    let delta_labels = delta
+        .entries
+        .iter()
+        .filter(|entry| entry.label.labeler == probe.labeler)
+        .map(|entry| entry.label.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        delta_labels.len(),
+        2,
+        "the delta carries both of the independent labeler's target labels"
+    );
+    let delta_outcome = passband_hub::moderation::resolve(&delta_labels, &delta_devices, now);
+    assert_eq!(
+        delta_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "a reference-only guest resolves the delta's independent labeler labels"
+    );
+
+    // ---- The independent labeler is not a post author or policy signer ----
+    assert_ne!(probe.labeler, probe.author_a);
+    assert_ne!(probe.labeler, probe.author_b);
+    assert_ne!(probe.labeler, probe.target_author);
+    // And the probe installs no governance head, so no `/policy` path exists to
+    // name the labeler: the board and label routes are the only discovery path.
+    assert_eq!(
+        get(&probe.app, &format!("/v1/spaces/{space_hex}/policy"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "no governance head is installed in this probe"
+    );
+
+    // ---- A key-log refresh (DeviceCertIssue) moves the named head ----
+    // The labeler's next response must name the new head; a reader holding the
+    // old head cannot resolve a label signed by the newly issued device, while
+    // the old head's URL still serves the old bytes immutably.
+    let old_head = probe.labeler_head;
+    let old_uri = format!("/v1/keylogs/{}/{old_head}", probe.labeler.to_hex());
+    let old_response = get(&probe.app, &old_uri, None).await;
+    assert_eq!(old_response.status(), StatusCode::OK);
+    assert_eq!(
+        old_response.headers()[header::CACHE_CONTROL],
+        IMMUTABLE_CACHE_CONTROL
+    );
+    let old_bytes = old_response.into_body().collect().await.unwrap().to_bytes();
+    let new_head = probe
+        .labeler_rotated_head
+        .expect("the probe labeler ships a rotated log");
+    let future_uri = format!("/v1/keylogs/{}/{new_head}", probe.labeler.to_hex());
+    assert_eq!(
+        get(&probe.app, &future_uri, None).await.status(),
+        StatusCode::NOT_FOUND,
+        "the rotated head is not served before the refresh is stored"
+    );
+    // Store the rotation through the store's own write path (producer setup).
+    let store = passband_hub::store::HubStore::new(pool.clone());
+    let (rotated_state, rotated_log) = probe
+        .labeler_rotation
+        .as_ref()
+        .expect("the probe labeler ships a rotated log");
+    store
+        .store_key_log(rotated_state, rotated_log)
+        .await
+        .unwrap();
+    // The next responses name the new head, not the cached old one.
+    let refreshed_feed: LabelFeed = body(get(&probe.app, &labels_uri, None).await).await;
+    let refreshed_ref = refreshed_feed
+        .evidence
+        .iter()
+        .find(|reference| reference.principal == probe.labeler)
+        .expect("the labeler is named after rotation");
+    assert_eq!(
+        refreshed_ref.head_log_seq, new_head,
+        "the feed names the rotated head on the first read after the refresh"
+    );
+    let refreshed_snapshot: BoardPage = body(get(&probe.app, &topic_uri, None).await).await;
+    let snapshot_ref = refreshed_snapshot
+        .evidence
+        .iter()
+        .find(|reference| reference.principal == probe.labeler)
+        .expect("the labeler is named after rotation");
+    assert_eq!(snapshot_ref.head_log_seq, new_head);
+    // The new head's URL serves the longer log; the old head's URL still serves
+    // the old bytes.
+    let new_response = get(&probe.app, &future_uri, None).await;
+    assert_eq!(new_response.status(), StatusCode::OK);
+    let new_bytes = new_response.into_body().collect().await.unwrap().to_bytes();
+    let new_evidence: AuthorEvidence = canonical_decode(&new_bytes).unwrap();
+    assert_eq!(new_evidence.head_log_seq, new_head);
+    let old_evidence: AuthorEvidence = canonical_decode(&old_bytes).unwrap();
+    assert!(
+        new_evidence.entries.len() > old_evidence.entries.len(),
+        "the new head's log is longer than the old head's"
+    );
+    let old_again = get(&probe.app, &old_uri, None).await;
+    assert_eq!(
+        old_again.into_body().collect().await.unwrap().to_bytes(),
+        old_bytes,
+        "the old head's URL still serves the old bytes"
+    );
+
+    // Evidence is per head: the old head cannot resolve the newly issued
+    // device (seq 3), the rotated head can — so a reader must fetch the URL the
+    // response names rather than reuse the head it already cached.
+    let old_devices =
+        fetch_named_evidence(&probe.app, &BTreeSet::from([(probe.labeler, old_head)])).await;
+    let new_devices =
+        fetch_named_evidence(&probe.app, &BTreeSet::from([(probe.labeler, new_head)])).await;
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &old_devices,
+            &probe.labeler,
+            fixture::THIRD_DEVICE_SEQ
+        )
+        .is_none(),
+        "the old head cannot resolve the new device"
+    );
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &new_devices,
+            &probe.labeler,
+            fixture::THIRD_DEVICE_SEQ
+        )
+        .is_some(),
+        "the rotated head resolves the newly issued device"
+    );
+}
+
+// r[verify req-rdr-02+3]
+// r[verify req-rdr-05+2]
+#[sqlx::test(migrations = false)]
+async fn sole_author_and_purged_permalinks_name_the_target_over_http(pool: PgPool) {
+    // The defect this pins: `ThreadView` filled `evidence` from ancestors and
+    // replies, so a permalink target whose author signed neither got a 200
+    // with no reference for its own author. A cold guest had to fetch the
+    // board to find it. This guest reads only the thread response.
+    let probe = DiscoveryProbe::build(&pool).await;
+    let space_hex = probe.space.to_hex();
+    let now = fixture::T0 + 1_000_000;
+
+    // ---- Sole-author target: its author signed no ancestor or reply ----
+    let thread_uri = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.target.to_hex()
+    );
+    let thread: ThreadView = body(get(&probe.app, &thread_uri, None).await).await;
+    assert_eq!(thread.root, probe.target);
+    let ancestor_authors: BTreeSet<_> = thread
+        .ancestors
+        .iter()
+        .map(|entry| {
+            canonical_decode::<passband_proto::WireNode>(&entry.wire_node)
+                .unwrap()
+                .envelope
+                .author
+        })
+        .collect();
+    assert!(
+        !ancestor_authors.contains(&probe.target_author),
+        "the target's author signed none of its ancestors"
+    );
+    let reply_authors: BTreeSet<_> = thread
+        .replies
+        .entries
+        .iter()
+        .map(|entry| {
+            canonical_decode::<passband_proto::WireNode>(&entry.wire_node)
+                .unwrap()
+                .envelope
+                .author
+        })
+        .collect();
+    assert!(
+        !reply_authors.contains(&probe.target_author),
+        "the target's author signed none of its returned replies"
+    );
+    let refs = thread_refs(&thread);
+    let target_author_head = refs
+        .iter()
+        .find(|(principal, _)| *principal == probe.target_author)
+        .map(|(_, head)| *head)
+        .expect(
+            "the thread's evidence names the target's own author even though it signed no other thread entry",
+        );
+    assert_eq!(
+        target_author_head, 2,
+        "the named head is the target author's key-log head (genesis + two devices), not device_seq 1"
+    );
+    assert_ne!(
+        target_author_head,
+        u64::from(fixture::DEVICE_SEQ),
+        "head 2 != device_seq 1: the reference cannot be derived from device_seq"
+    );
+    // A reference-only guest verifies the target's signature from the thread
+    // response's evidence plus its `/v1/nodes/{node}` bytes.
+    let devices = fetch_named_evidence(&probe.app, &refs).await;
+    let node_response = get(
+        &probe.app,
+        &format!("/v1/nodes/{}", probe.target.to_hex()),
+        None,
+    )
+    .await;
+    assert_eq!(node_response.status(), StatusCode::OK);
+    let node_wire: passband_proto::WireNode = body(node_response).await;
+    let device = passband_crypto::DeviceResolver::device(
+        &devices,
+        &node_wire.envelope.author,
+        node_wire.envelope.device_seq,
+    )
+    .expect("the thread's evidence resolves the target's signing device");
+    passband_crypto::verify_signature(
+        passband_proto::SignatureContext::Node,
+        &probe.target.0,
+        &device.signer.ed25519,
+        device.signer.ml_dsa_65.as_deref(),
+        &node_wire.envelope.signature,
+    )
+    .expect("the target's signature verifies from the thread's named evidence");
+
+    // Negative control: without the target author's reference the guest cannot
+    // resolve its device, which is what the old response left it with.
+    let without_target: BTreeSet<_> = refs
+        .iter()
+        .copied()
+        .filter(|(principal, _)| *principal != probe.target_author)
+        .collect();
+    let blind = fetch_named_evidence(&probe.app, &without_target).await;
+    assert!(
+        passband_crypto::DeviceResolver::device(
+            &blind,
+            &node_wire.envelope.author,
+            node_wire.envelope.device_seq
+        )
+        .is_none(),
+        "without the thread naming the target's author, no device resolves — the permalink gap"
+    );
+
+    // The thread's evidence also names the labelers the root's own moderation
+    // needs — the Blur signer — and the ancestor labeler who signed `mid`'s
+    // Collapse. A reference-only guest with just `thread.evidence` resolves
+    // both from the same response, and the target's own moderation signer is
+    // named even though it signed no ancestor or reply.
+    assert!(
+        refs.iter()
+            .any(|(principal, _)| *principal == probe.labeler),
+        "the thread's evidence names the independent labeler for the target's own labels"
+    );
+    assert!(
+        refs.iter()
+            .any(|(principal, _)| *principal == probe.ancestor_labeler),
+        "the thread's evidence names the ancestor labeler"
+    );
+    // The Blur signer labels only the target (no ancestor, no reply), so the
+    // thread's reference to it can come only from the target's own moderation.
+    assert_ne!(
+        probe.labeler, probe.ancestor_labeler,
+        "the target Blur signer labels no ancestor"
+    );
+    assert_ne!(
+        probe.labeler, probe.author_b,
+        "the target Blur signer is not a reply author"
+    );
+    let thread_feed: LabelFeed = body(
+        get(
+            &probe.app,
+            &format!("/v1/spaces/{space_hex}/labels?after=0"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    let target_labels: Vec<_> = thread_feed
+        .entries
+        .iter()
+        .filter(
+            |entry| matches!(entry.label.target, LabelTarget::Node { id } if id == probe.target),
+        )
+        .map(|entry| entry.label.clone())
+        .collect();
+    let thread_outcome = passband_hub::moderation::resolve(&target_labels, &devices, now);
+    assert_eq!(
+        thread_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "the same HTTP-only evidence table resolves the target's Blur"
+    );
+    // And a thread-evidence-only guest (no `/labels`-named evidence) can
+    // resolve the target's Blur too.
+    let refs_only = fetch_named_evidence(&probe.app, &refs).await;
+    let refs_outcome = passband_hub::moderation::resolve(&target_labels, &refs_only, now);
+    assert_eq!(
+        refs_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Blurred,
+        "the thread response alone names the Blur signer"
+    );
+
+    // ---- Purged target: position, ancestors, envelope evidence, moderation ----
+    let purged_uri = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.purged_target.to_hex()
+    );
+    let purged: ThreadView = body(get(&probe.app, &purged_uri, None).await).await;
+    assert_eq!(purged.root, probe.purged_target);
+    // Position and causal ancestor order: root -> mid -> purged_target.
+    let ancestor_nodes: Vec<NodeId> = purged.ancestors.iter().map(|entry| entry.node).collect();
+    assert_eq!(
+        ancestor_nodes,
+        vec![probe.root, probe.mid],
+        "a purged target keeps its causal ancestor order"
+    );
+    // Envelope still verifies, payload is null, and the purged state is explicit.
+    let purged_node_uri = format!("/v1/nodes/{}", probe.purged_target.to_hex());
+    let purged_node: passband_proto::WireNode =
+        body(get(&probe.app, &purged_node_uri, None).await).await;
+    assert!(purged_node.payload.is_none(), "payload: null after purge");
+    assert_eq!(
+        passband_proto::node_id(&purged_node.envelope),
+        probe.purged_target
+    );
+    purged_node
+        .verify_payload()
+        .expect("a purged envelope still commits");
+    assert_eq!(purged_node.envelope.author, probe.target_author);
+    let purged_thread_refs = thread_refs(&purged);
+    assert!(
+        purged_thread_refs
+            .iter()
+            .any(|(p, _)| *p == probe.target_author),
+        "the purged target's thread names its envelope author's evidence"
+    );
+    assert!(
+        purged_thread_refs
+            .iter()
+            .any(|(p, _)| *p == probe.target_labeler),
+        "the purged target's thread names the Hide signer — a labeler distinct from every ancestor and reply labeler"
+    );
+    assert_ne!(
+        probe.target_labeler, probe.labeler,
+        "the target moderation signer is distinct from the Blur signer"
+    );
+    assert_ne!(
+        probe.target_labeler, probe.ancestor_labeler,
+        "the target moderation signer labels no ancestor or reply"
+    );
+    let purged_devices = fetch_named_evidence(&probe.app, &purged_thread_refs).await;
+    let purged_device = passband_crypto::DeviceResolver::device(
+        &purged_devices,
+        &purged_node.envelope.author,
+        purged_node.envelope.device_seq,
+    )
+    .expect("the purged target's envelope author resolves from HTTP evidence");
+    passband_crypto::verify_signature(
+        passband_proto::SignatureContext::Node,
+        &probe.purged_target.0,
+        &purged_device.signer.ed25519,
+        purged_device.signer.ml_dsa_65.as_deref(),
+        &purged_node.envelope.signature,
+    )
+    .expect("a purged target's envelope signature still verifies from evidence");
+
+    // Moderation of the purged target: its Hide targets the root itself and is
+    // signed by `target_labeler`, which labels nothing else. The thread
+    // response names that signer, so a guest holding only the thread's
+    // evidence resolves the Hide to Hidden — without reading `/labels`, and
+    // without the signer being masked by an ancestor's or reply's labeler.
+    let feed_response = get(
+        &probe.app,
+        &format!("/v1/spaces/{space_hex}/labels?after=0"),
+        None,
+    )
+    .await;
+    assert_eq!(feed_response.status(), StatusCode::OK);
+    let feed: LabelFeed = body(feed_response).await;
+    assert!(
+        feed_refs(&feed)
+            .iter()
+            .any(|(principal, _)| *principal == probe.target_labeler),
+        "the label feed names the target moderation signer for the purged target's Hide"
+    );
+    let purged_labels: Vec<_> = feed
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(entry.label.target, LabelTarget::Node { id } if id == probe.purged_target)
+        })
+        .map(|entry| entry.label.clone())
+        .collect();
+    let outcome = passband_hub::moderation::resolve(&purged_labels, &purged_devices, now);
+    assert_eq!(
+        outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Hidden,
+        "moderation of a purged target resolves from the thread's HTTP-only evidence alone"
+    );
+    // Negative control: without the target moderation signer in the thread
+    // evidence, the Hide cannot be verified and the purged target renders
+    // Visible — so the assertion above depends on the thread naming it.
+    let without_target_labeler: BTreeSet<_> = purged_thread_refs
+        .iter()
+        .copied()
+        .filter(|(p, _)| *p != probe.target_labeler)
+        .collect();
+    let blind_thread = fetch_named_evidence(&probe.app, &without_target_labeler).await;
+    let blind_outcome = passband_hub::moderation::resolve(&purged_labels, &blind_thread, now);
+    assert_eq!(
+        blind_outcome.outcome,
+        passband_hub::moderation::RenderOutcome::Visible,
+        "without the thread naming the target moderation signer, the purged target's Hide is unverifiable"
+    );
+
+    // ---- Non-public / unknown Spaces stay indistinguishable ----
+    // The same thread path for a non-public Space answers the identical 404;
+    // no evidence reference is ever produced for it.
+    let mut observed: Option<Observed> = None;
+    for uri in [
+        format!(
+            "/v1/spaces/{}/threads/{}",
+            fixture::UNLISTED_SPACE.to_hex(),
+            probe.target.to_hex()
+        ),
+        format!(
+            "/v1/spaces/{}/threads/{}",
+            fixture::E2EE_SPACE.to_hex(),
+            probe.target.to_hex()
+        ),
+        format!(
+            "/v1/spaces/{}/threads/{}",
+            SpaceId([0xEE; 32]).to_hex(),
+            probe.target.to_hex()
+        ),
+        format!(
+            "/v1/spaces/{space_hex}/threads/{}",
+            NodeId([0xAB; 32]).to_hex()
+        ),
+    ] {
+        let seen = observe(get(&probe.app, &uri, None).await).await;
+        assert_eq!(seen.0, 404, "{uri}");
+        assert!(seen.1.is_empty(), "{uri} has an empty body");
+        match &observed {
+            None => observed = Some(seen),
+            Some(want) => assert_eq!(*want, seen, "{uri} must be indistinguishable"),
+        }
+    }
+    // A non-public Space's labels path is the same refusal too, so no labeler
+    // evidence reference leaks for it.
+    for uri in [
+        format!(
+            "/v1/spaces/{}/labels?after=0",
+            fixture::UNLISTED_SPACE.to_hex()
+        ),
+        format!("/v1/spaces/{}/labels?after=0", fixture::E2EE_SPACE.to_hex()),
+    ] {
+        let seen = observe(get(&probe.app, &uri, None).await).await;
+        assert_eq!(seen.0, 404, "{uri}");
+        assert_eq!(
+            seen,
+            observed.clone().unwrap(),
+            "{uri} must be indistinguishable"
+        );
+    }
+}
+
+// r[verify req-rdr-02+3]
+#[sqlx::test(migrations = false)]
+async fn missing_required_key_log_fails_closed_on_every_evidence_path(pool: PgPool) {
+    // Round-1 review defect: `Reader::evidence_for_principals` used to skip a
+    // required signer whose key-log head the Hub did not hold, still answering
+    // `200` with an incomplete evidence set. An HTTP-only guest would then be
+    // unable to verify that signer's label and could render a verified `Hide`
+    // as `Visible`. The read must fail closed as unavailable (`REQ-RDR-02`):
+    // `503`, `no-store`, empty body — never a narrowed `200`, and never a
+    // cacheable absence or a `304` against a previously valid ETag.
+    let probe = DiscoveryProbe::build(&pool).await;
+    let space_hex = probe.space.to_hex();
+    let topic_board = format!(
+        "/v1/spaces/{space_hex}/board?topic={}&limit=50",
+        probe.topic.to_hex()
+    );
+    let labels_uri = format!("/v1/spaces/{space_hex}/labels?after=0");
+    let target_thread = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.target.to_hex()
+    );
+    let purged_thread = format!(
+        "/v1/spaces/{space_hex}/threads/{}?limit=50",
+        probe.purged_target.to_hex()
+    );
+
+    // Healthy baseline, and the ETag a cache would hold for the target thread.
+    let baseline_thread = get(&probe.app, &target_thread, None).await;
+    assert_eq!(baseline_thread.status(), StatusCode::OK);
+    let thread_etag = header_of(&baseline_thread, header::ETAG);
+    for uri in [&topic_board, &labels_uri, &target_thread, &purged_thread] {
+        assert_eq!(
+            get(&probe.app, uri, None).await.status(),
+            StatusCode::OK,
+            "{uri} is healthy before the key log is removed"
+        );
+    }
+
+    // Producer-side setup: drop the independent labeler's key log. It signs
+    // the target's Blur and the note on the target, so the snapshot, the label
+    // feed, and the target's thread all require its head; the purged target's
+    // thread requires none of its labels, so that read stays healthy.
+    sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(probe.labeler.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for uri in [&topic_board, &labels_uri, &target_thread] {
+        let response = get(&probe.app, uri, None).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must fail closed when a required signer has no key-log head"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store",
+            "{uri} unavailable must not be cached"
+        );
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty(),
+            "{uri} unavailable carries no body"
+        );
+        // Not a 304 against the ETag from when the response was complete, and
+        // not the cacheable absence 404.
+        assert_eq!(
+            get(&probe.app, uri, Some(&thread_etag)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{uri} must not revalidate to 304 while a required signer is missing"
+        );
+        assert_ne!(
+            get(&probe.app, uri, None).await.status(),
+            StatusCode::NOT_FOUND,
+            "{uri} must not collapse into a hiding decision"
+        );
+    }
+    // The purged target's thread does not serve the missing labeler's records,
+    // so it is unaffected: the failure is tied to the read that requires it.
+    assert_eq!(
+        get(&probe.app, &purged_thread, None).await.status(),
+        StatusCode::OK,
+        "a read that does not require the missing signer stays healthy"
+    );
+
+    // Now drop the purged target's own moderation signer: its thread requires
+    // that signer, so the purged permalink fails closed too.
+    sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(probe.target_labeler.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let purged_response = get(&probe.app, &purged_thread, None).await;
+    assert_eq!(
+        purged_response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the purged permalink fails closed when its moderation signer has no head"
+    );
+    assert_eq!(purged_response.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+// r[verify req-rdr-02+3]
+// r[verify req-rdr-06+3]
+#[sqlx::test(migrations = false)]
+async fn missing_policy_signer_head_fails_closed_at_policy_and_board(pool: PgPool) {
+    // Same rule on the sealed fixture: `/policy` names the governance chain's
+    // author and approving steward (authors[0]); if the Hub holds no key-log
+    // head for that steward, the policy fails closed as unavailable instead of
+    // serving a chain whose evidence is incomplete (`REQ-RDR-02`,
+    // `REQ-RDR-06`).
+    let (store, fixture) = loaded(&pool).await;
+    let app = app(&store);
+    let policy_uri = format!("/v1/spaces/{}/policy", fixture.space.to_hex());
+    let board_uri = format!("/v1/spaces/{}/board?limit=50", fixture.space.to_hex());
+    assert_eq!(
+        get(&app, &policy_uri, None).await.status(),
+        StatusCode::OK,
+        "the policy is healthy before the steward key log is removed"
+    );
+    // The governance chain names its own author and approving steward; read
+    // that principal from the stored chain rather than assuming an index.
+    let chain = store.governance_chain(fixture.space).await.unwrap();
+    let steward = chain
+        .first()
+        .expect("a stored governance chain")
+        .wire
+        .envelope
+        .author;
+    let deleted = sqlx::query("DELETE FROM principal_key_log WHERE principal_id = $1")
+        .bind(steward.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        deleted.rows_affected() > 0,
+        "the steward's log rows are deleted"
+    );
+    let policy = get(&app, &policy_uri, None).await;
+    assert_eq!(
+        policy.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "/policy must fail closed when a governance signer has no key-log head"
+    );
+    assert_eq!(policy.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        policy
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    // The same steward authored fixture posts, so the board that requires its
+    // head fails closed too rather than serving an incomplete evidence set.
+    assert_eq!(
+        get(&app, &board_uri, None).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the board must fail closed when an entry author has no key-log head"
+    );
 }
