@@ -112,6 +112,65 @@ and `getrandom` `wasm_js`). Nothing is copied. `scripts/check-manifest-drift.py`
 fails when native core's manifest changes shape without the browser manifest
 following, and when a source copy appears under `browser/core/src/`.
 
+`browser/core` compiles the same `#[cfg(test)] mod tests` blocks as native core,
+and the wasm clippy run builds that lib test target (`--all-targets`), so the
+drift gate also covers `[dev-dependencies]` (#167). Native core's dev-deps are
+split into two kinds:
+
+* **native integration-only** — `NATIVE_ONLY_DEV` in `scripts/check-manifest-drift.py`,
+  an explicit reviewed set (`tempfile`, `passband-conformance`,
+  `ed25519-consensus`) used only by `tests/`, `examples/` or `benches/`. Each
+  entry is re-verified against the source tree on every run: it must exist in
+  native core's `[dev-dependencies]`, be referenced from a native-only target,
+  not be referenced from shared `src/**` code, and not be mirrored in
+  `browser/core`. A stale exception or a shared unit-test reference fails with
+  the file:line cited.
+* **everything else** — must already be available to the browser workspace,
+  either as an ordinary `browser/core` dependency or a matching
+  `browser/core` `[dev-dependencies]` entry (same alias key, effective package,
+  version when native pins one, and features). Effective `default-features` are
+  compared after unifying the ordinary and dev entries for the package's
+  effective package on each side — across all matching aliases, because Cargo
+  enables defaults when any matching entry leaves them on.
+  When an ordinary `browser/core` dependency covers a native dev-dependency,
+  the browser spec must also enable every feature the dev entry requires and
+  not disable default features it needs — native feature unification does not
+  reach the separate browser manifest. Effective `default-features` are
+  compared for equality on each side (including the ordinary-coverage path),
+  and a native dev-only crate may use that ordinary-coverage path instead of a
+  mirrored `[dev-dependencies]` entry, in which case its features must match
+  the native requirement exactly outside the documented substitution delta.
+  `ALLOWED_DIFFS` packages exempt only their named per-package delta (for
+  rusqlite: `bundled` → `ffi-sqlite-wasm-rs`, the 0.37 → 0.42 version bump and
+  `default-features = false`); every other native dev feature or default
+  requirement on a substituted package (for example a dev-only rusqlite
+  `functions`) is still compared and must be covered by the browser entry.
+  The version exemption is the exact documented pair — native `0.37` (or
+  `0.37.0`) against browser `0.42`/`0.42.0` — not a blanket flag: a native
+  dev-dependency pinned at any other version (for example `0.38`) fails with
+  `version drifts` in both the ordinary-coverage and mirrored-dev paths.
+* **target-specific dependency tables** — the gate fails closed on any
+  `[target.'cfg(...)'.dev-dependencies]` (or `.dependencies`) table in either
+  manifest until `check-manifest-drift.py` learns to classify them, so a
+  `cfg(not(target_arch = "wasm32"))` entry cannot hide from the check.
+
+Aliases are compared by their effective package (`foo = { package = "bar" }`
+must name `bar` on both sides), including dotted field syntax
+(`foo.package = "bar"`), and a second browser alias of a package native core
+already names ordinarily is still rejected as an extra dependency (the old
+gate is preserved). Grouped `use` trees and renames (`use {tempfile as tf};`,
+`use ::{std::io, tempfile as tf};`) count as shared unit-test references to
+the crate. The gate deliberately does not claim every dev
+dependency must compile on wasm32: integration-test-only crates stay native-only
+through the reviewed exception list, and the check runs the same logic in both
+Python parser paths (`tomllib` on 3.11+, the line fallback on macOS's 3.9,
+including root-level dotted `dev-dependencies.<name> = ...` tables).
+`scripts/test_check_manifest_drift.py` proves a `tempfile` reference in
+`engine.rs` fails before the std-only `TempDir` fix and passes after, and
+covers the target-table, ordinary+dev unified `default-features`,
+dev-feature-coverage, grouped-use, root-dotted-table and dotted-alias
+regressions.
+
 Clearing the conflict for a future *in-tree* wasm feature would require
 realigning openmls (`openmls_sqlite_storage` 0.4.0-rc.2 uses `rusqlite 0.41` but
 needs `openmls` 0.10.0-rc.2 and rustc 1.94); that remains a maintainer
@@ -147,8 +206,10 @@ dependency decision, not something this change smuggles in.
   `run.mjs` drives real Chromium with a persistent profile so each phase is a
   genuine reload from OPFS.
 * **`browser/scripts/`** — `build.sh` (locked release builds + `wasm-bindgen
-  --target web`), `check-manifest-drift.py`, `check-exports.py`, `check.sh`
-  (all gates), and `.github/workflows/browser-wasm.yml` to run them in CI.
+  --target web`), `check-manifest-drift.py` (deps + dev-deps + shared-test
+  reference guard, #89/#167), `test_check_manifest_drift.py` (its temp-fixture
+  regression suite), `check-exports.py`, `check.sh` (all gates), and
+  `.github/workflows/browser-wasm.yml` to run them in CI.
 
 ## Measured results (real Chromium, `browser/tests/run.mjs`)
 
