@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Public reader | Passband</title>
+  <link rel="stylesheet" href="/reader.css">
+  <script type="module" src="/reader.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="measure"><span class="brand">Passband</span><span class="edition">Public reader</span><a class="edition" href="/source.git">Source</a></div>
+  </header>
+  <main class="measure" id="main" tabindex="-1">
+    <div class="heading">
+      <h1 id="heading">Public reader</h1>
+      <p id="context">Read-only</p>
+    </div>
+    <div class="tools" id="tools">
+      <label>Sort <select id="sort" disabled>
+        <option value="new">New</option>
+        <option value="liveness">Liveness (Hub)</option>
+        <option value="top">Most replies (Hub)</option>
+        <option value="unanswered">Unanswered (Hub)</option>
+      </select></label>
+      <form id="search" role="search">
+        <label for="query">Search loaded posts</label>
+        <input id="query" type="search" autocomplete="off" maxlength="240" disabled>
+      </form>
+    </div>
+    <p id="status" role="status" aria-live="polite">Loading public view...</p>
+    <noscript>This reader needs JavaScript and WebAssembly to verify public posts.</noscript>
+    <div id="posts" aria-label="Public posts"></div>
+    <nav id="topics" aria-label="Public topics" hidden></nav>
+  </main>
+</body>
+</html>

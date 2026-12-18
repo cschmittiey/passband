@@ -1,0 +1,17 @@
+[package]
+name = "passband-web-verify"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+default = ["ml-dsa"]
+ml-dsa = ["dep:ml-dsa"]
+
+[dependencies]
+curve25519-dalek-ng = { version = "4.1", default-features = false }
+ed25519-consensus = { version = "2.1", default-features = false }
+# Match the native verifier's locked scheme implementation.
+ml-dsa = { version = "=0.1.1", default-features = false, features = ["zeroize"], optional = true }
+passband-proto = { path = "../../../crates/passband-proto" }

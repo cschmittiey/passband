@@ -6,32 +6,52 @@ name: browser-wasm
 # deliberately excludes `browser/` (it is a standalone workspace with its own
 # locked dependencies: rusqlite 0.42 + `ffi-sqlite-wasm-rs`, sqlite-wasm-rs
 # 0.6.3, sqlite-wasm-vfs 0.3). This workflow runs the browser workspace's
-# checks, including the real-Chromium persistence harness against the sealed
-# Tier 1 fixture.
-#
-# It exists as its own file rather than a `ci.yml` job because #89's scope is
-# the new browser workspace, its scripts/tests, docs/browser-storage.md and a
-# dedicated browser workflow — existing workflows are not edited.
+# persistence checks and separately gates the shipped public web reader
+# against the same sealed Tier 1 fixture via the real PostgreSQL/Hub router.
 
 on:
   push:
     branches: [main]
     paths:
+      - 'Cargo.lock'
+      - 'apps/web/**'
       - 'browser/**'
       - 'crates/passband-core/src/**'
       - 'crates/passband-core/Cargo.toml'
       - 'crates/passband-dag/src/**'
+      - 'crates/passband-dag/Cargo.toml'
       - 'crates/passband-proto/src/**'
+      - 'crates/passband-proto/Cargo.toml'
+      - 'crates/passband-crypto/src/**'
+      - 'crates/passband-crypto/Cargo.toml'
+      - 'crates/passband-hub/src/**'
+      - 'crates/passband-hub/Cargo.toml'
+      - 'crates/passband-hub/build.rs'
+      - 'crates/passband-hub/examples/time_tier1_reader.rs'
+      - 'crates/passband-hub/migrations/**'
+      - 'crates/passband-hub/tests/tier1/**'
       - 'crates/passband-hub/testdata/tier1/**'
       - '.github/workflows/browser-wasm.yml'
   pull_request:
     branches: [main]
     paths:
+      - 'Cargo.lock'
+      - 'apps/web/**'
       - 'browser/**'
       - 'crates/passband-core/src/**'
       - 'crates/passband-core/Cargo.toml'
       - 'crates/passband-dag/src/**'
+      - 'crates/passband-dag/Cargo.toml'
       - 'crates/passband-proto/src/**'
+      - 'crates/passband-proto/Cargo.toml'
+      - 'crates/passband-crypto/src/**'
+      - 'crates/passband-crypto/Cargo.toml'
+      - 'crates/passband-hub/src/**'
+      - 'crates/passband-hub/Cargo.toml'
+      - 'crates/passband-hub/build.rs'
+      - 'crates/passband-hub/examples/time_tier1_reader.rs'
+      - 'crates/passband-hub/migrations/**'
+      - 'crates/passband-hub/tests/tier1/**'
       - 'crates/passband-hub/testdata/tier1/**'
       - '.github/workflows/browser-wasm.yml'
   workflow_dispatch:
@@ -49,6 +69,20 @@ jobs:
     name: browser workspace + Chromium harness
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:19.0-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
+        env:
+          POSTGRES_DB: passband_web_test
+          POSTGRES_USER: passband
+          POSTGRES_PASSWORD: passband
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U passband -d passband_web_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -80,3 +114,25 @@ jobs:
             browser/tests/page/pkg browser/tests/page/test-pkg
           ls -l browser/tests/page/pkg/passband_browser_bg.wasm
           gzip -9 -c browser/tests/page/pkg/passband_browser_bg.wasm | wc -c
+      - name: Install pinned wasm-pack 0.15.2
+        run: |
+          set -euo pipefail
+          asset=wasm-pack-v0.15.2-x86_64-unknown-linux-musl
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/v0.15.2/$asset.tar.gz" -o "$asset.tar.gz"
+          printf '2de6f571dc0dcaa5e141930310b2ac63be16d93712f74897c110399a16203adf  %s\n' "$asset.tar.gz" | sha256sum -c -
+          tar -xf "$asset.tar.gz"
+          printf '%s/%s\n' "$RUNNER_TEMP" "$asset" >> "$GITHUB_PATH"
+      - name: Build and gate shipped web bindings (read-only exports and gzip budget)
+        run: bash apps/web/tests/check-wasm.sh
+      - name: Build real Hub fixture for the public reader
+        run: |
+          set -euo pipefail
+          cargo build --locked -p passband-hub --example time_tier1_reader --message-format=json \
+            | python3 apps/web/tests/build-fixture.py "$RUNNER_TEMP/passband-web-fixture"
+      - name: Chromium public reader (1 Mbps, cold evidence, causal permalinks)
+        env:
+          PASSBAND_PLAYWRIGHT: ${{ github.workspace }}/browser/tests/node_modules/playwright
+          TIER1_DATABASE_URL: postgres://passband:passband@127.0.0.1:5432/passband_web_test
+        run: node apps/web/tests/run.mjs "$RUNNER_TEMP/passband-web-fixture"
