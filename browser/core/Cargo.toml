@@ -31,12 +31,12 @@ crate-type = ["rlib"]
 uniffi = []
 
 [dependencies]
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 minicbor = { version = "2", features = ["std"] }
 passband-dag = { path = "../../crates/passband-dag" }
 passband-proto = { path = "../../crates/passband-proto" }
 passband-sdk-handler = { path = "../../crates/passband-sdk-handler", default-features = false }
 rusqlite = { version = "0.42", default-features = false, features = ["ffi-sqlite-wasm-rs"] }
-sqlite-wasm-rs = { version = "0.6.3", features = ["wasm-bindgen"] }
+sqlite-wasm-rs = { version = "0.7.0", features = ["wasm-bindgen"] }
 thiserror = "2"
-zstd = "0.13"
+zstd = "0.14"
