@@ -54,14 +54,22 @@ version = "0.1.0"
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = ["e2ee"]
+e2ee = ["dep:passband-crypto"]
+uniffi = ["dep:uniffi", "uniffi/bindgen", "e2ee"]
+
 [dependencies]
 getrandom = "0.3"
+passband-crypto = { workspace = true, optional = true }
 passband-dag.workspace = true
 passband-sdk-handler.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
+uniffi = { version = "0.33", optional = true }
 
 [dev-dependencies]
 ed25519-consensus = "2.1"
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 passband-conformance.workspace = true
 passband-dag.workspace = true
 tempfile = "3.27.0"
@@ -77,6 +85,10 @@ edition = "2024"
 name = "passband_core"
 path = "../../crates/passband-core/src/lib.rs"
 crate-type = ["rlib"]
+
+[features]
+uniffi = []
+e2ee = []
 
 [dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
@@ -169,12 +181,20 @@ fn main() {
 }
 """
 
+E2EE_TESTS_RS = """\
+#[test]
+fn hybrid_key_log_fixture() {
+    let _ = std::any::type_name::<ml_dsa::MlDsa65>();
+}
+"""
+
 BASE_FILES = {
     "crates/passband-core/Cargo.toml": NATIVE_MANIFEST,
     "crates/passband-core/src/lib.rs": LIB_RS,
     "crates/passband-core/src/engine.rs": ENGINE_RS,
     "crates/passband-core/tests/engine.rs": TESTS_ENGINE_RS,
     "crates/passband-core/examples/native_demo.rs": EXAMPLE_RS,
+    "crates/passband-core/tests/e2ee.rs": E2EE_TESTS_RS,
     "browser/core/Cargo.toml": BROWSER_CORE_MANIFEST,
     "browser/wasm/Cargo.toml": WASM_MANIFEST,
     "browser/Cargo.lock": LOCKFILE,

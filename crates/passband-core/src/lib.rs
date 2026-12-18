@@ -36,10 +36,14 @@ use passband_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+#[cfg(feature = "e2ee")]
+pub mod e2ee;
 pub mod engine;
 pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
+#[cfg(all(feature = "e2ee", feature = "uniffi"))]
+pub mod ffi_e2ee;
 pub mod outbox;
 pub mod search;
 pub mod sync;
@@ -51,6 +55,11 @@ pub mod wire;
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!("passband_core");
 
+#[cfg(feature = "e2ee")]
+pub use e2ee::{
+    Decrypted, E2ee, E2eeError, Encrypted, GroupInfo, GroupTransition, StagedAdd, StagedCommit,
+    VerifiedNode,
+};
 pub use engine::{
     Ack, AppliedNaming, ApplyExpectation, Core, Draft, EntryStatus, Environment, FlushReport,
     NodeSigner, RestoreOutcome, SpaceSync, SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
@@ -974,6 +983,61 @@ impl SpaceCache {
         outbox::acknowledge(&self.conn, space, author, nonce)
     }
 
+    /// Stores a replayed principal key log (as canonical `AuthorEvidence` CBOR)
+    /// keyed by its principal, replacing an older head (#168).
+    ///
+    /// The log is public signed evidence, never a secret. A log that was not
+    /// already replayed and checked must not be stored here — see
+    /// [`crate::E2ee::install_key_log`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn put_key_log(
+        &self,
+        evidence: &passband_proto::AuthorEvidence,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO key_logs (principal, head_log_seq, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT(principal) DO UPDATE SET
+                 head_log_seq = excluded.head_log_seq, body = excluded.body",
+            params![
+                evidence.principal.0.as_slice(),
+                evidence.head_log_seq as i64,
+                passband_proto::canonical_cbor(evidence),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every stored key log as `(principal, canonical AuthorEvidence CBOR)`,
+    /// ordered by principal.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn stored_key_logs(
+        &self,
+    ) -> Result<Vec<(passband_proto::PrincipalId, Vec<u8>)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT principal, body FROM key_logs ORDER BY principal")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (principal, body) = row?;
+            out.push((
+                passband_proto::PrincipalId(principal.as_slice().try_into().map_err(|_| {
+                    CoreError::Corrupt("key log principal is not 32 bytes".to_owned())
+                })?),
+                body,
+            ));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn cached_node_ids(&self, space: SpaceId) -> Result<Vec<NodeId>, CoreError> {
         let mut stmt = self
             .conn
@@ -1455,6 +1519,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             node_id  UNINDEXED,
             space_id UNINDEXED,
             body
+        );
+
+        -- Public signed key-log evidence per principal (#168, RFC 002 §2.5.3).
+        -- Never secret: it is the same `AuthorEvidence` document the Hub serves.
+        CREATE TABLE IF NOT EXISTS key_logs (
+            principal    BLOB PRIMARY KEY CHECK (length(principal) = 32),
+            head_log_seq INTEGER NOT NULL CHECK (head_log_seq >= 0),
+            body         BLOB NOT NULL
         );
         COMMIT;
         ",

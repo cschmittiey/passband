@@ -3,11 +3,15 @@
 # `[lib] path` points at `crates/passband-core/src/lib.rs` itself — not a copy —
 # so every module, SQL statement, migration and DAG call is the one the native
 # shells use. The dependency list mirrors `crates/passband-core/Cargo.toml`
-# with exactly two documented substitutions for the browser target:
+# with the documented substitutions for the browser target:
 #
 #   * `rusqlite` 0.37 + `bundled` -> 0.42 + `ffi-sqlite-wasm-rs` (there is no
 #     libc to compile the C amalgamation against on wasm32-unknown-unknown);
-#   * `getrandom` gains the `wasm_js` feature (Web Crypto as the CSPRNG).
+#   * `getrandom` gains the `wasm_js` feature (Web Crypto as the CSPRNG);
+#   * `e2ee` is mirrored as an empty feature: native core's `passband-crypto`
+#     (OpenMLS) is native-only (#168) and does not build for wasm32, and the
+#     read-only web reader has no E2EE surface. `browser/core` never enables it;
+#     every `#[cfg(feature = "e2ee")]` path in the shared source is native-only.
 #
 # `scripts/check-manifest-drift.py` fails when `crates/passband-core/Cargo.toml`
 # changes shape without this manifest following.
@@ -29,6 +33,11 @@ crate-type = ["rlib"]
 # lib.rs is a known feature; the UniFFI bridge is native-only and never built
 # here (there is no `uniffi` dependency).
 uniffi = []
+# Mirrors native core's native-only E2EE feature (#168) so the shared
+# `#[cfg(feature = "e2ee")]` module is a known feature here too, and stays OFF:
+# `passband-crypto` (OpenMLS) does not build for wasm32 and the read-only web
+# reader has no E2EE surface.
+e2ee = []
 
 [dependencies]
 getrandom = { version = "0.3", features = ["wasm_js"] }
