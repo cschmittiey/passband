@@ -13,5 +13,5 @@ ml-dsa = ["dep:ml-dsa"]
 curve25519-dalek-ng = { version = "4.1", default-features = false }
 ed25519-consensus = { version = "2.1", default-features = false }
 # Match the native verifier's locked scheme implementation.
-ml-dsa = { version = "=0.1.1", default-features = false, features = ["zeroize"], optional = true }
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["zeroize"], optional = true }
 passband-proto = { path = "../../../crates/passband-proto" }
