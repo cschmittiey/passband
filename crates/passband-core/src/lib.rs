@@ -1521,8 +1521,17 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             body
         );
 
-        -- Public signed key-log evidence per principal (#168, RFC 002 §2.5.3).
-        -- Never secret: it is the same `AuthorEvidence` document the Hub serves.
+        COMMIT;
+        ",
+    )?;
+    // Public signed key-log evidence per principal (#168, RFC 002 §2.5.3).
+    // Never secret: it is the same `AuthorEvidence` document the Hub serves.
+    // Native-only: gated so the read-only wasm reader carries no E2EE table and
+    // keeps the shipped footprint of a reader without the feature.
+    #[cfg(feature = "e2ee")]
+    conn.execute_batch(
+        r"
+        BEGIN;
         CREATE TABLE IF NOT EXISTS key_logs (
             principal    BLOB PRIMARY KEY CHECK (length(principal) = 32),
             head_log_seq INTEGER NOT NULL CHECK (head_log_seq >= 0),
