@@ -48,6 +48,12 @@ Inside a large community (e.g., 2 big hubs, hundreds of small topical groups, 1â
 - Users' left rail stays calm (pinned rooms + active DMs + quick `Cmd+K` switcher).
 - Community Home surfaces hot board posts, active voice hangouts, and rising small groups ranked by rhythm liveness and personal affinity, while quiet small groups gracefully recede into the searchable Community Map instead of turning the sidebar into a graveyard.
 
+### Finding a place, then sharing it (informative)
+
+Consider two readers who find a public topic through different recommenders. With the same visible history, lens and moderation choices, they should be able to follow the same exchange in the same order. Personalization helps choose the destination; it is not an input to DAG ownership or a reason to silently rearrange a shared stream.
+
+A useful test is a newcomer with no contacts or vouches. Can they follow a hand-picked link to a quiet group, see what it is about and find it again without a recommendation? A group that meets once a month can be healthy between meetings. A vouch is neither proof of personhood nor permission to publish a relationship. This example defines no new social-graph objects and leaves OQ-DSC-2 open.
+
 ## 2. Voice, Video, and Screen Sharing (LiveKit SFU)
 
 Passband reuses **LiveKit** (Apache-2.0 self-hostable Go WebRTC SFU) rather than inventing a custom WebRTC stack.

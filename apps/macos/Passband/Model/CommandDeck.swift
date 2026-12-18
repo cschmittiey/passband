@@ -64,6 +64,7 @@ enum DeckVerb: String, CaseIterable, Identifiable {
 struct CommandItem: Identifiable, Equatable {
     enum Kind: Equatable {
         case room(Data)
+        case message(room: Data, node: Data)
         case verb(DeckVerb)
     }
 
@@ -76,6 +77,7 @@ struct CommandItem: Identifiable, Equatable {
     var id: String {
         switch kind {
         case let .room(id): "room:\(id.hex)"
+        case let .message(room, node): "message:\(room.hex):\(node.hex)"
         case let .verb(verb): "verb:\(verb.rawValue)"
         }
     }

@@ -173,7 +173,9 @@ struct StreamView: View {
                 proxy.scrollTo(latest, anchor: .bottom)
             }
             .onAppear {
-                if let last = model.rows.last?.id {
+                if let selected = model.selectedRowID {
+                    proxy.scrollTo(selected, anchor: .center)
+                } else if let last = model.rows.last?.id {
                     proxy.scrollTo(last, anchor: .bottom)
                 }
             }

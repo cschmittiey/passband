@@ -13,6 +13,16 @@ Technical and niche communities are trapped between two broken worlds:
 
 **Passband** bridges real-time chat and durable forum/board communities into one fast, resilient, native-first, agent-native system.
 
+### The internet is made of people
+
+Passband exists to help people find one another, build communities, and keep the things they make together.
+
+A community is not an audience. A conversation is not a content stream. A friendship is not an edge to monetize.
+
+Communities should be free to become something their founders never anticipated. People should be able to arrive as strangers, become regulars, disappear for years, and find their way back. The infrastructure that makes this possible should belong to the people who depend on it.
+
+The measure of our success is not how much time people spend using Passband. It is what becomes possible because they met there.
+
 ## 2. Core Design Principles
 
 1. **Kill the workarounds.** Wherever users have invented workarounds to fight existing chat apps (`fxtwitter`/`vxtwitter` link rewriting, `8mb.video` compression sites, pastebin workarounds for character limits, solo servers for notes, bot sprawl for starboards/modlogs), Passband makes the clean behavior native or cleanly pluggable.
