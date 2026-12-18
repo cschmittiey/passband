@@ -1,0 +1,37 @@
+[package]
+name = "passband-web"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Read-only Passband public board and thread viewer"
+publish = false
+
+# Isolated for the browser SQLite backend (see browser/core/Cargo.toml).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+futures-util = "0.3"
+js-sys = "=0.3.107"
+minicbor = { version = "2.3.1", features = ["std"] }
+passband-core-browser = { path = "../../browser/core" }
+passband-crypto = { package = "passband-web-verify", path = "verify" }
+passband-proto = { path = "../../crates/passband-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = ["RequestCache", "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect", "Response", "Window"] }
+
+[package.metadata.wasm-pack.profile.release]
+# The LTO build is comfortably under the gate. Avoid a second optimizer and
+# its implicit tool download in the otherwise locked build.
+wasm-opt = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
