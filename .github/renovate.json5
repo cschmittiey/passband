@@ -179,6 +179,26 @@
       },
     },
 
+    // ---- 0.x minor bumps are breaking under Cargo semver ------------------------
+    // Renovate calls `0.10 -> 0.11` a "minor" update, but Cargo treats the
+    // leftmost non-zero component as the major version, so it is an API break
+    // exactly like `1.x -> 2.x`. Left in the group above, one of these
+    // (chacha20poly1305 0.11, getrandom 0.4, zstd 0.14, ...) holds back every
+    // safe patch bump and reaches main on the automerge rule with nobody
+    // reading the release notes. This rule must stay below the group and
+    // automerge rules so it overrides both: each bump gets its own PR and a
+    // human merges it. `0.x.y -> 0.x.z` patches are semver-compatible and stay
+    // grouped.
+    {
+      description: ['Treat 0.x minor bumps as breaking: ungrouped, never automerged'],
+      matchManagers: ['cargo'],
+      matchUpdateTypes: ['minor'],
+      matchCurrentVersion: '/^[\\^~=]?0\\./',
+      groupName: null,
+      automerge: false,
+      addLabels: ['type/breaking'],
+    },
+
     // ---- Holds forced by a native `links` conflict ------------------------------
     // passband-core's rusqlite and openmls's optional `openmls_sqlite_storage`
     // both pull in `libsqlite3-sys`, which `links = "sqlite3"`. Cargo allows one
@@ -192,6 +212,18 @@
       matchManagers: ['cargo'],
       matchPackageNames: ['rusqlite'],
       allowedVersions: '<0.38',
+    },
+    {
+      // The browser workspace names sqlite-wasm-rs directly so its
+      // `wasm-bindgen` feature is on, while rusqlite 0.42's `ffi-sqlite-wasm-rs`
+      // backend requires `>=0.6.3, <0.7.0` of the same crate. The bump to 0.7
+      // cannot resolve until rusqlite moves (it failed as an artifact error on
+      // the grouped PR, #76). Lift this hold in the same PR that bumps the
+      // browser's rusqlite.
+      description: ['Hold sqlite-wasm-rs to the range the browser rusqlite accepts'],
+      matchManagers: ['cargo'],
+      matchPackageNames: ['sqlite-wasm-rs'],
+      allowedVersions: '<0.7',
     },
   ],
 }
