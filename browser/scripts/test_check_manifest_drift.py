@@ -106,7 +106,7 @@ version = "0.6.3"
 
 [[package]]
 name = "sqlite-wasm-vfs"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "wasm-bindgen"
