@@ -2,6 +2,7 @@
 # check-all.sh — run every local gate a PR must pass (AGENTS.md §Development).
 #
 # Steps, in order, each failing fast:
+#   0. Hub migration versions (including checker regression tests)
 #   1. scripts/check-licenses.sh
 #      (+ apps/macos/scripts/check-theme.sh, the design-token gate)
 #   2. cargo fmt --all -- --check
@@ -21,6 +22,10 @@ cd "$ROOT"
 step() {
   printf '\n==> %s\n' "$1"
 }
+
+step "Hub migration versions"
+python3 "$ROOT/scripts/check-hub-migrations.py"
+python3 "$ROOT/scripts/test-check-hub-migrations.py"
 
 step "license boundary"
 bash "$ROOT/scripts/check-licenses.sh"
