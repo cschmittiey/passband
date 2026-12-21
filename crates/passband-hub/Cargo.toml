@@ -56,7 +56,7 @@ zstd = "0.13"
 # client reaches the Hub's Layer 2 after a seeded log feeds live frames through
 # the same `apply_log` a shell uses, instead of a test-local reimplementation.
 passband-core.workspace = true
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 # Agent fixtures replay real hybrid-signed key logs (RFC 002 §2.5.3).
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 ed25519-consensus = "2.1"
