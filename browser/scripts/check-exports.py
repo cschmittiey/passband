@@ -52,11 +52,28 @@ TEST_HOOKS = {
 
 FUNCTION_RE = re.compile(r"^export function ([A-Za-z0-9_]+)\s*\(")
 CLASS_RE = re.compile(r"^export class ([A-Za-z0-9_]+)")
-METHOD_RE = re.compile(r"^\s+([A-Za-z0-9_]+)\s*\(")
+# A class member may carry a modifier before its name: wasm-bindgen emits
+# `static name(`, `async name(`, `get name(): T;`, `set name(v: T);` and
+# `readonly name: T;` for the corresponding Rust shapes. Matching the bare
+# `name(` form only would let each of those through the allow-list.
+MEMBER_MODIFIERS = r"(?:static\s+|async\s+|get\s+|set\s+|readonly\s+)*"
+METHOD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*\(")
+FIELD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*[:?]")
+# `export const`, `export let`, `export function`, `export class`, `export type`,
+# `export interface`, `export enum` — anything exported that is not wasm-bindgen's
+# init boilerplate.
+TOPLEVEL_RE = re.compile(
+    r"^export\s+(?:declare\s+)?(?:abstract\s+)?(?:const|let|var|function|class|type|interface|enum)\s+([A-Za-z0-9_]+)"
+)
 
 
 def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
-    """Returns ({class: methods}, top-level functions)."""
+    """Returns ({class: methods}, top-level functions).
+
+    Every class member is collected, whether it is a method, a static, an async
+    method, a getter, a setter or a field: the caller compares the whole set
+    against an allow-list, so a member the parser missed would never be checked.
+    """
     classes: dict[str, set[str]] = {}
     functions: set[str] = set()
     current: str | None = None
@@ -76,6 +93,10 @@ def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
                 current = None
                 continue
             m = METHOD_RE.match(line)
+            if m and m.group(1) not in {"private", "constructor"}:
+                classes[current].add(m.group(1))
+                continue
+            m = FIELD_RE.match(line)
             if m and m.group(1) not in {"private", "constructor"}:
                 classes[current].add(m.group(1))
     return classes, functions

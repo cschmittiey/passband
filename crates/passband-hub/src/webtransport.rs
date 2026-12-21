@@ -25,7 +25,7 @@ use std::net::SocketAddr;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use wtransport::{Connection, Endpoint, RecvStream, SendStream};
 
-use crate::pump::{self, CapacityPermit, FrameService, FrameSocket, SessionEnd, SocketError};
+use crate::pump::{self, FrameService, FrameSocket, SessionEnd, SocketError};
 use crate::session::CloseReason;
 use crate::tls::{KeyExchangePolicy, TlsSetupError};
 use crate::ws::{EXPORTER_CONTEXT, EXPORTER_LABEL};
@@ -70,32 +70,36 @@ pub async fn bind(
 
 /// Serves WebTransport sessions until the endpoint is closed.
 ///
-/// Accepting a WebTransport session is not cheap: the peer's HTTP/3 settings and
-/// the CONNECT request both have to arrive. Awaiting that inside the accept loop
-/// means one stalled or slow client delays every other client, before Passband
-/// admission has seen anything. So the accept loop stays short — path check, then
-/// spawn — and the per-session setup runs on its own task.
+/// Accepting a WebTransport session is not cheap: `IncomingSession::into_future`
+/// awaits the full QUIC handshake, the peer's HTTP/3 SETTINGS and the CONNECT
+/// request before a `SessionRequest` exists. Awaiting that inside the accept loop
+/// lets one idle peer (or one that only sends keep-alives) block every other
+/// WebTransport client indefinitely, before Passband admission has seen
+/// anything. So the loop only does `endpoint.accept().await` (a packet-bound
+/// event) and spawns; the whole per-session setup, handshake included, runs on
+/// its own task under [`SESSION_SETUP_TIMEOUT`].
 pub async fn serve<H: FrameService>(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
     hub: H,
 ) {
     loop {
         let incoming = endpoint.accept().await;
-        let request = match incoming.await {
-            Ok(request) => request,
-            // A failed incoming connection costs nothing and must not stop the
-            // listener.
-            Err(_) => continue,
-        };
-        if request.path() != FRAMES_PATH {
-            tokio::spawn(async move { request.not_found().await });
-            continue;
-        }
-        let peer = request.remote_address();
         let hub = hub.clone();
         tokio::spawn(async move {
-            // The handshake itself is bounded: a peer that opens a QUIC
-            // connection and then sends nothing must not hold a task forever.
+            // The whole setup is bounded, handshake included: a peer that opens
+            // a QUIC connection and then sends nothing (or only keep-alives)
+            // must not hold a task or a listener forever.
+            let request = match tokio::time::timeout(SESSION_SETUP_TIMEOUT, incoming).await {
+                Ok(Ok(request)) => request,
+                // A failed incoming connection costs nothing and must not stop
+                // the listener.
+                _ => return,
+            };
+            if request.path() != FRAMES_PATH {
+                request.not_found().await;
+                return;
+            }
+            let peer = request.remote_address();
             let accepted = tokio::time::timeout(SESSION_SETUP_TIMEOUT, request.accept()).await;
             let Ok(Ok(connection)) = accepted else {
                 return;
@@ -126,7 +130,9 @@ pub async fn serve_connection<H: FrameService>(connection: Connection, hub: H, p
         };
         let hub = hub.clone();
         let exporter = exporter.clone();
-        let _permit: CapacityPermit = hub.track(peer.ip());
+        // `pump::serve` claims the capacity permit for the stream's whole life,
+        // so tracking here too would count each stream twice and the permit would
+        // still be the stream task's (not the accept loop's) to hold.
         tokio::spawn(async move {
             let mut socket = WtSocket::new(send, recv);
             pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;

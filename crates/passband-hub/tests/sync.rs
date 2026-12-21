@@ -28,8 +28,8 @@ use passband_hub::sync::{
     plan_sync,
 };
 use passband_proto::{
-    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SpaceId,
-    SpaceVisibility, WireNode, canonical_cbor, node_id,
+    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SignedRecord,
+    SpaceId, SpaceVisibility, WireNode, canonical_cbor, node_id,
 };
 use sqlx::PgPool;
 
@@ -2376,4 +2376,88 @@ async fn a_frontier_sync_settles_a_skipped_unknown_node_op(pool: PgPool) {
         0,
         "nothing stays waiting after the converged frontier sync"
     );
+}
+
+/// A `Record` event in the stream is delivered in order as `Frame::Record`
+/// (RFC 002 §2.5.4, §2.5.8), and does not take delta sync or live fan-out down
+/// with it.
+///
+/// Before this, `frames_between` refused kind 4/5 with `InvalidRow`: one grant
+/// or delegation revoke made `plan_sync` fail and parked the Space's ordered
+/// reader on the same failing range forever.
+// r[verify req-syn-02]
+#[sqlx::test(migrations = false)]
+async fn a_record_in_the_stream_does_not_break_delta_sync(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    let _create = post_root(&store, SPACE, &root, topic(1), "general").await;
+
+    // A capability grant lands in the Space stream as a Record event.
+    let grant = capability_grant(
+        AUTHOR,
+        &key(),
+        STRANGER,
+        SPACE,
+        &[passband_proto::Capability::Post],
+    );
+    let record = SignedRecord::CapabilityGrant { grant };
+    store
+        .append_record(SPACE, &record)
+        .await
+        .expect("the grant appends");
+
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the grant");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+
+    let current = store.space_cursor(SPACE).await.unwrap();
+    assert!(current.seq >= 4, "root, topic, grant, reply");
+
+    // The delta from seq 0 reaches the reply and reports the full cursor.
+    let directive = plan_sync(&store, SPACE, StreamCursor::new(current.epoch, 0), 5_000)
+        .await
+        .expect("a record in the range must not fail the plan");
+    let SyncDirective::Deltas {
+        frames,
+        current: reached,
+    } = directive
+    else {
+        panic!("expected deltas");
+    };
+    assert!(
+        matches!(frames.last(), Some(Frame::Node(w)) if node_id(&w.envelope) == node_id(&reply.envelope))
+    );
+    assert_eq!(reached, current);
+    // The grant travels on the stream, between the topic and the reply, so a
+    // client sees authority changes in the order the Hub admitted them.
+    let positions: Vec<&str> = frames
+        .iter()
+        .map(|frame| match frame {
+            Frame::Node(_) => "node",
+            Frame::NamingOp(_) => "naming",
+            Frame::Record(_) => "record",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(positions, ["node", "naming", "record", "node"]);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Record(r) if *r == record)),
+        "the delivered record is the exact signed record"
+    );
+
+    // And a delta that *starts* after the grant still works.
+    let directive = plan_sync(
+        &store,
+        SPACE,
+        StreamCursor::new(current.epoch, current.seq - 1),
+        5_000,
+    )
+    .await
+    .expect("a delta after the record works");
+    assert!(matches!(directive, SyncDirective::Deltas { .. }));
 }

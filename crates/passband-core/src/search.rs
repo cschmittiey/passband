@@ -119,7 +119,7 @@ pub(crate) fn query(
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT node_id, snippet(nodes_fts, 2, '<b>', '</b>', '…', 12), bm25(nodes_fts)
+        "SELECT node_id, snippet(nodes_fts, 2, char(2), char(3), '…', 12), bm25(nodes_fts)
          FROM nodes_fts
          WHERE nodes_fts MATCH ?1 AND space_id = ?2
          ORDER BY bm25(nodes_fts)
@@ -141,9 +141,35 @@ pub(crate) fn query(
             .map_err(|_| CoreError::Corrupt("fts node id is not 32 bytes".to_owned()))?;
         out.push(SearchHit {
             node_id: NodeId(id),
-            snippet,
+            snippet: highlight_escaped(&snippet),
             rank,
         });
     }
     Ok(out)
+}
+
+/// Turns the `char(2)`/`char(3)` match sentinels FTS5 inserted into `<b>`/`</b>`
+/// highlight tags, HTML-escaping everything else.
+///
+/// The snippet is documented as `<b>`-marked markup, and the body it comes from
+/// is attacker-authored. Inserting raw body text next to the highlight tags is
+/// therefore stored XSS in the first shell that renders it as HTML. Sentinels
+/// cannot occur in the body's HTML-escaped form (which leaves `<` and `>` as
+/// entities), so escaping first and expanding the markers afterwards keeps the
+/// highlighting and removes the injection.
+fn highlight_escaped(snippet: &str) -> String {
+    let mut out = String::with_capacity(snippet.len() + 16);
+    for ch in snippet.chars() {
+        match ch {
+            '\u{2}' => out.push_str("<b>"),
+            '\u{3}' => out.push_str("</b>"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
 }

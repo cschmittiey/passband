@@ -1701,6 +1701,164 @@ async fn an_execution_op_for_a_different_action_is_refused_at_the_frame(pool: Pg
     );
 }
 
+// ---------------------------------------------------------------------------
+// The hold survives a refused decision (an ungranted member cannot evict it)
+// ---------------------------------------------------------------------------
+
+// r[verify req-agt-02]
+#[sqlx::test(migrations = false)]
+async fn a_refused_decision_does_not_evict_the_approvers_held_execution_op(pool: PgPool) {
+    let mut world = World::new();
+    let proposer = world.member(0x40);
+    let curator = world.member(0x41);
+    let stranger = world.member(0x42);
+    let store = prepared(&pool, &world).await;
+    grant_in_space(&store, &mut world, &proposer, &[Capability::Propose]).await;
+    grant_in_space(&store, &mut world, &curator, ALL).await;
+    grant_in_space(&store, &mut world, &stranger, &[Capability::Post]).await;
+    let hub = hub(store.clone(), &world);
+    let mut author_session = session_for(&hub, &world, &proposer).await;
+    let mut curator_session = session_for(&hub, &world, &curator).await;
+    let mut stranger_session = session_for(&hub, &world, &stranger).await;
+
+    let action = name_b(&world);
+    let topic = topic_id(18);
+    let (node, _) = world.proposal_node(&proposer, action.clone(), NOW - 2_000, 30);
+    let proposal = passband_proto::node_id(&node.envelope);
+    hub.dispatch(&mut author_session, Frame::Node(node)).await;
+    let digest = world.digest(&action);
+
+    // The real approver holds the execution op.
+    let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
+    assert_eq!(
+        hub.dispatch(&mut curator_session, Frame::NamingOp(op))
+            .await,
+        empty()
+    );
+
+    // An ungranted member sends a decision for the same proposal. It must be
+    // refused — and must not take the held op with it, or looping one bogus
+    // decision would block every approval in the Space.
+    let (bogus, _) = world.decision_node(
+        &stranger,
+        proposal,
+        Decision::Approve,
+        digest,
+        NOW - 1_000,
+        31,
+    );
+    let refused_reaction = hub
+        .dispatch(&mut stranger_session, Frame::Node(bogus))
+        .await;
+    assert!(
+        matches!(
+            refused_reaction.frames.as_slice(),
+            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(_))
+        ),
+        "the ungranted decision is refused: {refused_reaction:?}"
+    );
+
+    // The real approval still lands, executing the op it held.
+    let (decision, _) =
+        world.decision_node(&curator, proposal, Decision::Approve, digest, NOW - 500, 32);
+    assert_eq!(
+        hub.dispatch(&mut curator_session, Frame::Node(decision))
+            .await,
+        empty(),
+        "the genuine approval must still find its held execution op"
+    );
+    let state = store.space_state(SPACE).await.unwrap();
+    assert!(state.topics.contains_key(&topic), "the carve executed");
+    assert_eq!(store.modlog(SPACE).await.unwrap().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Live Post: kind and authorship rules (RFC 001 §2.3)
+// ---------------------------------------------------------------------------
+
+/// A live `Edit` of someone else's node, a non-moderator `Redact`, and a
+/// `Governance`-kind node are refused on the live path exactly as `HealPush`
+/// refuses them, and none of them is written. The target's own author may still
+/// edit and redact it.
+#[sqlx::test(migrations = false)]
+async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) {
+    use passband_proto::{EditPayload, MessagePayload, NodePayload, RedactPayload};
+
+    let mut world = World::new();
+    let stranger = world.member(0x43);
+    let store = prepared(&pool, &world).await;
+    grant_in_space(&store, &mut world, &stranger, &[Capability::Post]).await;
+    let hub = hub(store.clone(), &world);
+    let mut stranger_session = session_for(&hub, &world, &stranger).await;
+    let steward = world.steward.clone();
+    let mut steward_session = session_for(&hub, &world, &steward).await;
+    let target = world.graph.b;
+
+    let edit = NodePayload::Edit(EditPayload::Message(MessagePayload {
+        body: "words the steward never wrote".into(),
+        quotes: vec![],
+        cross_posts: vec![],
+        attachments: vec![],
+        emote_refs: vec![],
+    }));
+    let before = counts(&pool).await;
+    let foreign_edit = signed_node(&stranger, SPACE, Some(target), NOW - 1_000, 900, &edit);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(foreign_edit))
+            .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "only the target's author may Edit it"
+    );
+
+    let redact = NodePayload::Redact(RedactPayload { reason: None });
+    let foreign_redact = signed_node(&stranger, SPACE, Some(target), NOW - 1_000, 901, &redact);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(foreign_redact))
+            .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a non-author Redact needs Moderate"
+    );
+
+    let governance = passband_proto::NodePayload::Governance(passband_proto::GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: 1,
+        stewards: vec![stranger.id],
+        active_hubs: vec![],
+        mirror_hubs: vec![],
+        forked_from: None,
+    });
+    let seize = signed_node(&stranger, SPACE, None, NOW - 1_000, 902, &governance);
+    let reaction = hub
+        .dispatch(&mut stranger_session, Frame::Node(seize))
+        .await;
+    assert!(
+        matches!(
+            reaction.frames.as_slice(),
+            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(_))
+        ),
+        "a Governance-kind node is not a live Post: {reaction:?}"
+    );
+    assert_eq!(counts(&pool).await, before, "no refused node was written");
+
+    // The author's own Edit still passes the rule (whatever Layer 2 then says
+    // about placement, it is not refused for authorship).
+    let own_edit = signed_node(&steward, SPACE, Some(target), NOW - 1_000, 903, &edit);
+    let reaction = hub
+        .dispatch(&mut steward_session, Frame::Node(own_edit))
+        .await;
+    assert_ne!(
+        reaction,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "the author may edit their own node"
+    );
+}
+
 // r[verify req-agt-01]
 #[sqlx::test(migrations = false)]
 async fn a_bare_create_topic_op_is_refused_and_opens_no_topic(pool: PgPool) {

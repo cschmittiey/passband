@@ -60,6 +60,10 @@ concurrency:
   group: browser-wasm-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only by default: this workflow only reads the repo and runs tests.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1

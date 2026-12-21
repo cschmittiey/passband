@@ -115,10 +115,12 @@ async fn upgrade<H: FrameService>(
         Some(meta) => (meta.peer, meta.exporter),
         None => (fallback_peer, None),
     };
-    ws.on_upgrade(move |socket| async move {
-        let mut socket = WsSocket { socket };
-        pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
-    })
+    ws.max_message_size(passband_proto::MAX_FRAME_BYTES + 4)
+        .max_frame_size(passband_proto::MAX_FRAME_BYTES + 4)
+        .on_upgrade(move |socket| async move {
+            let mut socket = WsSocket { socket };
+            pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
+        })
 }
 
 /// `FrameSocket` over an axum `WebSocket`.

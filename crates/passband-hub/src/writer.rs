@@ -158,21 +158,32 @@ impl SpaceWriter {
                         },
                     };
                     if frames.is_empty() {
+                        // Only records/labels (which yield no frame) were in the
+                        // range. Advance past them so the next write is read from
+                        // the right place instead of re-reading this range forever.
+                        if current.seq > published {
+                            published = current.seq;
+                        }
                         break;
                     }
                     let visibility = match source.visibility(space).await {
                         Ok(visibility) => visibility,
                         Err(_) => break,
                     };
-                    let mut advanced = false;
-                    for (seq, frame) in frames {
-                        // A gap means the log is not what this reader assumed;
-                        // stop and let the next wake-up re-read rather than
-                        // publishing an out-of-order cursor.
-                        if seq != published + 1 {
-                            advanced = false;
+                    let mut previous = published;
+                    let mut ordered = true;
+                    for (seq, _) in &frames {
+                        if *seq <= previous {
+                            ordered = false;
                             break;
                         }
+                        previous = *seq;
+                    }
+                    if !ordered {
+                        break;
+                    }
+                    let mut advanced = false;
+                    for (seq, frame) in frames {
                         fanout.publish_durable(
                             space,
                             visibility,
@@ -184,6 +195,11 @@ impl SpaceWriter {
                     }
                     if !advanced {
                         break;
+                    }
+                    // Skipped record/label events after the last frame still move
+                    // the cursor, or the next wake-up would re-read them.
+                    if current.seq > published {
+                        published = current.seq;
                     }
                 }
             }

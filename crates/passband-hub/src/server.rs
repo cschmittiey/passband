@@ -11,11 +11,12 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
@@ -38,8 +39,16 @@ pub struct ServerConfig {
     pub source: Option<SourceMirror>,
     /// Concurrent connections, including ones still handshaking.
     pub max_connections: usize,
+    /// Concurrent connections from one peer address. One peer holding every
+    /// global slot is a whole-listener denial of service, so the per-IP cap is
+    /// the bound that actually matters for an unauthenticated TCP port.
+    pub max_connections_per_ip: usize,
     /// A peer that has not finished the TLS handshake by then is dropped.
     pub handshake_timeout: Duration,
+    /// A connection that has not finished reading one HTTP request head by then
+    /// is dropped. Without a timer configured on the hyper builder this default
+    /// is silently disabled, which is how idle sockets held every slot.
+    pub header_read_timeout: Duration,
 }
 
 impl ServerConfig {
@@ -50,8 +59,63 @@ impl ServerConfig {
             build,
             source,
             max_connections: 4096,
+            max_connections_per_ip: 128,
             handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(10),
         }
+    }
+}
+
+/// Tracks live connections per peer so one address cannot hold every slot.
+#[derive(Clone, Default)]
+struct PerIpConnections {
+    counts: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+}
+
+/// Holds one per-IP slot until dropped.
+struct IpSlot {
+    connections: PerIpConnections,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut counts = self
+            .connections
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl PerIpConnections {
+    /// Claims a slot for `ip`, or `None` when `limit` is already held.
+    fn claim(&self, ip: std::net::IpAddr, limit: usize) -> Option<IpSlot> {
+        if limit == 0 {
+            return Some(IpSlot {
+                connections: self.clone(),
+                ip,
+            });
+        }
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = counts.entry(ip).or_insert(0);
+        if *held >= limit {
+            return None;
+        }
+        *held += 1;
+        Some(IpSlot {
+            connections: self.clone(),
+            ip,
+        })
     }
 }
 
@@ -81,6 +145,9 @@ pub struct BoundHub {
     app: Router,
     slots: Arc<Semaphore>,
     handshake_timeout: Duration,
+    header_read_timeout: Duration,
+    per_ip_limit: usize,
+    per_ip: PerIpConnections,
 }
 
 impl HubServer {
@@ -118,6 +185,9 @@ impl HubServer {
             tls: Arc::new(self.tls),
             slots: Arc::new(Semaphore::new(self.cfg.max_connections.max(1))),
             handshake_timeout: self.cfg.handshake_timeout,
+            header_read_timeout: self.cfg.header_read_timeout,
+            per_ip_limit: self.cfg.max_connections_per_ip,
+            per_ip: PerIpConnections::default(),
             app,
         })
     }
@@ -146,11 +216,21 @@ impl BoundHub {
                 .await
                 .expect("semaphore is never closed");
             let (tcp, peer) = self.listener.accept().await?;
+            // One peer holding every global slot takes the listener down for
+            // everyone, so a connection from an address already at its cap is
+            // closed before it costs a task or a handshake. The slot is released
+            // immediately; the kernel keeps the fd winding down.
+            let Some(ip_slot) = self.per_ip.claim(peer.ip(), self.per_ip_limit) else {
+                drop(tcp);
+                continue;
+            };
             let tls = self.tls.clone();
             let app = self.app.clone();
             let deadline = self.handshake_timeout;
+            let header_read_timeout = self.header_read_timeout;
             tokio::spawn(async move {
                 let _slot = slot;
+                let _ip_slot = ip_slot;
                 let handshake = async {
                     let lazy = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp);
                     let start = lazy.await.ok()?;
@@ -184,6 +264,14 @@ impl BoundHub {
                 // into a WebSocket, which is exactly the fallback transport
                 // RFC 003 §2.1 requires.
                 let mut builder = auto::Builder::new(TokioExecutor::new());
+                // Without a timer, hyper's default `header_read_timeout` is
+                // silently disabled and a connection that sends nothing after the
+                // TLS handshake holds its slot forever. The timer plus an
+                // explicit deadline is what makes an idle socket die.
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout);
                 // RFC 8441 extended CONNECT is opt-in in hyper's h2 server, and
                 // without it HTTP/2 WebSocket (the other half of the fallback)
                 // is refused at the protocol level.

@@ -46,6 +46,12 @@ python3 "$BROWSER/scripts/check-manifest-drift.py" "$ROOT"
 step "manifest drift regression suite (tempfile / dev-deps / aliases / both parsers)"
 python3 "$BROWSER/scripts/test_check_manifest_drift.py"
 
+# The export gate is only useful if a modifier-prefixed member (`static`,
+# `async`, `get`, `set`, `readonly`) fails instead of passing. Pure stdlib on a
+# temp fixture, under a second.
+step "export surface gate regression suite (static / async / get / set / field)"
+python3 "$BROWSER/scripts/test_check_exports.py"
+
 step "cargo fmt --check (browser workspace)"
 ( cd "$BROWSER" && cargo fmt --all -- --check )
 

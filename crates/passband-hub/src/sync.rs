@@ -56,14 +56,18 @@ pub async fn plan_sync(
             let frames = store
                 .frames_between(space, from_exclusive, to_inclusive)
                 .await?;
-            let expected = to_inclusive - from_exclusive;
-            if u64::try_from(frames.len()).ok() != Some(expected)
-                || frames
-                    .iter()
-                    .zip(from_exclusive + 1..)
-                    .any(|((seq, _), want)| *seq != want)
-            {
-                return Err(StoreError::InvalidRow("gap in the Space event stream"));
+            // Authority records and labels in the range carry no `Frame` (see
+            // `frames_between`), so the returned seqs are strictly increasing
+            // within `(from_exclusive, to_inclusive]` rather than fully
+            // contiguous. What must hold is order, not count: a seq outside the
+            // range or moving backwards means the log is not what this read
+            // assumed.
+            let mut previous = from_exclusive;
+            for (seq, _) in &frames {
+                if *seq <= previous || *seq > to_inclusive {
+                    return Err(StoreError::InvalidRow("gap in the Space event stream"));
+                }
+                previous = *seq;
             }
             Ok(SyncDirective::Deltas {
                 frames: frames.into_iter().map(|(_, frame)| frame).collect(),

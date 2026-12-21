@@ -508,3 +508,29 @@ fn approving_an_unsynced_proposal_is_an_error() {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// A 64-byte non-ASCII `plan_digest` must be a tool error, not a panic: `digest`
+/// sliced the string by byte index and died on a char boundary, which killed the
+/// whole stdio session (a prompt-injected argument could trigger it).
+#[test]
+fn a_non_ascii_plan_digest_is_refused_without_panicking() {
+    let (mut server, _env) = server();
+    let seeded = seed(server.core_mut(), "c");
+    let proposal = propose_carve(&mut server, &seeded);
+    server.transport().sent.borrow_mut().clear();
+    // 64 bytes, but 22 chars: cuts across multi-byte codepoints.
+    let digest = format!("{}a", "\u{20ac}".repeat(21));
+    assert_eq!(digest.len(), 64);
+    let (out, err) = tool(
+        &mut server,
+        "approve_proposal",
+        &json!({"space_id": SPACE.to_hex(), "proposal_id": proposal, "decision": "approve",
+                "plan_digest": digest}),
+    );
+    assert!(err, "a non-ASCII digest is an error: {out}");
+    assert!(out["error"].as_str().expect("msg").contains("plan_digest"));
+    assert!(server.transport().sent.borrow().is_empty());
+    // The server is still alive and answers a following request.
+    let (pong, perr) = tool(&mut server, "list_spaces", &json!({}));
+    assert!(!perr, "the server survives: {pong}");
+}

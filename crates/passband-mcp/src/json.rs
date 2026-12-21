@@ -110,7 +110,9 @@ pub(crate) fn opt_nodes(
 
 pub(crate) fn digest(hex: &str) -> Result<[u8; 32], ToolError> {
     let bad = || ToolError::invalid("`plan_digest` must be 64 hex characters");
-    if hex.len() != 64 {
+    // Length is bytes, and slicing below indexes bytes; non-ASCII input of 64
+    // bytes would slice mid-character and panic, killing the stdio session.
+    if hex.len() != 64 || !hex.is_ascii() {
         return Err(bad());
     }
     let mut out = [0_u8; 32];

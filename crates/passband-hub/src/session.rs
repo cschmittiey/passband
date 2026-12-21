@@ -35,7 +35,9 @@ use passband_proto::{
 use tokio::sync::mpsc;
 
 use crate::StreamCursor;
-use crate::fanout::{Delivery, GuestRefusal, SessionRole, Subscription};
+use crate::fanout::{
+    Delivery, GuestAdmission, GuestPermit, GuestRefusal, SessionRole, Subscription,
+};
 use crate::sync::SyncDirective;
 
 /// Encoded frames at or above this size are worth compressing (RFC 003 §2.2).
@@ -45,6 +47,30 @@ pub const COMPRESS_THRESHOLD: usize = 512;
 const BATCH_PLAIN: u8 = 0;
 /// A batch body that is one zstd frame of length-prefixed frames.
 const BATCH_ZSTD: u8 = 1;
+
+/// Most frames one inbound batch may decode into.
+///
+/// `size_of::<Frame>()` is hundreds of bytes while the smallest encoded frame is
+/// eight, so without a count cap a 1.4 KiB zstd batch of minimal frames decodes
+/// into two million `Frame`s (~750 MiB) before admission ever sees a `Hello`.
+/// Any legitimate batch is a run of changes from one burst of events; 4096 is
+/// far above a busy Space's delta and far below an amplification cliff.
+pub const MAX_FRAMES_PER_BATCH: usize = 4096;
+
+/// Largest encoded batch the Hub reads *before* a session is admitted.
+///
+/// A `Hello` is one small frame, so a pre-admission batch has no reason to be
+/// large, and refusing an oversized one before decompressing it is what keeps
+/// unauthenticated peers from spending Hub memory or CPU.
+pub const MAX_PRE_ADMISSION_BATCH_BYTES: usize = 8 * 1024;
+
+/// Target upper bound for one outbound batch, in encoded frame bytes.
+///
+/// A delta can legitimately exceed [`passband_proto::MAX_FRAME_BYTES`] (a guest
+/// hello replaying `DELTA_WINDOW` events of large posts), and a single batch
+/// that big is refused by the Hub's own decoder. Outbound frames are therefore
+/// split across several batches of at most this size.
+pub const MAX_OUTBOUND_BATCH_BYTES: usize = 1024 * 1024;
 
 /// A frame plus the Space and cursor it belongs to, so the caller advances the
 /// session only after the peer actually has the frame.
@@ -162,11 +188,15 @@ pub trait SessionHost {
 
     /// Admits a `Hello::Guest`. `peer` is the transport's view of the client,
     /// so the per-IP attempt limit can run before any store work.
+    ///
+    /// The returned [`GuestAdmission`] carries the slot permit, which the session
+    /// must keep for its whole life: releasing it at the end of admission would
+    /// make the per-IP and global stream caps unenforceable.
     fn admit_guest(
         &self,
         peer: IpAddr,
         hello: &Hello,
-    ) -> impl Future<Output = Result<Vec<SpaceId>, GuestDenial>> + Send;
+    ) -> impl Future<Output = Result<GuestAdmission, GuestDenial>> + Send;
 
     /// Subscribes a live stream for one Space.
     ///
@@ -257,6 +287,10 @@ pub struct Session {
     /// Live streams, subscribed *before* the plan so nothing committed during
     /// the plan can fall between the two.
     streams: BTreeMap<SpaceId, DeliveryStream>,
+    /// The guest-stream slot this session holds (RFC 008 §4.1). Dropped with the
+    /// session, so the per-IP and global caps count connected readers rather than
+    /// completed admissions. Held only for its `Drop`.
+    _guest_permit: Option<GuestPermit>,
 }
 
 impl Session {
@@ -302,19 +336,33 @@ impl Session {
             Hello::Authenticated { device_cert, .. } => Some(device_cert.principal),
             Hello::Guest { .. } => None,
         };
-        let mut allowed: Vec<SpaceId> = match hello {
+        let (mut allowed, guest_permit): (Vec<SpaceId>, Option<GuestPermit>) = match hello {
             Hello::Guest { .. } => match host.admit_guest(peer, hello).await {
-                Ok(spaces) => spaces,
+                Ok(admission) => (admission.spaces, Some(admission.permit)),
                 Err(GuestDenial::Shed { retry_after_s }) => {
                     return Err(Reaction::shed(retry_after_s));
                 },
                 Err(GuestDenial::Refused(code)) => return Err(Reaction::refuse(code)),
             },
             Hello::Authenticated { .. } => match host.admit_member(hello, exporter, now_ms).await {
-                Ok(spaces) => spaces,
+                Ok(spaces) => (spaces, None),
                 Err(code) => return Err(Reaction::refuse(code)),
             },
         };
+        // Bound the per-session subscription fan-out regardless of what the host
+        // returned: every listed Space costs a subscription, a forwarding task and
+        // a delta plan.
+        let cap = match role {
+            SessionRole::Guest => crate::fanout::MAX_GUEST_SPACES,
+            SessionRole::Member => crate::fanout::MAX_MEMBER_SPACES,
+        };
+        if allowed.len() > cap {
+            return Err(Reaction::refuse(
+                passband_proto::RefusalCode::PermissionDenied {
+                    capability: passband_proto::Capability::Invite,
+                },
+            ));
+        }
         allowed.sort_unstable_by_key(|space| space.0);
         allowed.dedup();
         let cursors = Self::cursors(hello);
@@ -338,6 +386,7 @@ impl Session {
             spaces: BTreeMap::new(),
             pending: BTreeSet::new(),
             streams,
+            _guest_permit: guest_permit,
         };
         let mut frames = Vec::new();
         let mut status = Vec::with_capacity(allowed.len());
@@ -592,6 +641,28 @@ pub fn encode_batch(frames: &[Outgoing]) -> Vec<u8> {
 /// A length above [`passband_proto::MAX_FRAME_BYTES`], an unknown batch tag,
 /// corrupt zstd, or a truncated inner frame.
 pub fn decode_batch(input: &[u8]) -> Result<Vec<Frame>, passband_proto::DecodeError> {
+    decode_batch_limited(input, passband_proto::MAX_FRAME_BYTES)
+}
+
+/// [`decode_batch`] with an explicit cap on the *encoded* batch size.
+///
+/// A pre-admission `Hello` batch uses [`MAX_PRE_ADMISSION_BATCH_BYTES`], so an
+/// unauthenticated peer cannot make the Hub decompress up to 16 MiB before it
+/// knows who is talking.
+///
+/// # Errors
+/// As [`decode_batch`], plus a batch whose length exceeds `max_bytes`.
+pub fn decode_batch_capped(
+    input: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<Frame>, passband_proto::DecodeError> {
+    decode_batch_limited(input, max_bytes)
+}
+
+fn decode_batch_limited(
+    input: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<Frame>, passband_proto::DecodeError> {
     let type_error = |message: &str| passband_proto::DecodeError::Type {
         offset: 0,
         message: message.to_owned(),
@@ -600,7 +671,8 @@ pub fn decode_batch(input: &[u8]) -> Result<Vec<Frame>, passband_proto::DecodeEr
         return Err(type_error("truncated batch length"));
     }
     let announced = u32::from_be_bytes(input[..4].try_into().expect("prefix")) as usize;
-    if announced > passband_proto::MAX_FRAME_BYTES {
+    let cap = max_bytes.min(passband_proto::MAX_FRAME_BYTES);
+    if announced > cap {
         return Err(passband_proto::DecodeError::FrameTooLarge(announced));
     }
     let body = &input[4..];
@@ -613,13 +685,17 @@ pub fn decode_batch(input: &[u8]) -> Result<Vec<Frame>, passband_proto::DecodeEr
     let plain = match body.split_first() {
         None => Vec::new(),
         Some((&BATCH_PLAIN, rest)) => rest.to_vec(),
-        Some((&BATCH_ZSTD, rest)) => zstd::bulk::decompress(rest, passband_proto::MAX_FRAME_BYTES)
-            .map_err(|_| type_error("corrupt zstd batch"))?,
+        Some((&BATCH_ZSTD, rest)) => {
+            zstd::bulk::decompress(rest, cap).map_err(|_| type_error("corrupt zstd batch"))?
+        },
         Some(_) => return Err(type_error("unknown batch tag")),
     };
     let mut frames = Vec::new();
     let mut rest = plain.as_slice();
     while !rest.is_empty() {
+        if frames.len() >= MAX_FRAMES_PER_BATCH {
+            return Err(type_error("too many frames in batch"));
+        }
         if rest.len() < 4 {
             return Err(type_error("truncated frame in batch"));
         }
@@ -632,6 +708,44 @@ pub fn decode_batch(input: &[u8]) -> Result<Vec<Frame>, passband_proto::DecodeEr
         rest = &rest[end..];
     }
     Ok(frames)
+}
+
+/// Splits `frames` into encoded batches, none larger than
+/// [`MAX_OUTBOUND_BATCH_BYTES`] of encoded frame bytes and none holding more
+/// than [`MAX_FRAMES_PER_BATCH`] frames.
+///
+/// A session-level frame never shares a compressed batch with a durable one
+/// (RFC 003 §2.2), so the split is also where a `HelloAck` stays alone. Both
+/// limits matter to the receiver: the client's own `decode_batch` enforces them,
+/// and a batch over [`passband_proto::MAX_FRAME_BYTES`] would be refused there
+/// outright.
+#[must_use]
+pub fn encode_batches(frames: &[Outgoing]) -> Vec<Vec<u8>> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (index, outgoing) in frames.iter().enumerate() {
+        let frame_len = passband_proto::frame_encode(&outgoing.frame).len() + 4;
+        let session_level = outgoing.space.is_none() && outgoing.cursor.is_none();
+        // A session-level frame goes out on its own, and ends whatever batch
+        // preceded it: it may carry a secret (LiveKit token, HelloAck).
+        let flush_before = index > start
+            && (session_level
+                || bytes + frame_len > MAX_OUTBOUND_BATCH_BYTES
+                || index - start >= MAX_FRAMES_PER_BATCH
+                || frames[start].space.is_none() && frames[start].cursor.is_none());
+        if flush_before {
+            batches.push(encode_batch(&frames[start..index]));
+            start = index;
+            bytes = 0;
+        }
+        bytes += frame_len;
+    }
+    batches.push(encode_batch(&frames[start..]));
+    batches
 }
 
 /// A cursor in its wire form.
@@ -795,6 +909,97 @@ mod tests {
         b.cursor = Some(StreamCursor::new(7, 2));
         let batch = encode_batch(&[a, b]);
         assert_eq!(decode_batch(&batch).unwrap().len(), 2);
+    }
+
+    /// A minimal frame repeated beyond the cap is refused instead of decoded
+    /// into millions of `Frame`s: the pre-auth decode-amplification bound.
+    #[test]
+    fn a_batch_over_the_frame_count_cap_is_refused() {
+        let shed = Outgoing::session(Frame::GuestStreamShed(passband_proto::GuestStreamShed {
+            retry_after_s: 0,
+        }));
+        let frames = vec![shed; MAX_FRAMES_PER_BATCH + 1];
+        let batch = encode_batch(&frames);
+        assert!(
+            decode_batch(&batch).is_err(),
+            "an over-cap frame count must be refused"
+        );
+        let at_cap = vec![
+            Outgoing::session(Frame::GuestStreamShed(
+                passband_proto::GuestStreamShed { retry_after_s: 0 },
+            ));
+            MAX_FRAMES_PER_BATCH
+        ];
+        assert_eq!(
+            decode_batch(&encode_batch(&at_cap)).unwrap().len(),
+            MAX_FRAMES_PER_BATCH
+        );
+    }
+
+    /// A pre-admission batch above the small `Hello` cap is refused from its
+    /// prefix, before zstd decompresses anything.
+    #[test]
+    fn a_pre_admission_batch_above_the_cap_is_refused() {
+        let big = encode_batch(&[outgoing(16 * 1024)]);
+        assert!(
+            decode_batch_capped(&big, MAX_PRE_ADMISSION_BATCH_BYTES).is_err(),
+            "a hello batch larger than the cap must not be decoded"
+        );
+        let hello = encode_batch(&[Outgoing::session(Frame::Hello(
+            passband_proto::Hello::Guest {
+                space_cursors: vec![],
+            },
+        ))]);
+        assert!(
+            decode_batch_capped(&hello, MAX_PRE_ADMISSION_BATCH_BYTES).is_ok(),
+            "a real hello is far below the cap"
+        );
+    }
+
+    /// Outbound frames are split into batches the client accepts: none over
+    /// `MAX_OUTBOUND_BATCH_BYTES`, and `HelloAck` never shares a compressed
+    /// batch with durable frames (RFC 003 §2.2).
+    #[test]
+    fn outbound_frames_split_into_bounded_batches() {
+        // Deterministic, hard-to-compress bodies: enough nodes to exceed one
+        // outbound batch, so the split is actually exercised.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut body = String::with_capacity(4096);
+        for _ in 0..256 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            body.push_str(&format!("{state:016x}"));
+        }
+        let bulk: Vec<Outgoing> = (0..512)
+            .map(|i| {
+                let mut o = outgoing(4096);
+                o.frame = Box::new(Frame::Node(node_with_body(&format!("{i:04}{body}"))));
+                o
+            })
+            .collect();
+        let batches = encode_batches(&bulk);
+        assert!(batches.len() > 1, "a multi-MiB delta must be split");
+        for batch in &batches {
+            assert!(
+                batch.len() <= MAX_OUTBOUND_BATCH_BYTES + 16,
+                "batch {} bytes exceeds the outbound cap",
+                batch.len()
+            );
+            assert!(decode_batch(batch).is_ok(), "every batch decodes");
+        }
+
+        let ack = Outgoing::session(Frame::HelloAck(passband_proto::HelloAck {
+            server_time_ms: 0,
+            deltas_available: vec![],
+        }));
+        let framed = encode_batches(&[ack, bulk[0].clone(), bulk[1].clone()]);
+        assert_eq!(framed.len(), 2, "the session frame goes out alone");
+        assert!(
+            matches!(
+                decode_batch(&framed[0]).unwrap().as_slice(),
+                [Frame::HelloAck(_)]
+            ),
+            "the first batch is the HelloAck by itself"
+        );
     }
 }
 

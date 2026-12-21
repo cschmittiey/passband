@@ -31,8 +31,17 @@ use passband_proto::{Frame, Hello, RefusalCode, SpaceId};
 use crate::fanout::{Delivery, GuestRefusal};
 use crate::ratelimit::AttemptLimiter;
 use crate::session::{
-    CloseReason, DeliveryStream, Outgoing, Reaction, Session, decode_batch, encode_batch,
+    CloseReason, DeliveryStream, Outgoing, Reaction, Session, decode_batch_capped, encode_batch,
+    encode_batches,
 };
+
+/// How long an unauthenticated connection may take to deliver its `Hello`.
+///
+/// A TLS handshake alone is cheap to complete and says nothing about intent;
+/// without a deadline on the first batch, one peer can hold a connection slot
+/// (and its task) forever by sending nothing. [`crate::server`] caps the
+/// handshake, this caps what comes after it.
+pub const HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A held capacity slot, released when it is dropped.
 ///
@@ -144,13 +153,19 @@ pub async fn serve<H: FrameService, S: FrameSocket>(
     exporter: Option<&[u8]>,
 ) -> SessionEnd {
     let _permit = hub.track(peer);
-    let hello_bytes = match socket.read_batch().await {
-        Ok(bytes) => bytes,
-        Err(SocketError::Malformed) => {
+    let hello_bytes = match tokio::time::timeout(HELLO_TIMEOUT, socket.read_batch()).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(SocketError::Malformed)) => {
             let _ = socket.close(CloseReason::ProtocolViolation).await;
             return SessionEnd::HubClosed(CloseReason::ProtocolViolation);
         },
-        Err(SocketError::PeerGone) => return SessionEnd::PeerGone,
+        Ok(Err(SocketError::PeerGone)) => return SessionEnd::PeerGone,
+        // A peer that connected and went quiet (or drips bytes below a frame)
+        // does not get to hold a connection slot: close it.
+        Err(_) => {
+            let _ = socket.close(CloseReason::ProtocolViolation).await;
+            return SessionEnd::HubClosed(CloseReason::ProtocolViolation);
+        },
     };
     let Some(hello) = decode_hello(&hello_bytes) else {
         let _ = socket.close(CloseReason::ProtocolViolation).await;
@@ -162,12 +177,10 @@ pub async fn serve<H: FrameService, S: FrameSocket>(
             return shut(socket, reaction).await;
         },
     };
-    if socket
-        .write_batch(encode_batch(&reaction.frames))
-        .await
-        .is_err()
-    {
-        return SessionEnd::PeerGone;
+    for batch in encode_batches(&reaction.frames) {
+        if socket.write_batch(batch).await.is_err() {
+            return SessionEnd::PeerGone;
+        }
     }
     if let Some(close) = reaction.close {
         let _ = socket.close(close).await;
@@ -186,9 +199,15 @@ async fn shut<S: FrameSocket>(socket: &mut S, reaction: Reaction) -> SessionEnd 
     SessionEnd::HubClosed(close)
 }
 
-/// A batch holding exactly one `Hello`.
+/// A batch holding exactly one `Hello`, within the pre-admission size cap.
+///
+/// The cap is what stops an unauthenticated peer from making the Hub decompress
+/// and decode a 16 MiB batch before admission: a single `Hello` is small, so
+/// anything larger is refused before the zstd decoder runs.
 fn decode_hello(bytes: &[u8]) -> Option<Hello> {
-    let mut frames = decode_batch(bytes).ok()?.into_iter();
+    let mut frames = decode_batch_capped(bytes, crate::session::MAX_PRE_ADMISSION_BATCH_BYTES)
+        .ok()?
+        .into_iter();
     let first = frames.next()?;
     // Anything after the `Hello` would be dispatched before the session exists.
     if frames.next().is_some() {
@@ -236,26 +255,34 @@ async fn pump<H: FrameService, S: FrameSocket>(
                         if reaction.close.is_some() {
                             return shut(socket, reaction).await;
                         }
-                        if !reaction.frames.is_empty()
-                            && socket
-                                .write_batch(encode_batch(&reaction.frames))
-                                .await
-                                .is_err()
-                        {
-                            return SessionEnd::PeerGone;
+                        if !reaction.frames.is_empty() {
+                            let mut lost = false;
+                            for batch in encode_batches(&reaction.frames) {
+                                if socket.write_batch(batch).await.is_err() {
+                                    lost = true;
+                                    break;
+                                }
+                            }
+                            if lost {
+                                return SessionEnd::PeerGone;
+                            }
                         }
                         continue;
                     }
                 };
                 for frame in frames {
                     let reaction = hub.dispatch(&mut session, frame).await;
-                    if !reaction.frames.is_empty()
-                        && socket
-                            .write_batch(encode_batch(&reaction.frames))
-                            .await
-                            .is_err()
-                    {
-                        return SessionEnd::PeerGone;
+                    if !reaction.frames.is_empty() {
+                        let mut lost = false;
+                        for batch in encode_batches(&reaction.frames) {
+                            if socket.write_batch(batch).await.is_err() {
+                                lost = true;
+                                break;
+                            }
+                        }
+                        if lost {
+                            return SessionEnd::PeerGone;
+                        }
                     }
                     if reaction.close.is_some() {
                         return shut(socket, reaction).await;
