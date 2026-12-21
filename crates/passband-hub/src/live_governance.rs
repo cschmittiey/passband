@@ -136,8 +136,7 @@ impl LiveHub {
     /// * `Redact` is valid from the target's author or a holder of `Moderate`,
     ///   judged against the Space's grants at the Hub clock.
     ///
-    /// A target this Space does not hold is left to Layer 2 admission, which
-    /// reports it precisely (the same choice `GrantAdmission` makes).
+    /// A target this Space does not hold is refused with `UnknownNode`.
     pub(crate) async fn live_kind_rules(
         &self,
         space: SpaceId,
@@ -162,8 +161,11 @@ impl LiveHub {
                     .node_authors(space, &[target])
                     .await
                     .map_err(|_| RefusalCode::DisconnectedRun)?;
+                // Refused here rather than left to Layer 2: the target could be
+                // written between this check and the append, and then nobody would
+                // have compared the authors.
                 let Some(owner) = owners.get(&target).copied() else {
-                    return Ok(());
+                    return Err(RefusalCode::UnknownNode { node_id: target });
                 };
                 if owner == envelope.author {
                     return Ok(());

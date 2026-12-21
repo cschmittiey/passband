@@ -60,7 +60,11 @@ All three remotely reachable, pre-authentication denial-of-service defects are f
 
 ## Fixed in this PR
 
-Each fix ships with a regression test that fails on the old code. The S8 and S9 tests were mutation-checked: removing the fix makes them fail.
+**Test coverage.** The first version of this PR claimed a regression test for every fix. That was wrong, and an independent review also found defects in the fixes themselves (see [Review of the fixes](#review-of-the-fixes)). The state now:
+
+- S1 to S14 each have a regression test. S15 is workflow configuration and has none.
+- Each was mutation-checked: the fix was broken in a scratch copy and a test failed. S6, S7, S9 and the main S8 rules were checked by the reviewer; the rest by 26 single-change mutants, of which 25 were caught.
+- The survivor is S8's refusal of an unknown target. Layer 2 gives the same answer when the target is still missing, so only a race separates the two, and no test reproduces that race.
 
 ### S1 — Pre-auth batch decode amplification — High (DEMONSTRATED, pump layer)
 - **Defect:**
@@ -69,25 +73,34 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
   - A guest could repeat this after admission, because guest refusals are non-terminal.
 - **Fix** (`session.rs`, `pump.rs`):
   - `MAX_FRAMES_PER_BATCH = 4096`, enforced during decode.
-  - The pre-admission batch is capped at `MAX_PRE_ADMISSION_BATCH_BYTES = 8 KiB`. The cap is checked on the length prefix and on the decompression bound, so the zstd decoder never runs on a large pre-auth body.
-- **Tests:** `a_batch_over_the_frame_count_cap_is_refused`, `a_pre_admission_batch_above_the_cap_is_refused`.
+  - The pre-admission batch is capped at `MAX_PRE_ADMISSION_BATCH_BYTES = 32 KiB`, on both the encoded and the decompressed size. The largest `Hello` this Hub would admit (256 Spaces, hybrid certificate and signature) is about 15 KiB.
+  - WebTransport applies the cap to the length prefix, before buffering the body.
+- **Residual:** a WebSocket message is still buffered up to `MAX_FRAME_BYTES` before the cap applies, because the limit is fixed at the upgrade. The connection caps and `HELLO_TIMEOUT` bound it.
+- **Tests:** `a_batch_over_the_frame_count_cap_is_refused`, `a_pre_admission_batch_above_the_cap_is_refused`, `the_largest_admissible_hello_fits_the_pre_admission_cap`, `an_oversized_hello_never_reaches_admission` (through the pump), `an_oversized_announcement_is_refused_before_the_body`.
 
 ### S2 — TCP listener had no header, idle or `Hello` deadline and no per-IP cap — High (DEMONSTRATED, full listener)
 - **Defect:**
   - The hyper-util `auto::Builder` was built without `.timer(...)`. hyper 1.13 then disables its 30 s `header_read_timeout` (`common/time.rs:73-81`).
   - After the WS upgrade, the first `read_batch` had no deadline.
   - With `max_connections` lowered to 8, idle TLS sockets from one host blocked `/version` for the whole 40 s hold.
-- **Fix** (`server.rs`, `pump.rs`):
-  - `TokioTimer` plus an explicit `header_read_timeout` (10 s).
-  - `HELLO_TIMEOUT` (10 s) on the first batch.
-  - `max_connections_per_ip` (128), claimed before the TLS handshake.
+- **Fix** (`conn.rs`, `server.rs`, `pump.rs`):
+  - A connection with no request in flight and no live session for `idle_timeout` (30 s) is closed, on HTTP/1 and HTTP/2 alike. hyper has no idle deadline for HTTP/2, and answering pings does not count as use.
+  - A connection without a live session is wound down after `max_request_age` (10 min) and dropped after `drain_timeout` (5 min), so a peer that never reads its response cannot stay.
+  - `TokioTimer` plus an explicit `header_read_timeout` (10 s) for a slow HTTP/1 request head.
+  - `HELLO_TIMEOUT` (10 s) on the first batch, and `WRITE_TIMEOUT` (60 s) on each write. Without the second, a peer with a zero HTTP/2 window could block the refusal of its own `Hello` forever.
+  - `max_connections_per_ip` (128), claimed before the TLS handshake and counted per /64 for IPv6. A WebSocket keeps its slot after the HTTP/1 upgrade.
+- **Residual:** about 32 addresses can still fill all 4,096 slots by reconnecting. That needs a limit in front of the Hub.
+- **Tests:** `an_idle_connection_is_closed_on_every_http_version`, `a_responsive_but_idle_http2_client_is_closed`, `a_live_http2_websocket_outlives_the_idle_limit`, `one_peer_cannot_exceed_its_connection_cap` (all on the real TLS listener); `a_peer_that_never_says_hello_is_closed`, `a_peer_that_never_reads_its_refusal_is_dropped` (pump); `conn.rs` unit tests.
 
 ### S3 — WebTransport accept loop awaited the QUIC handshake, SETTINGS and CONNECT inline — High (DEMONSTRATED, full listener)
 - **Defect:**
   - The loop ran `incoming.await` inline. In wtransport 0.7, awaiting `IncomingSession` covers the QUIC handshake, the HTTP/3 SETTINGS and the CONNECT request (`endpoint.rs:592-630`).
   - One raw QUIC client that only sent keep-alives blocked every new WebTransport session for more than 50 s.
   - PR #82's fixed-defect 9 claimed this was fixed. That fix was incomplete.
-- **Fix:** the loop now only calls `endpoint.accept()` and spawns. The whole setup, handshake included, runs under `SESSION_SETUP_TIMEOUT` in the spawned task.
+- **Fix:** the loop now only calls `endpoint.accept()` and spawns. The whole setup, handshake included, runs under a 15 s deadline in the spawned task.
+  - Spawning needs its own bound, so QUIC connections now have the same global and per-peer caps as TCP. A peer is charged only after the handshake proves its address, and must prove it with a Retry when the listener is more than half full.
+  - A connection with no stream open for 30 s is closed.
+- **Test:** `a_quiet_quic_peer_neither_blocks_the_listener_nor_stays` (real QUIC endpoint). The per-peer cap and the Retry path have no QUIC-level test.
 
 ### S4 — Guest `Hello` sent every missed delta as one batch above `MAX_FRAME_BYTES` — High (DEMONSTRATED, pump + PostgreSQL)
 - **Defect:**
@@ -96,9 +109,11 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
   - `encode_batch` also used `expect` on a size above 4 GiB.
 - **Fix:**
   - `encode_batches` splits outbound frames into batches of at most `MAX_OUTBOUND_BATCH_BYTES` (1 MiB).
-  - `HelloAck` always goes out alone, which keeps RFC 003 §2.2's no-mixed-compression rule.
+  - `HelloAck` and authority records go out alone, which keeps RFC 003 §2.2's no-mixed-compression rule (it names capability grants).
   - Every pump write path uses the split encoder.
-- **Residual:** `frames_between` still loads the whole delta window into memory (O21).
+- **Residual:**
+  - `frames_between` still loads the whole delta window into memory (O21).
+  - `HelloAck` now arrives before the delta it announces. A client must not save `hub_cursor` until it has the frames. `passband-core` ignores `HelloAck` today, so this belongs in the client transport's contract (#137).
 - **Test:** `outbound_frames_split_into_bounded_batches`.
 
 ### S5 — A `Record` event halted a Space's live fan-out and refused returning `Hello`s — High, latent (DEMONSTRATED, dispatch + PostgreSQL)
@@ -108,10 +123,12 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
 - **Fix:**
   - A record is delivered in order as `Frame::Record`, as RFC 002 §2.5.4 requires: revocations sit on the ordered stream.
   - A label (which has no `Frame` variant) is skipped.
-  - `plan_sync` and the writer now check order rather than contiguity, and advance past skipped positions.
+  - `plan_sync` and the writer check order and advance past skipped positions. `frames_between` checks the log itself for gaps, so a lost event is still refused.
   - `passband-core` accepts a `Record` in a download stream and writes nothing. It used to refuse it as corrupt, which would have failed every client's sync of a Space with a grant.
 - **Tests:**
   - `a_record_in_the_stream_does_not_break_delta_sync`: hub; the grant arrives between the topic and the reply.
+  - `live_fan_out_delivers_records_and_steps_over_labels`: the real writer.
+  - `a_missing_event_is_refused_rather_than_skipped`: hub.
   - `a_record_in_the_download_stream_is_accepted_and_not_ingested`: core.
 
 ### S6 — Guest stream caps never held — Medium (DEMONSTRATED)
@@ -136,6 +153,8 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
   - `Edit` is allowed from the target's author only.
   - `Redact` is allowed from the target's author, or from a holder of `Moderate` at the Hub clock.
   - `Governance` and `SystemEvent` nodes are not accepted on the live Post path.
+  - A target the Space does not hold is refused, so it cannot arrive between the check and the write.
+- **Residual:** `Moderate` is read just before the write, not in the same transaction. A revocation that lands in between is missed for that one `Redact`.
 - **Test:** `a_live_foreign_edit_redact_or_governance_node_is_refused`.
 
 ### S9 — A refused `ProposalDecision` evicted the approver's held execution op — Medium, latent (DEMONSTRATED)
@@ -154,11 +173,12 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
   - a GPL relicense outside `crates/`.
 - **Fix:**
   - `scripts/check-licenses.py` reads `cargo metadata --locked` for all five workspaces and checks every member's `license` field.
-  - It walks each dual-licensed member's full resolve closure (normal, build and dev) and requires a permissive way to comply with every dependency's SPDX expression.
+  - It walks each dual-licensed member's full resolve closure (normal, build and dev) and requires a permissive way to comply with every dependency's SPDX expression. Packages are visited by ID, so every version of a crate is checked.
   - The SPDX parser honours precedence and parentheses, and treats the deprecated `/` as OR. An unrecognized license or a malformed expression fails closed.
   - It refuses any dual-licensed member linking against the AGPL hub.
-- **Tests:** `scripts/test-check-licenses.py` (16 tests) runs in CI and covers:
+- **Tests:** `scripts/test-check-licenses.py` (18 tests) runs in CI and covers:
   - a GPL-only dependency reached directly, renamed, in table form, target-specific, and transitively through a permissive crate;
+  - a GPL second version of a permissive crate, under several hash seeds;
   - hub linking;
   - a relicensed member outside `crates/`;
   - SPDX precedence: `GPL-2.0-only AND (MIT OR Apache-2.0)` is refused;
@@ -167,19 +187,20 @@ Each fix ships with a regression test that fails on the old code. The S8 and S9 
 ### S11 — WebSocket accepted 64 MiB messages — Low (SOURCE-CONFIRMED)
 - **Defect:** tungstenite's defaults allowed `max_message_size` of 64 MiB before the 16 MiB prefix check.
 - **Fix:** `max_message_size` and `max_frame_size` are set to `MAX_FRAME_BYTES + 4`, which meets RFC 003 §2.2.
+- **Test:** `an_oversized_websocket_frame_is_refused_from_its_header`.
 
 ### S12 — FTS search snippet returned attacker HTML next to its `<b>` markup — Low, latent stored XSS (DEMONSTRATED)
-- **Fix:** FTS5 now emits `char(2)` / `char(3)` sentinels. The whole snippet is HTML-escaped, and then the sentinels are expanded to `<b>` / `</b>`.
-- **Test:** `a_search_snippet_escapes_attacker_html_and_keeps_its_highlight_tags`.
+- **Fix:** FTS5 now emits `char(2)` / `char(3)` sentinels. The whole snippet is HTML-escaped, and then the sentinels are expanded to `<b>` / `</b>`, always balanced.
+- **Tests:** `a_search_snippet_escapes_attacker_html_and_keeps_its_highlight_tags`, `a_body_with_highlight_sentinels_cannot_unbalance_the_markup`.
 
 ### S13 — A non-ASCII `plan_digest` panicked the MCP server — Low (DEMONSTRATED)
 - **Defect:** a byte-length check followed by byte slicing panicked mid-character. That killed the stdio session, and the input is reachable by prompt injection.
-- **Fix:** an `is_ascii()` guard.
+- **Fix:** every byte must be a hex digit.
 - **Test:** in `mcp_smoke.rs`, the server answers the next request.
 
 ### S14 — `check-exports.py` missed `static`, `async`, `get`, `set` and field members — Low (DEMONSTRATED, script layer)
 - **Defect:** the read-only reader gate passed a `.d.ts` exposing writer statics and getters. wasm-bindgen 0.2.130 emits all of these forms.
-- **Fix:** the parser accepts member modifiers, collects fields, and fails on any non-allow-listed top-level export.
+- **Fix:** the parser accepts member modifiers, collects fields, and fails on any top-level `export` line that is not an allowed declaration.
 - **Tests:** `browser/scripts/test_check_exports.py`, wired into `browser/scripts/check.sh`.
 
 ### S15 — `ci.yml` and `browser-wasm.yml` had no `permissions:` block — Info
@@ -208,7 +229,7 @@ Ordered by suggested fix priority. Each line is shaped as a ready-to-file issue.
 | O11 | Low | SOURCE-CONFIRMED | A grant dated up to 5 minutes ahead outranks later revocations, and a `Superseded` grant is acknowledged as success. | Supersede by admission order, and bound `issued_at_ms` to at most now. |
 | O12 | Low | SOURCE-CONFIRMED | Every write rebuilds the full Space state and authority (O(N)). The `HealPush` readiness loop is O(n²). | Cache per cursor and fold events incrementally. Cap nodes per `HealPush`. Add a partial index on records. |
 | O13 | Low | DEMONSTRATED (unit) | The unrate-limited `/v1/hello-nonce` can evict a victim's pending nonce, and each eviction costs O(4096). | Rate-limit the endpoint, cap nonces per connection, or adopt #180's in-band challenge. |
-| O14 | Low | SOURCE-CONFIRMED | `AttemptLimiter` is never pruned and is keyed per full IPv6 address, so a /64 gives 2^64 buckets. | Prune periodically, and key IPv6 by /64. |
+| O14 | Low | SOURCE-CONFIRMED | `AttemptLimiter` is never pruned, so it grows with every new peer. (Its IPv6 key is now the /64.) | Prune periodically. |
 | O15 | Low | DEMONSTRATED | `current_handle_claim` gives different answers depending on input order when claims equivocate. | Scan for the maximum verified `claim_seq` first. |
 | O16 | Low (RFC gap) | DEMONSTRATED | Whole-script confusable handles (for example Cyrillic `аррӏе.com`) are shown as verified. | Add a UTS #39 skeleton check against ASCII, and amend RFC 002 §2.5.6. |
 | O17 | Low | SOURCE-CONFIRMED | The device seed and the HPKE private key are `Clone` and never zeroized. | Use `Zeroizing` or `ZeroizeOnDrop`, make the types non-`Clone`, and share them through `Arc`. |
@@ -238,6 +259,19 @@ Ordered by suggested fix priority. Each line is shaped as a ready-to-file issue.
 - Live Post, React and Crystallize have no capability check. This needs RFC 005's member-default grants decided first.
 - `used_order.remove(0)` is O(n); use a `VecDeque`.
 - The exporter context differs from RFC 9266 `tls-exporter`. Record that in RFC 003 §2.3.
+
+---
+
+## Review of the fixes
+
+A second reviewer (a fresh agent of the same model family, so a weaker check than a different one) read the first version of this PR and requested changes. Two reviewers from other model families were tried first and could not run. It found four blocking defects, all fixed above:
+
+1. **S2 was open for HTTP/2.** An idle HTTP/2 connection was still held after 20 s.
+2. **S1 refused valid clients.** The first cap (8 KiB) was smaller than a member `Hello` with 200 Spaces, or a hybrid one with 100.
+3. **S10 still failed open.** Packages were deduplicated by name, so a GPL second version of a permissive crate passed in 14 of 30 runs.
+4. **The test-coverage claim was false.** S2, S3 and S11 had no tests.
+
+Fixing those turned up two more of the same kind, also fixed: writes had no deadline (S2), and a WebSocket gave its slots back at the HTTP/1 upgrade (S2).
 
 ---
 

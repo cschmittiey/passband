@@ -2461,3 +2461,125 @@ async fn a_record_in_the_stream_does_not_break_delta_sync(pool: PgPool) {
     .expect("a delta after the record works");
     assert!(matches!(directive, SyncDirective::Deltas { .. }));
 }
+
+/// Appends a label event, which has no `Frame`. Written directly because only
+/// its position in the stream matters here.
+async fn append_label_row(pool: &PgPool, target: NodeId, digest: u8) {
+    sqlx::query("UPDATE spaces SET current_seq = current_seq + 1 WHERE space_id = $1")
+        .bind(SPACE.0.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO space_events
+            (space_id, seq, event_kind, payload_cbor, label_digest, label_target_node, admitted_at_ms)
+         SELECT space_id, current_seq, 5, $2, $3, $4, 0 FROM spaces WHERE space_id = $1",
+    )
+    .bind(SPACE.0.as_slice())
+    .bind([0xa0_u8].as_slice())
+    .bind([digest; 32].as_slice())
+    .bind(target.0.as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The live reader delivers a record, steps over a label, and carries on: neither
+/// may park the Space or re-deliver anything.
+#[sqlx::test(migrations = false)]
+async fn live_fan_out_delivers_records_and_steps_over_labels(pool: PgPool) {
+    use passband_hub::fanout::{Delivery, Fanout};
+    use passband_hub::writer::SpaceWriter;
+
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    post_root(&store, SPACE, &root, topic(1), "general").await;
+    let start = store.space_cursor(SPACE).await.unwrap();
+    let fanout = Fanout::default();
+    let mut live = fanout.subscribe_member(SPACE);
+    let writer = SpaceWriter::spawn(std::sync::Arc::new(store.clone()), fanout, SPACE, start);
+
+    let grant = capability_grant(AUTHOR, &key(), STRANGER, SPACE, &[Capability::Post]);
+    store
+        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant })
+        .await
+        .unwrap();
+    append_label_row(&pool, node_id(&root.envelope), 1).await;
+    writer.committed();
+    let mut next = async || {
+        let delivery = tokio::time::timeout(std::time::Duration::from_secs(5), live.recv())
+            .await
+            .expect("the live reader is parked")
+            .expect("the stream is open");
+        match delivery {
+            Delivery::Durable { cursor, frame } => (cursor.seq, *frame),
+            other => panic!("unexpected delivery {other:?}"),
+        }
+    };
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 1);
+    assert!(matches!(frame, Frame::Record(_)), "{frame:?}");
+
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the label");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+    writer.committed();
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 3, "the label kept its position");
+    assert!(matches!(frame, Frame::Node(_)), "{frame:?}");
+
+    // A returning client that ends on the label is caught up, not stuck.
+    let end = StreamCursor::new(start.epoch, start.seq + 2);
+    append_label_row(&pool, node_id(&root.envelope), 2).await;
+    let current = store.space_cursor(SPACE).await.unwrap();
+    match plan_sync(&store, SPACE, end, 5_000).await.unwrap() {
+        SyncDirective::Deltas {
+            frames,
+            current: reached,
+        } => {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(reached, current);
+        },
+        other => panic!("expected deltas, got {other:?}"),
+    }
+
+    // The same label ahead of a frame in one read is stepped over too.
+    let last = message(SPACE, 2, vec![node_id(&reply.envelope)], "after both");
+    submit_post(&store, SPACE, &last).await.unwrap();
+    writer.committed();
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 5);
+    assert!(matches!(frame, Frame::Node(_)), "{frame:?}");
+}
+
+/// Skipping labels must not hide a lost event: a real hole in the log is refused.
+#[sqlx::test(migrations = false)]
+async fn a_missing_event_is_refused_rather_than_skipped(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    post_root(&store, SPACE, &root, topic(1), "general").await;
+    let from = StreamCursor::new(store.space_cursor(SPACE).await.unwrap().epoch, 0);
+    let lose_one = "UPDATE spaces SET current_seq = current_seq + 1 WHERE space_id = $1";
+    sqlx::query(lose_one)
+        .bind(SPACE.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        plan_sync(&store, SPACE, from, 5_000).await.is_err(),
+        "a hole at the end of the range"
+    );
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the hole");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+    assert!(
+        plan_sync(&store, SPACE, from, 5_000).await.is_err(),
+        "a hole in the middle of the range"
+    );
+}

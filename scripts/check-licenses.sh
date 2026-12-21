@@ -2,9 +2,9 @@
 # check-licenses.sh — enforce the Passband license boundary.
 #
 # Boundary (AGENTS.md rule 7, rfcs/000-overview.md §5):
-#   AGPL-3.0-only : crates/passband-hub, apps/*, browser/wasm
+#   AGPL-3.0-only : crates/passband-hub, apps/*
 #   Apache-2.0 OR MIT : everything else under crates/ (proto, dag, crypto, core,
-#                       conformance, sdk-lens, sdk-handler, mcp, ...) and browser/core
+#                       conformance, sdk-lens, sdk-handler, mcp, ...) and browser/*
 #
 # The check reads the resolved dependency graph from `cargo metadata` (see
 # check-licenses.py), not manifest text: it verifies every member's declared

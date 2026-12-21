@@ -59,10 +59,11 @@ pub const MAX_FRAMES_PER_BATCH: usize = 4096;
 
 /// Largest encoded batch the Hub reads *before* a session is admitted.
 ///
-/// A `Hello` is one small frame, so a pre-admission batch has no reason to be
-/// large, and refusing an oversized one before decompressing it is what keeps
-/// unauthenticated peers from spending Hub memory or CPU.
-pub const MAX_PRE_ADMISSION_BATCH_BYTES: usize = 8 * 1024;
+/// It bounds the decompressed size too, so an unauthenticated peer cannot spend
+/// Hub memory on a large body. It has to fit the largest `Hello` this Hub would
+/// admit, which is about 15 KiB: [`crate::fanout::MAX_MEMBER_SPACES`] cursors plus
+/// a hybrid ML-DSA-65 certificate and signature.
+pub const MAX_PRE_ADMISSION_BATCH_BYTES: usize = 32 * 1024;
 
 /// Target upper bound for one outbound batch, in encoded frame bytes.
 ///
@@ -714,9 +715,9 @@ fn decode_batch_limited(
 /// [`MAX_OUTBOUND_BATCH_BYTES`] of encoded frame bytes and none holding more
 /// than [`MAX_FRAMES_PER_BATCH`] frames.
 ///
-/// A session-level frame never shares a compressed batch with a durable one
-/// (RFC 003 §2.2), so the split is also where a `HelloAck` stays alone. Both
-/// limits matter to the receiver: the client's own `decode_batch` enforces them,
+/// A session-level frame or an authority record (a capability grant) never shares
+/// a compressed batch with other people's content (RFC 003 §2.2), so the split is
+/// also where those stay alone. Both limits matter to the receiver: the client's own `decode_batch` enforces them,
 /// and a batch over [`passband_proto::MAX_FRAME_BYTES`] would be refused there
 /// outright.
 #[must_use]
@@ -724,19 +725,22 @@ pub fn encode_batches(frames: &[Outgoing]) -> Vec<Vec<u8>> {
     if frames.is_empty() {
         return Vec::new();
     }
+    // RFC 003 §2.2: a compressed length must not depend on both a secret and
+    // attacker-influenced text.
+    let alone = |outgoing: &Outgoing| {
+        (outgoing.space.is_none() && outgoing.cursor.is_none())
+            || matches!(*outgoing.frame, Frame::Record(_))
+    };
     let mut batches = Vec::new();
     let mut start = 0;
     let mut bytes = 0;
     for (index, outgoing) in frames.iter().enumerate() {
         let frame_len = passband_proto::frame_encode(&outgoing.frame).len() + 4;
-        let session_level = outgoing.space.is_none() && outgoing.cursor.is_none();
-        // A session-level frame goes out on its own, and ends whatever batch
-        // preceded it: it may carry a secret (LiveKit token, HelloAck).
         let flush_before = index > start
-            && (session_level
+            && (alone(outgoing)
+                || alone(&frames[start])
                 || bytes + frame_len > MAX_OUTBOUND_BATCH_BYTES
-                || index - start >= MAX_FRAMES_PER_BATCH
-                || frames[start].space.is_none() && frames[start].cursor.is_none());
+                || index - start >= MAX_FRAMES_PER_BATCH);
         if flush_before {
             batches.push(encode_batch(&frames[start..index]));
             start = index;
@@ -940,7 +944,7 @@ mod tests {
     /// prefix, before zstd decompresses anything.
     #[test]
     fn a_pre_admission_batch_above_the_cap_is_refused() {
-        let big = encode_batch(&[outgoing(16 * 1024)]);
+        let big = encode_batch(&[outgoing(MAX_PRE_ADMISSION_BATCH_BYTES)]);
         assert!(
             decode_batch_capped(&big, MAX_PRE_ADMISSION_BATCH_BYTES).is_err(),
             "a hello batch larger than the cap must not be decoded"
@@ -953,6 +957,59 @@ mod tests {
         assert!(
             decode_batch_capped(&hello, MAX_PRE_ADMISSION_BATCH_BYTES).is_ok(),
             "a real hello is far below the cap"
+        );
+    }
+
+    /// The largest `Hello` the Hub would admit has to fit under the cap, or a
+    /// post-quantum device with many Spaces could never connect.
+    #[test]
+    fn the_largest_admissible_hello_fits_the_pre_admission_cap() {
+        use passband_proto::{DeviceCert, Hello, PrincipalId, Signature};
+
+        // Hash output, so zstd cannot shrink it: the plain size is what counts.
+        let noise = |seed: u64, len: usize| {
+            let mut out = vec![0u8; len];
+            blake3::Hasher::new()
+                .update(&seed.to_be_bytes())
+                .finalize_xof()
+                .fill(&mut out);
+            out
+        };
+        let hello = Hello::Authenticated {
+            space_cursors: (0..crate::fanout::MAX_MEMBER_SPACES as u64)
+                .map(|i| {
+                    (
+                        SpaceId(noise(i, 32).try_into().unwrap()),
+                        WireCursor {
+                            epoch: u64::MAX - i,
+                            seq: u64::MAX - i,
+                        },
+                    )
+                })
+                .collect(),
+            device_cert: Box::new(DeviceCert {
+                principal: PrincipalId([2; 32]),
+                device_seq: u32::MAX,
+                device_ed25519: <[u8; 32]>::try_from(noise(1_000, 32)).unwrap().into(),
+                device_ml_dsa_65: Some(
+                    passband_proto::MlDsa65PublicKey::new(noise(1_001, 1952)).unwrap(),
+                ),
+                expires_at_ms: i64::MAX,
+            }),
+            hub_nonce: noise(1_002, 32).try_into().unwrap(),
+            possession_signature: Signature::Hybrid {
+                ed25519: noise(1_003, 64).try_into().unwrap(),
+                ml_dsa_65: noise(1_004, 3309),
+            },
+            tls_exporter: Some(noise(1_005, 32)),
+        };
+        let batch = encode_batch(&[Outgoing::session(Frame::Hello(hello))]);
+        assert!(batch.len() > 8 * 1024, "the test must exercise the bound");
+        assert_eq!(
+            decode_batch_capped(&batch, MAX_PRE_ADMISSION_BATCH_BYTES)
+                .expect("the largest admissible Hello decodes")
+                .len(),
+            1
         );
     }
 
@@ -993,6 +1050,29 @@ mod tests {
         }));
         let framed = encode_batches(&[ack, bulk[0].clone(), bulk[1].clone()]);
         assert_eq!(framed.len(), 2, "the session frame goes out alone");
+        let mut record = bulk[0].clone();
+        record.frame = Box::new(Frame::Record(
+            passband_proto::SignedRecord::CapabilityGrant {
+                grant: passband_proto::CapabilityGrant {
+                    grant_id: passband_proto::GrantId::from_bytes([0; 32]),
+                    subject: passband_proto::PrincipalId([2; 32]),
+                    scope: passband_proto::CapabilityScope::Space {
+                        id: SpaceId([1; 32]),
+                    },
+                    capabilities: [passband_proto::Capability::Post].into_iter().collect(),
+                    issued_by: passband_proto::PrincipalId([3; 32]),
+                    issuer_device_seq: 0,
+                    issued_at_ms: 0,
+                    expires_at_ms: None,
+                    signature: passband_proto::Signature::Ed25519([0; 64]),
+                },
+            },
+        ));
+        assert_eq!(
+            encode_batches(&[bulk[0].clone(), record, bulk[1].clone()]).len(),
+            3,
+            "an authority record never shares a compressed batch with content"
+        );
         assert!(
             matches!(
                 decode_batch(&framed[0]).unwrap().as_slice(),

@@ -19,6 +19,7 @@ Usage: python3 scripts/test-check-licenses.py
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -209,6 +210,56 @@ class CopyleftDependencies(unittest.TestCase):
                 with_mid=True,
             )
         )
+
+    def test_gpl_second_version_of_a_permissive_dependency_fails(self) -> None:
+        # Two versions of one name, one MIT and one GPL. Deduplicating by name
+        # checked whichever came first, so the result depended on hash order: run
+        # it under several seeds.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for directory, version, license_expr in [
+                ("old", "0.1.0", "MIT"),
+                ("new", "0.2.0", "GPL-3.0-only"),
+            ]:
+                manifest = pkg("quietlib", license_expr).replace("0.1.0", version)
+                write_manifest(base / "vendor" / directory / "Cargo.toml", manifest)
+                write_manifest(base / "vendor" / directory / "src" / "lib.rs", "")
+            root = base / "ws"
+            deps = (
+                "\n[dependencies]\n"
+                'first = { package = "quietlib", path = "../../../vendor/old" }\n'
+                'second = { package = "quietlib", path = "../../../vendor/new" }\n'
+            )
+            workspace(root, {"crates/client": pkg("client", "Apache-2.0 OR MIT", deps)})
+            for seed in range(8):
+                with self.subTest(seed=seed):
+                    result = subprocess.run(
+                        [sys.executable, str(SCRIPT), str(root)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        env={**os.environ, "PYTHONHASHSEED": str(seed)},
+                    )
+                    self.assert_flags_quietlib(result)
+
+    def test_workspace_declared_only_by_a_sub_table_is_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace(root, {"crates/good": pkg("good", "Apache-2.0 OR MIT")})
+            write_manifest(
+                root / "nested" / "Cargo.toml",
+                pkg("nested", "GPL-3.0-only", "\n[workspace.package]\nedition = \"2024\"\n"),
+            )
+            write_manifest(root / "nested" / "src" / "lib.rs", "")
+            subprocess.run(
+                ["cargo", "generate-lockfile", "--offline"],
+                cwd=root / "nested",
+                capture_output=True,
+                check=False,
+            )
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("nested", result.stderr)
 
     def test_permissive_dependency_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

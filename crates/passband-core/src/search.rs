@@ -153,16 +153,22 @@ pub(crate) fn query(
 ///
 /// The snippet is documented as `<b>`-marked markup, and the body it comes from
 /// is attacker-authored. Inserting raw body text next to the highlight tags is
-/// therefore stored XSS in the first shell that renders it as HTML. Sentinels
-/// cannot occur in the body's HTML-escaped form (which leaves `<` and `>` as
-/// entities), so escaping first and expanding the markers afterwards keeps the
-/// highlighting and removes the injection.
+/// therefore stored XSS in the first shell that renders it as HTML.
+///
+/// A body may contain the sentinel characters itself. The worst that does is
+/// highlight the wrong words, because the tags are kept balanced here.
 fn highlight_escaped(snippet: &str) -> String {
     let mut out = String::with_capacity(snippet.len() + 16);
+    let mut open = false;
     for ch in snippet.chars() {
         match ch {
-            '\u{2}' => out.push_str("<b>"),
-            '\u{3}' => out.push_str("</b>"),
+            '\u{2}' | '\u{3}' => {
+                let start = ch == '\u{2}';
+                if start != open {
+                    out.push_str(if start { "<b>" } else { "</b>" });
+                    open = start;
+                }
+            },
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -170,6 +176,9 @@ fn highlight_escaped(snippet: &str) -> String {
             '\'' => out.push_str("&#39;"),
             other => out.push(other),
         }
+    }
+    if open {
+        out.push_str("</b>");
     }
     out
 }

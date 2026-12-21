@@ -37,8 +37,6 @@ READER_FUNCTIONS = {
 READER_METHODS = {"list_board_posts", "get_thread", "search", "free"}
 REQUIRED_FUNCTIONS = {"install_opfs", "open_space"}
 REQUIRED_METHODS = {"list_board_posts", "get_thread", "search"}
-# wasm-bindgen boilerplate that is always present.
-INIT_EXPORTS = {"initSync", "__wbg_init", "InitInput", "InitOutput", "SyncInitInput"}
 TEST_HOOKS = {
     "test_journal_mode",
     "test_ingest_fixture",
@@ -59,11 +57,12 @@ CLASS_RE = re.compile(r"^export class ([A-Za-z0-9_]+)")
 MEMBER_MODIFIERS = r"(?:static\s+|async\s+|get\s+|set\s+|readonly\s+)*"
 METHOD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*\(")
 FIELD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*[:?]")
-# `export const`, `export let`, `export function`, `export class`, `export type`,
-# `export interface`, `export enum` — anything exported that is not wasm-bindgen's
-# init boilerplate.
-TOPLEVEL_RE = re.compile(
-    r"^export\s+(?:declare\s+)?(?:abstract\s+)?(?:const|let|var|function|class|type|interface|enum)\s+([A-Za-z0-9_]+)"
+# Every other export has to be one of these exact declarations. Matching what is
+# allowed, rather than listing the forms that are not, means a spelling nobody
+# thought of (`export let`, `export { x }`, `export declare ...`) fails.
+INIT_RE = re.compile(
+    r"^export (?:type|interface) (InitInput|InitOutput|SyncInitInput)\b"
+    r"|^export default function __wbg_init\b"
 )
 
 
@@ -144,12 +143,11 @@ def main() -> int:
     if leaked_hooks:
         failures += fail(f"test hooks leaked into the default reader: {sorted(leaked_hooks)}")
 
-    # Any stray export type (other than wasm-bindgen's init types) is a surface
-    # change worth failing on.
     for line in reader.read_text().splitlines():
-        m = re.match(r"^export (?:type|interface|const|enum) ([A-Za-z0-9_]+)", line)
-        if m and m.group(1) not in INIT_EXPORTS:
-            failures += fail(f"unexpected reader export: {m.group(0)}")
+        if not line.lstrip().startswith("export"):
+            continue
+        if not any(r.match(line) for r in (FUNCTION_RE, CLASS_RE, INIT_RE)):
+            failures += fail(f"unexpected reader export: {line.strip()}")
 
     # Textual guard on the generated JS too: no `test_*` binding anywhere.
     js = reader_dir / "passband_browser.js"

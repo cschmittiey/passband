@@ -530,6 +530,15 @@ fn a_non_ascii_plan_digest_is_refused_without_panicking() {
     assert!(err, "a non-ASCII digest is an error: {out}");
     assert!(out["error"].as_str().expect("msg").contains("plan_digest"));
     assert!(server.transport().sent.borrow().is_empty());
+    // `from_str_radix` takes a sign, so `+f` would read as one byte.
+    let (out, err) = tool(
+        &mut server,
+        "approve_proposal",
+        &json!({"space_id": SPACE.to_hex(), "proposal_id": proposal, "decision": "approve",
+                "plan_digest": "+f".repeat(32)}),
+    );
+    assert!(err, "a signed digit is not hex: {out}");
+    assert!(out["error"].as_str().expect("msg").contains("plan_digest"));
     // The server is still alive and answers a following request.
     let (pong, perr) = tool(&mut server, "list_spaces", &json!({}));
     assert!(!perr, "the server survives: {pong}");

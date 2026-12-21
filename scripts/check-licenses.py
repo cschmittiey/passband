@@ -2,8 +2,8 @@
 """Enforce the Passband license boundary from real dependency metadata.
 
 Boundary (AGENTS.md rule 7, `rfcs/000-overview.md` §5):
-  * `crates/passband-hub`, `apps/*`, and `browser/wasm` + `apps/web` are AGPL-3.0-only.
-  * Everything else under `crates/` (and `browser/core`) is Apache-2.0 OR MIT.
+  * `crates/passband-hub` and `apps/*` are AGPL-3.0-only.
+  * Everything else (`crates/*`, `browser/*`) is Apache-2.0 OR MIT.
 
 The old shell script matched copyleft *names* in `crates/*/Cargo.toml` text. It
 never read a dependency's declared license, never followed the resolve graph, and
@@ -172,7 +172,8 @@ def license_ok(expr: str) -> tuple[bool, str]:
 
 
 def discover_workspaces(root: Path) -> list[Path]:
-    """Workspace roots: every directory with a Cargo.toml containing [workspace]."""
+    """Every directory whose Cargo.toml declares a workspace, in any spelling:
+    `[workspace]`, or only a sub-table such as `[workspace.package]`."""
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
@@ -183,7 +184,7 @@ def discover_workspaces(root: Path) -> list[Path]:
         if "Cargo.toml" not in filenames:
             continue
         text = (Path(dirpath) / "Cargo.toml").read_text(errors="replace")
-        if re.search(r"^\s*\[workspace\]", text, re.M):
+        if re.search(r"^\s*\[\s*workspace\s*[\].]", text, re.M):
             found.append(Path(dirpath))
     return sorted(found)
 
@@ -268,13 +269,11 @@ def main() -> int:
 
             # Every package in a dual-licensed member's closure must carry a
             # permissive option and must not be an AGPL workspace crate.
-            seen_names: dict[str, str] = {}
-            for pkg_id in closure(member_id):
+            # By package id, never by name: two versions of one crate can carry
+            # different licenses.
+            for pkg_id in sorted(closure(member_id)):
                 pkg = packages[pkg_id]
                 name = pkg["name"]
-                if name in seen_names:
-                    continue
-                seen_names[name] = pkg_id
                 if name == "passband-hub" or (
                     pkg_id in members
                     and (pkg.get("license") or "") == AGPL

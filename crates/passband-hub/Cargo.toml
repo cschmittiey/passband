@@ -71,7 +71,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 # The REQ-CRY-02 downgrade test needs a client that can *offer* TLS 1.2.
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "net", "time", "io-util"] }
+tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "net", "time", "io-util", "test-util"] }
 tokio-tungstenite = "0.29"
 # The end-to-end WebTransport test needs a client that can pin a self-signed
 # certificate (`dangerous-configuration`) and a server identity to hand it

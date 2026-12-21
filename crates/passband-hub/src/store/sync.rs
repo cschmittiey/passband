@@ -102,7 +102,16 @@ impl HubStore {
         .fetch_all(&self.pool)
         .await?;
         let mut frames = Vec::with_capacity(rows.len());
+        let mut previous = after_seq;
         for (seq, kind, event, envelope, payload) in rows {
+            // Checked here, on the rows themselves: a skipped label leaves a hole
+            // in the returned frames, so a caller can no longer tell it from a
+            // lost event.
+            let seq = read_seq(seq)?;
+            if seq != previous + 1 {
+                return Err(StoreError::InvalidRow("gap in the Space event stream"));
+            }
+            previous = seq;
             // A signed Space's stream also carries authority records (kind 4)
             // and label records (kind 5). A record is delivered as
             // `Frame::Record`: RFC 002 §2.5.4 requires a revocation to sit on the
@@ -135,7 +144,10 @@ impl HubStore {
             } else {
                 return Err(StoreError::InvalidRow("MLS event in a signed Space"));
             };
-            frames.push((read_seq(seq)?, frame));
+            frames.push((seq, frame));
+        }
+        if previous < to_seq {
+            return Err(StoreError::InvalidRow("gap in the Space event stream"));
         }
         Ok(frames)
     }

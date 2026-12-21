@@ -56,12 +56,9 @@ pub async fn plan_sync(
             let frames = store
                 .frames_between(space, from_exclusive, to_inclusive)
                 .await?;
-            // Authority records and labels in the range carry no `Frame` (see
-            // `frames_between`), so the returned seqs are strictly increasing
-            // within `(from_exclusive, to_inclusive]` rather than fully
-            // contiguous. What must hold is order, not count: a seq outside the
-            // range or moving backwards means the log is not what this read
-            // assumed.
+            // `frames_between` refuses a gap in the log itself. A label in the
+            // range has no `Frame`, so what comes back is increasing rather than
+            // contiguous.
             let mut previous = from_exclusive;
             for (seq, _) in &frames {
                 if *seq <= previous || *seq > to_inclusive {

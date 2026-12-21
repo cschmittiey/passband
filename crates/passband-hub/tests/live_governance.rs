@@ -1844,6 +1844,17 @@ async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) 
     );
     assert_eq!(counts(&pool).await, before, "no refused node was written");
 
+    // A target the Space does not hold yet: admitting it would skip the author
+    // check for good once the target arrives.
+    let absent = NodeId([0x66; 32]);
+    let early = signed_node(&stranger, SPACE, Some(absent), NOW - 1_000, 904, &edit);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(early))
+            .await,
+        refused(RefusalCode::UnknownNode { node_id: absent }),
+    );
+    assert_eq!(counts(&pool).await, before);
+
     // The author's own Edit still passes the rule (whatever Layer 2 then says
     // about placement, it is not refused for authorship).
     let own_edit = signed_node(&steward, SPACE, Some(target), NOW - 1_000, 903, &edit);

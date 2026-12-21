@@ -215,3 +215,31 @@ fn a_search_snippet_escapes_attacker_html_and_keeps_its_highlight_tags() {
         "no other markup is emitted: {snippet}"
     );
 }
+
+/// A body may contain the highlight sentinels itself. The markup stays balanced,
+/// so it cannot leak formatting into the rest of a page.
+#[test]
+fn a_body_with_highlight_sentinels_cannot_unbalance_the_markup() {
+    for (nonce, body) in [
+        "\u{2}\u{2} amber",
+        "amber \u{3}\u{3}",
+        "\u{3}amber\u{2}",
+        "amber \u{2} open",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cache = cache_with(SpaceVisibility::PublicSigned);
+        let nonce = u8::try_from(nonce).unwrap();
+        cache
+            .ingest_node(&node(vec![], NodeKind::Message, nonce, body, 1_000))
+            .expect("ingest");
+        let hits = cache.search(SPACE, "amber", 10).expect("search");
+        let mut open = false;
+        for tag in hits[0].snippet.split('<').skip(1) {
+            assert_eq!(tag.starts_with("/b>"), open, "{}", hits[0].snippet);
+            open = !open;
+        }
+        assert!(!open, "every highlight is closed: {}", hits[0].snippet);
+    }
+}

@@ -66,6 +66,33 @@ class ReadOnlySurfaceGate(unittest.TestCase):
         self.assertEqual(result.returncode, 1, "a static method must be caught")
         self.assertIn("ingest_wire_batch", result.stderr)
 
+    def test_any_other_export_form_fails(self) -> None:
+        for line in [
+            "export let journal: any;",
+            "export var journal: any;",
+            "export const journal: any;",
+            "export declare function journal(): void;",
+            "export abstract class journal {}",
+            "export async function journal(): Promise<void>;",
+            "export enum journal {}",
+            "export { journal };",
+            'export * from "./journal";',
+        ]:
+            with self.subTest(line=line):
+                result = run_checker(BASE_DTS + line + "\n")
+                self.assertEqual(result.returncode, 1, line)
+                self.assertIn("journal", result.stderr)
+
+    def test_init_types_pass(self) -> None:
+        result = run_checker(
+            BASE_DTS
+            + "export type InitInput = string;\n"
+            + "export interface InitOutput {\n  readonly memory: WebAssembly.Memory;\n}\n"
+            + "export type SyncInitInput = BufferSource;\n"
+            + "export function initSync(module: SyncInitInput): InitOutput;\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_getter_on_reader_fails(self) -> None:
         dts = BASE_DTS.replace(
             "  free(): void;", "  free(): void;\n  get raw_connection_path(): string;"
