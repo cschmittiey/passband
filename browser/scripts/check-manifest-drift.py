@@ -1204,7 +1204,7 @@ def main() -> int:
     for package, version in [
         ("rusqlite", "0.42.0"),
         ("sqlite-wasm-rs", "0.6.3"),
-        ("sqlite-wasm-vfs", "0.3.0"),
+        ("sqlite-wasm-vfs", "0.3.1"),
         ("wasm-bindgen", "0.2.130"),
     ]:
         block = f'name = "{package}"\nversion = "{version}"'
