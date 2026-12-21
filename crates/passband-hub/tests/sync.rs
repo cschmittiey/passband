@@ -28,8 +28,8 @@ use passband_hub::sync::{
     plan_sync,
 };
 use passband_proto::{
-    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SpaceId,
-    SpaceVisibility, WireNode, canonical_cbor, node_id,
+    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SignedRecord,
+    SpaceId, SpaceVisibility, WireNode, canonical_cbor, node_id,
 };
 use sqlx::PgPool;
 
@@ -2375,5 +2375,211 @@ async fn a_frontier_sync_settles_a_skipped_unknown_node_op(pool: PgPool) {
         cold.cache().unapplied_op_count(SPACE).expect("count"),
         0,
         "nothing stays waiting after the converged frontier sync"
+    );
+}
+
+/// A `Record` event in the stream is delivered in order as `Frame::Record`
+/// (RFC 002 §2.5.4, §2.5.8), and does not take delta sync or live fan-out down
+/// with it.
+///
+/// Before this, `frames_between` refused kind 4/5 with `InvalidRow`: one grant
+/// or delegation revoke made `plan_sync` fail and parked the Space's ordered
+/// reader on the same failing range forever.
+// r[verify req-syn-02]
+#[sqlx::test(migrations = false)]
+async fn a_record_in_the_stream_does_not_break_delta_sync(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    let _create = post_root(&store, SPACE, &root, topic(1), "general").await;
+
+    // A capability grant lands in the Space stream as a Record event.
+    let grant = capability_grant(
+        AUTHOR,
+        &key(),
+        STRANGER,
+        SPACE,
+        &[passband_proto::Capability::Post],
+    );
+    let record = SignedRecord::CapabilityGrant { grant };
+    store
+        .append_record(SPACE, &record)
+        .await
+        .expect("the grant appends");
+
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the grant");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+
+    let current = store.space_cursor(SPACE).await.unwrap();
+    assert!(current.seq >= 4, "root, topic, grant, reply");
+
+    // The delta from seq 0 reaches the reply and reports the full cursor.
+    let directive = plan_sync(&store, SPACE, StreamCursor::new(current.epoch, 0), 5_000)
+        .await
+        .expect("a record in the range must not fail the plan");
+    let SyncDirective::Deltas {
+        frames,
+        current: reached,
+    } = directive
+    else {
+        panic!("expected deltas");
+    };
+    assert!(
+        matches!(frames.last(), Some(Frame::Node(w)) if node_id(&w.envelope) == node_id(&reply.envelope))
+    );
+    assert_eq!(reached, current);
+    // The grant travels on the stream, between the topic and the reply, so a
+    // client sees authority changes in the order the Hub admitted them.
+    let positions: Vec<&str> = frames
+        .iter()
+        .map(|frame| match frame {
+            Frame::Node(_) => "node",
+            Frame::NamingOp(_) => "naming",
+            Frame::Record(_) => "record",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(positions, ["node", "naming", "record", "node"]);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Record(r) if *r == record)),
+        "the delivered record is the exact signed record"
+    );
+
+    // And a delta that *starts* after the grant still works.
+    let directive = plan_sync(
+        &store,
+        SPACE,
+        StreamCursor::new(current.epoch, current.seq - 1),
+        5_000,
+    )
+    .await
+    .expect("a delta after the record works");
+    assert!(matches!(directive, SyncDirective::Deltas { .. }));
+}
+
+/// Appends a label event, which has no `Frame`. Written directly because only
+/// its position in the stream matters here.
+async fn append_label_row(pool: &PgPool, target: NodeId, digest: u8) {
+    sqlx::query("UPDATE spaces SET current_seq = current_seq + 1 WHERE space_id = $1")
+        .bind(SPACE.0.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO space_events
+            (space_id, seq, event_kind, payload_cbor, label_digest, label_target_node, admitted_at_ms)
+         SELECT space_id, current_seq, 5, $2, $3, $4, 0 FROM spaces WHERE space_id = $1",
+    )
+    .bind(SPACE.0.as_slice())
+    .bind([0xa0_u8].as_slice())
+    .bind([digest; 32].as_slice())
+    .bind(target.0.as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The live reader delivers a record, steps over a label, and carries on: neither
+/// may park the Space or re-deliver anything.
+#[sqlx::test(migrations = false)]
+async fn live_fan_out_delivers_records_and_steps_over_labels(pool: PgPool) {
+    use passband_hub::fanout::{Delivery, Fanout};
+    use passband_hub::writer::SpaceWriter;
+
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    post_root(&store, SPACE, &root, topic(1), "general").await;
+    let start = store.space_cursor(SPACE).await.unwrap();
+    let fanout = Fanout::default();
+    let mut live = fanout.subscribe_member(SPACE);
+    let writer = SpaceWriter::spawn(std::sync::Arc::new(store.clone()), fanout, SPACE, start);
+
+    let grant = capability_grant(AUTHOR, &key(), STRANGER, SPACE, &[Capability::Post]);
+    store
+        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant })
+        .await
+        .unwrap();
+    append_label_row(&pool, node_id(&root.envelope), 1).await;
+    writer.committed();
+    let mut next = async || {
+        let delivery = tokio::time::timeout(std::time::Duration::from_secs(5), live.recv())
+            .await
+            .expect("the live reader is parked")
+            .expect("the stream is open");
+        match delivery {
+            Delivery::Durable { cursor, frame } => (cursor.seq, *frame),
+            other => panic!("unexpected delivery {other:?}"),
+        }
+    };
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 1);
+    assert!(matches!(frame, Frame::Record(_)), "{frame:?}");
+
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the label");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+    writer.committed();
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 3, "the label kept its position");
+    assert!(matches!(frame, Frame::Node(_)), "{frame:?}");
+
+    // A returning client that ends on the label is caught up, not stuck.
+    let end = StreamCursor::new(start.epoch, start.seq + 2);
+    append_label_row(&pool, node_id(&root.envelope), 2).await;
+    let current = store.space_cursor(SPACE).await.unwrap();
+    match plan_sync(&store, SPACE, end, 5_000).await.unwrap() {
+        SyncDirective::Deltas {
+            frames,
+            current: reached,
+        } => {
+            assert_eq!(frames.len(), 1);
+            assert_eq!(reached, current);
+        },
+        other => panic!("expected deltas, got {other:?}"),
+    }
+
+    // The same label ahead of a frame in one read is stepped over too.
+    let last = message(SPACE, 2, vec![node_id(&reply.envelope)], "after both");
+    submit_post(&store, SPACE, &last).await.unwrap();
+    writer.committed();
+    let (seq, frame) = next().await;
+    assert_eq!(seq, start.seq + 5);
+    assert!(matches!(frame, Frame::Node(_)), "{frame:?}");
+}
+
+/// Skipping labels must not hide a lost event: a real hole in the log is refused.
+#[sqlx::test(migrations = false)]
+async fn a_missing_event_is_refused_rather_than_skipped(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 77)
+        .await
+        .unwrap();
+    let root = message(SPACE, 0, vec![], "root");
+    post_root(&store, SPACE, &root, topic(1), "general").await;
+    let from = StreamCursor::new(store.space_cursor(SPACE).await.unwrap().epoch, 0);
+    let lose_one = "UPDATE spaces SET current_seq = current_seq + 1 WHERE space_id = $1";
+    sqlx::query(lose_one)
+        .bind(SPACE.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        plan_sync(&store, SPACE, from, 5_000).await.is_err(),
+        "a hole at the end of the range"
+    );
+    let reply = message(SPACE, 1, vec![node_id(&root.envelope)], "after the hole");
+    submit_post(&store, SPACE, &reply).await.unwrap();
+    assert!(
+        plan_sync(&store, SPACE, from, 5_000).await.is_err(),
+        "a hole in the middle of the range"
     );
 }

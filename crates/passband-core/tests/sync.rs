@@ -137,6 +137,48 @@ fn replaying_the_same_log_twice_changes_nothing() {
     );
 }
 
+/// A `Record` in a Hub download stream is valid input (RFC 002 §2.5.4 puts
+/// grants and revocations on the ordered stream), and this cache, which has no
+/// record store, accepts it without writing anything. Refusing it as corrupt
+/// made one grant in a Space fail every client's sync of that Space.
+#[test]
+// r[verify req-syn-02]
+fn a_record_in_the_download_stream_is_accepted_and_not_ingested() {
+    use passband_proto::{DelegationId, DelegationRevoke, PrincipalId, Signature, SignedRecord};
+
+    let frames = stream();
+    let split = 6;
+    let mut with_record = FrameLog::new(SPACE);
+    let mut without = FrameLog::new(SPACE);
+    for (i, frame) in frames.iter().enumerate() {
+        if i == split {
+            with_record.push(Frame::Record(SignedRecord::DelegationRevoke {
+                revoke: DelegationRevoke {
+                    cert_id: DelegationId([0x5A; 32]),
+                    delegator: PrincipalId([0x5B; 32]),
+                    delegator_device_seq: 1,
+                    revoked_at_ms: 1_500,
+                    signature: Signature::Ed25519([0; 64]),
+                },
+            }));
+        }
+        with_record.push(frame.clone());
+        without.push(frame.clone());
+    }
+    let mut a = cache();
+    let mut b = cache();
+    let with = apply_log(&mut a, &with_record).expect("a record must not fail the sync");
+    let plain = apply_log(&mut b, &without).expect("baseline");
+    assert_eq!(with.nodes, plain.nodes);
+    assert_eq!(with.naming_ops, plain.naming_ops);
+    assert_eq!(
+        a.linear_stream(SPACE).expect("a"),
+        b.linear_stream(SPACE).expect("b"),
+        "the record changed nothing the cache stores"
+    );
+    assert_eq!(a.layer2(SPACE).expect("a"), b.layer2(SPACE).expect("b"));
+}
+
 /// #134-5 review round 5 item 1: the reviewer's same-slug repro through the
 /// real sync path. Create G with slug `g`; Rename G -> `g` (accepted,
 /// effect-free); Rename G -> `general` (applies); then another sync batch

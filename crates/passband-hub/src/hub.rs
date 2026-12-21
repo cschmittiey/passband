@@ -34,7 +34,7 @@ use passband_proto::{
 };
 
 use crate::admission::{ClaimedDevice, NonceStore, verify_possession};
-use crate::fanout::{Fanout, GuestGate, admit_guest_stream};
+use crate::fanout::{Fanout, GuestAdmission, GuestGate};
 use crate::pump::CapacityPermit;
 pub use crate::pump::FrameService;
 use crate::ratelimit::AttemptLimiter;
@@ -470,27 +470,50 @@ impl SessionHost for LiveHub {
                 capability: passband_proto::Capability::Post,
             });
         };
-        Ok(space_cursors.iter().map(|(space, _)| *space).collect())
+        if space_cursors.len() > crate::fanout::MAX_MEMBER_SPACES {
+            return Err(RefusalCode::PermissionDenied {
+                capability: passband_proto::Capability::Invite,
+            });
+        }
+        // Possession of a device key proves who is connected, not which Spaces
+        // they may read. `UnlistedAuthGated` requires current membership, and
+        // this slice has no membership view wired into the live path, so a
+        // non-public Space fails closed: the same refusal a guest gets, which
+        // also does not reveal whether the Space exists. `PublicSigned` is
+        // readable by anyone signed in (RFC 008 §2).
+        let mut allowed = Vec::with_capacity(space_cursors.len());
+        for (space, _) in space_cursors {
+            match self.store.space_visibility(*space).await {
+                Ok(passband_proto::SpaceVisibility::PublicSigned) => allowed.push(*space),
+                Ok(_) | Err(StoreError::UnknownSpace(_)) => {
+                    return Err(RefusalCode::PermissionDenied {
+                        capability: passband_proto::Capability::Invite,
+                    });
+                },
+                Err(_) => return Err(RefusalCode::DisconnectedRun),
+            }
+        }
+        Ok(allowed)
     }
 
-    async fn admit_guest(&self, peer: IpAddr, hello: &Hello) -> Result<Vec<SpaceId>, GuestDenial> {
+    async fn admit_guest(
+        &self,
+        peer: IpAddr,
+        hello: &Hello,
+    ) -> Result<GuestAdmission, GuestDenial> {
         // The per-IP attempt limiter runs *before* any store work, so a flood
         // costs a hash-map lookup instead of a `space_visibility` query
-        // (RFC 008 §4.1). `admit_guest_stream` then keeps its own per-IP stream
-        // cap: this is the attempt rate, which is the cheaper gate.
+        // (RFC 008 §4.1). `admit_guest_session` then keeps the per-IP and global
+        // stream caps, and hands the permit back so the session holds it: this is
+        // the attempt rate, which is the cheaper gate.
         if let Err(shed) = self.limits.attempt(peer) {
             return Err(GuestDenial::Shed {
                 retry_after_s: shed.retry_after_s,
             });
         }
-        let stream = admit_guest_stream(&self.store, &self.gate, &self.fanout, peer, hello)
+        crate::fanout::admit_guest_session(&self.store, &self.gate, peer, hello)
             .await
-            .map_err(GuestDenial::from)?;
-        Ok(stream
-            .spaces
-            .into_iter()
-            .map(|(space, _, _)| space)
-            .collect())
+            .map_err(GuestDenial::from)
     }
 
     fn subscribe(
@@ -557,6 +580,14 @@ impl FrameService for LiveHub {
                         | passband_proto::NodeKind::ProposalDecision
                 ) {
                     return self.dispatch_governance(space, &verified).await;
+                }
+                // Kind and authorship rules a Post must not skip (RFC 001 §2.3).
+                // The `HealPush` path enforces these in `GrantAdmission`; the live
+                // path used to enforce none, so any session could store and fan
+                // out another member's `Edit`, a non-moderator `Redact`, or a
+                // `Governance`-kind node naming itself sole steward.
+                if let Err(code) = self.live_kind_rules(space, &verified).await {
+                    return Reaction::refuse(code);
                 }
                 // Layer 2 admission. A live Post seats its node in a topic, and
                 // that placement is derived by the pure engine, not carried on

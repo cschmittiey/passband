@@ -180,3 +180,66 @@ fn outbox_order_follows_authoring_across_a_restart() {
         .collect();
     assert_eq!(order, nonces, "queue order must be the authoring order");
 }
+
+/// A snippet is documented as `<b>`-marked markup and is built from
+/// attacker-authored body text, so the body must be HTML-escaped with only the
+/// highlight tags left as markup (no stored XSS in the first shell that renders
+/// the snippet as HTML).
+#[test]
+fn a_search_snippet_escapes_attacker_html_and_keeps_its_highlight_tags() {
+    let mut cache = cache_with(SpaceVisibility::PublicSigned);
+    let body = "<img src=x onerror=alert(document.domain)> amber alert";
+    cache
+        .ingest_node(&node(vec![], NodeKind::Message, 1, body, 1_000))
+        .expect("ingest");
+
+    let hits = cache.search(SPACE, "amber", 10).expect("search");
+    assert_eq!(hits.len(), 1);
+    let snippet = &hits[0].snippet;
+    assert!(
+        !snippet.contains("<img"),
+        "raw attacker markup must not survive: {snippet}"
+    );
+    assert!(
+        snippet.contains("&lt;img") && snippet.contains("&gt;"),
+        "the body's angle brackets are escaped: {snippet}"
+    );
+    assert!(
+        snippet.contains("<b>amber</b>"),
+        "the match is still highlighted: {snippet}"
+    );
+    // The only tags in the output are the highlight tags.
+    let without_highlights = snippet.replace("<b>", "").replace("</b>", "");
+    assert!(
+        !without_highlights.contains('<') && !without_highlights.contains('>'),
+        "no other markup is emitted: {snippet}"
+    );
+}
+
+/// A body may contain the highlight sentinels itself. The markup stays balanced,
+/// so it cannot leak formatting into the rest of a page.
+#[test]
+fn a_body_with_highlight_sentinels_cannot_unbalance_the_markup() {
+    for (nonce, body) in [
+        "\u{2}\u{2} amber",
+        "amber \u{3}\u{3}",
+        "\u{3}amber\u{2}",
+        "amber \u{2} open",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cache = cache_with(SpaceVisibility::PublicSigned);
+        let nonce = u8::try_from(nonce).unwrap();
+        cache
+            .ingest_node(&node(vec![], NodeKind::Message, nonce, body, 1_000))
+            .expect("ingest");
+        let hits = cache.search(SPACE, "amber", 10).expect("search");
+        let mut open = false;
+        for tag in hits[0].snippet.split('<').skip(1) {
+            assert_eq!(tag.starts_with("/b>"), open, "{}", hits[0].snippet);
+            open = !open;
+        }
+        assert!(!open, "every highlight is closed: {}", hits[0].snippet);
+    }
+}

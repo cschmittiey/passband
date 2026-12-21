@@ -11,7 +11,7 @@
 //!
 //! The ephemeral lane holds no store handle: it cannot write to PostgreSQL.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -316,13 +316,14 @@ pub struct GuestGate {
     state: Arc<Mutex<GuestCounts>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct GuestCounts {
     total: usize,
     per_ip: HashMap<IpAddr, usize>,
 }
 
 /// Held for the life of a guest stream; releases its slot on drop.
+#[derive(Debug)]
 pub struct GuestPermit {
     state: Arc<Mutex<GuestCounts>>,
     ip: IpAddr,
@@ -370,6 +371,13 @@ impl GuestGate {
 /// Most Spaces one `Hello::Guest` may subscribe to.
 pub const MAX_GUEST_SPACES: usize = 64;
 
+/// Most Spaces one `Hello::Authenticated` may subscribe to.
+///
+/// A member could otherwise list every Space ID it knows and make the Hub plan,
+/// subscribe and fan out for all of them; the guest cap exists for the same
+/// reason, and a member session's per-Space cost is the same.
+pub const MAX_MEMBER_SPACES: usize = 256;
+
 /// Why a `Hello::Guest` was not admitted.
 #[derive(Debug)]
 pub enum GuestRefusal {
@@ -392,6 +400,26 @@ pub enum GuestRefusal {
 pub struct GuestStream {
     pub spaces: Vec<(SpaceId, crate::StreamCursor, Subscription)>,
     _permit: GuestPermit,
+}
+
+/// What a `Hello::Guest` was admitted with: the readable Spaces and the slot
+/// permit that must live as long as the session does.
+///
+/// The permit is returned rather than dropped with the admission, because a
+/// permit that is dropped when `admit_guest` returns enforces nothing: every
+/// concurrent guest would be admitted over the cap. The caller stores it on the
+/// session.
+pub struct GuestAdmission {
+    pub spaces: Vec<SpaceId>,
+    pub permit: GuestPermit,
+}
+
+impl std::fmt::Debug for GuestAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuestAdmission")
+            .field("spaces", &self.spaces)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Admits a `Hello::Guest` (RFC 008 §4.1). The per-IP and global caps are
@@ -437,6 +465,46 @@ pub async fn admit_guest_stream(
             .collect(),
         _permit: permit,
     })
+}
+
+/// Admits a `Hello::Guest` and hands back the slot permit for the caller to hold
+/// for the lifetime of the session (RFC 008 §4.1).
+///
+/// Same gate as [`admit_guest_stream`], but the permit travels with the admission
+/// so the per-IP and global stream caps hold for as long as the guest is reading;
+/// exiting scope cannot release the slot early.
+///
+/// # Errors
+/// As [`admit_guest_stream`].
+pub async fn admit_guest_session(
+    store: &HubStore,
+    gate: &GuestGate,
+    peer: IpAddr,
+    hello: &Hello,
+) -> Result<GuestAdmission, GuestRefusal> {
+    let Hello::Guest { space_cursors } = hello else {
+        return Err(GuestRefusal::NotGuest);
+    };
+    let spaces: Vec<SpaceId> = space_cursors
+        .iter()
+        .map(|(space, _)| *space)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if spaces.len() > MAX_GUEST_SPACES {
+        return Err(GuestRefusal::TooManySpaces);
+    }
+    let permit = gate.acquire(peer).map_err(GuestRefusal::Shed)?;
+    for space in &spaces {
+        match store.space_visibility(*space).await {
+            Ok(SpaceVisibility::PublicSigned) => {},
+            Ok(_) | Err(StoreError::UnknownSpace(_)) => {
+                return Err(GuestRefusal::NotReadable { space: *space });
+            },
+            Err(other) => return Err(GuestRefusal::Store(other)),
+        }
+    }
+    Ok(GuestAdmission { spaces, permit })
 }
 
 /// Authority of a connected session.

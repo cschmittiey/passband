@@ -855,3 +855,85 @@ async fn a_live_root_post_is_refused_rather_than_committed_without_a_topic(pool:
         "no event, no seq"
     );
 }
+
+// r[verify req-eco-01]
+#[sqlx::test(migrations = false)]
+async fn an_authenticated_device_cannot_read_an_unlisted_space_without_membership(pool: PgPool) {
+    let store = store(&pool).await;
+    let hub = hub(store);
+    let nonce = hub.issue_nonce(EXPORTER);
+    let hello = Hello::Authenticated {
+        space_cursors: vec![(UNLISTED, WireCursor { epoch: 3, seq: 0 })],
+        device_cert: Box::new(DeviceCert {
+            principal: AUTHOR,
+            device_seq: DEVICE_SEQ,
+            device_ed25519: minicbor::bytes::ByteArray::from(claimed_device().ed25519),
+            device_ml_dsa_65: None,
+            expires_at_ms: i64::MAX,
+        }),
+        hub_nonce: nonce,
+        possession_signature: sign_possession(&nonce, EXPORTER, |message| {
+            Signature::Ed25519(device_key().sign(message).to_bytes())
+        }),
+        tls_exporter: Some(EXPORTER.to_vec()),
+    };
+    // Possession of a device key is not membership: the live path has no
+    // membership view, so a non-public Space is refused the same way a guest's
+    // request is, with no detail about which Space it was.
+    let refused = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0).await;
+    let Err(reaction) = refused else {
+        panic!("an unlisted Space must not be readable by a non-member");
+    };
+    assert!(
+        matches!(reaction.frames[0].frame.as_ref(), Frame::Refusal(_)),
+        "the member is refused with no detail about the Space"
+    );
+    assert_eq!(hub.fanout().subscriber_count(), 0);
+}
+
+/// The guest stream caps (per-IP and global) hold for the life of the session,
+/// not just during the admission call (RFC 008 §4.1 Tier 2 shedding).
+#[sqlx::test(migrations = false)]
+async fn a_second_concurrent_guest_stream_from_one_ip_is_shed(pool: PgPool) {
+    use passband_hub::fanout::GuestConfig;
+    let store = store(&pool).await;
+    let cfg = LiveConfig {
+        guests: GuestConfig {
+            max_streams: 4,
+            max_per_ip: 1,
+            retry_after_s: 7,
+        },
+        ..LiveConfig::default()
+    };
+    let hub = LiveHub::with_devices(store, Fanout::default(), cfg, devices());
+    let hello = guest_hello(StreamCursor::new(3, 0));
+
+    let first = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0).await;
+    assert!(first.is_ok(), "the first guest stream is admitted");
+    let second = Session::hello(
+        &hub,
+        PEER,
+        &guest_hello(StreamCursor::new(3, 0)),
+        Some(EXPORTER),
+        0,
+    )
+    .await;
+    let Err(reaction) = second else {
+        panic!("a second guest stream from the same IP must be shed");
+    };
+    assert!(
+        matches!(reaction.frames[0].frame.as_ref(), Frame::GuestStreamShed(_)),
+        "the shed reaction carries the retry hint: {reaction:?}"
+    );
+    // Dropping the first session releases its slot.
+    drop(first);
+    let third = Session::hello(
+        &hub,
+        PEER,
+        &guest_hello(StreamCursor::new(3, 0)),
+        Some(EXPORTER),
+        0,
+    )
+    .await;
+    assert!(third.is_ok(), "a released guest slot is reusable");
+}

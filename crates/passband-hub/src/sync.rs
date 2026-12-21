@@ -56,14 +56,15 @@ pub async fn plan_sync(
             let frames = store
                 .frames_between(space, from_exclusive, to_inclusive)
                 .await?;
-            let expected = to_inclusive - from_exclusive;
-            if u64::try_from(frames.len()).ok() != Some(expected)
-                || frames
-                    .iter()
-                    .zip(from_exclusive + 1..)
-                    .any(|((seq, _), want)| *seq != want)
-            {
-                return Err(StoreError::InvalidRow("gap in the Space event stream"));
+            // `frames_between` refuses a gap in the log itself. A label in the
+            // range has no `Frame`, so what comes back is increasing rather than
+            // contiguous.
+            let mut previous = from_exclusive;
+            for (seq, _) in &frames {
+                if *seq <= previous || *seq > to_inclusive {
+                    return Err(StoreError::InvalidRow("gap in the Space event stream"));
+                }
+                previous = *seq;
             }
             Ok(SyncDirective::Deltas {
                 frames: frames.into_iter().map(|(_, frame)| frame).collect(),

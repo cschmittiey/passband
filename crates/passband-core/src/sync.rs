@@ -113,16 +113,24 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             },
             // Stream-control frames carry no state the cache stores. They are
             // valid input; they just do not change a mirror.
+            //
+            // A `Record` is part of a Hub-sequenced download stream (RFC 002
+            // §2.5.4 puts revocations and grants on the ordered stream so every
+            // verifier agrees what was admitted before them). This cache has no
+            // record store yet, so a record is accepted and *not* ingested:
+            // nothing is written, so there is no second, unaudited write path.
+            // Refusing it as corrupt made a single grant in a Space fail every
+            // client's sync of that Space.
             Frame::Hello(_)
             | Frame::HelloAck(_)
             | Frame::ResyncRequired(_)
             | Frame::SyncStatus(_)
             | Frame::GuestStreamShed(_)
-            | Frame::Refusal(_) => {},
-            // HealPush/ImportSeed/Record are transport-level or verified
-            // elsewhere in M1; ingesting them from a *server* stream would be a
-            // second, unaudited write path.
-            Frame::HealPush(_) | Frame::ImportSeed(_) | Frame::Record(_) => {
+            | Frame::Refusal(_)
+            | Frame::Record(_) => {},
+            // HealPush/ImportSeed are client-to-Hub uploads; ingesting them from
+            // a *server* stream would be a second, unaudited write path.
+            Frame::HealPush(_) | Frame::ImportSeed(_) => {
                 return Err(CoreError::Corrupt(format!(
                     "frame {frame:?} is not part of a client download stream"
                 )));
