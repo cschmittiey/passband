@@ -63,7 +63,7 @@ All three remotely reachable, pre-authentication denial-of-service defects are f
 **Test coverage.** The first version of this PR claimed a regression test for every fix. That was wrong, and an independent review also found defects in the fixes themselves (see [Review of the fixes](#review-of-the-fixes)). The state now:
 
 - S1 to S14 each have a regression test. S15 is workflow configuration and has none.
-- Each was mutation-checked: the fix was broken in a scratch copy and a test failed. S6, S7, S9 and the main S8 rules were checked by the reviewer; the rest by 26 single-change mutants, of which 25 were caught.
+- Each was mutation-checked: the fix was broken in a scratch copy and a test failed. S6, S7, S9 and the main S8 rules were checked by the reviewer; the rest by 27 single-change mutants, of which 26 were caught.
 - The survivor is S8's refusal of an unknown target. Layer 2 gives the same answer when the target is still missing, so only a race separates the two, and no test reproduces that race.
 
 ### S1 — Pre-auth batch decode amplification — High (DEMONSTRATED, pump layer)
@@ -89,7 +89,8 @@ All three remotely reachable, pre-authentication denial-of-service defects are f
   - `TokioTimer` plus an explicit `header_read_timeout` (10 s) for a slow HTTP/1 request head.
   - `HELLO_TIMEOUT` (10 s) on the first batch, and `WRITE_TIMEOUT` (60 s) on each write. Without the second, a peer with a zero HTTP/2 window could block the refusal of its own `Hello` forever.
   - `max_connections_per_ip` (128), claimed before the TLS handshake and counted per /64 for IPv6. A WebSocket keeps its slot after the HTTP/1 upgrade.
-- **Residual:** about 32 addresses can still fill all 4,096 slots by reconnecting. That needs a limit in front of the Hub.
+- **Residual:**
+  - About 32 addresses can still fill all 4,096 slots by reconnecting, and an admitted guest stream is a live session, so it is not closed for idleness. That is bounded by the guest caps (4 per peer, 10,000 in total) and needs a limit in front of the Hub.
 - **Tests:** `an_idle_connection_is_closed_on_every_http_version`, `a_responsive_but_idle_http2_client_is_closed`, `a_live_http2_websocket_outlives_the_idle_limit`, `one_peer_cannot_exceed_its_connection_cap` (all on the real TLS listener); `a_peer_that_never_says_hello_is_closed`, `a_peer_that_never_reads_its_refusal_is_dropped` (pump); `conn.rs` unit tests.
 
 ### S3 — WebTransport accept loop awaited the QUIC handshake, SETTINGS and CONNECT inline — High (DEMONSTRATED, full listener)
@@ -98,9 +99,10 @@ All three remotely reachable, pre-authentication denial-of-service defects are f
   - One raw QUIC client that only sent keep-alives blocked every new WebTransport session for more than 50 s.
   - PR #82's fixed-defect 9 claimed this was fixed. That fix was incomplete.
 - **Fix:** the loop now only calls `endpoint.accept()` and spawns. The whole setup, handshake included, runs under a 15 s deadline in the spawned task.
-  - Spawning needs its own bound, so QUIC connections now have the same global and per-peer caps as TCP. A peer is charged only after the handshake proves its address, and must prove it with a Retry when the listener is more than half full.
+  - Spawning needs its own bound, so QUIC connections now have the same global and per-peer caps as TCP, charged from the first packet. A peer at its cap whose address is not yet proven is sent a Retry instead of being refused.
   - A connection with no stream open for 30 s is closed.
-- **Test:** `a_quiet_quic_peer_neither_blocks_the_listener_nor_stays` (real QUIC endpoint). The per-peer cap and the Retry path have no QUIC-level test.
+- **Residual:** a forged UDP source can hold a victim's per-peer budget for up to 15 s at a time, and is forced through a Retry after that.
+- **Tests:** `a_quiet_quic_peer_neither_blocks_the_listener_nor_stays`, `one_host_cannot_hold_every_quic_setup_slot` (real QUIC endpoint).
 
 ### S4 — Guest `Hello` sent every missed delta as one batch above `MAX_FRAME_BYTES` — High (DEMONSTRATED, pump + PostgreSQL)
 - **Defect:**
@@ -272,6 +274,8 @@ A second reviewer (a fresh agent of the same model family, so a weaker check tha
 4. **The test-coverage claim was false.** S2, S3 and S11 had no tests.
 
 Fixing those turned up two more of the same kind, also fixed: writes had no deadline (S2), and a WebSocket gave its slots back at the HTTP/1 upgrade (S2).
+
+A second re-review ran out of model quota partway through. Its probes confirmed the four blockers were closed, and found one more of the same kind: a QUIC peer was charged only after its handshake, so one host could still hold every WebTransport setup slot. Fixed as part of S3, with a test.
 
 ---
 

@@ -116,10 +116,13 @@ pub async fn serve<H: FrameService>(
 /// event) and spawns; the whole per-session setup, handshake included, runs on
 /// its own task under [`Limits::setup_timeout`].
 ///
-/// Spawning needs its own bound, so a connection takes a global slot first and is
-/// refused when there is none. It is charged to its address only once the
-/// handshake has proved that address: a UDP source is trivially forged, and
-/// charging it earlier would let anyone lock out a victim.
+/// Spawning needs its own bound, so a connection takes a global slot and a slot for
+/// its address from the first packet. Charging it only after the handshake would
+/// let one peer hold every global slot with handshake-only connections. A UDP
+/// source can be forged, so the cost of charging early is that an unproven peer at
+/// its cap is sent a Retry rather than refused: it must then answer at the address
+/// it claimed, and comes back counted as validated. A forged peer holds a slot for
+/// at most `setup_timeout`.
 pub async fn serve_with<H: FrameService>(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
     hub: H,
@@ -128,17 +131,30 @@ pub async fn serve_with<H: FrameService>(
     let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
     loop {
         let incoming = endpoint.accept().await;
+        let validated = incoming.remote_address_validated();
+        let addr = incoming.remote_address().ip();
         // Under load, make the peer prove its address before it costs a slot, so
         // forged packets cannot fill the listener.
-        if gate.is_busy() && !incoming.remote_address_validated() {
+        if gate.is_busy() && !validated {
             incoming.retry();
             continue;
         }
         let Some(slot) = gate.try_slot() else {
-            incoming.refuse();
+            if validated {
+                incoming.refuse();
+            } else {
+                incoming.retry();
+            }
             continue;
         };
-        let gate = gate.clone();
+        let Some(lease) = gate.lease(slot, addr) else {
+            if validated {
+                incoming.refuse();
+            } else {
+                incoming.retry();
+            }
+            continue;
+        };
         let hub = hub.clone();
         tokio::spawn(async move {
             // The whole setup is bounded, handshake included: a peer that opens
@@ -151,10 +167,6 @@ pub async fn serve_with<H: FrameService>(
                 _ => return,
             };
             let peer = request.remote_address();
-            // Dropping the request closes the QUIC connection.
-            let Some(lease) = gate.lease(slot, peer.ip()) else {
-                return;
-            };
             if request.path() != FRAMES_PATH {
                 request.not_found().await;
                 return;
