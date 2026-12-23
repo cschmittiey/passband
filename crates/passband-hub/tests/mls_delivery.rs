@@ -3,7 +3,10 @@
 use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
 use bytes::Bytes;
-use chacha20poly1305::{AeadCore, ChaCha20Poly1305, KeyInit, aead::Aead};
+use chacha20poly1305::{
+    ChaCha20Poly1305, KeyInit, Nonce,
+    aead::{Aead, Generate},
+};
 use futures_util::TryStreamExt;
 use minicbor::bytes::ByteArray;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
@@ -597,7 +600,7 @@ async fn exchange(
     // field yet. The only bytes uploaded are the nonce and AEAD ciphertext.
     let key = [0x91; 32];
     let cipher = ChaCha20Poly1305::new((&key).into());
-    let nonce = ChaCha20Poly1305::generate_nonce(&mut chacha20poly1305::aead::OsRng);
+    let nonce = Nonce::generate();
     let sealed = Bytes::from(
         [
             nonce.as_slice(),
@@ -674,12 +677,8 @@ async fn exchange(
         node
     );
     let download = attachments.get(SPACE, attachment).await.unwrap();
-    assert_eq!(
-        cipher
-            .decrypt((&download[..12]).into(), &download[12..])
-            .unwrap(),
-        media
-    );
+    let nonce = Nonce::try_from(&download[..12]).expect("a 12-byte nonce prefix");
+    assert_eq!(cipher.decrypt(&nonce, &download[12..]).unwrap(), media);
 
     let carol = device(93, &mut devices);
     let _c = join(ds, &devices, &mut a, &carol, (3, 2)).await;

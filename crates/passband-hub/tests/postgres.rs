@@ -376,7 +376,7 @@ async fn purge_leaves_the_signed_envelope_relationships_and_no_logged_body(pool:
 // object adapters are exercised by the downstream M1-08 integration suite.
 #[sqlx::test(migrations = false)]
 async fn private_storage_has_only_ciphertext_and_routing_metadata(pool: PgPool) {
-    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
     use passband_hub::store::{EncryptedBlob, MlsEnvelope};
 
     let store = store(&pool).await;
@@ -402,10 +402,10 @@ async fn private_storage_has_only_ciphertext_and_routing_metadata(pool: PgPool) 
     // Client-side fixture encryption. M1-08 will exercise actual OpenMLS and
     // the real object-store adapters; this test supplies opaque bytes to M1-06.
     let ciphertext = cipher
-        .encrypt(&[1u8; 12].into(), plaintext.as_bytes())
+        .encrypt(&Nonce::from([1u8; 12]), plaintext.as_bytes())
         .unwrap();
     let object = cipher
-        .encrypt(&[2u8; 12].into(), markers[2].as_bytes())
+        .encrypt(&Nonce::from([2u8; 12]), markers[2].as_bytes())
         .unwrap();
     let env = MlsEnvelope {
         epoch: 0,
