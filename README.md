@@ -180,7 +180,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 ### Prerequisites
 
 - **With Nix:** `flake.nix` provides the pinned Rust toolchain (`rustc`, `cargo`, `clippy`, `rustfmt`), `pkg-config`, `openssl`, `sqlite`, `postgresql_19`, `git`, and `gh`.
-- **Without Nix:** Rust 1.94+ (edition 2024; `passband-hub` needs it, `passband-crypto` needs 1.91, the other crates 1.85), PostgreSQL 19 (18+ supported, or Docker Compose via `compose.yaml`), and for the apps Xcode 27.2+ with a Rust `aarch64-apple-darwin` target on Apple silicon.
+- **Without Nix:** Rust 1.95+ (edition 2024; the locked dependency graph needs 1.95, while the manifests themselves declare 1.85, `passband-crypto` 1.91 and `passband-hub` 1.94), PostgreSQL 19 (18+ supported, or Docker Compose via `compose.yaml`), and for the apps Xcode 27.2+ with a Rust `aarch64-apple-darwin` target on Apple silicon.
 
 ### Run local checks
 
