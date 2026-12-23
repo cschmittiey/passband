@@ -293,6 +293,10 @@ pub fn capability_for_node(kind: NodeKind) -> Capability {
         NodeKind::Reaction => Capability::React,
         NodeKind::Crystallize => Capability::Crystallize,
         NodeKind::Governance => Capability::ManageCapabilities,
+        // RFC 001 §2.3: `SystemEvent` is a normal Layer 1 node authored by the
+        // initiating principal (a joining member, moderator, host), never a Hub
+        // banner, so it costs the ordinary write capability.
+        NodeKind::SystemEvent => Capability::Post,
         // `Edit` is authorship-gated and `Redact` is authorship-or-Moderate;
         // both fall back to the write capability for a non-author caller.
         _ => Capability::Post,

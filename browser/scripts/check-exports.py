@@ -92,13 +92,27 @@ def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
                 current = None
                 continue
             m = METHOD_RE.match(line)
-            if m and m.group(1) not in {"private", "constructor"}:
-                classes[current].add(m.group(1))
+            if m:
+                name = m.group(1)
+                # `constructor` is allowed only as the private constructor
+                # (`private constructor();`); a public one is extra surface.
+                if name == "constructor":
+                    if not re.match(r"^\s+private\s+constructor\s*\(", line):
+                        classes[current].add("constructor")
+                    continue
+                classes[current].add(qualify(line, name))
                 continue
             m = FIELD_RE.match(line)
-            if m and m.group(1) not in {"private", "constructor"}:
-                classes[current].add(m.group(1))
+            if m and m.group(1) != "private":
+                classes[current].add(qualify(line, m.group(1)))
     return classes, functions
+
+
+def qualify(line: str, name: str) -> str:
+    """A member's allow-list key: `static foo` and an instance `foo` are
+    different members, so a static write alongside an allowed instance method
+    is not hidden behind the same name."""
+    return f"static {name}" if re.match(r"^\s+static\s+", line) else name
 
 
 def fail(message: str) -> int:

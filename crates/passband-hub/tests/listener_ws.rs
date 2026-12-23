@@ -829,3 +829,43 @@ async fn an_oversized_websocket_frame_is_refused_from_its_header() {
     raw.write_all(&header).await.unwrap();
     expect_hangup(&mut raw, "an oversized WebSocket frame").await;
 }
+
+/// A fragmented message whose individual frames each fit but whose aggregate
+/// exceeds the protocol limit. Tungstenite's default allowed a 64 MiB message,
+/// so with only the old 16 MiB header check the Hub would wait for the whole
+/// message; the limit is now enforced as fragments accumulate, so the socket
+/// closes before the final frame is ever sent.
+#[tokio::test]
+async fn a_fragmented_websocket_message_over_the_message_limit_is_refused() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = running_without_db(false).await;
+    let mut raw = upgraded(&hub).await.into_inner();
+    // A masked frame: first byte is FIN (0x80) | opcode (0x2 binary, 0x0
+    // continuation), then 0xFF = masked + 64-bit length, the length, a
+    // zero mask key, and the body.
+    let frame = |first: bool, fin: bool, payload: &[u8]| {
+        let opcode = if first { 0x02 } else { 0x00 };
+        let mut out = vec![opcode | if fin { 0x80 } else { 0 }, 0xff];
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(payload);
+        out
+    };
+    // Each fragment is 32 KiB, far under `MAX_FRAME_BYTES`; the message total
+    // crosses the limit with no FIN frame sent at all.
+    let chunk = vec![0u8; 32 * 1024];
+    let mut sent = 0usize;
+    let mut refused_while_sending = false;
+    while sent <= passband_proto::MAX_FRAME_BYTES + 4 {
+        let first = sent == 0;
+        if raw.write_all(&frame(first, false, &chunk)).await.is_err() {
+            refused_while_sending = true;
+            break;
+        }
+        sent += chunk.len();
+    }
+    if !refused_while_sending {
+        expect_hangup(&mut raw, "a fragmented WebSocket message over the limit").await;
+    }
+}

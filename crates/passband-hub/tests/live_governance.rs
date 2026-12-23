@@ -1772,6 +1772,111 @@ async fn a_refused_decision_does_not_evict_the_approvers_held_execution_op(pool:
     assert_eq!(store.modlog(SPACE).await.unwrap().len(), 1);
 }
 
+/// A held execution op must not block an authorized dismissal: only an
+/// `Approve` executes the op, and a committed dismissal clears the hold.
+#[sqlx::test(migrations = false)]
+async fn a_dismissal_succeeds_while_an_execution_op_is_held(pool: PgPool) {
+    let mut world = World::new();
+    let proposer = world.member(0x44);
+    let curator = world.member(0x45);
+    let store = prepared(&pool, &world).await;
+    grant_in_space(&store, &mut world, &proposer, &[Capability::Propose]).await;
+    grant_in_space(&store, &mut world, &curator, ALL).await;
+    let hub = hub(store.clone(), &world);
+    let mut author_session = session_for(&hub, &world, &proposer).await;
+    let mut curator_session = session_for(&hub, &world, &curator).await;
+
+    let action = name_b(&world);
+    let topic = topic_id(19);
+    let (node, _) = world.proposal_node(&proposer, action.clone(), NOW - 2_000, 40);
+    let proposal = passband_proto::node_id(&node.envelope);
+    hub.dispatch(&mut author_session, Frame::Node(node)).await;
+    let digest = world.digest(&action);
+
+    // The approver holds an execution op for the same proposal.
+    let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
+    assert_eq!(
+        hub.dispatch(&mut curator_session, Frame::NamingOp(op))
+            .await,
+        empty()
+    );
+
+    // A dismissal is not an execution: it must be accepted, not refused with
+    // `only an approval executes`.
+    let (dismiss, _) =
+        world.decision_node(&curator, proposal, Decision::Dismiss, digest, NOW - 500, 41);
+    assert_eq!(
+        hub.dispatch(&mut curator_session, Frame::Node(dismiss))
+            .await,
+        empty(),
+        "a dismissal with a held op is accepted"
+    );
+    let state = store.space_state(SPACE).await.unwrap();
+    assert!(
+        !state.topics.contains_key(&topic),
+        "a dismissal executes nothing"
+    );
+
+    // The hold is gone: a later approval naming the dismissed proposal is
+    // refused as already dismissed rather than finding a stale op.
+    let (approve, _) =
+        world.decision_node(&curator, proposal, Decision::Approve, digest, NOW - 400, 42);
+    let reaction = hub
+        .dispatch(&mut curator_session, Frame::Node(approve))
+        .await;
+    assert!(
+        matches!(
+            reaction.frames.as_slice(),
+            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(_))
+        ),
+        "the dismissed proposal cannot be approved: {reaction:?}"
+    );
+}
+
+/// RFC 001 §2.3: `Moderate` in the target's topic is enough to Redact, not only
+/// a Space-level grant.
+#[sqlx::test(migrations = false)]
+async fn a_topic_scoped_moderator_can_redact_in_that_topic(pool: PgPool) {
+    use passband_proto::{NodePayload, RedactPayload};
+
+    let mut world = World::new();
+    let moderator = world.member(0x46);
+    let store = prepared(&pool, &world).await;
+    // `Moderate` on the `general` topic only (no Space-scope grant).
+    let grant = world.grant_record(
+        &moderator,
+        CapabilityScope::Topic {
+            space_id: SPACE,
+            topic_id: world.graph.topic,
+        },
+        &[Capability::Moderate],
+    );
+    store
+        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant })
+        .await
+        .expect("grant admits");
+    let hub = hub(store.clone(), &world);
+    let mut session = session_for(&hub, &world, &moderator).await;
+
+    let redact = NodePayload::Redact(RedactPayload { reason: None });
+    let foreign = signed_node(
+        &moderator,
+        SPACE,
+        Some(world.graph.b),
+        NOW - 1_000,
+        950,
+        &redact,
+    );
+    let reaction = hub.dispatch(&mut session, Frame::Node(foreign)).await;
+    assert_ne!(
+        reaction,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a topic moderator is not refused for Moderate: {reaction:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Live Post: kind and authorship rules (RFC 001 §2.3)
 // ---------------------------------------------------------------------------
@@ -1854,6 +1959,24 @@ async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) 
         refused(RefusalCode::UnknownNode { node_id: absent }),
     );
     assert_eq!(counts(&pool).await, before);
+
+    // `SystemEvent` is a normal Layer 1 node (RFC 001 §2.3), not refused as
+    // Hub-only: a member's `Joined` is accepted for placement like any Post.
+    let joined =
+        passband_proto::NodePayload::SystemEvent(passband_proto::SystemEventPayload::Joined {
+            principal: stranger.id,
+        });
+    let joined_node = signed_node(&stranger, SPACE, None, NOW - 1_000, 905, &joined);
+    let reaction = hub
+        .dispatch(&mut stranger_session, Frame::Node(joined_node))
+        .await;
+    assert!(
+        !matches!(
+            reaction.frames.as_slice(),
+            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(RefusalCode::PermissionDenied { capability: Capability::ManageCapabilities }))
+        ),
+        "a SystemEvent is not refused as Hub-only: {reaction:?}"
+    );
 
     // The author's own Edit still passes the rule (whatever Layer 2 then says
     // about placement, it is not refused for authorship).

@@ -58,6 +58,28 @@ PERMISSIVE = {
     "cc-by-4.0",
     "apache-2.0-with-llvm-exception",
 }
+# SPDX license exceptions (the identifiers after `WITH`). A `WITH` clause naming
+# anything else is malformed input, not a pass.
+SPDX_EXCEPTIONS = {
+    "llvm-exception",
+    "classpath-exception-2.0",
+    "bison-exception-2.2",
+    "gcc-exception-3.1",
+    "gcc-exception-2.0",
+    "linking-exception-2.1",
+    "qt-lgpl-exception-1.1",
+    "openssl-exception",
+    "linux-syscall-note",
+    "u-boot-exception-2.0",
+    "font-exception-2.0",
+    "autoconf-exception-2.0",
+    "autoconf-exception-3.0",
+    "freertos-exception-2.0",
+    "gnu-javamail-exception",
+    "mif-exception",
+    "swift-exception",
+    "universal-foss-exception-1.0",
+}
 PROHIBITED_HINTS = (
     "gpl",
     "agpl",
@@ -136,10 +158,13 @@ def _verdict(expr: str) -> bool:
         if token in {")", "AND", "OR", "/", "WITH"}:
             raise _SpdxError(f"unexpected `{token}`")
         # `Apache-2.0 WITH LLVM-exception`: the exception only ever relaxes the
-        # base license, so the base decides.
+        # base license, so the base decides. The exception itself must still be a
+        # real SPDX exception; anything else is malformed and fails closed.
         if peek() == "WITH":
             take()
-            take()
+            exception = take()
+            if exception.lower() not in SPDX_EXCEPTIONS:
+                raise _SpdxError(f"unrecognized license exception `{exception}`")
         low = token.lower()
         if low in PERMISSIVE:
             return True
@@ -184,7 +209,7 @@ def discover_workspaces(root: Path) -> list[Path]:
         if "Cargo.toml" not in filenames:
             continue
         text = (Path(dirpath) / "Cargo.toml").read_text(errors="replace")
-        if re.search(r"^\s*\[\s*workspace\s*[\].]", text, re.M):
+        if re.search(r'^\s*\[\s*(?:workspace|"workspace")\s*[\].]', text, re.M):
             found.append(Path(dirpath))
     return sorted(found)
 
@@ -192,8 +217,11 @@ def discover_workspaces(root: Path) -> list[Path]:
 def metadata(workspace: Path) -> dict:
     env = dict(os.environ)
     env.setdefault("CARGO_TERM_COLOR", "never")
+    # `--all-features`, so an optional or feature-gated dependency (a GPL crate
+    # behind an opt-in feature) is in the graph the gate checks, not invisible to
+    # a default-feature resolve.
     result = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked"],
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features"],
         cwd=workspace,
         capture_output=True,
         text=True,
@@ -214,6 +242,75 @@ def expected_member_license(workspace: Path, rel: Path, root: Path) -> str:
     if parts[:1] == ("apps",):
         return AGPL
     return DUAL
+
+
+def package_manifests(root: Path) -> list[Path]:
+    """Every Cargo.toml under `root` that declares a `[package]`, whether or not
+    it is a member of a discovered workspace. An excluded or standalone crate
+    under `crates/` is still under the license boundary."""
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in {".git", "target", ".worktrees", "node_modules", ".target"}
+        ]
+        if "Cargo.toml" not in filenames:
+            continue
+        text = (Path(dirpath) / "Cargo.toml").read_text(errors="replace")
+        if re.search(r'^\s*\[\s*(?:package|"package")\s*[\].]', text, re.M):
+            found.append(Path(dirpath) / "Cargo.toml")
+    return sorted(found)
+
+
+def manifest_license(manifest: Path) -> str | None:
+    """The `license` field of a `[package]` table, or `None` when absent.
+
+    A small table-scanner rather than `tomllib`: the gate runs on whatever
+    `python3` the machine has (macOS system Python is 3.9 and has neither
+    `tomllib` nor `tomli`). `license.workspace = true` inherits the value from
+    the workspace root's `[workspace.package]`."""
+    text = manifest.read_text(errors="replace")
+    table = None
+    license_value = None
+    inherits = False
+    for line in text.splitlines():
+        header = re.match(r'^\s*\[\s*([^\]]+?)\s*]\s*(?:#.*)?$', line)
+        if header:
+            table = header.group(1).strip().strip('"').strip("'")
+            continue
+        if table != "package":
+            continue
+        m = re.match(r'^\s*license\s*=\s*"([^"]*)"', line)
+        if m:
+            license_value = m.group(1)
+            continue
+        if re.match(r"^\s*license\.workspace\s*=\s*true", line) or re.match(
+            r'^\s*license\s*=\s*\{\s*workspace\s*=\s*true', line
+        ):
+            inherits = True
+    if license_value is not None or not inherits:
+        return license_value
+    # Walk up to the workspace root that owns this manifest.
+    for parent in manifest.parents:
+        root_manifest = parent / "Cargo.toml"
+        if not root_manifest.is_file():
+            continue
+        text = root_manifest.read_text(errors="replace")
+        if not re.search(r"^\s*\[\s*workspace\s*]", text, re.M):
+            continue
+        table = None
+        for line in text.splitlines():
+            header = re.match(r'^\s*\[\s*([^\]]+?)\s*]\s*(?:#.*)?$', line)
+            if header:
+                table = header.group(1).strip().strip('"').strip("'")
+                continue
+            if table == "workspace.package":
+                m = re.match(r'^\s*license\s*=\s*"([^"]*)"', line)
+                if m:
+                    return m.group(1)
+        break
+    return None
 
 
 def main() -> int:
@@ -293,6 +390,17 @@ def main() -> int:
                     fail(
                         f"{rel}: dependency `{name}` {pkg['version']} has license `{lic}` ({why})"
                     )
+
+    # Every package manifest under the tree, member or not: an excluded or
+    # standalone crate under `crates/` is still under the license boundary.
+    for manifest in package_manifests(root):
+        rel = manifest.resolve().parent.relative_to(root)
+        expected = expected_member_license(root, rel, root)
+        actual = manifest_license(manifest)
+        if actual != expected:
+            fail(
+                f"{rel}/Cargo.toml: expected license \"{expected}\", found \"{actual or ''}\""
+            )
 
     if failures:
         print(
