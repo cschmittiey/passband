@@ -12,7 +12,13 @@ We want you to be able to give that conversation a name after it starts, without
 
 A dozen friends who never need a bigger room would be a success. [What we're building for](docs/internet-friends.md) explains how that shapes discovery, privacy, and the role of agents.
 
-**Try it today:** Passband is in Milestone 1. The [macOS demo](apps/macos/README.md) lets you preview which replies would move into a new topic. It uses a local stand-in for the server, so you can try it alone but can't invite a friend to that demo. See [where things stand](#where-things-stand-today).
+**Try it today:** Passband is in Milestone 1.
+
+- The [macOS demo](apps/macos/README.md) lets you preview which replies would move into a new topic. It uses a local stand-in for the server, so you can try it alone but can't invite a friend to that demo.
+- The [public web reader](apps/web/README.md) shows a `PublicSigned` board served by a Passband Hub in any browser, with no account and no install. Every post and label is checked against its author's key log before it is shown.
+- The [iOS app](apps/ios/README.md) is an offline preview of the native shell.
+
+See [where things stand](#where-things-stand-today).
 
 The name comes from radio: a *passband* is the range of frequencies a filter lets through. The signal we care about is someone on the other end saying, "Hey, you're into this too?"
 
@@ -134,16 +140,18 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | Protocol specs (`rfcs/000`–`008`) | **Written & CI-validated** | Authoritative contracts with `tracey` markers; remaining open questions (`OQ-*`) are tracked explicitly as GitHub issues. |
 | UI design tokens & direction (`DESIGN.md`, `docs/ui-direction.md`) | **Written** | System-native, brand-neutral M1 tokens and interaction specs; final visual brand identity pick is still open. |
 | `crates/passband-proto` | **Implemented** (`#1` closed) | Core IDs, `Node`/`WireNode`, strict canonical CBOR codec, wire frames, signed identity records, golden and negative test vectors. Hub search frame tracked in `#42`. |
-| `crates/passband-dag` | **Implemented** (`#2` closed) | Pure Merkle DAG, single-home ownership partition (`ownership::resolve`), carve solver & `preview`, naming ops (`post`, `name`, `move_run`, `rename`, `unname`), deterministic `SignedNamingOp` replay, and rhythm liveness. Two edge-case bugs found by conformance fuzzing are open in `#44` and `#46`. |
-| `crates/passband-hub` | **Storage landed** (`#6` closed); network/MLS/agents open | PostgreSQL 19 (CNPG-ready) schema, migrations, and advisory-locked public/naming/private store exist. QUIC/WebTransport + WS delta sync & `/source.git` (`#7`), MLS delivery service & blob store (`#8`), and agent/proposal/modlog endpoints (`#9`) are open M1 issues. |
-| `crates/passband-crypto` | **In progress** (`#4`, `#5`) | Principal key log replay and ZIP 215 Ed25519 + domain-separated signature contexts are merged; `SpaceId` genesis, handle verification, delegations, agent attestations, steward M-of-N (`#4`), and OpenMLS X-Wing E2EE + verifiable history bundles (`#5`) are in progress / queued. |
-| `crates/passband-conformance` | **Skeleton** (`#3` in progress) | Basic partition/connectivity checks and 1 Mbps framing budget exist; the exhaustive bounded op-sequence `dag_sweep` fuzzer is in progress (blocked on `#44`, `#46`). |
-| `crates/passband-core` | **In use by the demo** | The [client engine](crates/passband-core/src/lib.rs) provides local SQLite storage, an outbox and bindings for the native app. |
-| `crates/passband-sdk-handler` | **Skeleton** (`#11` open) | Least-authority `CapabilitySet` and SSRF guard exist; OpenGraph/oEmbed extractors and registry arrive with `#11`. |
-| `crates/passband-sdk-lens` | **Skeleton** (M2 runtime) | Declarative `LensNode` and `LensAction` schema types exist; `wasm32-wasip2` runtime and `SignedLabel` wire objects come later. |
-| `crates/passband-mcp` (+ `agent-bridge` binary) | **Library landed** (`#12`) | MCP stdio server with the seven RFC 005 §5 tools over `passband-core`, structured untrusted context records (`REQ-AGT-03`), and the quick-prompt bridge (mention / thread-settle triggers, operator-supplied responder command, no provider SDK). Reaching a real Hub (the `agent-bridge run` path, and a future MCP binary) needs a Rust network `HubTransport`, which does not exist yet (`#137`). |
-| `apps/macos` & `apps/web` | **Local Mac demo; web shell planned** | The [Mac app](apps/macos/README.md) runs with a demo Hub. The [web app directory](apps/web/README.md) describes the intended public reader. |
-| `apps/ios`, `apps/android`, LiveKit VC, Mirror failover, Discovery Recommenders, Push Relay | **Planned** (Milestone 2) | Specified in RFCs 003, 004, 006, and 008; native Linux and Windows desktop shells are explicitly deferred until post-M2. |
+| `crates/passband-dag` | **Implemented** (`#2` closed) | Pure Merkle DAG, single-home ownership partition (`ownership::resolve`), carve solver & `preview`, naming ops (`post`, `name`, `move_run`, `rename`, `unname`), deterministic `SignedNamingOp` replay, and rhythm liveness. The edge cases found by conformance fuzzing (`#44`, `#46`, `#52`) are fixed. Cross-topic merge placement is open in `#88`. |
+| `crates/passband-crypto` | **Implemented** (`#4`, `#5` closed) | Principal key log replay, ZIP 215 Ed25519 + domain-separated signature contexts, `SpaceId` genesis, handle verification, delegations, agent attestations, steward M-of-N governance, and OpenMLS X-Wing E2EE with verifiable history bundles. The RFC 002 §2.5.3 key-log fork rule is still open in `#61`. |
+| `crates/passband-hub` | **Running server** (`#6`, `#8` closed; `#7`, `#9` have open acceptance items) | PostgreSQL 19 (CNPG-ready) schema and advisory-locked store; MLS delivery service and blob store (`#8`); the `passband-hub serve` binary with a TLS 1.3 listener, QUIC/WebTransport and WebSocket frame sessions with delta sync and `HealPush`, Tier 1 guest HTTP reads, `/version`, and `/source.git` (`#7`); agent principals, capability grants, prompt layers, proposals, polls and the append-only modlog (`#9`, live path in `#78`). Still open: executing approved proposals (`#79`) and the remaining `#7`/`#9` acceptance items. |
+| `crates/passband-conformance` | **Implemented** (`#3` closed) | The exhaustive bounded op-sequence `dag_sweep` fuzzer, ZIP 215 vectors, and the 1 Mbps framing budget. The sweep gate is on, with its depth wired into CI. |
+| `crates/passband-core` | **Implemented** (`#10` closed) | Local SQLite + FTS5 cache, optimistic outbox, delta sync, search, and the UniFFI surface for the native apps. Not yet: a network `HubTransport` for the MCP server and agent bridge (`#137`), and MLS/E2EE on the UniFFI surface (`#168`, draft PR `#176`). |
+| `crates/passband-sdk-handler` | **Implemented** (`#11` closed) | Least-authority `CapabilitySet`, SSRF guard, OpenGraph/oEmbed extractors, and the Link Handler registry. |
+| `crates/passband-sdk-lens` | **Schema landed** (M2 runtime) | Declarative `LensNode` and `LensAction` schema types exist; the `wasm32-wasip2` runner and `SignedLabel` wire objects come later. |
+| `crates/passband-mcp` (+ `agent-bridge` binary) | **Implemented** (`#12` closed) | MCP stdio server with the seven RFC 005 §5 tools over `passband-core`, structured untrusted context records (`REQ-AGT-03`), and the quick-prompt bridge (mention / thread-settle triggers, operator-supplied responder command, no provider SDK). Reaching a real Hub needs the Rust network `HubTransport` (`#137`). |
+| `apps/macos` | **Native app in progress** (`#13` open) | SwiftUI/AppKit shell over the UniFFI bindings: Stream, Board, Command Deck, Structure inspector with the full carve flow, proposal cards, polls and votes. Next: E2EE DMs and Saved Vault (M1-13e, waiting on `#168`), then Reader/Discover and guest mode (M1-13f). |
+| `apps/web` | **Read-only public reader** (`#14` closed) | Static WASM reader for `PublicSigned` boards, threads and post permalinks served by a Hub's Tier 1 endpoints. Verifies signatures, key logs, the signed policy chain, labels and causal order before showing anything; no accounts, writing or private content. |
+| `apps/ios` | **Offline preview** (`#99` closed; `#102` open) | Bootable native SwiftUI/UIKit shell with a Core-backed offline demo. Live Hub, guest-to-passkey signup, encrypted spaces and signed decisions are tracked in `#102`. |
+| `apps/android`, LiveKit VC, Mirror failover, Discovery Recommenders, Push Relay | **Planned** (Milestone 2) | Specified in RFCs 003, 004, 006, and 008; native Linux and Windows desktop shells are explicitly deferred until post-M2. |
 
 ---
 
@@ -152,7 +160,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | Path | Purpose | License |
 | --- | --- | --- |
 | `rfcs/` | Authoritative protocol and architecture RFCs (`000`–`008`). Read these before coding. | `Apache-2.0 OR MIT` |
-| `DESIGN.md`, `docs/` | Machine-readable UI tokens (`DESIGN.md`, `docs/design-tokens.json`), UX direction (`docs/ui-direction.md`), the UI review checklist (`docs/ui-review-checklist.md`), and the M1 issue graph (`docs/MILESTONE-1-ISSUES.md`). | — |
+| `DESIGN.md`, `docs/` | Machine-readable UI tokens (`DESIGN.md`, `docs/design-tokens.json`), UX direction (`docs/ui-direction.md`), the UI review checklist (`docs/ui-review-checklist.md`), the M1 issue graph (`docs/MILESTONE-1-ISSUES.md`), and the security review and threat model (`docs/security/2026-12-21-security-review.md`). | — |
 | `crates/passband-proto/` | Wire frames, strict canonical CBOR codecs, typed IDs, identity records, refusal codes. | `Apache-2.0 OR MIT` |
 | `crates/passband-dag/` | Pure Merkle DAG, single-home partition, carve solver, naming ops, replay, rhythm liveness. | `Apache-2.0 OR MIT` |
 | `crates/passband-crypto/` | Portable identities, key logs, ZIP 215 / hybrid signatures, steward governance, OpenMLS X-Wing E2EE. | `Apache-2.0 OR MIT` |
@@ -162,7 +170,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-sdk-handler/` | Pluggable Link Handler / unfurler SDK with capability declarations and SSRF guard. | `Apache-2.0 OR MIT` |
 | `crates/passband-mcp/` | MCP server adapter and the `agent-bridge` quick-prompt sidecar; unprivileged clients of the Hub protocol. | `Apache-2.0 OR MIT` |
 | `crates/passband-hub/` | Authoritative Rust Hub server, PostgreSQL migrations/store, sync, and Mirror replication. | `AGPL-3.0-only` |
-| `apps/` | Native client shells (`macos/`, `ios/`, `android/`) and thin WASM viewer (`web/`). | `AGPL-3.0-only` |
+| `apps/` | Native client shells (`macos/`, `ios/`, `android/` scaffold) and the read-only WASM public reader (`browser/wasm`, `apps/web`). | `AGPL-3.0-only` |
 | `scripts/` | Portable Bash verification and tooling scripts (`check-all.sh`, `check-licenses.sh`, `install-tracey.sh`). | — |
 
 ---
@@ -172,7 +180,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 ### Prerequisites
 
 - **With Nix:** `flake.nix` provides the pinned Rust toolchain (`rustc`, `cargo`, `clippy`, `rustfmt`), `pkg-config`, `openssl`, `sqlite`, `postgresql_19`, `git`, and `gh`.
-- **Without Nix:** Rust 1.85+ (edition 2024), PostgreSQL 19 (18+ supported, or Docker Compose via `compose.yaml`), and Xcode 16+ once macOS/iOS app development begins.
+- **Without Nix:** Rust 1.94+ (edition 2024; `passband-hub` needs it, `passband-crypto` needs 1.91, the other crates 1.85), PostgreSQL 19 (18+ supported, or Docker Compose via `compose.yaml`), and for the apps Xcode 27.2+ with a Rust `aarch64-apple-darwin` target on Apple silicon.
 
 ### Run local checks
 
