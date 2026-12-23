@@ -72,7 +72,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "net", "time", "io-util", "test-util"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 # The end-to-end WebTransport test needs a client that can pin a self-signed
 # certificate (`dangerous-configuration`) and a server identity to hand it
 # (`self-signed`). Both are dev-only: shipping code builds its TLS from `HubTls`.
