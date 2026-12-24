@@ -25,7 +25,11 @@ type TopicRow = (sqlx::types::Uuid, String, String, Vec<u8>);
 /// `(topic_id, node_id)` from `topic_origins` / `topic_leaves`.
 type RefRow = (sqlx::types::Uuid, Vec<u8>);
 
-const NAMING_LOG: &str =
+const NAMING_LOG: &str = "SELECT payload_cbor, seq FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
+
+/// `naming_log()` reads only the ops themselves; the snapshot needs the `seq`
+/// too, so the two queries are separate.
+const NAMING_LOG_OPS: &str =
     "SELECT payload_cbor FROM space_events WHERE space_id = $1 AND event_kind = 1 ORDER BY seq";
 
 /// Nodes of a Space outside the ancestor closure of the given leaves, in
@@ -35,7 +39,7 @@ const OUTSIDE_CLOSURE: &str = "WITH RECURSIVE known(node_id) AS (
          UNION
          SELECT e.parent_id FROM dag_edges e JOIN known k ON e.child_id = k.node_id
      )
-     SELECT n.node_id FROM dag_nodes n
+     SELECT n.node_id, n.seq FROM dag_nodes n
      WHERE n.space_id = $1 AND NOT EXISTS (SELECT 1 FROM known k WHERE k.node_id = n.node_id)
      ORDER BY n.seq";
 
@@ -45,8 +49,12 @@ pub struct FrontierSnapshot {
     pub cursor: StreamCursor,
     /// The requested leaves this Space has stored.
     pub known: BTreeSet<NodeId>,
-    pub outside_closure: Vec<NodeId>,
-    pub naming_log: Vec<SignedNamingOp>,
+    /// The nodes a client is missing, each with its position in the Space's stream.
+    pub outside_closure: Vec<(NodeId, i64)>,
+    /// The naming log, each op with its stream position.
+    pub naming_log: Vec<(SignedNamingOp, i64)>,
+    /// `node -> the parent it continues`, for every recorded merge (RFC 001 §3.4).
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
 }
 
 /// One topic row of a board index.
@@ -155,7 +163,7 @@ impl HubStore {
     /// Every signed naming op of the Space in stream order: the Layer 2 suffix
     /// a frontier diff delivers (RFC 003 §2.3).
     pub async fn naming_log(&self, space: SpaceId) -> Result<Vec<SignedNamingOp>, StoreError> {
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG)
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG_OPS)
             .bind(space.0.as_slice())
             .fetch_all(&self.pool)
             .await?;
@@ -242,15 +250,23 @@ impl HubStore {
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
-        let outside: Vec<Vec<u8>> = sqlx::query_scalar(OUTSIDE_CLOSURE)
+        let outside: Vec<(Vec<u8>, i64)> = sqlx::query_as(OUTSIDE_CLOSURE)
             .bind(space.0.as_slice())
             .bind(&ids)
             .fetch_all(&mut *tx)
             .await?;
-        let naming: Vec<Vec<u8>> = sqlx::query_scalar(NAMING_LOG)
+        let naming: Vec<(Vec<u8>, i64)> = sqlx::query_as(NAMING_LOG)
             .bind(space.0.as_slice())
             .fetch_all(&mut *tx)
             .await?;
+        // Replay needs the parent chosen at admission, even if later naming
+        // operations reunited the parents and pruned the live merge_homes row.
+        let anchors: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT node_id, continued_parent FROM dag_node_merge_anchors WHERE space_id = $1",
+        )
+        .bind(space.0.as_slice())
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(FrontierSnapshot {
             cursor: cursor_from_row(epoch, seq)?,
@@ -260,12 +276,16 @@ impl HubStore {
                 .collect::<Result<_, _>>()?,
             outside_closure: outside
                 .into_iter()
-                .map(id_from_row)
-                .collect::<Result<_, _>>()?,
+                .map(|(id, seq)| Ok((id_from_row(id)?, seq)))
+                .collect::<Result<Vec<_>, StoreError>>()?,
             naming_log: naming
-                .iter()
-                .map(|bytes| canonical_decode(bytes).map_err(StoreError::from))
-                .collect::<Result<_, _>>()?,
+                .into_iter()
+                .map(|(bytes, seq)| Ok((canonical_decode(&bytes).map_err(StoreError::from)?, seq)))
+                .collect::<Result<Vec<_>, StoreError>>()?,
+            merge_anchors: anchors
+                .into_iter()
+                .map(|(node, parent)| Ok((id_from_row(node)?, id_from_row(parent)?)))
+                .collect::<Result<Vec<_>, StoreError>>()?,
         })
     }
 

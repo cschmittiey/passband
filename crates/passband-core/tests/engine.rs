@@ -359,6 +359,8 @@ impl HubTransport for FakeHub {
                 .filter(|id| !state.nodes.contains_key(id))
                 .collect(),
             naming_ops: ops,
+            stream: Vec::new(),
+            merge_anchors: Vec::new(),
             current: StreamCursor {
                 epoch: state.epoch,
                 seq: state.log.len() as u64,
@@ -431,6 +433,8 @@ fn reply_without_bodies(missing_from_hub: Vec<NodeId>, current: StreamCursor) ->
         missing_from_client: Vec::new(),
         missing_from_hub,
         naming_ops: Vec::new(),
+        stream: Vec::new(),
+        merge_anchors: Vec::new(),
         current,
     }
 }

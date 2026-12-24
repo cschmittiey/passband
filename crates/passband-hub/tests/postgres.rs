@@ -1326,8 +1326,10 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
     // rather than a client assertion it believed), and 0009 the Space's stored
     // governance chain (RFC 002 §4, RFC 008 §4.1.1 `/policy` — the genesis anchor
     // lives in the all-zero sentinel Space and successors parent on it, so the
-    // chain is kept apart from `dag_nodes`).
-    assert_eq!(first.len(), 9);
+    // chain is kept apart from `dag_nodes`), and 0010 the append-only
+    // merge-anchor history a rebuild reads instead of the pruned `merge_homes`
+    // projection (#131).
+    assert_eq!(first.len(), 10);
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, first);
 
@@ -1344,6 +1346,7 @@ async fn migration_twice_only_applies_once(pool: PgPool) {
             "blob_refs",
             "blobs",
             "dag_edges",
+            "dag_node_merge_anchors",
             "dag_nodes",
             "governance_nodes",
             "merge_homes",

@@ -205,6 +205,32 @@ pub fn resolve_with_defects(space: &SpaceState) -> Resolution {
     Resolution { ownership, defects }
 }
 
+/// Extends an already-resolved partition with one node just appended to
+/// `space`, returning its home.
+///
+/// Only for a node that is not an origin and has no children yet: appending
+/// such a node moves no other node's home, so `resolve(space)` would return
+/// `ownership` plus exactly this entry. The rules are [`resolve`]'s own (the
+/// node waits for every topology parent, then `choose_home`), so there is still
+/// one definition of the partition (AGENTS.md rule 2).
+pub(crate) fn extend(
+    ownership: &mut Ownership,
+    space: &SpaceState,
+    node: NodeId,
+) -> Option<TopicId> {
+    let header = space.nodes.get(&node)?;
+    let waiting = header.parents.iter().any(|parent| {
+        !ownership.home.contains_key(parent)
+            && space.nodes.get(parent).is_some_and(|p| !p.is_annotation())
+    });
+    if waiting {
+        return None;
+    }
+    let topic = choose_home(space, node, &header.parents, &ownership.home).ok()?;
+    ownership.home.insert(node, topic);
+    Some(topic)
+}
+
 /// Applies rules 2 and 3 to one non-origin node.
 ///
 /// A parent that is not topology (an annotation, or a node of another fork

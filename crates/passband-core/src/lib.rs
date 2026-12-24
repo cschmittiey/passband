@@ -585,6 +585,42 @@ impl SpaceCache {
         Ok(Ingest::Inserted)
     }
 
+    /// Records the continuing parent each multi-parent merge was **admitted**
+    /// with, returning how many held nodes gained or changed one.
+    ///
+    /// This is replay input, not a projection: a merge's continuing side is a
+    /// client choice no signature carries (issue #69), and the live
+    /// `merge_homes` rows are derived records that `prune_merge_homes` deletes
+    /// once the parents reunite (RFC 001 §3.4). Keeping the admission anchor on
+    /// the node is what lets a rebuild place the merge at its own earlier
+    /// position (#131). Idempotent: re-sending the same anchor is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write, and
+    /// [`CoreError::UnknownSpace`] for an unregistered Space.
+    pub fn record_merge_anchors(
+        &mut self,
+        space: SpaceId,
+        anchors: &[(NodeId, NodeId)],
+    ) -> Result<usize, CoreError> {
+        if self.visibility(space)?.is_none() {
+            return Err(CoreError::UnknownSpace(space));
+        }
+        let tx = self.conn.savepoint()?;
+        let mut written = 0;
+        for (node, parent) in anchors {
+            // An anchor for a node this cache does not hold matches no row: a
+            // Hub's row outside this client's closure is not yet meaningful.
+            written += tx.execute(
+                "UPDATE nodes SET merge_anchor = ?3
+                 WHERE space_id = ?1 AND node_id = ?2 AND merge_anchor IS NOT ?3",
+                params![space.0.as_slice(), node.0.as_slice(), parent.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(written)
+    }
+
     /// Applies one already-verified naming op and persists the resulting Layer 2
     /// rows.
     ///
@@ -805,7 +841,13 @@ impl SpaceCache {
     pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
         let mut state = self.baseline_state(space)?;
         state.topics = read_topics(&self.conn, space)?;
-        state.merge_homes = read_merge_homes(&self.conn, space)?;
+        // The admission anchors are the history a rebuild reads; the live
+        // `merge_homes` projection is only the fallback for a cache written
+        // before anchors were kept (#131).
+        state.merge_homes = read_admission_anchors(&self.conn, space)?;
+        if state.merge_homes.is_empty() {
+            state.merge_homes = read_merge_homes(&self.conn, space)?;
+        }
         state.move_ledger = read_move_ledger(&self.conn, space)?;
         // Stored topics carry no leaves (see `layer2`); derive them with the
         // same pure resolver a Hub uses.
@@ -1358,6 +1400,26 @@ fn read_topics(conn: &Connection, space: SpaceId) -> Result<BTreeMap<TopicId, To
     Ok(out)
 }
 
+/// `node -> parent` as the Hub admitted each merge (`nodes.merge_anchor`).
+fn read_admission_anchors(
+    conn: &Connection,
+    space: SpaceId,
+) -> Result<BTreeMap<NodeId, NodeId>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT node_id, merge_anchor FROM nodes
+         WHERE space_id = ?1 AND merge_anchor IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let (node, anchor) = row?;
+        out.insert(id_of(&node)?, id_of(&anchor)?);
+    }
+    Ok(out)
+}
+
 fn read_merge_homes(
     conn: &Connection,
     space: SpaceId,
@@ -1474,6 +1536,18 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
         conn.execute_batch(
             "ALTER TABLE naming_ops ADD COLUMN status INTEGER NOT NULL DEFAULT 1;
              UPDATE naming_ops SET status = 0 WHERE applied = 0;",
+        )?;
+    }
+    // The continuing side a multi-parent merge was **admitted** with, kept as
+    // history rather than as the live `merge_homes` projection (#131). It is
+    // replay input: no signature carries it (issue #69) and `merge_homes` is a
+    // derived record that `prune_merge_homes` deletes once the parents reunite.
+    let has_anchor: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name = 'merge_anchor'")?
+        .exists([])?;
+    if !has_anchor {
+        conn.execute_batch(
+            "ALTER TABLE nodes ADD COLUMN merge_anchor BLOB CHECK (merge_anchor IS NULL OR length(merge_anchor) = 32);",
         )?;
     }
     // A cache that briefly carried the retracted `node_watermark` column keeps

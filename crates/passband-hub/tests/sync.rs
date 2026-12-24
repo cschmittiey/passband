@@ -1952,6 +1952,22 @@ impl passband_core::HubTransport for FramesTransport {
                     _ => None,
                 })
                 .collect(),
+            stream: self
+                .frames
+                .iter()
+                .filter_map(|(seq, frame)| match frame {
+                    Frame::Node(wire) => Some(passband_core::transport::FrontierFrame {
+                        seq: *seq,
+                        frame: Frame::Node(wire.clone()),
+                    }),
+                    Frame::NamingOp(op) => Some(passband_core::transport::FrontierFrame {
+                        seq: *seq,
+                        frame: Frame::NamingOp(op.clone()),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            merge_anchors: Vec::new(),
             current: self.current.clone(),
         })
     }
