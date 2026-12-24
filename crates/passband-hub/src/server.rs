@@ -15,13 +15,13 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tokio_rustls::LazyConfigAcceptor;
 
+use crate::conn::{ConnectionGate, count_request};
 use crate::http::{HttpState, router};
 use crate::hub::LiveHub;
 use crate::source_git::SourceMirror;
@@ -38,9 +38,28 @@ pub struct ServerConfig {
     pub source: Option<SourceMirror>,
     /// Concurrent connections, including ones still handshaking.
     pub max_connections: usize,
+    /// Concurrent connections from one peer (an IPv4 address or an IPv6 /64).
+    /// One peer holding every global slot is a whole-listener denial of service.
+    /// `0` turns the cap off.
+    pub max_connections_per_ip: usize,
     /// A peer that has not finished the TLS handshake by then is dropped.
     pub handshake_timeout: Duration,
+    /// An HTTP/1 connection that has not finished reading one request head by
+    /// then is dropped. HTTP/2 has no such deadline in hyper; `idle_timeout`
+    /// covers it.
+    pub header_read_timeout: Duration,
+    /// A connection with no request in flight and no live session for this long
+    /// is closed, whatever the HTTP version.
+    pub idle_timeout: Duration,
+    /// Longest a connection without a live session is kept before it is asked to
+    /// wind down, so a client that never reads its response cannot stay forever.
+    pub max_request_age: Duration,
+    /// How long requests still in flight may take to finish after that.
+    pub drain_timeout: Duration,
 }
+
+/// How long an idle connection gets to complete its closing handshake.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 impl ServerConfig {
     /// Defaults for everything but the build identity and source mirror.
@@ -50,7 +69,12 @@ impl ServerConfig {
             build,
             source,
             max_connections: 4096,
+            max_connections_per_ip: 128,
             handshake_timeout: Duration::from_secs(10),
+            header_read_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            max_request_age: Duration::from_secs(600),
+            drain_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -74,13 +98,23 @@ pub struct HubServer {
     live: Option<LiveHub>,
 }
 
+/// The deadlines of [`ServerConfig`], copied into each connection's task.
+#[derive(Clone, Copy)]
+struct Timeouts {
+    handshake: Duration,
+    header_read: Duration,
+    idle: Duration,
+    max_request_age: Duration,
+    drain: Duration,
+}
+
 /// A bound, not yet running, listener.
 pub struct BoundHub {
     listener: TcpListener,
     tls: Arc<HubTls>,
     app: Router,
-    slots: Arc<Semaphore>,
-    handshake_timeout: Duration,
+    gate: ConnectionGate,
+    timeouts: Timeouts,
 }
 
 impl HubServer {
@@ -116,8 +150,14 @@ impl HubServer {
         Ok(BoundHub {
             listener: TcpListener::bind(addr).await?,
             tls: Arc::new(self.tls),
-            slots: Arc::new(Semaphore::new(self.cfg.max_connections.max(1))),
-            handshake_timeout: self.cfg.handshake_timeout,
+            gate: ConnectionGate::new(self.cfg.max_connections, self.cfg.max_connections_per_ip),
+            timeouts: Timeouts {
+                handshake: self.cfg.handshake_timeout,
+                header_read: self.cfg.header_read_timeout,
+                idle: self.cfg.idle_timeout,
+                max_request_age: self.cfg.max_request_age,
+                drain: self.cfg.drain_timeout,
+            },
             app,
         })
     }
@@ -139,25 +179,27 @@ impl BoundHub {
         loop {
             // Wait for a free slot before accepting, so excess peers queue in the
             // kernel backlog instead of costing a task each.
-            let slot = self
-                .slots
-                .clone()
-                .acquire_owned()
-                .await
-                .expect("semaphore is never closed");
+            let slot = self.gate.slot().await;
             let (tcp, peer) = self.listener.accept().await?;
+            // One peer holding every global slot takes the listener down for
+            // everyone, so a connection from an address already at its cap is
+            // closed before it costs a task or a handshake.
+            let Some(lease) = self.gate.lease(slot, peer.ip()) else {
+                drop(tcp);
+                continue;
+            };
             let tls = self.tls.clone();
             let app = self.app.clone();
-            let deadline = self.handshake_timeout;
+            let timeouts = self.timeouts;
             tokio::spawn(async move {
-                let _slot = slot;
                 let handshake = async {
                     let lazy = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp);
                     let start = lazy.await.ok()?;
                     let config = tls.config_for(&start.client_hello());
                     start.into_stream(config).await.ok()
                 };
-                let Ok(Some(tls)) = tokio::time::timeout(deadline, handshake).await else {
+                let Ok(Some(tls)) = tokio::time::timeout(timeouts.handshake, handshake).await
+                else {
                     return;
                 };
                 // `REQ-SYN-08` needs the connection's TLS exporter, and the
@@ -172,6 +214,10 @@ impl BoundHub {
                 let service = TowerToHyperService::new(
                     app.layer(
                         tower::ServiceBuilder::new()
+                            .layer(axum::middleware::from_fn_with_state(
+                                lease.clone(),
+                                count_request,
+                            ))
                             .layer(axum::Extension(ConnectInfo(peer)))
                             .layer(axum::Extension(meta)),
                     ),
@@ -184,13 +230,32 @@ impl BoundHub {
                 // into a WebSocket, which is exactly the fallback transport
                 // RFC 003 §2.1 requires.
                 let mut builder = auto::Builder::new(TokioExecutor::new());
+                // Without a timer, hyper silently disables `header_read_timeout`.
+                // This bounds a slow HTTP/1 request head; everything else is
+                // bounded by `lease.quiet` below.
+                builder
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(timeouts.header_read);
                 // RFC 8441 extended CONNECT is opt-in in hyper's h2 server, and
                 // without it HTTP/2 WebSocket (the other half of the fallback)
                 // is refused at the protocol level.
                 builder.http2().enable_connect_protocol();
-                let _ = builder
-                    .serve_connection_with_upgrades(TokioIo::new(tls), service)
-                    .await;
+                let connection = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
+                tokio::pin!(connection);
+                tokio::select! {
+                    _ = connection.as_mut() => return,
+                    () = lease.quiet(timeouts.idle, timeouts.max_request_age) => {},
+                }
+                // Refuse new requests and let the ones in flight finish, but not
+                // forever: HTTP/2's graceful shutdown waits for the peer to answer
+                // a ping, so a silent peer would never let it complete. Returning
+                // drops the socket.
+                connection.as_mut().graceful_shutdown();
+                tokio::select! {
+                    _ = connection.as_mut() => {},
+                    () = lease.quiet(timeouts.idle.min(SHUTDOWN_GRACE), timeouts.drain) => {},
+                }
             });
         }
     }

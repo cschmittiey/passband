@@ -29,6 +29,7 @@ python3 "$ROOT/scripts/test-check-hub-migrations.py"
 
 step "license boundary"
 bash "$ROOT/scripts/check-licenses.sh"
+python3 "$ROOT/scripts/test-check-licenses.py"
 
 step "macOS app design tokens"
 bash "$ROOT/apps/macos/scripts/check-theme.sh"

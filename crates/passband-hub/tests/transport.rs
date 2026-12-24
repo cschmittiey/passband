@@ -812,3 +812,173 @@ fn the_quic_tls_config_offers_no_early_data() {
     )
     .expect("the WebTransport config builds");
 }
+
+/// One quiet QUIC peer must not block other WebTransport clients, and must not be
+/// kept: the listener used to wait for each peer's HTTP/3 setup inside its accept
+/// loop (security review 2026-12-21, S3).
+#[tokio::test]
+async fn a_quiet_quic_peer_neither_blocks_the_listener_nor_stays() {
+    use passband_hub::webtransport::{FRAMES_PATH, Limits, serve_with, server_config};
+
+    let (chain, key) = cert();
+    let endpoint = wtransport::Endpoint::server(
+        server_config(
+            "127.0.0.1:0".parse().unwrap(),
+            chain.clone(),
+            key,
+            KeyExchangePolicy::PreferHybrid,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], endpoint.local_addr().unwrap().port()).into();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let limits = Limits {
+        setup_timeout: Duration::from_secs(4),
+        idle_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    tokio::spawn(serve_with(endpoint, hub(HubStore::new(pool)), limits));
+
+    // Completes the QUIC handshake, then never speaks HTTP/3.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![quic::ALPN_WEBTRANSPORT.to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(100)));
+    config.transport_config(Arc::new(transport));
+    let mut quiet = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    quiet.set_default_client_config(config);
+    let quiet = quiet.connect(addr, "localhost").unwrap().await.unwrap();
+
+    let client = wtransport::Endpoint::client(
+        wtransport::ClientConfig::builder()
+            .with_bind_default()
+            .with_no_cert_validation()
+            .keep_alive_interval(Some(Duration::from_millis(100)))
+            .build(),
+    )
+    .unwrap();
+    let session = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.connect(format!("https://{addr}{FRAMES_PATH}")),
+    )
+    .await
+    .expect("a quiet peer blocked the listener")
+    .expect("the session is accepted");
+
+    // Neither is kept for free: the session opened no stream, and the quiet peer
+    // never finished its setup. Keep-alives do not count.
+    tokio::time::timeout(Duration::from_secs(3), session.closed())
+        .await
+        .expect("a session with no streams was kept");
+    tokio::time::timeout(Duration::from_secs(6), quiet.closed())
+        .await
+        .expect("a peer that never finished setup was kept");
+}
+
+/// Charging a QUIC peer only after its handshake let one host hold every global
+/// slot with handshake-only connections. The per-peer cap now applies from the
+/// first packet (security review 2026-12-21, S2/S3).
+#[tokio::test]
+async fn one_host_cannot_hold_every_quic_setup_slot() {
+    use passband_hub::webtransport::{Limits, serve_with, server_config};
+
+    let (chain, key) = cert();
+    let endpoint = wtransport::Endpoint::server(
+        server_config(
+            "127.0.0.1:0".parse().unwrap(),
+            chain.clone(),
+            key,
+            KeyExchangePolicy::PreferHybrid,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let addr: SocketAddr = ([127, 0, 0, 1], endpoint.local_addr().unwrap().port()).into();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let limits = Limits {
+        max_connections: 8,
+        max_connections_per_ip: 2,
+        setup_timeout: Duration::from_secs(8),
+        ..Limits::default()
+    };
+    tokio::spawn(serve_with(endpoint, hub(HubStore::new(pool)), limits));
+
+    // Handshake-only peers that never speak HTTP/3.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(chain[0].clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![quic::ALPN_WEBTRANSPORT.to_vec()];
+    let mut config = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(100)));
+    config.transport_config(Arc::new(transport));
+    let mut quiet = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    quiet.set_default_client_config(config);
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        if let Ok(Ok(connection)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            quiet.connect(addr, "localhost").unwrap(),
+        )
+        .await
+        {
+            held.push(connection);
+        }
+    }
+    assert!(
+        held.len() <= 2,
+        "one peer held {} of 8 global slots with the per-peer cap at 2",
+        held.len()
+    );
+    // The slots it did take are given back once setup times out.
+    drop(held);
+    let client = wtransport::Endpoint::client(
+        wtransport::ClientConfig::builder()
+            .with_bind_default()
+            .with_no_cert_validation()
+            .build(),
+    )
+    .unwrap();
+    let mut connected = false;
+    for _ in 0..40 {
+        if tokio::time::timeout(
+            Duration::from_secs(1),
+            client.connect(format!("https://{addr}/v1/frames")),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        connected,
+        "the listener never recovered after the quiet peers"
+    );
+}

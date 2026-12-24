@@ -56,14 +56,21 @@ pub async fn plan_sync(
             let frames = store
                 .frames_between(space, from_exclusive, to_inclusive)
                 .await?;
-            let expected = to_inclusive - from_exclusive;
-            if u64::try_from(frames.len()).ok() != Some(expected)
-                || frames
-                    .iter()
-                    .zip(from_exclusive + 1..)
-                    .any(|((seq, _), want)| *seq != want)
-            {
-                return Err(StoreError::InvalidRow("gap in the Space event stream"));
+            // `frames_between` refuses a gap in the log itself. A label in the
+            // range has no `Frame`, so what comes back is increasing rather than
+            // contiguous. A client takes a delta as one frame per missed seq
+            // (RFC 003 §2.3: exact signed inputs) and rejects a short batch, so
+            // a range that contains a label is answered with a frontier diff
+            // instead: that path does not assume every seq has a frame.
+            let mut previous = from_exclusive;
+            for (seq, _) in &frames {
+                if *seq <= previous || *seq > to_inclusive {
+                    return Err(StoreError::InvalidRow("gap in the Space event stream"));
+                }
+                previous = *seq;
+            }
+            if u64::try_from(frames.len()).ok() != Some(to_inclusive - from_exclusive) {
+                return Ok(SyncDirective::FrontierDiff { current });
             }
             Ok(SyncDirective::Deltas {
                 frames: frames.into_iter().map(|(_, frame)| frame).collect(),

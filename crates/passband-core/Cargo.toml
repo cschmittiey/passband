@@ -35,7 +35,7 @@ thiserror = "2"
 # Apache-2.0 OR MIT crate). Only compiled with `--features uniffi`.
 uniffi = { version = "0.33", optional = true }
 # Frame batches over 512 B arrive zstd-compressed (RFC 003 §2.2).
-zstd = "0.13"
+zstd = "0.14"
 
 [lints]
 workspace = true

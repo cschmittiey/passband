@@ -190,7 +190,6 @@ try {
     assert.equal(measurements.filter((r) => r.phase === kind && r.status === 200 && r.path.startsWith('/v1/keylogs/')).length, 38);
     if (kind === 'warm-assets') {
       assert.equal(stats.staticNetworkBytes, 0, 'only the app assets are in the browser cache');
-      assert(stats.firstMs < 1500, `verified, moderated viewport took ${stats.firstMs}ms`);
     } else {
       assert(stats.staticNetworkBytes >= files.get('/pkg/passband_web_bg.wasm').body.length, 'first-ever nav downloads the WASM');
     }
@@ -251,10 +250,26 @@ try {
       assert.equal(await page.locator('h1').textContent(), 'Public topic');
       assert(await page.locator('article').count() > 0);
     }
+    return stats;
   });
 
-  await benchmark('warm-assets');
-  await benchmark('cold');
+  // The warm gate is a ratio against the cold run from the same job, not a
+  // fixed wall-clock number. A single-sample `firstMs < 1500` sat inside the
+  // GitHub runner's own noise band (1425-2024 ms on unchanged code, #178), and
+  // wall clock here is dominated by runner CPU, not by what the reader did.
+  // `cold` pays the 1 Mbps download of the WASM (staticNetworkBytes) before it
+  // can verify anything; `warm` already has the assets and must not be paying
+  // that again. Comparing the two keeps the claim (cached assets make first
+  // paint much faster) and drops the machine-speed guess. `warmCapMs` stays as
+  // a stall catcher with room for a slow runner.
+  const warmCapMs = 6000;
+  const warm = await benchmark('warm-assets');
+  const cold = await benchmark('cold');
+  assert(warm.firstMs < warmCapMs, `warm first paint stalled: ${warm.firstMs}ms`);
+  assert(
+    warm.firstMs < cold.firstMs / 2,
+    `warm first paint (${warm.firstMs}ms) is not at least 2x faster than cold (${cold.firstMs}ms)`,
+  );
   phase = 'permalinks';
   await withContext(async (context) => {
     const page = await open(context);

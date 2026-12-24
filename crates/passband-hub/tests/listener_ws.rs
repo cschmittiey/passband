@@ -88,6 +88,11 @@ async fn running_without_db(require_pqc: bool) -> Running {
 }
 
 async fn run_listener(store: HubStore, require_pqc: bool) -> Running {
+    let cfg = ServerConfig::new(BuildInfo::current(), None);
+    run_listener_with(store, require_pqc, cfg).await
+}
+
+async fn run_listener_with(store: HubStore, require_pqc: bool, cfg: ServerConfig) -> Running {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let der = CertificateDer::from(generated.cert.der().to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -107,12 +112,8 @@ async fn run_listener(store: HubStore, require_pqc: bool) -> Running {
     } else {
         KeyExchangePolicy::PreferHybrid
     };
-    let server = HubServer::new(
-        store,
-        HubTls::new(vec![der], key, policy).unwrap(),
-        ServerConfig::new(BuildInfo::current(), None),
-    )
-    .with_live(live.clone());
+    let server = HubServer::new(store, HubTls::new(vec![der], key, policy).unwrap(), cfg)
+        .with_live(live.clone());
     let bound = server.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = bound.local_addr().unwrap();
     tokio::spawn(bound.run());
@@ -682,4 +683,189 @@ async fn the_nonce_endpoint_issues_a_fresh_nonce_per_request() {
     let second = fetch().await;
     assert_eq!(first.len(), 64);
     assert_ne!(first, second, "a reused nonce would be a replayable one");
+}
+
+// ---------------------------------------------------------------------------
+// What an unauthenticated peer may hold (security review 2026-12-21, S2, S11)
+// ---------------------------------------------------------------------------
+
+/// A listener with a short idle limit. The other deadlines stay at their long
+/// defaults, so a connection that closes quickly was closed by the idle rule.
+async fn impatient(max_connections_per_ip: usize) -> Running {
+    let mut cfg = ServerConfig::new(BuildInfo::current(), None);
+    cfg.idle_timeout = Duration::from_millis(300);
+    cfg.max_connections_per_ip = max_connections_per_ip;
+    run_listener_with(unreachable_store(), false, cfg).await
+}
+
+/// Reads until the Hub hangs up, or panics after three seconds.
+async fn expect_hangup<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, what: &str) {
+    use tokio::io::AsyncReadExt;
+    let mut sink = Vec::new();
+    // A reset and a clean end of stream are both a hang-up.
+    let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut sink))
+        .await
+        .unwrap_or_else(|_| panic!("the Hub kept {what} open"));
+}
+
+async fn upgraded(
+    hub: &Running,
+) -> tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let tls = connect(hub, b"http/1.1", true).await;
+    let url = format!("wss://localhost:{}/v1/frames", hub.addr.port());
+    tokio_tungstenite::client_async(url, tls)
+        .await
+        .expect("the listener upgrades the connection")
+        .0
+}
+
+/// Idle sockets must not hold slots, whatever protocol they claim to speak. The
+/// HTTP/2 cases are the ones hyper's header deadline does not cover.
+#[tokio::test]
+async fn an_idle_connection_is_closed_on_every_http_version() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = impatient(0).await;
+    let preface: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let settings: &[u8] = &[0, 0, 0, 4, 0, 0, 0, 0, 0];
+    let cases: [(&str, &[u8], Vec<u8>); 5] = [
+        ("a silent HTTP/1 connection", b"http/1.1", vec![]),
+        ("a silent HTTP/2 connection", b"h2", vec![]),
+        ("half an HTTP/2 preface", b"h2", preface[..10].to_vec()),
+        ("an HTTP/2 preface", b"h2", preface.to_vec()),
+        (
+            "an idle HTTP/2 connection",
+            b"h2",
+            [preface, settings].concat(),
+        ),
+    ];
+    for (what, alpn, sent) in cases {
+        let mut tls = connect(&hub, alpn, true).await;
+        tls.write_all(&sent).await.unwrap();
+        expect_hangup(&mut tls, what).await;
+    }
+}
+
+/// A well-behaved HTTP/2 client that answers pings is still closed once idle:
+/// keep-alive traffic is not use.
+#[tokio::test]
+async fn a_responsive_but_idle_http2_client_is_closed() {
+    let hub = impatient(0).await;
+    let tls = connect(&hub, b"h2", true).await;
+    let (_client, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    let _ = tokio::time::timeout(Duration::from_secs(3), connection)
+        .await
+        .expect("the Hub kept an idle HTTP/2 client open");
+}
+
+/// The idle rule must not touch a connection that carries a live stream.
+#[tokio::test]
+async fn a_live_http2_websocket_outlives_the_idle_limit() {
+    let hub = impatient(0).await;
+    let tls = connect(&hub, b"h2", true).await;
+    let (mut client, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    let connection = tokio::spawn(connection);
+    let request = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(format!("https://localhost:{}/v1/frames", hub.addr.port()))
+        .header("sec-websocket-version", "13")
+        .extension(h2::ext::Protocol::from("websocket"))
+        .body(())
+        .unwrap();
+    let (response, _stream) = client.send_request(request, false).unwrap();
+    let response = response.await.expect("a response");
+    assert_eq!(response.status(), http::StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !connection.is_finished(),
+        "an open stream on a quiet connection is not idleness"
+    );
+}
+
+/// One peer cannot take every slot, and an upgraded socket still counts: hyper's
+/// connection future ends at the upgrade, which must not hand the slot back.
+#[tokio::test]
+async fn one_peer_cannot_exceed_its_connection_cap() {
+    let mut cfg = ServerConfig::new(BuildInfo::current(), None);
+    cfg.max_connections_per_ip = 1;
+    let hub = run_listener_with(unreachable_store(), false, cfg).await;
+
+    let socket = upgraded(&hub).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let try_connect = || async {
+        let tcp = tokio::net::TcpStream::connect(hub.addr).await.unwrap();
+        tls_client(&hub.roots, b"http/1.1", true)
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+    };
+    assert!(
+        try_connect().await.is_err(),
+        "a second connection is over the cap while the WebSocket lives"
+    );
+
+    drop(socket);
+    for _ in 0..50 {
+        if try_connect().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the slot never came back after the WebSocket closed");
+}
+
+/// A WebSocket frame over the protocol limit is refused from its header, not
+/// buffered first (RFC 003 §2.2).
+#[tokio::test]
+async fn an_oversized_websocket_frame_is_refused_from_its_header() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = running_without_db(false).await;
+    let mut raw = upgraded(&hub).await.into_inner();
+    // A final, masked binary frame that announces one byte too many and then
+    // sends nothing. Tungstenite's own default limit would keep waiting for it.
+    let mut header = vec![0x82, 0xff];
+    header.extend_from_slice(&(passband_proto::MAX_FRAME_BYTES as u64 + 5).to_be_bytes());
+    header.extend_from_slice(&[0; 4]);
+    raw.write_all(&header).await.unwrap();
+    expect_hangup(&mut raw, "an oversized WebSocket frame").await;
+}
+
+/// A fragmented message whose individual frames each fit but whose aggregate
+/// exceeds the protocol limit. Tungstenite's default allowed a 64 MiB message,
+/// so with only the old 16 MiB header check the Hub would wait for the whole
+/// message; the limit is now enforced as fragments accumulate, so the socket
+/// closes before the final frame is ever sent.
+#[tokio::test]
+async fn a_fragmented_websocket_message_over_the_message_limit_is_refused() {
+    use tokio::io::AsyncWriteExt;
+
+    let hub = running_without_db(false).await;
+    let mut raw = upgraded(&hub).await.into_inner();
+    // A masked frame: first byte is FIN (0x80) | opcode (0x2 binary, 0x0
+    // continuation), then 0xFF = masked + 64-bit length, the length, a
+    // zero mask key, and the body.
+    let frame = |first: bool, fin: bool, payload: &[u8]| {
+        let opcode = if first { 0x02 } else { 0x00 };
+        let mut out = vec![opcode | if fin { 0x80 } else { 0 }, 0xff];
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(payload);
+        out
+    };
+    // Each fragment is 32 KiB, far under `MAX_FRAME_BYTES`; the message total
+    // crosses the limit with no FIN frame sent at all.
+    let chunk = vec![0u8; 32 * 1024];
+    let mut sent = 0usize;
+    let mut refused_while_sending = false;
+    while sent <= passband_proto::MAX_FRAME_BYTES + 4 {
+        let first = sent == 0;
+        if raw.write_all(&frame(first, false, &chunk)).await.is_err() {
+            refused_while_sending = true;
+            break;
+        }
+        sent += chunk.len();
+    }
+    if !refused_while_sending {
+        expect_hangup(&mut raw, "a fragmented WebSocket message over the limit").await;
+    }
 }

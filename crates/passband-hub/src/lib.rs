@@ -19,6 +19,7 @@ pub mod admission;
 pub mod agents;
 pub mod authority;
 pub mod blobs;
+pub mod conn;
 pub mod fanout;
 pub mod governance;
 pub mod http;

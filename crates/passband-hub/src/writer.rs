@@ -121,11 +121,13 @@ impl SpaceWriter {
                 // number of times, then wait for the next write and try again.
                 let mut retried = 0;
                 loop {
+                    // `retried` resets only after real progress (frames
+                    // published, or an epoch change). A successful `cursor`
+                    // read followed by a failing `frames_between` used to reset
+                    // it every iteration, so a persistent read error slept and
+                    // retried forever instead of parking.
                     let current = match source.cursor(space).await {
-                        Ok(current) => {
-                            retried = 0;
-                            current
-                        },
+                        Ok(current) => current,
                         Err(_) => {
                             retried += 1;
                             if retried >= READ_RETRY_LIMIT {
@@ -158,21 +160,33 @@ impl SpaceWriter {
                         },
                     };
                     if frames.is_empty() {
+                        // Only labels (which have no `Frame`) were in the range.
+                        // Advance past them so the next write is read from
+                        // the right place instead of re-reading this range forever.
+                        if current.seq > published {
+                            published = current.seq;
+                        }
                         break;
                     }
                     let visibility = match source.visibility(space).await {
                         Ok(visibility) => visibility,
                         Err(_) => break,
                     };
-                    let mut advanced = false;
-                    for (seq, frame) in frames {
-                        // A gap means the log is not what this reader assumed;
-                        // stop and let the next wake-up re-read rather than
-                        // publishing an out-of-order cursor.
-                        if seq != published + 1 {
-                            advanced = false;
+                    let mut previous = published;
+                    let mut ordered = true;
+                    for (seq, _) in &frames {
+                        if *seq <= previous {
+                            ordered = false;
                             break;
                         }
+                        previous = *seq;
+                    }
+                    if !ordered {
+                        break;
+                    }
+                    retried = 0;
+                    let mut advanced = false;
+                    for (seq, frame) in frames {
                         fanout.publish_durable(
                             space,
                             visibility,
@@ -184,6 +198,11 @@ impl SpaceWriter {
                     }
                     if !advanced {
                         break;
+                    }
+                    // Skipped label events after the last frame still move
+                    // the cursor, or the next wake-up would re-read them.
+                    if current.seq > published {
+                        published = current.seq;
                     }
                 }
             }

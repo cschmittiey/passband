@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use passband_crypto::{CryptoError, NodeVerifier};
 use passband_proto::{
-    Capability, CapabilityScope, NamingOpKind, NodeKind, NodePayload, ProposalDecision,
+    Capability, CapabilityScope, Decision, NamingOpKind, NodeKind, NodePayload, ProposalDecision,
     ProposalRefusal, RefusalCode, SignedNamingOp, SignedRecord, SpaceId,
 };
 
@@ -124,6 +124,154 @@ impl SignatureVerifier for Verified {
 }
 
 impl LiveHub {
+    /// Kind and authorship rules every live node outside the governance kinds
+    /// must pass (RFC 001 §2.3), the same ones `GrantAdmission` applies to a
+    /// `HealPush`, so the store's contents do not depend on which door an object
+    /// came through.
+    ///
+    /// * `Governance` nodes are not authored on the live Post path at all: they
+    ///   belong to the steward governance chain.
+    /// * `Edit` is valid only from the target's author.
+    /// * `Redact` is valid from the target's author or a holder of `Moderate` in
+    ///   the target's topic or the Space, judged at the Hub clock.
+    ///
+    /// A target this Space does not hold is refused with `UnknownNode`.
+    pub(crate) async fn live_kind_rules(
+        &self,
+        space: SpaceId,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<(), RefusalCode> {
+        let envelope = &verified.wire().envelope;
+        match envelope.kind {
+            NodeKind::Governance => Err(RefusalCode::PermissionDenied {
+                capability: Capability::ManageCapabilities,
+            }),
+            NodeKind::Edit | NodeKind::Redact => {
+                let Some(target) = envelope.target else {
+                    return Err(RefusalCode::UnknownNode {
+                        node_id: verified.node_id(),
+                    });
+                };
+                let owners = self
+                    .store
+                    .node_authors(space, &[target])
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                // Refused here rather than left to Layer 2: the target could be
+                // written between this check and the append, and then nobody would
+                // have compared the authors.
+                let Some(owner) = owners.get(&target).copied() else {
+                    return Err(RefusalCode::UnknownNode { node_id: target });
+                };
+                if owner == envelope.author {
+                    return Ok(());
+                }
+                if envelope.kind == NodeKind::Edit {
+                    return Err(RefusalCode::PermissionDenied {
+                        capability: Capability::Moderate,
+                    });
+                }
+                // A non-author `Redact` needs `Moderate`. The lock is taken only
+                // to read the authority at one stream position; nothing is
+                // written under it, and dropping it rolls nothing back.
+                let devices = Verified::new(self.devices.clone());
+                let now_ms = self.now_ms();
+                let mut locked = self
+                    .store
+                    .lock_one(space, now_ms)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let authority = locked
+                    .authority(&self.store, &devices)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                // RFC 001 §2.3: `Moderate` in the target's topic or the Space. A
+                // topic-scope query already includes a space-level grant, so the
+                // topic scope is the wider check when the target has a home.
+                let graph = locked
+                    .state()
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let scope = match passband_dag::ownership::resolve(&graph).home_of(&target) {
+                    Some(topic_id) => CapabilityScope::Topic {
+                        space_id: space,
+                        topic_id,
+                    },
+                    None => CapabilityScope::Space { id: space },
+                };
+                authority
+                    .grants()
+                    .require(envelope.author, &scope, Capability::Moderate, now_ms)
+            },
+            NodeKind::SystemEvent => {
+                let Some(bytes) = verified.wire().payload.as_deref() else {
+                    // A purged/header-only SystemEvent cannot state what it
+                    // asserts, so it has no authority to be applied.
+                    return Err(RefusalCode::UnknownNode {
+                        node_id: verified.node_id(),
+                    });
+                };
+                let Ok(NodePayload::SystemEvent(event)) =
+                    passband_proto::canonical_decode::<NodePayload>(bytes)
+                else {
+                    return Err(RefusalCode::DisconnectedRun);
+                };
+                let devices = Verified::new(self.devices.clone());
+                let now_ms = self.now_ms();
+                let mut locked = self
+                    .store
+                    .lock_one(space, now_ms)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let graph = locked
+                    .state()
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let authority = locked
+                    .authority(&self.store, &devices)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let target_home = match &event {
+                    passband_proto::SystemEventPayload::ModRemoved { target, .. } => {
+                        passband_dag::ownership::resolve(&graph).home_of(target)
+                    },
+                    _ => None,
+                };
+                match crate::seed::system_event_rule(&event, envelope.author, target_home)? {
+                    crate::seed::SystemEventAuthority::None => Ok(()),
+                    crate::seed::SystemEventAuthority::Moderate(Some(topic_id)) => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Topic {
+                                space_id: space,
+                                topic_id,
+                            },
+                            Capability::Moderate,
+                            now_ms,
+                        )
+                    },
+                    crate::seed::SystemEventAuthority::Moderate(None) => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Space { id: space },
+                            Capability::Moderate,
+                            now_ms,
+                        )
+                    },
+                    crate::seed::SystemEventAuthority::ManageCapabilities => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Space { id: space },
+                            Capability::ManageCapabilities,
+                            now_ms,
+                        )
+                    },
+                }
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// Handles one governance node: `Proposal`, `ProposalDecision` or `Vote`.
     pub(crate) async fn dispatch_governance(
         &self,
@@ -258,18 +406,46 @@ impl LiveHub {
         {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         }
-        let execution = self
+        // Decide on the held execution op *without* consuming it. Any member can
+        // send a `ProposalDecision` naming an open proposal, and a refused one
+        // used to remove the approver's held op before authority was checked —
+        // so one bogus frame from an ungranted member could block the real
+        // approval indefinitely. Peek here, verify authority first, and only take
+        // the op once the decision has actually committed (or is at least
+        // authorized and about to run in this one-lock transaction).
+        //
+        // Only an `Approve` executes the held op; a `Dismiss` runs without it and
+        // clears the hold on commit, so a hold left behind for a proposal that
+        // was dismissed cannot block the dismissal forever.
+        let held = self
             .pending_naming
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(space, decision.proposal));
-        let execution = match execution {
-            Some(op) => match VerifiedNamingOp::verified(&op, &devices) {
+            .get(&(space, decision.proposal))
+            .cloned();
+        let had_held = held.is_some();
+        let approving = matches!(decision.decision, Decision::Approve);
+        let execution = match held {
+            Some(op) if approving => match VerifiedNamingOp::verified(&op, &devices) {
                 Ok(verified_op) => Some(verified_op),
                 Err(error) => return refusal(error),
             },
-            None => None,
+            _ => None,
         };
+        // Refuse an unauthorized or self-approving decision before it can touch
+        // the held op. `decide` runs the same checks again under this lock; this
+        // is the cheap pre-check that keeps a refused decision side-effect free.
+        if let Some(record) = authority.authority.engine().proposal(&decision.proposal)
+            && let Err(error) = authority.authority.engine().check_approval_authority(
+                record,
+                verified.wire().envelope.author,
+                now_ms,
+                authority.authority.grants(),
+                &graph,
+            )
+        {
+            return proposal_refusal(error);
+        }
         let refs = match &execution {
             Some(op) => match crate::store::plan_execution(&graph, op.record()) {
                 Ok(refs) => refs,
@@ -303,6 +479,17 @@ impl LiveHub {
         };
         match self.store.commit_decision_in(locked, &commit).await {
             Ok(_) => {
+                // The decision that consumed the held op has committed: drop it
+                // now, not before. A refused decision above leaves the approver's
+                // op in place for the real approval.
+                // A committed approval consumed it; a committed dismissal makes it
+                // dead, since the proposal can never be approved.
+                if had_held {
+                    self.pending_naming
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&(space, decision.proposal));
+                }
                 self.announce(space).await;
                 Reaction::default()
             },

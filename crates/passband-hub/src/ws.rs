@@ -29,6 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Extension, Router};
 
+use crate::conn::ConnectionLease;
 use crate::pump::{self, FrameService, FrameSocket, SessionEnd, SocketError};
 use crate::session::CloseReason;
 
@@ -108,17 +109,26 @@ async fn nonce<H: FrameService>(
 async fn upgrade<H: FrameService>(
     State(hub): State<H>,
     meta: Option<Extension<ConnectionMeta>>,
+    lease: Option<Extension<ConnectionLease>>,
     ConnectInfo(fallback_peer): ConnectInfo<SocketAddr>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Until the upgrade completes this is an ordinary request with an ordinary
+    // age limit: a peer that never reads the `101` must not count as a session.
+    let pending = lease.map(|Extension(lease)| (lease.request(), lease));
     let (peer, exporter) = match meta.map(|Extension(meta)| meta) {
         Some(meta) => (meta.peer, meta.exporter),
         None => (fallback_peer, None),
     };
-    ws.on_upgrade(move |socket| async move {
-        let mut socket = WsSocket { socket };
-        pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
-    })
+    ws.max_message_size(passband_proto::MAX_FRAME_BYTES + 4)
+        .max_frame_size(passband_proto::MAX_FRAME_BYTES + 4)
+        .on_upgrade(move |socket| async move {
+            // After an HTTP/1 upgrade this is all that still holds the
+            // connection's slots.
+            let _live = pending.map(|(_request, lease)| lease.session());
+            let mut socket = WsSocket { socket };
+            pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
+        })
 }
 
 /// `FrameSocket` over an axum `WebSocket`.

@@ -21,11 +21,13 @@
 //! `404` and never reaches admission, so a probe cannot spend Hub capacity.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use wtransport::{Connection, Endpoint, RecvStream, SendStream};
 
-use crate::pump::{self, CapacityPermit, FrameService, FrameSocket, SessionEnd, SocketError};
+use crate::conn::{ConnectionGate, ConnectionLease};
+use crate::pump::{self, FrameService, FrameSocket, SessionEnd, SocketError};
 use crate::session::CloseReason;
 use crate::tls::{KeyExchangePolicy, TlsSetupError};
 use crate::ws::{EXPORTER_CONTEXT, EXPORTER_LABEL};
@@ -68,48 +70,118 @@ pub async fn bind(
     Ok(tokio::spawn(serve(endpoint, hub)))
 }
 
-/// Serves WebTransport sessions until the endpoint is closed.
-///
-/// Accepting a WebTransport session is not cheap: the peer's HTTP/3 settings and
-/// the CONNECT request both have to arrive. Awaiting that inside the accept loop
-/// means one stalled or slow client delays every other client, before Passband
-/// admission has seen anything. So the accept loop stays short — path check, then
-/// spawn — and the per-session setup runs on its own task.
+/// Bounds on what a WebTransport peer may hold.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Concurrent QUIC connections, including ones still in setup.
+    pub max_connections: usize,
+    /// Concurrent connections from one peer (an IPv4 address or an IPv6 /64).
+    /// `0` turns the cap off.
+    pub max_connections_per_ip: usize,
+    /// How long a peer may take over the QUIC handshake, the HTTP/3 SETTINGS and
+    /// the CONNECT request. Generous, because a slow path is not a failure.
+    pub setup_timeout: Duration,
+    /// A connection with no stream open for this long is closed. QUIC keep-alives
+    /// would otherwise hold it forever.
+    pub idle_timeout: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            max_connections_per_ip: 128,
+            setup_timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// [`serve_with`] under the default [`Limits`].
 pub async fn serve<H: FrameService>(
     endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
     hub: H,
 ) {
+    serve_with(endpoint, hub, Limits::default()).await;
+}
+
+/// Serves WebTransport sessions until the endpoint is closed.
+///
+/// Accepting a WebTransport session is not cheap: `IncomingSession::into_future`
+/// awaits the full QUIC handshake, the peer's HTTP/3 SETTINGS and the CONNECT
+/// request before a `SessionRequest` exists. Awaiting that inside the accept loop
+/// lets one idle peer (or one that only sends keep-alives) block every other
+/// WebTransport client indefinitely, before Passband admission has seen
+/// anything. So the loop only does `endpoint.accept().await` (a packet-bound
+/// event) and spawns; the whole per-session setup, handshake included, runs on
+/// its own task under [`Limits::setup_timeout`].
+///
+/// Spawning needs its own bound, so a connection takes a global slot and a slot for
+/// its address from the first packet. Charging it only after the handshake would
+/// let one peer hold every global slot with handshake-only connections. A UDP
+/// source can be forged, so the cost of charging early is that an unproven peer at
+/// its cap is sent a Retry rather than refused: it must then answer at the address
+/// it claimed, and comes back counted as validated. A forged peer holds a slot for
+/// at most `setup_timeout`.
+pub async fn serve_with<H: FrameService>(
+    endpoint: Endpoint<wtransport::endpoint::endpoint_side::Server>,
+    hub: H,
+    limits: Limits,
+) {
+    let gate = ConnectionGate::new(limits.max_connections, limits.max_connections_per_ip);
     loop {
         let incoming = endpoint.accept().await;
-        let request = match incoming.await {
-            Ok(request) => request,
-            // A failed incoming connection costs nothing and must not stop the
-            // listener.
-            Err(_) => continue,
-        };
-        if request.path() != FRAMES_PATH {
-            tokio::spawn(async move { request.not_found().await });
+        let validated = incoming.remote_address_validated();
+        let addr = incoming.remote_address().ip();
+        // Under load, make the peer prove its address before it costs a slot, so
+        // forged packets cannot fill the listener.
+        if gate.is_busy() && !validated {
+            incoming.retry();
             continue;
         }
-        let peer = request.remote_address();
+        let Some(slot) = gate.try_slot() else {
+            if validated {
+                incoming.refuse();
+            } else {
+                incoming.retry();
+            }
+            continue;
+        };
+        let Some(lease) = gate.lease(slot, addr) else {
+            if validated {
+                incoming.refuse();
+            } else {
+                incoming.retry();
+            }
+            continue;
+        };
         let hub = hub.clone();
         tokio::spawn(async move {
-            // The handshake itself is bounded: a peer that opens a QUIC
-            // connection and then sends nothing must not hold a task forever.
-            let accepted = tokio::time::timeout(SESSION_SETUP_TIMEOUT, request.accept()).await;
+            // The whole setup is bounded, handshake included: a peer that opens
+            // a QUIC connection and then sends nothing (or only keep-alives)
+            // must not hold a task or a listener forever.
+            let request = match tokio::time::timeout(limits.setup_timeout, incoming).await {
+                Ok(Ok(request)) => request,
+                // A failed incoming connection costs nothing and must not stop
+                // the listener.
+                _ => return,
+            };
+            let peer = request.remote_address();
+            if request.path() != FRAMES_PATH {
+                // Bounded like everything else before admission: wtransport's
+                // rejection waits for the peer to finish reading the response,
+                // and a peer that withholds acknowledgement would hold the slot.
+                let _ = tokio::time::timeout(limits.setup_timeout, request.not_found()).await;
+                return;
+            }
+            let accepted = tokio::time::timeout(limits.setup_timeout, request.accept()).await;
             let Ok(Ok(connection)) = accepted else {
                 return;
             };
-            serve_connection(connection, hub, peer).await;
+            serve_connection(connection, hub, peer, lease, limits.idle_timeout).await;
         });
     }
 }
-
-/// How long a WebTransport session may take to finish its HTTP/3 setup.
-///
-/// Generous, because a hostile path (slow start, packet loss) is not a failure,
-/// but finite, because an unbounded wait is a cheap way to hold a task.
-pub const SESSION_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Runs one accepted WebTransport connection.
 ///
@@ -117,17 +189,36 @@ pub const SESSION_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// for multi-identity isolation it should open separate connections, RFC 008
 /// §3.1). Each stream is its own session, so one stream's close does not take
 /// the others down.
-pub async fn serve_connection<H: FrameService>(connection: Connection, hub: H, peer: SocketAddr) {
+///
+/// A connection with no stream open for `idle` is closed.
+pub async fn serve_connection<H: FrameService>(
+    connection: Connection,
+    hub: H,
+    peer: SocketAddr,
+    lease: ConnectionLease,
+    idle: Duration,
+) {
     let exporter = quic_exporter(&connection);
     loop {
-        let Ok((send, recv)) = connection.accept_bi().await else {
+        let accepted = tokio::select! {
+            accepted = connection.accept_bi() => accepted,
+            () = lease.quiet(idle, idle) => {
+                connection.close(wtransport::VarInt::from_u32(0), b"idle");
+                return;
+            },
+        };
+        let Ok((send, recv)) = accepted else {
             // The connection is closing; every stream on it goes with it.
             return;
         };
+        let live = lease.session();
         let hub = hub.clone();
         let exporter = exporter.clone();
-        let _permit: CapacityPermit = hub.track(peer.ip());
+        // `pump::serve` claims the capacity permit for the stream's whole life,
+        // so tracking here too would count each stream twice and the permit would
+        // still be the stream task's (not the accept loop's) to hold.
         tokio::spawn(async move {
+            let _live = live;
             let mut socket = WtSocket::new(send, recv);
             pump::serve(&mut socket, hub, peer.ip(), exporter.as_deref()).await;
         });
@@ -177,8 +268,9 @@ impl WtSocket {
 /// is dropped mid-batch must resume, not restart: the bytes already taken from
 /// the stream are not given back, and re-reading a length prefix over them would
 /// desynchronise everything after.
-#[derive(Default)]
 struct BatchReader {
+    /// Largest batch accepted. Small until the session is admitted.
+    limit: usize,
     /// Bytes of the 4-byte length prefix read so far.
     prefix: Vec<u8>,
     /// The announced body length, once the prefix is complete.
@@ -189,7 +281,12 @@ struct BatchReader {
 
 impl BatchReader {
     fn new() -> Self {
-        Self::default()
+        Self {
+            limit: crate::session::MAX_PRE_ADMISSION_BATCH_BYTES,
+            prefix: Vec::new(),
+            announced: None,
+            body: Vec::new(),
+        }
     }
 
     async fn read_batch<R>(&mut self, recv: &mut R) -> Result<Vec<u8>, SocketError>
@@ -214,11 +311,10 @@ impl BatchReader {
         let len = u32::from_be_bytes(self.prefix[..4].try_into().expect("4 bytes")) as usize;
         // The length is checked before any body byte is buffered, so a peer
         // announcing an oversized batch cannot make the Hub allocate for it.
-        if len > passband_proto::MAX_FRAME_BYTES {
+        if len > self.limit {
             return Err(SocketError::Malformed);
         }
         let len = *self.announced.get_or_insert(len);
-        self.body.reserve(len.saturating_sub(self.body.len()));
         while self.body.len() < len {
             let want = len - self.body.len();
             let mut chunk = vec![0u8; want.min(16 * 1024)];
@@ -242,6 +338,10 @@ impl BatchReader {
 impl FrameSocket for WtSocket {
     async fn read_batch(&mut self) -> Result<Vec<u8>, SocketError> {
         self.reader.read_batch(&mut self.recv).await
+    }
+
+    fn admitted(&mut self) {
+        self.reader.limit = passband_proto::MAX_FRAME_BYTES;
     }
 
     async fn write_batch(&mut self, batch: Vec<u8>) -> Result<(), SocketError> {
@@ -319,22 +419,36 @@ mod tests {
         );
     }
 
-    /// A peer that announces more than `MAX_FRAME_BYTES` is refused from the
-    /// prefix alone, before the Hub buffers a body it cannot afford.
+    /// A peer that announces more than its limit is refused from the prefix
+    /// alone, before the Hub buffers a body it cannot afford. Before admission
+    /// that limit is the small `Hello` one.
     #[tokio::test]
     async fn an_oversized_announcement_is_refused_before_the_body() {
-        let (mut client, mut server) = tokio::io::duplex(16);
-        let announced = u32::try_from(passband_proto::MAX_FRAME_BYTES).unwrap() + 1;
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            client.write_all(&announced.to_be_bytes()).await.unwrap();
-            client.flush().await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        });
-        let mut reader = BatchReader::new();
-        assert_eq!(
-            reader.read_batch(&mut server).await,
-            Err(SocketError::Malformed)
-        );
+        for limit in [
+            crate::session::MAX_PRE_ADMISSION_BATCH_BYTES,
+            passband_proto::MAX_FRAME_BYTES,
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(16);
+            let announced = u32::try_from(limit).unwrap() + 1;
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                client.write_all(&announced.to_be_bytes()).await.unwrap();
+                client.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            });
+            let mut reader = BatchReader::new();
+            if limit == passband_proto::MAX_FRAME_BYTES {
+                reader.limit = limit;
+            }
+            assert_eq!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    reader.read_batch(&mut server)
+                )
+                .await
+                .expect("refused from the prefix, not after waiting for a body"),
+                Err(SocketError::Malformed)
+            );
+        }
     }
 }

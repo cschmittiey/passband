@@ -37,8 +37,6 @@ READER_FUNCTIONS = {
 READER_METHODS = {"list_board_posts", "get_thread", "search", "free"}
 REQUIRED_FUNCTIONS = {"install_opfs", "open_space"}
 REQUIRED_METHODS = {"list_board_posts", "get_thread", "search"}
-# wasm-bindgen boilerplate that is always present.
-INIT_EXPORTS = {"initSync", "__wbg_init", "InitInput", "InitOutput", "SyncInitInput"}
 TEST_HOOKS = {
     "test_journal_mode",
     "test_ingest_fixture",
@@ -52,11 +50,29 @@ TEST_HOOKS = {
 
 FUNCTION_RE = re.compile(r"^export function ([A-Za-z0-9_]+)\s*\(")
 CLASS_RE = re.compile(r"^export class ([A-Za-z0-9_]+)")
-METHOD_RE = re.compile(r"^\s+([A-Za-z0-9_]+)\s*\(")
+# A class member may carry a modifier before its name: wasm-bindgen emits
+# `static name(`, `async name(`, `get name(): T;`, `set name(v: T);` and
+# `readonly name: T;` for the corresponding Rust shapes. Matching the bare
+# `name(` form only would let each of those through the allow-list.
+MEMBER_MODIFIERS = r"(?:static\s+|async\s+|get\s+|set\s+|readonly\s+)*"
+METHOD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*\(")
+FIELD_RE = re.compile(rf"^\s+{MEMBER_MODIFIERS}([A-Za-z0-9_]+)\s*[:?]")
+# Every other export has to be one of these exact declarations. Matching what is
+# allowed, rather than listing the forms that are not, means a spelling nobody
+# thought of (`export let`, `export { x }`, `export declare ...`) fails.
+INIT_RE = re.compile(
+    r"^export (?:type|interface) (InitInput|InitOutput|SyncInitInput)\b"
+    r"|^export default function __wbg_init\b"
+)
 
 
 def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
-    """Returns ({class: methods}, top-level functions)."""
+    """Returns ({class: methods}, top-level functions).
+
+    Every class member is collected, whether it is a method, a static, an async
+    method, a getter, a setter or a field: the caller compares the whole set
+    against an allow-list, so a member the parser missed would never be checked.
+    """
     classes: dict[str, set[str]] = {}
     functions: set[str] = set()
     current: str | None = None
@@ -76,9 +92,27 @@ def parse_dts(path: Path) -> tuple[dict[str, set[str]], set[str]]:
                 current = None
                 continue
             m = METHOD_RE.match(line)
-            if m and m.group(1) not in {"private", "constructor"}:
-                classes[current].add(m.group(1))
+            if m:
+                name = m.group(1)
+                # `constructor` is allowed only as the private constructor
+                # (`private constructor();`); a public one is extra surface.
+                if name == "constructor":
+                    if not re.match(r"^\s+private\s+constructor\s*\(", line):
+                        classes[current].add("constructor")
+                    continue
+                classes[current].add(qualify(line, name))
+                continue
+            m = FIELD_RE.match(line)
+            if m and m.group(1) != "private":
+                classes[current].add(qualify(line, m.group(1)))
     return classes, functions
+
+
+def qualify(line: str, name: str) -> str:
+    """A member's allow-list key: `static foo` and an instance `foo` are
+    different members, so a static write alongside an allowed instance method
+    is not hidden behind the same name."""
+    return f"static {name}" if re.match(r"^\s+static\s+", line) else name
 
 
 def fail(message: str) -> int:
@@ -123,12 +157,11 @@ def main() -> int:
     if leaked_hooks:
         failures += fail(f"test hooks leaked into the default reader: {sorted(leaked_hooks)}")
 
-    # Any stray export type (other than wasm-bindgen's init types) is a surface
-    # change worth failing on.
     for line in reader.read_text().splitlines():
-        m = re.match(r"^export (?:type|interface|const|enum) ([A-Za-z0-9_]+)", line)
-        if m and m.group(1) not in INIT_EXPORTS:
-            failures += fail(f"unexpected reader export: {m.group(0)}")
+        if not line.lstrip().startswith("export"):
+            continue
+        if not any(r.match(line) for r in (FUNCTION_RE, CLASS_RE, INIT_RE)):
+            failures += fail(f"unexpected reader export: {line.strip()}")
 
     # Textual guard on the generated JS too: no `test_*` binding anywhere.
     js = reader_dir / "passband_browser.js"

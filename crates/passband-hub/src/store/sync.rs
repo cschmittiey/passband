@@ -102,7 +102,28 @@ impl HubStore {
         .fetch_all(&self.pool)
         .await?;
         let mut frames = Vec::with_capacity(rows.len());
+        let mut previous = after_seq;
         for (seq, kind, event, envelope, payload) in rows {
+            // Checked here, on the rows themselves: a skipped label leaves a hole
+            // in the returned frames, so a caller can no longer tell it from a
+            // lost event.
+            let seq = read_seq(seq)?;
+            if seq != previous + 1 {
+                return Err(StoreError::InvalidRow("gap in the Space event stream"));
+            }
+            previous = seq;
+            // A signed Space's stream also carries authority records (kind 4)
+            // and label records (kind 5). A record is delivered as
+            // `Frame::Record`: RFC 002 §2.5.4 requires a revocation to sit on the
+            // ordered stream so every verifier agrees what was admitted before
+            // it, and dropping it here would hide revocations from clients.
+            // A label has no `Frame` variant (labels are served through the
+            // Tier 1 `/labels` feed, RFC 004 §3), so its position is skipped.
+            // Refusing either (as this used to) meant one grant or one
+            // delegation revoke made `plan_sync` fail and parked the Space's
+            // live fan-out forever: a single record frame from any member halted
+            // every subscriber and refused every returning client's `Hello`
+            // until the Hub restarted.
             let frame = if kind == EventKind::Node as i16 {
                 let envelope = envelope.ok_or(StoreError::InvalidRow("node event without node"))?;
                 let node_id: NodeId = canonical_decode(&event)?;
@@ -116,10 +137,17 @@ impl HubStore {
                 })
             } else if kind == EventKind::Naming as i16 {
                 Frame::NamingOp(canonical_decode::<SignedNamingOp>(&event)?)
+            } else if kind == EventKind::Record as i16 {
+                Frame::Record(canonical_decode::<passband_proto::SignedRecord>(&event)?)
+            } else if kind == EventKind::Label as i16 {
+                continue;
             } else {
                 return Err(StoreError::InvalidRow("MLS event in a signed Space"));
             };
-            frames.push((read_seq(seq)?, frame));
+            frames.push((seq, frame));
+        }
+        if previous < to_seq {
+            return Err(StoreError::InvalidRow("gap in the Space event stream"));
         }
         Ok(frames)
     }

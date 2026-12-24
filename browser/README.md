@@ -29,6 +29,7 @@ rather than copying it. `docs/browser-storage.md` records why.
 | `scripts/check-exports.py` | Default reader `.d.ts` is read-only; test hooks only in the separate build |
 | `scripts/check-manifest-drift.py` | `browser/core` still compiles the real source and matches native core's deps + dev-deps (#89, #167) |
 | `scripts/test_check_manifest_drift.py` | Regression suite for the drift checker on a temporary fixture, in both Python parser paths |
+| `scripts/test_check_exports.py` | Regression suite for the export gate: modifier-prefixed members (`static`/`async`/`get`/`set`/field) must fail |
 
 ## The read-only API (#14)
 

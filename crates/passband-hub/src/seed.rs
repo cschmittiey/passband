@@ -271,6 +271,39 @@ impl NodeAdmission for GrantAdmission<'_> {
                     Some(_) => self.require(space, author, Capability::Moderate),
                 }
             },
+            NodeKind::SystemEvent => {
+                let Some(bytes) = node.payload.as_deref() else {
+                    return Err(RefusalCode::UnknownNode {
+                        node_id: node_id(envelope),
+                    });
+                };
+                let Ok(passband_proto::NodePayload::SystemEvent(event)) =
+                    passband_proto::canonical_decode::<passband_proto::NodePayload>(bytes)
+                else {
+                    return Err(RefusalCode::DisconnectedRun);
+                };
+                // The heal path holds no graph, so a moderation notice is
+                // judged at Space scope (stricter than topic scope). The live
+                // path narrows it to the target's home topic.
+                match system_event_rule(&event, author, None)? {
+                    SystemEventAuthority::None => Ok(()),
+                    SystemEventAuthority::Moderate(Some(topic_id)) => self.grants.require(
+                        author,
+                        &CapabilityScope::Topic {
+                            space_id: space,
+                            topic_id,
+                        },
+                        Capability::Moderate,
+                        self.now_ms,
+                    ),
+                    SystemEventAuthority::Moderate(None) => {
+                        self.require(space, author, Capability::Moderate)
+                    },
+                    SystemEventAuthority::ManageCapabilities => {
+                        self.require(space, author, Capability::ManageCapabilities)
+                    },
+                }
+            },
             kind => self.require(space, author, capability_for_node(kind)),
         }
     }
@@ -293,10 +326,68 @@ pub fn capability_for_node(kind: NodeKind) -> Capability {
         NodeKind::Reaction => Capability::React,
         NodeKind::Crystallize => Capability::Crystallize,
         NodeKind::Governance => Capability::ManageCapabilities,
+        // RFC 001 §2.3: `SystemEvent` is a normal Layer 1 node authored by the
+        // initiating principal (a joining member, moderator, host), never a Hub
+        // banner, so it costs the ordinary write capability.
+        NodeKind::SystemEvent => Capability::Post,
         // `Edit` is authorship-gated and `Redact` is authorship-or-Moderate;
         // both fall back to the write capability for a non-author caller.
         _ => Capability::Post,
     }
+}
+
+/// Who may author each `SystemEventPayload` variant (RFC 001 §2.3).
+///
+/// A `SystemEvent` is a normal Layer 1 node, so the live path and the heal
+/// path must both apply this rule: a self-join is ordinary membership, while
+/// a moderation notice (`Kicked`, `Banned`, `Muted`, `ModRemoved`) needs
+/// `Moderate` in the target's topic or the Space, a `CapabilityChanged` needs
+/// `ManageCapabilities`, and a variant with no defined rule is refused rather
+/// than trusted. `Joined`/`Left` may only name their own author: a member
+/// cannot announce that somebody else joined or left.
+///
+/// `target_home` is the home topic of the referenced node (`ModRemoved`'s
+/// target), resolved by the same `passband_dag::ownership::resolve` the rest
+/// of the Hub uses. `None` means the Space does not hold that node.
+pub fn system_event_rule(
+    event: &passband_proto::SystemEventPayload,
+    author: passband_proto::PrincipalId,
+    target_home: Option<passband_proto::TopicId>,
+) -> Result<SystemEventAuthority, RefusalCode> {
+    use passband_proto::SystemEventPayload as E;
+    match event {
+        E::Joined { principal } | E::Left { principal } => {
+            if *principal == author {
+                Ok(SystemEventAuthority::None)
+            } else {
+                Err(RefusalCode::PermissionDenied {
+                    capability: Capability::Moderate,
+                })
+            }
+        },
+        E::Kicked { .. } | E::Banned { .. } | E::Muted { .. } => {
+            Ok(SystemEventAuthority::Moderate(None))
+        },
+        E::ModRemoved { .. } => Ok(SystemEventAuthority::Moderate(target_home)),
+        E::CapabilityChanged { .. } => Ok(SystemEventAuthority::ManageCapabilities),
+        // `HistoryRequested` is a client-to-client request liveness rule, not a
+        // public notice; `Voice*` and `TopicEvent` have no authorization rule
+        // yet. Refusing is the only safe answer until one exists.
+        _ => Err(RefusalCode::PermissionDenied {
+            capability: Capability::ManageCapabilities,
+        }),
+    }
+}
+
+/// What a `SystemEventPayload` variant requires of its author.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemEventAuthority {
+    /// The author speaks only for itself (self-join/leave).
+    None,
+    /// `Moderate` in the given topic (when the target has one) or the Space.
+    Moderate(Option<passband_proto::TopicId>),
+    /// `ManageCapabilities` at Space scope.
+    ManageCapabilities,
 }
 
 /// The capability a naming op costs.
