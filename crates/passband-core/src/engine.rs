@@ -29,9 +29,9 @@ use std::sync::Arc;
 
 use passband_dag::ownership::{leaves_for, resolve};
 use passband_proto::{
-    Frame, NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, RefusalCode,
-    Signature, SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, TopicRhythm,
-    WireNode, canonical_cbor, node_id, payload_digest,
+    NamingOpKind, Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, RefusalCode, Signature,
+    SignedObject, SpaceId, SpaceVisibility, StreamCursor, TopicId, TopicRhythm, WireNode,
+    canonical_cbor, node_id, payload_digest,
 };
 
 use crate::error::CoreError;
@@ -39,7 +39,8 @@ use crate::outbox::PendingWrite;
 use crate::search::SearchHit;
 use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{
-    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply, TransportError,
+    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
+    TransportError, frontier_frames_with_seqs,
 };
 use crate::{Ingest, SpaceCache, SpaceConfig};
 
@@ -1355,24 +1356,41 @@ impl Core {
                         return Err(protocol("frontier cursor is older than the plan's"));
                     }
                     heal_candidates.extend(reply.missing_from_hub.iter().copied());
-                    let mut frames: Vec<Frame> = reply
-                        .missing_from_client
-                        .iter()
-                        .cloned()
-                        .map(Frame::Node)
-                        .collect();
-                    frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
+                    // A frontier reply that carries the Hub's shared `seq` is a
+                    // stream: nodes and ops at the positions the Hub minted for
+                    // both, so applying it in that order is applying the live
+                    // writes (RFC 001 §3.6). A reply that carries no positions
+                    // is the legacy two-list shape, and re-sorting it is the only
+                    // honest thing left (RFC 003 §1.4).
+                    let (frames, stream_ordered, _) = frontier_frames_with_seqs(&reply);
                     cursor = reply.current;
                     if frames.is_empty() {
                         break;
                     }
-                    let log = FrameLog {
-                        space: Some(space),
-                        frames: causal_order(&self.cache, &frames)?,
-                        cursor: None,
+                    let log = if stream_ordered {
+                        // Already in the Hub's order — `causal_order` would emit
+                        // every node before every naming op, which is the
+                        // recovery shape and can place a node in the wrong room.
+                        FrameLog {
+                            space: Some(space),
+                            frames,
+                            cursor: None,
+                        }
+                    } else {
+                        FrameLog {
+                            space: Some(space),
+                            frames: causal_order(&self.cache, &frames)?,
+                            cursor: None,
+                        }
                     };
+                    // The admission anchors ride with the nodes: a merge whose
+                    // parents sit in two topics has no derivable home without
+                    // them (issue #69), so they land in the same savepoint.
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;
+                        if !reply.merge_anchors.is_empty() {
+                            cache.record_merge_anchors(space, &reply.merge_anchors)?;
+                        }
                         Ok(applied)
                     })?;
                     // A reply that inserts nothing new has nothing left to

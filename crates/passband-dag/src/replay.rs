@@ -52,13 +52,47 @@ pub fn replay(
     space: &mut SpaceState,
     ops_log: &[SignedNamingOp],
 ) -> Result<ReplayReport, RefusalCode> {
+    replay_in_order(space, ops_log, deterministic_order(ops_log))
+}
+
+/// Replays a verified naming-op log **in the order given** (RFC 001 §3.6,
+/// `REQ-DAG-13`).
+///
+/// Use this wherever the caller holds a `seq` stream: a Hub seeding from its own
+/// `space_events`, a Mirror folding a batch it synced, a client catching up from
+/// a Hub. RFC 001 §3.6 fixes the total order of `SignedNamingOp`s by space `seq`,
+/// so the order the stream supplies **is** the order, and re-sorting it would
+/// substitute a client clock for the one thing that decides.
+///
+/// The log is applied verbatim and never re-ordered. `TopicId`s always come from
+/// inside the signed op. An op that no longer satisfies §3.4 is skipped rather
+/// than corrupting the partition; applying the same log twice is a no-op.
+///
+/// A reversed or otherwise mis-ordered input is *not* repaired: the ops whose
+/// preconditions the order does not meet land in [`ReplayReport::skipped`]. That
+/// is deliberate — it makes "did the caller really pass seq order" observable
+/// instead of silently answered by a sort.
+// r[impl req-dag-13]
+pub fn replay_seq(
+    space: &mut SpaceState,
+    ops_log: &[SignedNamingOp],
+) -> Result<ReplayReport, RefusalCode> {
+    replay_in_order(space, ops_log, (0..ops_log.len()).collect())
+}
+
+/// The one pass both entry points share: the only difference between them is
+/// where `order` came from.
+fn replay_in_order(
+    space: &mut SpaceState,
+    ops_log: &[SignedNamingOp],
+    order: Vec<usize>,
+) -> Result<ReplayReport, RefusalCode> {
     let mut report = ReplayReport::default();
-    let order = deterministic_order(ops_log);
 
     for index in order {
         let op = &ops_log[index];
         let op_id = *op.op_id;
-        if report.applied.contains(&op_id) {
+        if report.applied.contains(&op_id) || report.unchanged.contains(&op_id) {
             continue;
         }
         let ctx = OpContext::new(op.actor, op.authored_at_ms);

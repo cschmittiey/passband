@@ -679,6 +679,10 @@ impl HubTransport for TransportAdapter<'_> {
             missing_from_hub,
             naming_ops,
             current: reply.current.into(),
+            // This record carries neither individual positions nor admission
+            // anchors (#69). Keep the cursor, but use seq-less recovery.
+            stream: Vec::new(),
+            merge_anchors: Vec::new(),
         })
     }
 
