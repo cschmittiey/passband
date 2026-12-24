@@ -58,7 +58,7 @@ path = "src/lib.rs"
 getrandom = "0.3"
 passband-dag.workspace = true
 passband-sdk-handler.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 ed25519-consensus = "2.1"
@@ -402,8 +402,8 @@ class ManifestDriftRegressionTests(unittest.TestCase):
 
     def test_regular_dependency_alias_drift_fails(self) -> None:
         native = NATIVE_MANIFEST.replace(
-            'rusqlite = { version = "0.37", features = ["bundled"] }',
-            'rusqlite = { version = "0.37", features = ["bundled"] }\n'
+            'rusqlite = { version = "0.41", features = ["bundled"] }',
+            'rusqlite = { version = "0.41", features = ["bundled"] }\n'
             'toolkit = { package = "real-toolkit", version = "1.0" }',
         )
         browser = BROWSER_CORE_MANIFEST.replace(
@@ -930,7 +930,7 @@ fn uses_native_only_crates() {
         """Round-4: rusqlite dev `functions` must be covered, not swallowed by ALLOWED_DIFFS."""
         native = NATIVE_MANIFEST.replace(
             'tempfile = "3.27.0"',
-            'rusqlite = { version = "0.37", features = ["functions"] }\ntempfile = "3.27.0"',
+            'rusqlite = { version = "0.41", features = ["functions"] }\ntempfile = "3.27.0"',
         )
         engine = ENGINE_RS.replace(
             "        assert_eq!(super::engine(), 1);",
@@ -1085,14 +1085,14 @@ fn uses_native_only_crates() {
             self.assertEqual(parsed, checker_module.parse_manifest_tomllib(root_dotted))
 
     def test_rusqlite_version_substitution_limited_to_documented_pair(self) -> None:
-        """Round-6: only native 0.37 -> browser 0.42/0.42.0 is exempt on both paths."""
+        """Round-6: only native 0.41 -> browser 0.42/0.42.0 is exempt on both paths."""
         engine = ENGINE_RS.replace(
             "        assert_eq!(super::engine(), 1);",
             "        assert_eq!(super::engine(), 1);\n        let _ = rusqlite::Connection;",
         )
 
         # Ordinary-coverage path: native dev 0.38 against browser ordinary 0.42
-        # must fail; native dev 0.37 is the documented substitution control.
+        # must fail; native dev 0.41 is the documented substitution control.
         native_038 = NATIVE_MANIFEST.replace(
             'tempfile = "3.27.0"',
             'rusqlite = { version = "0.38" }\ntempfile = "3.27.0"',
@@ -1114,12 +1114,12 @@ fn uses_native_only_crates() {
             self.root,
             "crates/passband-core/Cargo.toml",
             'rusqlite = { version = "0.38" }',
-            'rusqlite = { version = "0.37" }',
+            'rusqlite = { version = "0.41" }',
         )
         self.assert_passes(self.root)
 
         # Mirrored-dev path: native dev 0.38 against browser dev 0.42 must fail;
-        # a mirrored native dev 0.37 is the documented substitution control.
+        # a mirrored native dev 0.41 is the documented substitution control.
         mirrored_browser = browser_with_dev(
             'rusqlite = { version = "0.42", default-features = false, '
             'features = ["ffi-sqlite-wasm-rs"] }\n'
@@ -1142,7 +1142,7 @@ fn uses_native_only_crates() {
             self.root,
             "crates/passband-core/Cargo.toml",
             'rusqlite = { version = "0.38" }',
-            'rusqlite = { version = "0.37" }',
+            'rusqlite = { version = "0.41" }',
         )
         self.assert_passes(self.root)
 

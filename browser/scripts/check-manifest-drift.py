@@ -14,7 +14,7 @@ gates:
    `browser/core/Cargo.toml` (same package name), and the only differences
    allowed are the three documented substitutions for wasm32:
 
-     * `rusqlite`: 0.37 + `bundled`  -> 0.42 + `ffi-sqlite-wasm-rs`
+     * `rusqlite`: 0.41 + `bundled`  -> 0.42 + `ffi-sqlite-wasm-rs`
      * `getrandom`: gains `wasm_js`
      * `passband-sdk-handler`: default features off (the native HTTP client is
        target-gated off on wasm32 already; default-features off keeps
@@ -70,7 +70,7 @@ gates:
    mirrored dev entry, with exact feature equality outside the substitution
    delta. `ALLOWED_DIFFS` packages (`SUBSTITUTION_DELTAS`) exempt only their
    documented per-package delta (e.g. rusqlite `bundled` ->
-   `ffi-sqlite-wasm-rs`, the exact native 0.37 -> browser 0.42/0.42.0 version
+   `ffi-sqlite-wasm-rs`, the exact native 0.41 -> browser 0.42/0.42.0 version
    pair, and the defaults change); every other native dev feature/default/
    version requirement on a substituted package is still compared. Any other
    pinned-version difference (e.g. a native dev rusqlite 0.38) fails as version
@@ -119,13 +119,13 @@ SUBSTITUTION_DELTAS: dict[str, dict[str, object]] = {
     "rusqlite": {
         "native_only_features": {"bundled"},
         "browser_only_features": {"ffi-sqlite-wasm-rs"},
-        # Only the documented native 0.37 -> browser 0.42/0.42.0 substitution;
+        # Only the documented native 0.41 -> browser 0.42/0.42.0 substitution;
         # any other pinned-version difference (e.g. a native dev 0.38) is drift.
         "allowed_version_pairs": {
-            ("0.37", "0.42"),
-            ("0.37", "0.42.0"),
-            ("0.37.0", "0.42"),
-            ("0.37.0", "0.42.0"),
+            ("0.41", "0.42"),
+            ("0.41", "0.42.0"),
+            ("0.41.0", "0.42"),
+            ("0.41.0", "0.42.0"),
         },
         "default_features_exempt": True,
     },
@@ -185,7 +185,7 @@ _SECTION_KINDS = {
 # the exact documented delta: every other native feature/default requirement
 # (e.g. rusqlite `functions`) must still be covered by the browser entry.
 # Derived from each package's own published feature table plus the docs:
-#   * rusqlite 0.37 has no `default` feature; 0.42's `default = ["cache",
+#   * rusqlite 0.41 keeps 0.37's feature shape; 0.42's `default = ["cache",
 #     "ffi-sqlite-wasm-rs"]` is why browser/core disables defaults and enables
 #     `ffi-sqlite-wasm-rs`.
 #   * getrandom gains `wasm_js`; defaults are not changed.
@@ -946,7 +946,7 @@ def main() -> int:
             # The ordinary entry is a documented wasm substitution with no
             # native dev-dependency riding on it; the substitution delta was
             # validated by REQUIRED, but the version transition must still be
-            # the documented pair (rusqlite 0.37 -> 0.42/0.42.0).
+            # the documented pair (rusqlite 0.41 -> 0.42/0.42.0).
             if not native_spec.get("workspace") and not _version_matches(
                 name, native_spec.get("version"), browser_spec.get("version")
             ):

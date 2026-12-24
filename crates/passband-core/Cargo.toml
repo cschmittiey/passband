@@ -29,7 +29,7 @@ minicbor = { version = "2", features = ["std"] }
 passband-dag.workspace = true
 passband-proto.workspace = true
 passband-sdk-handler.workspace = true
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 # Optional; MPL-2.0 (file-level copyleft, compatible with linking from an
 # Apache-2.0 OR MIT crate). Only compiled with `--features uniffi`.

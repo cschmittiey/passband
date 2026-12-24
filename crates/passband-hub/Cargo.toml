@@ -36,7 +36,7 @@ wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs
 minicbor = { version = "2", features = ["std"] }
 object_store = { version = "0.14.2", default-features = false, features = ["aws", "fs"] }
 # Only RFC 9420 public framing and KeyPackage verification; no Hub MLS state.
-openmls = { version = "=0.9.2", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # aws-lc-rs is the rustls provider that ships the hybrid `X25519MLKEM768`
 # group (RFC 002 §2.4, REQ-CRY-02); ring has no ML-KEM.
@@ -66,7 +66,7 @@ ed25519-consensus = "2.1"
 h2 = "0.4"
 http = "1"
 http-body-util = "0.1"
-openmls_basic_credential = "=0.6.0"
+openmls_basic_credential = "=0.7.0"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 # The REQ-CRY-02 downgrade test needs a client that can *offer* TLS 1.2.
 rustls = { version = "0.23.48", default-features = false, features = ["tls12"] }
