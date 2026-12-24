@@ -203,6 +203,71 @@ impl LiveHub {
                     .grants()
                     .require(envelope.author, &scope, Capability::Moderate, now_ms)
             },
+            NodeKind::SystemEvent => {
+                let Some(bytes) = verified.wire().payload.as_deref() else {
+                    // A purged/header-only SystemEvent cannot state what it
+                    // asserts, so it has no authority to be applied.
+                    return Err(RefusalCode::UnknownNode {
+                        node_id: verified.node_id(),
+                    });
+                };
+                let Ok(NodePayload::SystemEvent(event)) =
+                    passband_proto::canonical_decode::<NodePayload>(bytes)
+                else {
+                    return Err(RefusalCode::DisconnectedRun);
+                };
+                let devices = Verified::new(self.devices.clone());
+                let now_ms = self.now_ms();
+                let mut locked = self
+                    .store
+                    .lock_one(space, now_ms)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let graph = locked
+                    .state()
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let authority = locked
+                    .authority(&self.store, &devices)
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
+                let target_home = match &event {
+                    passband_proto::SystemEventPayload::ModRemoved { target, .. } => {
+                        passband_dag::ownership::resolve(&graph).home_of(target)
+                    },
+                    _ => None,
+                };
+                match crate::seed::system_event_rule(&event, envelope.author, target_home)? {
+                    crate::seed::SystemEventAuthority::None => Ok(()),
+                    crate::seed::SystemEventAuthority::Moderate(Some(topic_id)) => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Topic {
+                                space_id: space,
+                                topic_id,
+                            },
+                            Capability::Moderate,
+                            now_ms,
+                        )
+                    },
+                    crate::seed::SystemEventAuthority::Moderate(None) => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Space { id: space },
+                            Capability::Moderate,
+                            now_ms,
+                        )
+                    },
+                    crate::seed::SystemEventAuthority::ManageCapabilities => {
+                        authority.grants().require(
+                            envelope.author,
+                            &CapabilityScope::Space { id: space },
+                            Capability::ManageCapabilities,
+                            now_ms,
+                        )
+                    },
+                }
+            },
             _ => Ok(()),
         }
     }

@@ -1831,6 +1831,10 @@ async fn a_dismissal_succeeds_while_an_execution_op_is_held(pool: PgPool) {
         ),
         "the dismissed proposal cannot be approved: {reaction:?}"
     );
+    assert!(
+        !hub.held_execution_ops(SPACE, proposal),
+        "the committed dismissal cleared the held execution op"
+    );
 }
 
 /// RFC 001 §2.3: `Moderate` in the target's topic is enough to Redact, not only
@@ -1960,8 +1964,8 @@ async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) 
     );
     assert_eq!(counts(&pool).await, before);
 
-    // `SystemEvent` is a normal Layer 1 node (RFC 001 §2.3), not refused as
-    // Hub-only: a member's `Joined` is accepted for placement like any Post.
+    // `SystemEvent` is a normal Layer 1 node (RFC 001 §2.3) but the variant
+    // decides who may author it. A member may announce its own join...
     let joined =
         passband_proto::NodePayload::SystemEvent(passband_proto::SystemEventPayload::Joined {
             principal: stranger.id,
@@ -1970,12 +1974,62 @@ async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) 
     let reaction = hub
         .dispatch(&mut stranger_session, Frame::Node(joined_node))
         .await;
-    assert!(
-        !matches!(
-            reaction.frames.as_slice(),
-            [outgoing] if matches!(outgoing.frame.as_ref(), Frame::Refusal(RefusalCode::PermissionDenied { capability: Capability::ManageCapabilities }))
-        ),
-        "a SystemEvent is not refused as Hub-only: {reaction:?}"
+    assert_ne!(
+        reaction,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a self-join is ordinary membership: {reaction:?}"
+    );
+
+    // ...but not announce that somebody else joined.
+    let spoofed_join =
+        passband_proto::NodePayload::SystemEvent(passband_proto::SystemEventPayload::Joined {
+            principal: steward.id,
+        });
+    let spoofed_node = signed_node(&stranger, SPACE, None, NOW - 1_000, 906, &spoofed_join);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(spoofed_node))
+            .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a member cannot announce another principal's join"
+    );
+
+    // A moderation notice is not a Post: a non-moderator's `Banned` is refused
+    // and writes nothing.
+    let before_ban = counts(&pool).await;
+    let banned =
+        passband_proto::NodePayload::SystemEvent(passband_proto::SystemEventPayload::Banned {
+            principal: steward.id,
+            reason: Some("not by you".into()),
+        });
+    let banned_node = signed_node(&stranger, SPACE, None, NOW - 1_000, 907, &banned);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(banned_node))
+            .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a member cannot ban another member"
+    );
+    assert_eq!(counts(&pool).await, before_ban);
+
+    // `ModRemoved` is likewise a moderator notice.
+    let removed =
+        passband_proto::NodePayload::SystemEvent(passband_proto::SystemEventPayload::ModRemoved {
+            target,
+            reason: "not by you".into(),
+        });
+    let removed_node = signed_node(&stranger, SPACE, None, NOW - 1_000, 908, &removed);
+    assert_eq!(
+        hub.dispatch(&mut stranger_session, Frame::Node(removed_node))
+            .await,
+        refused(RefusalCode::PermissionDenied {
+            capability: Capability::Moderate
+        }),
+        "a member cannot post a ModRemoved notice"
     );
 
     // The author's own Edit still passes the rule (whatever Layer 2 then says

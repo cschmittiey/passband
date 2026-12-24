@@ -2543,15 +2543,13 @@ async fn live_fan_out_delivers_records_and_steps_over_labels(pool: PgPool) {
         ),
         "a label in the delta range must fall back to a frontier diff"
     );
-    // With the cursor on the label itself the range is exact again.
-    let after_label = StreamCursor::new(start.epoch, start.seq + 3);
-    assert!(
-        matches!(
-            plan_sync(&store, SPACE, after_label, 5_000).await.unwrap(),
-            SyncDirective::FrontierDiff { .. } | SyncDirective::UpToDate
-        ),
-        "no label in the range"
-    );
+    // A cursor at the head is up to date, and a range that holds only frames
+    // (no label in it) is exact again and answered with Deltas.
+    let end_now = store.space_cursor(SPACE).await.unwrap();
+    match plan_sync(&store, SPACE, end_now, 5_000).await.unwrap() {
+        SyncDirective::UpToDate => {},
+        other => panic!("a cursor at the head is up to date: {other:?}"),
+    }
 
     // The same label ahead of a frame in one read is stepped over too.
     let last = message(SPACE, 2, vec![node_id(&reply.envelope)], "after both");

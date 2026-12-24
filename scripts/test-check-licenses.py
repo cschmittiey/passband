@@ -288,6 +288,37 @@ class CopyleftDependencies(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("bad", result.stderr)
 
+    def test_excluded_dual_licensed_crate_with_a_gpl_dependency_fails(self) -> None:
+        # `exclude`d from the workspace, dual-licensed itself, but its own
+        # dependency graph pulls a GPL crate that lives outside the checked
+        # tree: only the dependency-closure check can catch it.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            root.mkdir()
+            write_manifest(
+                root / "Cargo.toml",
+                '[workspace]\nresolver = "3"\nmembers = ["crates/good"]\n'
+                'exclude = ["crates/bad"]\n',
+            )
+            write_manifest(root / "crates" / "good" / "Cargo.toml", pkg("good", "Apache-2.0 OR MIT"))
+            write_manifest(root / "crates" / "good" / "src" / "lib.rs", "")
+            subprocess.run(
+                ["cargo", "generate-lockfile", "--offline"], cwd=root,
+                capture_output=True, check=False,
+            )
+            write_manifest(base / "vendor" / "quietlib" / "Cargo.toml", pkg("quietlib", "GPL-3.0-only"))
+            write_manifest(base / "vendor" / "quietlib" / "src" / "lib.rs", "")
+            bad = (
+                pkg("bad", "Apache-2.0 OR MIT")
+                + '\n[dependencies]\nquietlib = { path = "../../../vendor/quietlib" }\n'
+            )
+            write_manifest(root / "crates" / "bad" / "Cargo.toml", bad)
+            write_manifest(root / "crates" / "bad" / "src" / "lib.rs", "")
+            result = run_checker(root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("quietlib", result.stderr)
+
     def test_quoted_workspace_header_and_dotted_workspace_are_discovered(self) -> None:
         for header in ('["workspace"]', "[workspace.package]"):
             with self.subTest(header=header):
@@ -295,7 +326,13 @@ class CopyleftDependencies(unittest.TestCase):
                     root = Path(tmp)
                     workspace(root, {"crates/good": pkg("good", "Apache-2.0 OR MIT")})
                     nested = root / "nested"
-                    write_manifest(nested / "Cargo.toml", pkg("nested", "GPL-3.0-only") + f"\n{header}\n")
+                    # Dual-licensed itself: only workspace discovery fails if the
+                    # quoted header is missed, because the package-license check
+                    # would not flag it.
+                    write_manifest(
+                        nested / "Cargo.toml",
+                        pkg("nested", "Apache-2.0 OR MIT") + f"\n{header}\n",
+                    )
                     write_manifest(nested / "src" / "lib.rs", "")
                     subprocess.run(
                         ["cargo", "generate-lockfile", "--offline"],
@@ -304,7 +341,8 @@ class CopyleftDependencies(unittest.TestCase):
                         check=False,
                     )
                     result = run_checker(root)
-                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("2 workspace(s)", result.stdout)
 
     def test_permissive_dependency_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

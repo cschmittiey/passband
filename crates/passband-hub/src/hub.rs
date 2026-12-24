@@ -259,6 +259,17 @@ impl LiveHub {
         self.nonces.issue(exporter)
     }
 
+    /// Whether an execution op is held for a proposal. Exists so a test can
+    /// assert a committed decision cleared the hold; not part of the wire API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_execution_ops(&self, space: SpaceId, proposal: passband_proto::NodeId) -> bool {
+        self.pending_naming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&(space, proposal))
+    }
+
     /// The ordered reader for `space`, started on first use.
     ///
     /// One per Space per Hub: two readers would interleave two independent cursor

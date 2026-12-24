@@ -214,15 +214,12 @@ def discover_workspaces(root: Path) -> list[Path]:
     return sorted(found)
 
 
-def metadata(workspace: Path) -> dict:
+def _run_metadata(args: list[str], cwd: Path, what: str) -> dict:
     env = dict(os.environ)
     env.setdefault("CARGO_TERM_COLOR", "never")
-    # `--all-features`, so an optional or feature-gated dependency (a GPL crate
-    # behind an opt-in feature) is in the graph the gate checks, not invisible to
-    # a default-feature resolve.
     result = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features"],
-        cwd=workspace,
+        args,
+        cwd=cwd,
         capture_output=True,
         text=True,
         env=env,
@@ -230,9 +227,20 @@ def metadata(workspace: Path) -> dict:
     )
     if result.returncode != 0:
         raise RuntimeError(
-            f"cargo metadata failed in {workspace}:\n{result.stderr.strip()[-2000:]}"
+            f"cargo metadata failed in {what}:\n{result.stderr.strip()[-2000:]}"
         )
     return json.loads(result.stdout)
+
+
+def metadata(workspace: Path) -> dict:
+    # `--all-features`, so an optional or feature-gated dependency (a GPL crate
+    # behind an opt-in feature) is in the graph the gate checks, not invisible to
+    # a default-feature resolve.
+    return _run_metadata(
+        ["cargo", "metadata", "--format-version", "1", "--locked", "--all-features"],
+        workspace,
+        str(workspace),
+    )
 
 
 def expected_member_license(workspace: Path, rel: Path, root: Path) -> str:
@@ -242,6 +250,20 @@ def expected_member_license(workspace: Path, rel: Path, root: Path) -> str:
     if parts[:1] == ("apps",):
         return AGPL
     return DUAL
+
+
+def metadata_manifest(manifest: Path) -> dict:
+    """`cargo metadata` for one standalone/excluded package manifest.
+
+    No `--locked`: an excluded crate may have no committed lock file. The
+    check is about declared licenses, not reproducibility of that resolve.
+    """
+    return _run_metadata(
+        ["cargo", "metadata", "--format-version", "1", "--all-features",
+         "--manifest-path", str(manifest)],
+        manifest.parent,
+        str(manifest),
+    )
 
 
 def package_manifests(root: Path) -> list[Path]:
@@ -297,7 +319,7 @@ def manifest_license(manifest: Path) -> str | None:
         if not root_manifest.is_file():
             continue
         text = root_manifest.read_text(errors="replace")
-        if not re.search(r"^\s*\[\s*workspace\s*]", text, re.M):
+        if not re.search(r'^\s*\[\s*(?:workspace|"workspace")\s*]', text, re.M):
             continue
         table = None
         for line in text.splitlines():
@@ -328,6 +350,8 @@ def main() -> int:
         print("no Cargo workspace found — nothing to check")
         return 1
 
+    seen_member_manifests: set[Path] = set()
+
     for workspace in workspaces:
         try:
             meta = metadata(workspace)
@@ -352,6 +376,7 @@ def main() -> int:
 
         for member_id in members:
             member = packages[member_id]
+            seen_member_manifests.add(Path(member["manifest_path"]).resolve())
             rel = Path(member["manifest_path"]).resolve().parent.relative_to(root)
             expected = expected_member_license(workspace, rel, root)
             actual = member.get("license") or ""
@@ -394,13 +419,59 @@ def main() -> int:
     # Every package manifest under the tree, member or not: an excluded or
     # standalone crate under `crates/` is still under the license boundary.
     for manifest in package_manifests(root):
-        rel = manifest.resolve().parent.relative_to(root)
+        resolved = manifest.resolve()
+        rel = resolved.parent.relative_to(root)
         expected = expected_member_license(root, rel, root)
         actual = manifest_license(manifest)
         if actual != expected:
             fail(
                 f"{rel}/Cargo.toml: expected license \"{expected}\", found \"{actual or ''}\""
             )
+            continue
+        if resolved in seen_member_manifests or expected != DUAL:
+            continue
+        # Not a member of any discovered workspace (an excluded or standalone
+        # crate): resolve its own dependency graph and apply the same closure
+        # rule, or a GPL dependency of an excluded dual-licensed crate would
+        # pass unseen.
+        try:
+            meta = metadata_manifest(resolved)
+        except (RuntimeError, ValueError) as error:
+            fail(str(error))
+            continue
+        packages = {p["id"]: p for p in meta["packages"]}
+        nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+        own = [p["id"] for p in meta["packages"]
+               if Path(p["manifest_path"]).resolve() == resolved]
+        if not own:
+            fail(f"{rel}: cargo metadata did not resolve this package")
+            continue
+        seen: set[str] = set()
+        stack = [own[0]]
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            for dep in nodes[current].get("deps", []):
+                stack.append(dep["pkg"])
+        for pkg_id in sorted(seen):
+            if pkg_id == own[0]:
+                continue
+            pkg = packages[pkg_id]
+            name = pkg["name"]
+            if name == "passband-hub":
+                fail(f"{rel}: dual-licensed crate depends on AGPL crate `{name}`")
+                continue
+            lic = pkg.get("license")
+            if not lic:
+                fail(f"{rel}: dependency `{name}` {pkg['version']} declares no license")
+                continue
+            ok, why = license_ok(lic)
+            if not ok:
+                fail(
+                    f"{rel}: dependency `{name}` {pkg['version']} has license `{lic}` ({why})"
+                )
 
     if failures:
         print(
