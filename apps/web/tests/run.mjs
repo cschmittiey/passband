@@ -55,6 +55,10 @@ try {
   const isRoute = /^\/(?:s\/[a-f0-9]{64}\/(?:board|t\/[a-f0-9]{32})|n\/[a-f0-9]{64})$/;
   proxy = createServer((req, res) => {
     const activePhase = phase;
+    // Bind the request before any await. A closed context can still have
+    // requests in flight, or queued to arrive after the next case starts.
+    const armed = activePhase === 'tamper' && req.headers['x-passband-test-case'] === tamper?.case
+      ? tamper : undefined;
     async function serve() {
       const path = req.url;
       const api = path.startsWith('/v1/');
@@ -75,11 +79,11 @@ try {
         const forwarded = Object.fromEntries(['cache-control', 'content-type', 'etag']
           .map((key) => [key, reply.headers.get(key)]).filter(([, value]) => value !== null));
         let bytes = Buffer.from(await reply.arrayBuffer());
-        const armed = activePhase === 'tamper' ? tamper : undefined;
         if (armed && !armed.applied && reply.status === 200 && armed.match(path)) {
           const result = await armed.mutate(bytes);
           assert(!result.error, `${armed.case}: ${result.error}`);
-          if (result.tampered !== null) {
+          // Another matching response may have won while the fixture was busy.
+          if (!armed.applied && result.tampered !== null) {
             armed.applied = { path, target: result.target };
             bytes = Buffer.from(result.tampered, 'hex');
             delete forwarded.etag;
@@ -347,7 +351,19 @@ try {
   const outcomes = [];
   for (const spec of cases) {
     tamper = { mutate: viaFixture(spec.case), ...spec, applied: null };
+    if (spec.case === 'keylog-head') {
+      // Replay a late request from the previous context against a real, matching URL.
+      const prior = outcomes.find((row) => row.case === 'keylog-principal');
+      // The stale URL must still match this case's matcher, or the check below
+      // would pass without exercising the tag guard.
+      assert(spec.match(prior.path), 'the replayed URL must match the keylog-head case');
+      const late = await fetch(origin + prior.path, { headers: { 'x-passband-test-case': prior.case } });
+      assert.equal(late.status, 200);
+      await late.arrayBuffer();
+      assert.equal(tamper.applied, null, 'a late key-log request consumed the next case');
+    }
     await withContext(async (context) => {
+      await context.setExtraHTTPHeaders({ 'x-passband-test-case': spec.case });
       const page = await open(context);
       await page.goto(origin + spec.route);
       await page.locator('#posts[data-state]').waitFor({ timeout: 30000 });
