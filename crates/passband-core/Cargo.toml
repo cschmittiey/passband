@@ -14,11 +14,20 @@ publish.workspace = true
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
+# Native E2EE rooms (RFC 002 §3): the MLS group lifecycle and verifiable
+# history catch-up from `passband-crypto`, behind core's own API and the UniFFI
+# surface (#168). On by default for native builds; `browser/core` mirrors the
+# feature name as an empty feature and never enables it, because `passband-crypto`
+# (OpenMLS) does not build for `wasm32-unknown-unknown` and the read-only web
+# reader has no E2EE surface (docs/browser-storage.md).
+default = ["e2ee"]
+e2ee = ["dep:passband-crypto"]
 # The generated Swift/Kotlin surface (RFC 000 §3). Off by default so Rust
 # callers do not compile the FFI scaffolding. `bindgen` is included so
 # `cargo test --features uniffi` can generate and smoke-test the Swift
-# bindings from the built library.
-uniffi = ["dep:uniffi", "uniffi/bindgen"]
+# bindings from the built library. The E2EE surface is exposed over UniFFI, so
+# it is a prerequisite of this feature.
+uniffi = ["dep:uniffi", "uniffi/bindgen", "e2ee"]
 
 [dependencies]
 getrandom = "0.3"
@@ -27,6 +36,10 @@ getrandom = "0.3"
 # this crate owns the local encoding rather than inventing a protocol type.
 minicbor = { version = "2", features = ["std"] }
 passband-dag.workspace = true
+# Native-only optional dependency: the existing MLS and history implementation
+# this crate exposes (RFC 002 §3, §3.2). It is enabled by the `e2ee` feature
+# (default) and kept out of the wasm build (see `browser/core/Cargo.toml`).
+passband-crypto = { workspace = true, optional = true }
 passband-proto.workspace = true
 passband-sdk-handler.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -43,6 +56,9 @@ workspace = true
 [dev-dependencies]
 ed25519-consensus = "2.1"
 minicbor = "2"
+# Hybrid key-log fixtures (RFC 002 §2.5.3 requires hybrid entry signatures):
+# integration tests only, never linked into the library or the wasm reader.
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 passband-conformance.workspace = true
 passband-dag.workspace = true
 tempfile = "3.27.0"

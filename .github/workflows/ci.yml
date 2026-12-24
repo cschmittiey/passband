@@ -169,6 +169,24 @@ jobs:
         run: cargo test --release -p passband-core --test engine -- --nocapture cell_link_budget fifty_milliseconds
       - name: UniFFI bindings generate (Swift smoke runs on macOS hosts only)
         run: cargo test -p passband-core --features uniffi --test uniffi_bindings -- --nocapture
+      - name: UniFFI E2EE surface over the bindings (#168)
+        # `cargo test --workspace` runs this target with the `uniffi` feature off,
+        # so it compiles to zero tests there; run it with the feature on so every
+        # exported E2EE method is actually exercised.
+        run: cargo test -p passband-core --features uniffi --test e2ee_ffi -- --nocapture
+
+  uniffi-swift:
+    name: UniFFI Swift smoke (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # macOS runners ship swiftc, so the generated-Swift drive (reopen, exact
+      # body through the renderable projection, typed history refusal) runs
+      # here instead of being skipped as on ubuntu.
+      - name: Generate bindings and drive them from Swift
+        run: cargo test -p passband-core --features uniffi --test uniffi_bindings -- --nocapture
 
   conformance:
     name: conformance sweep

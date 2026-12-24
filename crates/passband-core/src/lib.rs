@@ -36,10 +36,14 @@ use passband_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+#[cfg(feature = "e2ee")]
+pub mod e2ee;
 pub mod engine;
 pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
+#[cfg(all(feature = "e2ee", feature = "uniffi"))]
+pub mod ffi_e2ee;
 pub mod outbox;
 pub mod search;
 pub mod sync;
@@ -51,6 +55,11 @@ pub mod wire;
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!("passband_core");
 
+#[cfg(feature = "e2ee")]
+pub use e2ee::{
+    Decrypted, E2ee, E2eeError, Encrypted, GroupInfo, GroupTransition, StagedAdd, StagedCommit,
+    VerifiedNode,
+};
 pub use engine::{
     Ack, AppliedNaming, ApplyExpectation, Core, Draft, EntryStatus, Environment, FlushReport,
     NodeSigner, RestoreOutcome, SpaceSync, SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
@@ -282,6 +291,36 @@ impl SpaceCache {
         if !self.conn.is_autocommit() {
             return self.atomically(f);
         }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(error.into())
+                },
+            },
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            },
+        }
+    }
+
+    /// Runs `f` in one IMMEDIATE database transaction over a shared handle.
+    ///
+    /// The same contract as [`Self::immediately`], for callers that hold
+    /// `&SpaceCache`: `BEGIN IMMEDIATE` takes the write lock before the first
+    /// statement, so a check-then-write (install a key-log branch, merge a
+    /// commit) sees what another handle committed and cannot interleave with
+    /// it. A deferred savepoint cannot make that promise.
+    ///
+    /// # Errors
+    /// Whatever `f` returns (after rolling back), or [`CoreError::Sqlite`].
+    pub fn immediately_shared<T>(
+        &self,
+        f: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match f(self) {
             Ok(value) => match self.conn.execute_batch("COMMIT") {
@@ -974,6 +1013,172 @@ impl SpaceCache {
         outbox::acknowledge(&self.conn, space, author, nonce)
     }
 
+    /// Stores a replayed principal key log (as canonical `AuthorEvidence` CBOR)
+    /// keyed by its principal, replacing an older head (#168).
+    ///
+    /// This row is the *effective* document for the principal, derived from the
+    /// full branch set in `key_log_branches` by RFC 002 §2.5.3's fork rule. It
+    /// is kept so older readers and `stored_key_logs` see one row per principal;
+    /// writes go through [`crate::E2ee::install_key_log`], which computes the
+    /// effective document and persists the branches in the same transaction.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn put_key_log(
+        &self,
+        evidence: &passband_proto::AuthorEvidence,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO key_logs (principal, head_log_seq, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT(principal) DO UPDATE SET
+                 head_log_seq = excluded.head_log_seq, body = excluded.body",
+            params![
+                evidence.principal.0.as_slice(),
+                evidence.head_log_seq as i64,
+                passband_proto::canonical_cbor(evidence),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the stored branch set for `principal` with `branches`, inside
+    /// the current transaction.
+    ///
+    /// Each branch is stored as canonical `AuthorEvidence` CBOR keyed by the
+    /// digest of its last entry, so re-installing the same branch is idempotent
+    /// and the stored set is exactly the set of held branches — never one
+    /// branch chosen by arrival order.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn put_key_log_branches(
+        &self,
+        principal: &passband_proto::PrincipalId,
+        branches: &[passband_proto::AuthorEvidence],
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "DELETE FROM key_log_branches WHERE principal = ?1",
+            params![principal.0.as_slice()],
+        )?;
+        for branch in branches {
+            let last = branch
+                .entries
+                .last()
+                .map(|entry| entry.entry_digest())
+                .unwrap_or([0u8; 32]);
+            self.conn.execute(
+                "INSERT INTO key_log_branches (principal, branch_digest, body) VALUES (?1, ?2, ?3)",
+                params![
+                    principal.0.as_slice(),
+                    last.as_slice(),
+                    passband_proto::canonical_cbor(branch),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every stored branch per principal, as canonical `AuthorEvidence` CBOR.
+    ///
+    /// Empty for a principal that only has the legacy single-row form; see
+    /// [`crate::E2ee::load`].
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn stored_key_log_branches(
+        &self,
+    ) -> Result<BTreeMap<passband_proto::PrincipalId, Vec<passband_proto::AuthorEvidence>>, CoreError>
+    {
+        let mut stmt = self.conn.prepare(
+            "SELECT principal, body FROM key_log_branches ORDER BY principal, branch_digest",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for row in rows {
+            let (principal, body) = row?;
+            let principal =
+                passband_proto::PrincipalId(principal.as_slice().try_into().map_err(|_| {
+                    CoreError::Corrupt("key log branch principal is not 32 bytes".to_owned())
+                })?);
+            let branch: passband_proto::AuthorEvidence = passband_proto::canonical_decode(&body)
+                .map_err(|e| {
+                    CoreError::Corrupt(format!("stored key-log branch does not decode: {e}"))
+                })?;
+            out.entry(principal).or_default().push(branch);
+        }
+        Ok(out)
+    }
+
+    /// Every stored key log as `(principal, canonical AuthorEvidence CBOR)`,
+    /// ordered by principal.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Corrupt`] on a bad row.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn stored_key_logs(
+        &self,
+    ) -> Result<Vec<(passband_proto::PrincipalId, Vec<u8>)>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT principal, body FROM key_logs ORDER BY principal")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (principal, body) = row?;
+            out.push((
+                passband_proto::PrincipalId(principal.as_slice().try_into().map_err(|_| {
+                    CoreError::Corrupt("key log principal is not 32 bytes".to_owned())
+                })?),
+                body,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Records the `NodeId`s this device has verified in an E2EE Space.
+    ///
+    /// Only the 32-byte addresses are stored, never a body or a parent edge:
+    /// enough for [`crate::Core::e2ee_draft`] to refuse a reply to a parent
+    /// this device has never seen, without core growing an E2EE plaintext
+    /// mirror (RFC 001 §2.5 rule 3).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn remember_e2ee_nodes(
+        &self,
+        space: SpaceId,
+        nodes: &[NodeId],
+    ) -> Result<(), CoreError> {
+        for node in nodes {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO e2ee_known_nodes (space_id, node_id) VALUES (?1, ?2)",
+                params![space.0.as_slice(), node.0.as_slice()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether this device has already verified `node` in an E2EE Space.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    #[cfg(feature = "e2ee")]
+    pub(crate) fn knows_e2ee_node(&self, space: SpaceId, node: NodeId) -> Result<bool, CoreError> {
+        let found: bool = self
+            .conn
+            .prepare("SELECT 1 FROM e2ee_known_nodes WHERE space_id = ?1 AND node_id = ?2")?
+            .exists(params![space.0.as_slice(), node.0.as_slice()])?;
+        Ok(found)
+    }
+
     pub(crate) fn cached_node_ids(&self, space: SpaceId) -> Result<Vec<NodeId>, CoreError> {
         let mut stmt = self
             .conn
@@ -1455,6 +1660,43 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             node_id  UNINDEXED,
             space_id UNINDEXED,
             body
+        );
+
+        COMMIT;
+        ",
+    )?;
+    // Public signed key-log evidence per principal (#168, RFC 002 §2.5.3).
+    // Never secret: it is the same `AuthorEvidence` document the Hub serves.
+    // Native-only: gated so the read-only wasm reader carries no E2EE table and
+    // keeps the shipped footprint of a reader without the feature.
+    #[cfg(feature = "e2ee")]
+    conn.execute_batch(
+        r"
+        BEGIN;
+        CREATE TABLE IF NOT EXISTS key_logs (
+            principal    BLOB PRIMARY KEY CHECK (length(principal) = 32),
+            head_log_seq INTEGER NOT NULL CHECK (head_log_seq >= 0),
+            body         BLOB NOT NULL
+        );
+        -- Every distinct valid branch held for a principal (RFC 002 §2.5.3
+        -- forks). The effective state is derived from this set, so it never
+        -- depends on arrival order and a later RootRotate can still win; the
+        -- `key_logs` row is the resolved projection kept for readers.
+        CREATE TABLE IF NOT EXISTS key_log_branches (
+            principal     BLOB NOT NULL CHECK (length(principal) = 32),
+            branch_digest BLOB NOT NULL CHECK (length(branch_digest) = 32),
+            body          BLOB NOT NULL,
+            PRIMARY KEY (principal, branch_digest)
+        );
+        -- Node ids this device has already verified inside an E2EE Space, as
+        -- `(space_id, node_id)` addresses only: no plaintext, no body, no
+        -- parent graph. A draft may reply to one of them, which is the E2EE
+        -- half of `Core::enqueue`'s parent check (RFC 001 §2.5 rule 3: a node
+        -- is only built on parents the client already knows).
+        CREATE TABLE IF NOT EXISTS e2ee_known_nodes (
+            space_id BLOB NOT NULL CHECK (length(space_id) = 32),
+            node_id  BLOB NOT NULL CHECK (length(node_id) = 32),
+            PRIMARY KEY (space_id, node_id)
         );
         COMMIT;
         ",

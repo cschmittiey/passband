@@ -472,9 +472,13 @@ pub struct SyncResult {
 
 /// The client engine.
 pub struct Core {
-    cache: SpaceCache,
-    signer: Arc<dyn NodeSigner>,
-    env: Arc<dyn Environment>,
+    pub(crate) cache: SpaceCache,
+    pub(crate) signer: Arc<dyn NodeSigner>,
+    pub(crate) env: Arc<dyn Environment>,
+    /// Replayed key-log trust state for E2EE rooms (#168). Rebuilt from the
+    /// cache at open, so a restart keeps the evidence it already verified.
+    #[cfg(feature = "e2ee")]
+    pub(crate) e2ee: crate::e2ee::E2ee,
 }
 
 impl Core {
@@ -487,10 +491,15 @@ impl Core {
         signer: Arc<dyn NodeSigner>,
         env: Arc<dyn Environment>,
     ) -> Result<Self, CoreError> {
+        let cache = SpaceCache::open(path)?;
+        #[cfg(feature = "e2ee")]
+        let e2ee = crate::e2ee::E2ee::load(&cache)?;
         Ok(Self {
-            cache: SpaceCache::open(path)?,
+            cache,
             signer,
             env,
+            #[cfg(feature = "e2ee")]
+            e2ee,
         })
     }
 
@@ -502,11 +511,23 @@ impl Core {
         signer: Arc<dyn NodeSigner>,
         env: Arc<dyn Environment>,
     ) -> Result<Self, CoreError> {
+        let cache = SpaceCache::open_in_memory()?;
+        #[cfg(feature = "e2ee")]
+        let e2ee = crate::e2ee::E2ee::load(&cache)?;
         Ok(Self {
-            cache: SpaceCache::open_in_memory()?,
+            cache,
             signer,
             env,
+            #[cfg(feature = "e2ee")]
+            e2ee,
         })
+    }
+
+    /// The replayed key-log trust state (#168).
+    #[cfg(feature = "e2ee")]
+    #[must_use]
+    pub fn e2ee(&self) -> &crate::e2ee::E2ee {
+        &self.e2ee
     }
 
     /// The underlying cache, for reads the engine does not wrap.
@@ -1623,6 +1644,19 @@ fn entry(node_id: NodeId, wire: WireNode, status: EntryStatus) -> TimelineEntry 
         payload: wire.payload,
         status,
     }
+}
+
+/// Projects one already-verified `WireNode` into a renderable
+/// [`TimelineEntry`]: the same projection [`Core::timeline`] uses for a
+/// mirrored row, so an E2EE message decrypted or forwarded through core is
+/// rendered with one code path and a shell needs no CBOR codec (#168).
+#[cfg(feature = "e2ee")]
+pub(crate) fn timeline_entry(
+    node_id: NodeId,
+    wire: &WireNode,
+    status: EntryStatus,
+) -> TimelineEntry {
+    entry(node_id, wire.clone(), status)
 }
 
 /// The partial quotes a text payload carries, or none for any other payload.

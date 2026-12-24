@@ -1486,7 +1486,7 @@ pub enum FfiNamingOutcome {
 /// The engine, as a shell holds it.
 #[derive(uniffi::Object)]
 pub struct PassbandCore {
-    core: Mutex<Core>,
+    pub(crate) core: Mutex<Core>,
 }
 
 /// How long a call waits for the engine before giving up. A genuine
@@ -1497,7 +1497,7 @@ pub struct PassbandCore {
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl PassbandCore {
-    fn core(&self) -> Result<MutexGuard<'_, Core>, FfiError> {
+    pub(crate) fn core(&self) -> Result<MutexGuard<'_, Core>, FfiError> {
         let deadline = std::time::Instant::now() + LOCK_WAIT;
         loop {
             match self.core.try_lock() {

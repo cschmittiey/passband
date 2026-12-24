@@ -4,6 +4,9 @@
 //! does it, so the tests exercise real content-addresses and real `op_id`s
 //! instead of hand-written bytes.
 
+#[cfg(feature = "e2ee")]
+pub mod e2ee_fixture;
+
 use minicbor::bytes::ByteArray;
 use passband_dag::state::{NodeHeader, SpaceState};
 use passband_proto::{
