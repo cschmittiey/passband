@@ -35,3 +35,8 @@ opt-level = "s"
 lto = true
 codegen-units = 1
 panic = "abort"
+# Sanitize absolute paths (the builder's username, registry and worktree
+# layout) from the shipped public-reader wasm. Without this the panic/refusal
+# location strings embed `/Users/<name>/.cargo/registry/...` and
+# `.../.worktrees/<branch>/...` in a file served to strangers (RFC 3127).
+trim-paths = "object"

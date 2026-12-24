@@ -39,6 +39,14 @@ const runtime = new Set([
 const application = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(({ name }) => name)
   .filter((name) => !runtime.has(name) && !/^wasm_bindgen_[a-f0-9]+___convert__closures_____invoke___/.test(name));
 assert.deepEqual(application.sort(), ['open_space', 'reader_get_thread', 'reader_list_board_posts', 'reader_search']);
+// The shipped bytes must not carry the builder's filesystem. Panic/refusal
+// location strings embed absolute paths unless `trim-paths` sanitizes them
+// (RFC 3127); this guards the profile setting so it cannot be dropped silently.
+const embedded = bytes.toString('latin1');
+for (const prefix of ['/Users/', '/home/', '/root/', '/nix/store/']) {
+  assert(!embedded.includes(prefix), `shipped WASM embeds an absolute path: ${prefix}`);
+}
+assert(!/worktrees\/|\.cargo\/registry\//.test(embedded), 'shipped WASM embeds the builder worktree or registry path');
 const gz = gzipSync(bytes, {level: 9}).length;
 assert(gz <= 1.5 * 1024 * 1024, `shipped WASM exceeds the gzip budget: ${gz} bytes`);
-console.log(`Shipped reader: ${bytes.length} raw bytes, ${gz} gzip-9 bytes; four read functions.`);
+console.log(`Shipped reader: ${bytes.length} raw bytes, ${gz} gzip-9 bytes; four read functions, no absolute paths.`);
