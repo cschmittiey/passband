@@ -2927,7 +2927,7 @@ name = "passband-core"
 version = "0.1.0"
 dependencies = [
  "ed25519-consensus",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "minicbor",
  "passband-conformance",
  "passband-dag",
