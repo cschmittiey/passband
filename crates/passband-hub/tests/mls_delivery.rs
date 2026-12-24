@@ -302,10 +302,13 @@ async fn only_a_signed_unexpired_last_resort_is_reusable(pool: PgPool) {
         .mark_as_last_resort()
         .leaf_node_capabilities(Capabilities::new(
             None,
-            None,
+            // openmls 0.10 treats `None` as an empty list and requires the
+            // leaf's own ciphersuite and credential type to be listed
+            // (valn0113).
+            Some(&[SUITE]),
             Some(&[ExtensionType::LastResort]),
             None,
-            None,
+            Some(&[openmls::prelude::CredentialType::Basic]),
         ))
         .build(SUITE, &provider, &signer, credential)
         .unwrap();
