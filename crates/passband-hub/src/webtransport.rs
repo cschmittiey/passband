@@ -168,7 +168,10 @@ pub async fn serve_with<H: FrameService>(
             };
             let peer = request.remote_address();
             if request.path() != FRAMES_PATH {
-                request.not_found().await;
+                // Bounded like everything else before admission: wtransport's
+                // rejection waits for the peer to finish reading the response,
+                // and a peer that withholds acknowledgement would hold the slot.
+                let _ = tokio::time::timeout(limits.setup_timeout, request.not_found()).await;
                 return;
             }
             let accepted = tokio::time::timeout(limits.setup_timeout, request.accept()).await;

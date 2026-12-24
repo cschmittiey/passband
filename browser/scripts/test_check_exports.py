@@ -93,6 +93,21 @@ class ReadOnlySurfaceGate(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_public_constructor_on_reader_fails(self) -> None:
+        dts = BASE_DTS.replace("  private constructor();", "  constructor(secret: string);")
+        result = run_checker(dts)
+        self.assertEqual(result.returncode, 1, "a public constructor is extra surface")
+        self.assertIn("constructor", result.stderr)
+
+    def test_static_write_alongside_allowed_instance_method_fails(self) -> None:
+        # An allow-listed instance `search` must not hide a `static search`.
+        dts = BASE_DTS.replace(
+            "  free(): void;", "  free(): void;\n  static search(q: string): string;"
+        )
+        result = run_checker(dts)
+        self.assertEqual(result.returncode, 1, "a static member is not the instance one")
+        self.assertIn("static search", result.stderr)
+
     def test_getter_on_reader_fails(self) -> None:
         dts = BASE_DTS.replace(
             "  free(): void;", "  free(): void;\n  get raw_connection_path(): string;"

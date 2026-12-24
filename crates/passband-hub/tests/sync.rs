@@ -2531,19 +2531,24 @@ async fn live_fan_out_delivers_records_and_steps_over_labels(pool: PgPool) {
     assert_eq!(seq, start.seq + 3, "the label kept its position");
     assert!(matches!(frame, Frame::Node(_)), "{frame:?}");
 
-    // A returning client that ends on the label is caught up, not stuck.
+    // A delta range containing a label is answered with a frontier diff: a
+    // client takes a delta as one frame per missed seq and would reject a short
+    // batch (RFC 003 §2.3, `a delta batch does not cover the gap exactly`).
     let end = StreamCursor::new(start.epoch, start.seq + 2);
     append_label_row(&pool, node_id(&root.envelope), 2).await;
-    let current = store.space_cursor(SPACE).await.unwrap();
-    match plan_sync(&store, SPACE, end, 5_000).await.unwrap() {
-        SyncDirective::Deltas {
-            frames,
-            current: reached,
-        } => {
-            assert_eq!(frames.len(), 1);
-            assert_eq!(reached, current);
-        },
-        other => panic!("expected deltas, got {other:?}"),
+    assert!(
+        matches!(
+            plan_sync(&store, SPACE, end, 5_000).await.unwrap(),
+            SyncDirective::FrontierDiff { .. }
+        ),
+        "a label in the delta range must fall back to a frontier diff"
+    );
+    // A cursor at the head is up to date, and a range that holds only frames
+    // (no label in it) is exact again and answered with Deltas.
+    let end_now = store.space_cursor(SPACE).await.unwrap();
+    match plan_sync(&store, SPACE, end_now, 5_000).await.unwrap() {
+        SyncDirective::UpToDate => {},
+        other => panic!("a cursor at the head is up to date: {other:?}"),
     }
 
     // The same label ahead of a frame in one read is stepped over too.

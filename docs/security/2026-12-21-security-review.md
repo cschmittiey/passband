@@ -277,6 +277,18 @@ Fixing those turned up two more of the same kind, also fixed: writes had no dead
 
 A second re-review ran out of model quota partway through. Its probes confirmed the four blockers were closed, and found one more of the same kind: a QUIC peer was charged only after its handshake, so one host could still hold every WebTransport setup slot. Fixed as part of S3, with a test.
 
+A **post-merge** review of `cf3d274` (the `reviewer` profile) found five more groups of defects in the fixes, all fixed in a follow-up PR:
+
+1. **S5:** a label inside a delta made `passband-core` reject the whole sync (its `sync_space` requires one frame per missed seq). A range containing a label is now answered with a frontier diff. Test: the label case in `live_fan_out_delivers_records_and_steps_over_labels`.
+2. **S9:** a held execution op blocked an authorized `Dismiss` (`only an approval executes`). Only `Approve` now loads the held op, and a committed decision clears it. Test: `a_dismissal_succeeds_while_an_execution_op_is_held`.
+3. **S3:** the wrong-path WebTransport 404 was outside the setup deadline and could hold a slot forever. Now bounded. Covered by the design test, not a live repro.
+4. **S10:** the license gate was still fail-open three ways: an optional/feature-gated dependency was invisible to a default-feature resolve; an excluded or standalone crate was never checked; the quoted `["workspace"]` header was not discovered. All three fixed, with tests, and a `WITH` exception now has to be a real SPDX exception.
+5. **S8:** `SystemEvent` was refused as Hub-only although RFC 001 §2.3 makes it a normal Layer 1 node, and a non-author `Redact` ignored a topic-scoped `Moderate`. Both fixed; tests: the SystemEvent case in `a_live_foreign_edit_redact_or_governance_node_is_refused`, `a_topic_scoped_moderator_can_redact_in_that_topic`.
+
+Also fixed from that review: the writer reset its retry counter on every cursor read (a persistent read error retried forever); `check-exports.py` let a public `constructor` and a `static` member of an allowed name through; the S11 test did not discriminate (it now sends proper continuation frames and fails with the caps removed).
+
+Still open, tracked: #191 (O1 — `passband-core` trusts what a Hub sends; the review says it should be a native blocker of #137 and #7), #209 (MSRV drift), and the S3 residual that a forged UDP source can hold a peer's budget for repeated 15 s setup windows.
+
 ---
 
 ## Refuted hypotheses (do not re-derive)
