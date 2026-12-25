@@ -29,7 +29,7 @@ use passband_hub::sync::{
 };
 use passband_proto::{
     Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SignedNamingOp,
-    SignedRecord, SpaceId, SpaceVisibility, WireNode, canonical_cbor, node_id,
+    SignedRecord, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_cbor, node_id,
 };
 use sqlx::PgPool;
 

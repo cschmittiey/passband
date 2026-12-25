@@ -1496,7 +1496,7 @@ impl Core {
         if wanted.is_empty() {
             return Ok(());
         }
-        let mut held: BTreeSet<PrincipalId> = self
+        let held: BTreeSet<PrincipalId> = self
             .cache
             .stored_key_logs()?
             .into_iter()
