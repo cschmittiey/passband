@@ -22,11 +22,150 @@ use passband_proto::{
 use serde_json::Value;
 
 pub const SPACE: SpaceId = SpaceId([0x11; 32]);
-/// Another member, who wrote the seeded history.
-pub const MEMBER: PrincipalId = PrincipalId([0x22; 32]);
-/// The principal whose device the MCP server / bridge signs with.
-pub const AGENT: PrincipalId = PrincipalId([0x77; 32]);
 pub const T0: i64 = 1_800_000_000_000;
+
+/// One fixture principal with a real key log and a certified Ed25519 device
+/// (#191: verified intake needs the log to check every frame).
+#[derive(Clone)]
+pub struct Identity {
+    pub principal: PrincipalId,
+    pub device_seq: u32,
+    device: ed25519_consensus::SigningKey,
+    pub log: passband_proto::PrincipalKeyLog,
+}
+
+impl Identity {
+    /// A genesis + `DeviceCertIssue` chain derived from `seed`; the device key
+    /// is `seed + 0x40`, and every entry is hybrid-signed by the root.
+    #[must_use]
+    pub fn new(seed: u8) -> Self {
+        use minicbor::bytes::ByteArray;
+        use ml_dsa::Keypair as _;
+        use passband_proto::{
+            KeyLogEntry, KeyLogOp, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature,
+            SignatureContext, SignedObject, next_rotation_digest, signing_message,
+        };
+
+        let root = ed25519_consensus::SigningKey::from([seed; 32]);
+        let root_ml = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed; 32].into());
+        let standby = ed25519_consensus::SigningKey::from([seed.wrapping_add(0x80); 32]);
+        let standby_ml =
+            ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&[seed.wrapping_add(0x80); 32].into());
+        let device = ed25519_consensus::SigningKey::from([seed.wrapping_add(0x40); 32]);
+
+        let keys = |ed: &ed25519_consensus::SigningKey,
+                    ml: &ml_dsa::SigningKey<ml_dsa::MlDsa65>| RootPubKeys {
+            ed25519: ByteArray::from(ed.verification_key().to_bytes()),
+            ml_dsa_65: passband_proto::MlDsa65PublicKey::new(ml.verifying_key().encode().to_vec())
+                .expect("1952-byte key"),
+        };
+        let sign_hybrid = |entry: &KeyLogEntry| -> Signature {
+            let digest = entry.signing_digest();
+            let context = SignatureContext::KeyLog;
+            Signature::Hybrid {
+                ed25519: root.sign(&signing_message(context, &digest)).to_bytes(),
+                ml_dsa_65: root_ml
+                    .expanded_key()
+                    .sign_deterministic(&digest, context.as_str().as_bytes())
+                    .expect("short context")
+                    .encode()
+                    .to_vec(),
+            }
+        };
+
+        let mut genesis = KeyLogEntry {
+            log_seq: 0,
+            prev_entry_hash: None,
+            op: KeyLogOp::Genesis {
+                root_pubkeys: keys(&root, &root_ml),
+                next_rotation_digest: ByteArray::from(next_rotation_digest(&keys(
+                    &standby,
+                    &standby_ml,
+                ))),
+                kind: PrincipalKind::Human,
+                created_at_ms: T0,
+            },
+            signature: Signature::Ed25519([0; 64]),
+        };
+        genesis.signature = sign_hybrid(&genesis);
+        let principal = genesis.principal_id().expect("genesis principal");
+
+        let mut issue = KeyLogEntry {
+            log_seq: 1,
+            prev_entry_hash: Some(ByteArray::from(genesis.entry_digest())),
+            op: KeyLogOp::DeviceCertIssue {
+                device_seq: 1,
+                device_ed25519: ByteArray::from(device.verification_key().to_bytes()),
+                device_ml_dsa_65: None,
+                expires_at_ms: T0 * 2,
+            },
+            signature: Signature::Ed25519([0; 64]),
+        };
+        issue.signature = sign_hybrid(&issue);
+        let log = PrincipalKeyLog::new(vec![genesis, issue]).expect("valid chain");
+        Self {
+            principal,
+            device_seq: 1,
+            device,
+            log,
+        }
+    }
+
+    /// Signs raw message bytes with this identity's certified device.
+    #[must_use]
+    pub fn sign_message(&self, message: &[u8]) -> Signature {
+        Signature::Ed25519(self.device.sign(message).to_bytes())
+    }
+}
+
+/// Another member, who wrote the seeded history (derived, not literal bytes).
+pub fn member() -> Identity {
+    Identity::new(0x22)
+}
+
+/// The principal whose device the MCP server / bridge signs with.
+pub fn agent() -> Identity {
+    Identity::new(0x77)
+}
+
+/// `member_id()`'s principal id.
+pub fn member_id() -> PrincipalId {
+    member().principal
+}
+
+/// `agent_id()`'s principal id.
+pub fn agent_id() -> PrincipalId {
+    agent().principal
+}
+
+/// Installs both fixture key logs into `core`'s cache.
+pub fn install_identities(core: &Core) {
+    for identity in [member(), agent()] {
+        core.cache()
+            .store_principal_key_log(&identity.log)
+            .expect("store key log");
+    }
+}
+
+/// Verifies `wire` against `core`'s stored key logs and stores it.
+pub fn ingest(
+    core: &mut Core,
+    wire: &WireNode,
+) -> Result<passband_core::Ingest, passband_core::CoreError> {
+    let space = wire.envelope.space_id;
+    let mut verifier = passband_core::IntakeVerifier::load(core.cache(), space).expect("verifier");
+    verifier.ingest_node(core.cache_mut(), wire, None)
+}
+
+/// Verifies `op` against `core`'s stored key logs and stores it.
+pub fn ingest_op(
+    core: &mut Core,
+    op: &SignedNamingOp,
+) -> Result<passband_core::Ingest, passband_core::CoreError> {
+    let space = op.space_id;
+    let mut verifier = passband_core::IntakeVerifier::load(core.cache(), space).expect("verifier");
+    verifier.ingest_naming_op(core.cache_mut(), op, None)
+}
 
 /// What the stub Hub saw, in arrival order.
 #[derive(Debug, Clone, PartialEq)]
@@ -185,7 +324,8 @@ pub fn topic(byte: u8) -> TopicId {
 
 pub const GENERAL: u8 = 0x41;
 
-/// A signed-shaped message by `author`.
+/// A really-signed message by `author` (must be `member_id()` or `agent_id()`):
+/// the signature is produced by that identity's certified device.
 pub fn message(
     author: PrincipalId,
     parents: Vec<NodeId>,
@@ -200,32 +340,43 @@ pub fn message(
         attachments: Vec::new(),
         emote_refs: Vec::new(),
     }));
+    let identity = [member(), agent()]
+        .into_iter()
+        .find(|identity| identity.principal == author)
+        .unwrap_or_else(|| panic!("no fixture identity for {author}"));
+    let mut envelope = Node {
+        version: passband_proto::PROTOCOL_VERSION,
+        space_id: SPACE,
+        parents,
+        author,
+        device_seq: identity.device_seq,
+        authored_at_ms: at_ms,
+        kind: NodeKind::Message,
+        target: None,
+        payload_digest: payload_digest(&payload),
+        payload_len: u32::try_from(payload.len()).expect("small"),
+        client_nonce: [nonce; 16],
+        signature: Signature::Ed25519([0; 64]),
+    };
+    let message = passband_proto::signing_message(
+        passband_proto::SignatureContext::Node,
+        &node_id(&envelope).0,
+    );
+    envelope.signature = identity.sign_message(&message);
     WireNode {
-        envelope: Node {
-            version: passband_proto::PROTOCOL_VERSION,
-            space_id: SPACE,
-            parents,
-            author,
-            device_seq: 1,
-            authored_at_ms: at_ms,
-            kind: NodeKind::Message,
-            target: None,
-            payload_digest: payload_digest(&payload),
-            payload_len: u32::try_from(payload.len()).expect("small"),
-            client_nonce: [nonce; 16],
-            signature: Signature::Ed25519([nonce; 64]),
-        },
+        envelope,
         payload: Some(payload),
     }
 }
 
-/// A `CreateTopic` naming op, as the Hub's log carries it.
+/// A really-signed `CreateTopic` naming op by the fixture member.
 pub fn create_topic(topic_id: TopicId, root: NodeId, at_ms: i64) -> SignedNamingOp {
+    let identity = member();
     let mut record = SignedNamingOp {
         op_id: [0_u8; 32].into(),
         space_id: SPACE,
-        actor: MEMBER,
-        device_seq: 1,
+        actor: identity.principal,
+        device_seq: identity.device_seq,
         prev_op_id: None,
         authored_at_ms: at_ms,
         op: NamingOpKind::CreateTopic {
@@ -235,13 +386,19 @@ pub fn create_topic(topic_id: TopicId, root: NodeId, at_ms: i64) -> SignedNaming
             default_lens: LensKind::Stream,
         },
         proposal_ref: None,
-        signature: Signature::Ed25519([0x33; 64]),
+        signature: Signature::Ed25519([0; 64]),
     };
     record.op_id = record.compute_op_id().into();
+    // `SignedNamingOp::signing_digest()` is `op_id` itself; the device signs
+    // `ctx || op_id` (RFC 002 §2.5.1).
+    let op_id: [u8; 32] = record.op_id.as_slice().try_into().expect("32-byte op id");
+    let message =
+        passband_proto::signing_message(passband_proto::SignatureContext::NamingOp, &op_id);
+    record.signature = identity.sign_message(&message);
     record
 }
 
-/// The seeded `general` topic: `a <- b <- c`, by `MEMBER`.
+/// The seeded `general` topic: `a <- b <- c`, by `member_id()`.
 pub struct Seeded {
     pub topic: TopicId,
     pub a: NodeId,
@@ -257,25 +414,23 @@ pub fn seed(core: &mut Core, c_body: &str) -> Seeded {
     })
     .expect("register");
     let general = topic(GENERAL);
-    let a = message(MEMBER, vec![], 1, "welcome to general", T0);
+    let a = message(member_id(), vec![], 1, "welcome to general", T0);
     let a_id = node_id(&a.envelope);
     let b = message(
-        MEMBER,
+        member_id(),
         vec![a_id],
         2,
         "a reply about the release",
         T0 + 1_000,
     );
     let b_id = node_id(&b.envelope);
-    let c = message(MEMBER, vec![b_id], 3, c_body, T0 + 2_000);
+    let c = message(member_id(), vec![b_id], 3, c_body, T0 + 2_000);
     let c_id = node_id(&c.envelope);
-    let cache = core.cache_mut();
-    cache.ingest_node(&a).expect("a");
-    cache
-        .ingest_naming_op(&create_topic(general, a_id, T0))
-        .expect("create general");
-    cache.ingest_node(&b).expect("b");
-    cache.ingest_node(&c).expect("c");
+    install_identities(core);
+    ingest(core, &a).expect("a");
+    ingest_op(core, &create_topic(general, a_id, T0)).expect("create general");
+    ingest(core, &b).expect("b");
+    ingest(core, &c).expect("c");
     Seeded {
         topic: general,
         a: a_id,
@@ -284,11 +439,11 @@ pub fn seed(core: &mut Core, c_body: &str) -> Seeded {
     }
 }
 
-/// A server signing as `AGENT`, over a fresh in-memory mirror.
+/// A server signing as `agent_id()`, over a fresh in-memory mirror.
 pub fn server() -> (McpServer<StubHub>, Arc<TestEnv>) {
     let env = TestEnv::new();
     let server = McpServer::open_in_memory(
-        Arc::new(FixedSigner(AGENT)),
+        Arc::new(FixedSigner(agent_id())),
         env.clone(),
         StubHub::default(),
     )

@@ -69,6 +69,12 @@ pub enum CoreError {
     #[error("invalid draft: {0}")]
     InvalidDraft(String),
 
+    /// A Hub-sent object failed verification before intake (#191): a signature,
+    /// device authorization, payload commitment, key-log chain or ordering rule
+    /// refused it. Nothing from the refused frame was stored.
+    #[error("unverified: {0}")]
+    Unverified(String),
+
     /// The live graph no longer matches the effect a preview promised, so the
     /// op was not applied (#134-5). Checked against the live state in the same
     /// atomic step as the apply, never against a shell's cached view.

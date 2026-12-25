@@ -11,7 +11,7 @@ use common::{SPACE, create_topic_op, header, id, node, topic};
 use passband_core::{CoreError, Ingest, SpaceCache, SpaceConfig};
 use passband_dag::ownership;
 use passband_dag::state::SpaceState;
-use passband_proto::{NodeId, NodeKind, Signature, SpaceVisibility, WireNode};
+use passband_proto::{NodeId, NodeKind, SpaceVisibility, WireNode};
 
 fn cache() -> SpaceCache {
     let cache = SpaceCache::open_in_memory().expect("in-memory cache");
@@ -29,9 +29,12 @@ fn ingest_is_idempotent_and_counts_real_writes() {
     let mut cache = cache();
     let first = node(vec![], NodeKind::Message, 1, "hello", 1_000);
 
-    assert_eq!(cache.ingest_node(&first).expect("ingest"), Ingest::Inserted);
     assert_eq!(
-        cache.ingest_node(&first).expect("re-ingest"),
+        common::ingest(&mut cache, &first).expect("ingest"),
+        Ingest::Inserted
+    );
+    assert_eq!(
+        common::ingest(&mut cache, &first).expect("re-ingest"),
         Ingest::AlreadyPresent,
         "a replayed frame must not count as new"
     );
@@ -46,14 +49,14 @@ fn a_node_before_its_parent_is_refused_not_guessed() {
 
     // The child arrives first: the cache must say so rather than insert a node
     // whose parent it cannot see (that would break the ownership pass later).
-    match cache.ingest_node(&child) {
+    match common::ingest(&mut cache, &child) {
         Err(CoreError::ParentMissing(parent)) => assert_eq!(parent, id(&root)),
         other => panic!("expected ParentMissing, got {other:?}"),
     }
     assert!(cache.linear_stream(SPACE).expect("stream").is_empty());
 
-    cache.ingest_node(&root).expect("root");
-    cache.ingest_node(&child).expect("child after root");
+    common::ingest(&mut cache, &root).expect("root");
+    common::ingest(&mut cache, &child).expect("child after root");
     assert_eq!(cache.linear_stream(SPACE).expect("stream").len(), 2);
 }
 
@@ -62,7 +65,7 @@ fn an_unknown_space_is_refused() {
     let mut cache = SpaceCache::open_in_memory().expect("cache");
     let orphan = node(vec![], NodeKind::Message, 1, "hi", 1_000);
     assert!(matches!(
-        cache.ingest_node(&orphan),
+        common::ingest(&mut cache, &orphan),
         Err(CoreError::UnknownSpace(space)) if space == SPACE
     ));
 }
@@ -75,15 +78,16 @@ fn a_reused_nonce_with_a_different_node_is_refused() {
     // hold two different nodes.
     let mut cache = cache();
     let original = node(vec![], NodeKind::Message, 7, "first", 1_000);
-    cache.ingest_node(&original).expect("original");
+    common::ingest(&mut cache, &original).expect("original");
 
-    // Same nonce, different body => different NodeId.
-    let mut twin = node(vec![], NodeKind::Message, 7, "second", 1_002);
-    twin.envelope.signature = passband_proto::Signature::Ed25519([0x44; 64]);
+    // Same nonce, different body => different NodeId. Re-signed properly: a
+    // node with a placeholder signature is refused by intake before the nonce
+    // rule is reached (#191).
+    let twin = node(vec![], NodeKind::Message, 7, "second", 1_002);
     let twin_id = id(&twin);
     assert_ne!(twin_id, id(&original), "fixture must differ in identity");
 
-    match cache.ingest_node(&twin) {
+    match common::ingest(&mut cache, &twin) {
         Err(CoreError::NonceReuse { existing }) => assert_eq!(existing, id(&original)),
         other => panic!("expected NonceReuse, got {other:?}"),
     }
@@ -101,7 +105,7 @@ fn linear_stream_puts_every_parent_before_its_child_across_a_merge() {
 
     // Deliberately ingest out of causal order where allowed (all parents first).
     for wire in [&a, &b, &c, &merge] {
-        cache.ingest_node(wire).expect("ingest");
+        common::ingest(&mut cache, wire).expect("ingest");
     }
     let order = cache.linear_stream(SPACE).expect("stream");
     assert_eq!(order.len(), 4);
@@ -131,18 +135,23 @@ fn linear_stream_orders_ready_siblings_by_authored_time_not_by_hash() {
     let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
     // Two siblings under the same root. Pick nonces/ids so that hash order
     // disagrees with authoring order: the newer one must sort first by id.
-    let mut candidates: Vec<WireNode> = (2..12)
-        .map(|nonce| node(vec![id(&root)], NodeKind::Message, nonce, "sibling", 0))
+    let author = common::default_author();
+    let candidates: Vec<WireNode> = (2..12)
+        .map(|nonce| {
+            author.node(
+                SPACE,
+                vec![id(&root)],
+                NodeKind::Message,
+                nonce,
+                "sibling",
+                1_100 + i64::from(nonce),
+            )
+        })
         .collect();
-    for (index, wire) in candidates.iter_mut().enumerate() {
-        wire.envelope.authored_at_ms = 1_100 + i64::try_from(index).expect("small");
-        // Re-sign over the real time so the fixture is a node a Hub would store.
-        wire.envelope.signature = Signature::Ed25519([u8::try_from(index + 1).expect("small"); 64]);
-    }
-    cache.ingest_node(&root).expect("root");
+    common::ingest(&mut cache, &root).expect("root");
     let mut siblings: Vec<(NodeId, i64)> = Vec::new();
     for wire in &candidates {
-        cache.ingest_node(wire).expect("sibling");
+        common::ingest(&mut cache, wire).expect("sibling");
         siblings.push((id(wire), wire.envelope.authored_at_ms));
     }
     siblings.sort_by_key(|(id, at)| (*at, *id));
@@ -172,7 +181,7 @@ fn linear_stream_places_a_late_authored_reply_after_its_parent_not_before() {
     let reply = node(vec![id(&parent)], NodeKind::Message, 2, "reply", 1_000);
     let other = node(vec![], NodeKind::Message, 3, "another room root", 2_000);
     for wire in [&parent, &reply, &other] {
-        cache.ingest_node(wire).expect("ingest");
+        common::ingest(&mut cache, wire).expect("ingest");
     }
     let order = cache.linear_stream(SPACE).expect("stream");
     let position = |target: NodeId| order.iter().position(|n| *n == target).expect("present");
@@ -193,17 +202,17 @@ fn layer2_replays_a_naming_op_and_matches_the_pure_resolver() {
     // authority on which topic a root opens.
     let mut cache = cache();
     let root = node(vec![], NodeKind::Message, 1, "root", 1_000);
-    cache.ingest_node(&root).expect("root");
+    common::ingest(&mut cache, &root).expect("root");
 
     let topic_id = topic(0xab);
     let op = create_topic_op(topic_id, id(&root), 1_100);
     assert_eq!(
-        cache.ingest_naming_op(&op).expect("naming op"),
+        common::ingest_op(&mut cache, &op).expect("naming op"),
         Ingest::Inserted
     );
     // Replaying the same op is a no-op, which is what makes delta replay safe.
     assert_eq!(
-        cache.ingest_naming_op(&op).expect("replay"),
+        common::ingest_op(&mut cache, &op).expect("replay"),
         Ingest::AlreadyPresent
     );
 
@@ -254,8 +263,8 @@ fn layer2_survives_reopening_the_file() {
                 visibility: SpaceVisibility::PublicSigned,
             })
             .expect("register");
-        cache.ingest_node(&root).expect("root");
-        cache.ingest_naming_op(&op).expect("op");
+        common::ingest(&mut cache, &root).expect("root");
+        common::ingest_op(&mut cache, &op).expect("op");
     }
 
     let cache = SpaceCache::open(&path).expect("reopen");

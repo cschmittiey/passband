@@ -40,6 +40,7 @@ pub mod engine;
 pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
+pub mod intake;
 pub mod outbox;
 pub mod search;
 pub mod sync;
@@ -56,6 +57,7 @@ pub use engine::{
     NodeSigner, RestoreOutcome, SpaceSync, SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
 };
 pub use error::CoreError;
+pub use intake::{Admission, IntakeVerifier, Verified};
 pub use outbox::PendingWrite;
 pub use search::SearchHit;
 pub use sync::{FrameLog, SyncOutcome};
@@ -357,6 +359,207 @@ impl SpaceCache {
         Ok(())
     }
 
+    /// Replaces one principal's stored key-log entries with `entries`, the
+    /// signed chain a verifier just accepted (#191).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    pub fn store_key_log(
+        &self,
+        principal: passband_proto::PrincipalId,
+        entries: &[passband_proto::KeyLogEntry],
+    ) -> Result<(), CoreError> {
+        // A SAVEPOINT (not BEGIN): a sync pass calls this inside
+        // `SpaceCache::atomically`, where `BEGIN` is illegal.
+        self.conn.execute_batch("SAVEPOINT passband_key_log")?;
+        let result = (|| -> Result<(), CoreError> {
+            self.conn.execute(
+                "DELETE FROM key_log_entries WHERE principal = ?1",
+                params![principal.0.as_slice()],
+            )?;
+            let mut insert = self.conn.prepare(
+                "INSERT INTO key_log_entries (principal, log_seq, body) VALUES (?1, ?2, ?3)",
+            )?;
+            for entry in entries {
+                insert.execute(params![
+                    principal.0.as_slice(),
+                    i64::try_from(entry.log_seq).unwrap_or(i64::MAX),
+                    passband_proto::canonical_cbor(entry),
+                ])?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("RELEASE passband_key_log")?,
+            Err(error) => {
+                self.conn
+                    .execute_batch("ROLLBACK TO passband_key_log; RELEASE passband_key_log")?;
+                return Err(error);
+            },
+        }
+        Ok(())
+    }
+
+    /// Every stored key log, one `(principal, entries)` pair each, ordered by
+    /// principal and `log_seq`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
+    pub fn stored_key_logs(
+        &self,
+    ) -> Result<
+        Vec<(
+            passband_proto::PrincipalId,
+            Vec<passband_proto::KeyLogEntry>,
+        )>,
+        CoreError,
+    > {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT principal, body FROM key_log_entries ORDER BY principal, log_seq")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out: Vec<(
+            passband_proto::PrincipalId,
+            Vec<passband_proto::KeyLogEntry>,
+        )> = Vec::new();
+        for row in rows {
+            let (principal, body) = row?;
+            let principal = passband_proto::PrincipalId(id_of(&principal)?.0);
+            let entry: passband_proto::KeyLogEntry = passband_proto::canonical_decode(&body)?;
+            match out.last_mut() {
+                Some((existing, entries)) if *existing == principal => entries.push(entry),
+                _ => out.push((principal, vec![entry])),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stores one principal's key log as a whole, replacing what was held.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    pub fn store_principal_key_log(
+        &self,
+        log: &passband_proto::PrincipalKeyLog,
+    ) -> Result<(), CoreError> {
+        self.store_key_log(log.principal_id(), log.entries())
+    }
+
+    /// The stream admission evidence for a Space as an [`Admission`] view:
+    /// admitted objects keyed by `(principal, device_seq, authored_at_ms)` and
+    /// revocations keyed by `(principal, device_seq)`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed read.
+    pub fn stored_admission(&self, space: SpaceId) -> Result<crate::intake::Admission, CoreError> {
+        let mut admitted = BTreeMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT principal, device_seq, authored_at_ms, seq FROM admission_evidence
+             WHERE space_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (principal, device_seq, at_ms, seq) = row?;
+            admitted.insert(
+                (
+                    passband_proto::PrincipalId(id_of(&principal)?.0),
+                    u32::try_from(device_seq).unwrap_or(0),
+                    at_ms,
+                ),
+                seq as u64,
+            );
+        }
+        let mut revoked = BTreeMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT principal, device_seq, seq FROM revocation_evidence WHERE space_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![space.0.as_slice()], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (principal, device_seq, seq) = row?;
+            revoked.insert(
+                (
+                    passband_proto::PrincipalId(id_of(&principal)?.0),
+                    u32::try_from(device_seq).unwrap_or(0),
+                ),
+                seq as u64,
+            );
+        }
+        Ok(crate::intake::Admission::from_rows(admitted, revoked))
+    }
+
+    /// Writes an admission view's evidence for `space`, keeping the earliest
+    /// recorded position for any key already present.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] on a failed write.
+    pub fn store_admission(
+        &self,
+        space: SpaceId,
+        admission: &crate::intake::Admission,
+    ) -> Result<(), CoreError> {
+        self.conn.execute_batch("SAVEPOINT passband_admission")?;
+        let result = (|| -> Result<(), CoreError> {
+            {
+                let mut insert = self.conn.prepare(
+                    "INSERT INTO admission_evidence (space_id, principal, device_seq, authored_at_ms, seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(space_id, principal, device_seq, authored_at_ms)
+                     DO UPDATE SET seq = MIN(seq, excluded.seq)",
+                )?;
+                for (principal, device_seq, at_ms, seq) in admission.admitted_rows() {
+                    insert.execute(params![
+                        space.0.as_slice(),
+                        principal.0.as_slice(),
+                        i64::from(device_seq),
+                        at_ms,
+                        i64::try_from(seq).unwrap_or(i64::MAX),
+                    ])?;
+                }
+            }
+            {
+                let mut insert = self.conn.prepare(
+                    "INSERT INTO revocation_evidence (space_id, principal, device_seq, seq)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(space_id, principal, device_seq)
+                     DO UPDATE SET seq = MIN(seq, excluded.seq)",
+                )?;
+                for (principal, device_seq, seq) in admission.revoked_rows() {
+                    insert.execute(params![
+                        space.0.as_slice(),
+                        principal.0.as_slice(),
+                        i64::from(device_seq),
+                        i64::try_from(seq).unwrap_or(i64::MAX),
+                    ])?;
+                }
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.conn.execute_batch("RELEASE passband_admission")?,
+            Err(error) => {
+                self.conn
+                    .execute_batch("ROLLBACK TO passband_admission; RELEASE passband_admission")?;
+                return Err(error);
+            },
+        }
+        Ok(())
+    }
+
     /// One cached node with its payload, or `None`.
     ///
     /// # Errors
@@ -519,11 +722,13 @@ impl SpaceCache {
             .ok_or_else(|| CoreError::Corrupt("space visibility out of range".to_owned()))
     }
 
-    /// Stores one already-verified node.
+    /// Stores one node that passed [`IntakeVerifier::verify_node`].
     ///
-    /// The caller is responsible for signature and payload verification; a Hub
-    /// verified nothing into the client either. Re-ingesting a node already
-    /// stored is a no-op, which makes a replayed frame log safe (`REQ-SYN-02`).
+    /// The [`Verified`] wrapper is the check: a value of this type can only
+    /// come from a verifier that checked the payload commitment, the author's
+    /// certified device at `authored_at_ms` and the author signature (#191).
+    /// Re-ingesting a node already stored is a no-op, which makes a replayed
+    /// frame log safe (`REQ-SYN-02`).
     ///
     /// # Errors
     /// - [`CoreError::UnknownSpace`] when the Space was never registered.
@@ -531,7 +736,11 @@ impl SpaceCache {
     ///   causal order ([`sync::causal_order`] does that for a batch).
     /// - [`CoreError::NonceReuse`] when `(space, author, nonce)` already holds a
     ///   different node (RFC 003 §2.3, `REQ-SYN-07`).
-    pub fn ingest_node(&mut self, node: &passband_proto::WireNode) -> Result<Ingest, CoreError> {
+    pub fn ingest_node(
+        &mut self,
+        node: &Verified<passband_proto::WireNode>,
+    ) -> Result<Ingest, CoreError> {
+        let node = node.get();
         let space = node.envelope.space_id;
         let Some(visibility) = self.visibility(space)? else {
             return Err(CoreError::UnknownSpace(space));
@@ -660,7 +869,8 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::UnknownSpace`] for an unregistered Space, and
     /// [`CoreError::Refused`] when replay rejects the log outright.
-    pub fn ingest_naming_op(&mut self, op: &SignedNamingOp) -> Result<Ingest, CoreError> {
+    pub fn ingest_naming_op(&mut self, op: &Verified<SignedNamingOp>) -> Result<Ingest, CoreError> {
+        let op = op.get();
         if self.visibility(op.space_id)?.is_none() {
             return Err(CoreError::UnknownSpace(op.space_id));
         }
@@ -1510,6 +1720,37 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
         CREATE TABLE IF NOT EXISTS move_ledger (
             space_id BLOB NOT NULL REFERENCES spaces (space_id),
             body     BLOB NOT NULL
+        );
+
+        -- One row per verified key-log entry (`principal`, `log_seq`), the
+        -- bytes its signer produced (#191). A verifier replays the chain whole;
+        -- the cache never holds a partial or unverified log.
+        CREATE TABLE IF NOT EXISTS key_log_entries (
+            principal BLOB    NOT NULL CHECK (length(principal) = 32),
+            log_seq   INTEGER NOT NULL CHECK (log_seq >= 0),
+            body      BLOB    NOT NULL,
+            PRIMARY KEY (principal, log_seq)
+        );
+
+        -- Stream admission evidence for RFC 002 §2.5.4 rule 2: the earliest
+        -- `seq` that admitted a signer at its own timestamp, and the earliest
+        -- `seq` that carried a revocation for it. Scoped per Space because one
+        -- client mirrors several.
+        CREATE TABLE IF NOT EXISTS admission_evidence (
+            space_id       BLOB    NOT NULL REFERENCES spaces (space_id),
+            principal      BLOB    NOT NULL CHECK (length(principal) = 32),
+            device_seq     INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
+            authored_at_ms INTEGER NOT NULL,
+            seq            INTEGER NOT NULL,
+            PRIMARY KEY (space_id, principal, device_seq, authored_at_ms)
+        );
+
+        CREATE TABLE IF NOT EXISTS revocation_evidence (
+            space_id   BLOB    NOT NULL REFERENCES spaces (space_id),
+            principal  BLOB    NOT NULL CHECK (length(principal) = 32),
+            device_seq INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
+            seq        INTEGER NOT NULL,
+            PRIMARY KEY (space_id, principal, device_seq)
         );
 
         -- Only public, non-E2EE bodies are ever inserted here (AGENTS.md rule 3).

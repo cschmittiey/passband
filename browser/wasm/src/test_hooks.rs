@@ -139,6 +139,11 @@ struct Record {
     purge: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct KeyLog {
+    cbor: String,
+}
+
 /// Registers `space` with `PublicSigned` visibility and ingests the supplied
 /// record batch through production cache APIs inside one savepoint.
 ///
@@ -156,11 +161,13 @@ pub fn test_ingest_fixture(
     space_hex: &str,
     visibility: u8,
     fixture_json: &str,
+    keylogs_json: &str,
 ) -> Result<String, JsError> {
     let space =
         SpaceId::from_hex(space_hex).map_err(|error| JsError::new(&format!("space: {error}")))?;
     let visibility = visibility_of(visibility)?;
     let records: Vec<Record> = serde_json::from_str(fixture_json).map_err(json_err)?;
+    let keylogs: Vec<KeyLog> = serde_json::from_str(keylogs_json).map_err(json_err)?;
     let mut cache = SpaceCache::open(Path::new(path)).map_err(err)?;
     cache
         .register_space(SpaceConfig {
@@ -169,7 +176,22 @@ pub fn test_ingest_fixture(
         })
         .map_err(err)?;
 
+    // Verified intake (#191): a Tier 1 guest has no ordered stream, so the
+    // verifier uses RFC 002 §2.5.4's evidence-free fallback (`RuleOneOnly`) and
+    // checks each node's author device against the key logs the reader fetched.
+    let mut verifier = passband_core::IntakeVerifier::load(&cache, space).map_err(err)?;
+    verifier.allow_evidence_free();
+    for log in &keylogs {
+        let bytes = decode_hex(&log.cbor)?;
+        let key_log: passband_proto::PrincipalKeyLog =
+            canonical_decode(&bytes).map_err(core_decode)?;
+        // A rotating principal's longer log supersedes its stored head; the
+        // install merges prefixes and extends, refusing any fork.
+        verifier.install_key_log(&key_log).map_err(err)?;
+    }
+
     let mut outcome = SyncOutcome::default();
+    let mut stored = verifier;
     cache
         .atomically(|cache| {
             for record in &records {
@@ -182,7 +204,7 @@ pub fn test_ingest_fixture(
                             let canonical = canonical_cbor(&wire);
                             wire = decode_wire_node(&canonical).map_err(core_decode)?;
                         }
-                        match cache.ingest_node(&wire)? {
+                        match stored.ingest_node(cache, &wire, None)? {
                             passband_core::Ingest::Inserted => outcome.nodes += 1,
                             passband_core::Ingest::AlreadyPresent => outcome.duplicates += 1,
                             passband_core::Ingest::Skipped => outcome.skipped_ops += 1,
@@ -191,7 +213,7 @@ pub fn test_ingest_fixture(
                     "naming_op" => {
                         let bytes = decode_hex(&record.cbor)?;
                         let op: SignedNamingOp = canonical_decode(&bytes).map_err(core_decode)?;
-                        match cache.ingest_naming_op(&op)? {
+                        match stored.ingest_naming_op(cache, &op, None)? {
                             passband_core::Ingest::Inserted => outcome.naming_ops += 1,
                             passband_core::Ingest::AlreadyPresent => outcome.duplicates += 1,
                             passband_core::Ingest::Skipped => outcome.skipped_ops += 1,
@@ -204,6 +226,7 @@ pub fn test_ingest_fixture(
                     },
                 }
             }
+            stored.commit(cache)?;
             Ok(())
         })
         .map_err(err)?;
@@ -323,9 +346,15 @@ pub fn test_atomically_rollback(
     let wire = decode_wire_node(&bytes).map_err(core_decode)?;
     let node = passband_proto::node_id(&wire.envelope);
     let mut cache = SpaceCache::open(Path::new(path)).map_err(err)?;
+    // Verified intake (#191): the 499-node database already holds every
+    // author's key log (ingested through `test_ingest_fixture`), so the verifier
+    // resolves this node's device against it. A Tier 1 guest has no stream.
+    let mut verifier = passband_core::IntakeVerifier::load(&cache, space).map_err(err)?;
+    verifier.allow_evidence_free();
+    let verified = verifier.verify_node(&wire, None).map_err(err)?;
 
     let forced: Result<(), CoreError> = cache.atomically(|cache| {
-        cache.ingest_node(&wire)?;
+        cache.ingest_node(&verified)?;
         cache.set_cursor(space, StreamCursor { epoch, seq })?;
         Err(CoreError::Corrupt("forced rollback probe".to_owned()))
     });
@@ -338,7 +367,7 @@ pub fn test_atomically_rollback(
     let after_rollback_cursor = cache.cursor(space).map_err(err)?.map(view_cursor);
 
     let committed: Result<(), CoreError> = cache.atomically(|cache| {
-        cache.ingest_node(&wire)?;
+        cache.ingest_node(&verified)?;
         cache.set_cursor(space, StreamCursor { epoch, seq })?;
         Ok(())
     });

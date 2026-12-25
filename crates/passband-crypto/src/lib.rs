@@ -80,12 +80,15 @@ mod agent;
 mod contexts;
 mod delegation;
 mod error;
+#[cfg(feature = "mls")]
 mod error_mls;
 mod governance;
 mod handle;
+#[cfg(feature = "mls")]
 mod history;
 mod identities;
 mod keylog;
+#[cfg(feature = "mls")]
 mod mls;
 mod signatures;
 mod spaceid;
@@ -103,9 +106,9 @@ pub use delegation::{
     check_delegation_revoked, verify_delegation_cert, verify_delegation_revoke,
     verify_delegation_revoke_signature, verify_no_delegation_chain,
 };
-pub use error::{
-    CryptoError, HistoryNodeFault, HistoryRefusal, HumanOnlyScope, KeyIneligibility, MlsFault,
-};
+pub use error::{CryptoError, HumanOnlyScope, KeyIneligibility};
+#[cfg(feature = "mls")]
+pub use error::{HistoryNodeFault, HistoryRefusal, MlsFault};
 pub use governance::{
     GovernanceTally, IgnoredApproval, PriorKeyset, require_human_stewards, steward_identity,
     verify_governance,
@@ -115,6 +118,7 @@ pub use handle::{
     current_handle_claim, is_homograph_safe, normalize_handle, resolve_dns_txt, resolve_well_known,
     verify_handle, verify_handle_claim,
 };
+#[cfg(feature = "mls")]
 pub use history::{
     ApprovedHistoryRequest, HISTORY_BUNDLE_INFO, HistoryBundle, HistoryEntry, HistoryRecipientKey,
     HistoryRequest, MembershipAt, SealedHistoryBundle, SignedHistoryRequest, SinceSpec,
@@ -126,6 +130,7 @@ pub use keylog::{
     DeviceState, IdentityState, principal_id, replay_key_log, replay_key_log_entries,
     root_commitment,
 };
+#[cfg(feature = "mls")]
 pub use mls::{
     Ciphersuite, CiphertextEnvelope, Commit, CommitOutcome, DeviceIdentity, Group, KeyPackage,
     KeyPackageBytes, LeafIdentity, MlsGroupConfig, PassbandCrypto, PassbandProvider, PendingJoin,

@@ -85,6 +85,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         fixture.space,
         2,
         JSON.stringify(fixture.records),
+        JSON.stringify(fixture.keylogs),
       );
     }
 
@@ -95,6 +96,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         fixture.unlisted_space,
         1,
         JSON.stringify(fixture.unlisted_records),
+        JSON.stringify(fixture.keylogs),
       );
     }
 
@@ -109,6 +111,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         fixture.space,
         2,
         JSON.stringify(records),
+        JSON.stringify(fixture.keylogs),
       );
     }
 
@@ -209,6 +212,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
           fixture.space,
           2,
           JSON.stringify(fixture.records),
+          JSON.stringify(fixture.keylogs),
         );
         return JSON.stringify({ failed: false, report: JSON.parse(report) });
       } catch (error) {

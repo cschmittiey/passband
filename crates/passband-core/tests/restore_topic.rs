@@ -90,7 +90,7 @@ fn open(name: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join(format!("{name}.sqlite"));
     let signer = Arc::new(StubSigner {
-        author: common::AUTHOR.0.to_vec(),
+        author: common::author().0.to_vec(),
     });
     let core = PassbandCore::open(db.to_str().expect("utf8").to_owned(), signer).expect("open");
     let space = common::SPACE.0.to_vec();
@@ -319,7 +319,7 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
     let reopened = PassbandCore::open(
         f.db.to_str().expect("utf8").to_owned(),
         Arc::new(StubSigner {
-            author: common::AUTHOR.0.to_vec(),
+            author: common::author().0.to_vec(),
         }),
     )
     .expect("reopen");

@@ -26,14 +26,18 @@ use passband_core::{
     SpaceConfig, SyncPath, sync, wire,
 };
 use passband_proto::{
-    Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
-    PROTOCOL_VERSION, PrincipalId, ReactionPayload, RedactPayload, RefusalCode, Signature,
-    SignedNamingOp, SpaceId, SpaceVisibility, StreamCursor, Topic, TopicId, WireNode,
-    canonical_cbor, canonical_decode, node_id, payload_digest,
+    Frame, LensKind, MessagePayload, NamingOpKind, NodeId, NodeKind, NodePayload, PrincipalId,
+    ReactionPayload, RedactPayload, RefusalCode, Signature, SignedNamingOp, SpaceId,
+    SpaceVisibility, StreamCursor, Topic, TopicId, WireNode, canonical_cbor, canonical_decode,
+    node_id, payload_digest,
 };
 
-const ME: PrincipalId = PrincipalId([0x44; 32]);
-const OTHER: PrincipalId = PrincipalId([0x55; 32]);
+/// Fixture principals are derived from key-log seeds, never hand-picked bytes:
+/// #191 verifies every node against its author's certified device, so a
+/// hard-coded id would have no key log to check it against.
+fn me_principal() -> PrincipalId {
+    common::me().principal
+}
 
 /// splitmix64: cheap, deterministic, and high-entropy, so fixture signatures
 /// and nonces compress like real ones (a constant-byte "signature" would make
@@ -58,19 +62,19 @@ fn noise<const N: usize>(seed: &[u8]) -> [u8; N] {
     out
 }
 
-/// Signs with deterministic high-entropy bytes. The engine never verifies
-/// signatures (the Hub does), so this only has to be the right shape and size.
-struct TestSigner(PrincipalId);
+/// Signs with the fixture `me()` identity's certified device key, so a node it
+/// produces really verifies against that identity's key log.
+struct TestSigner(common::Identity);
 
 impl NodeSigner for TestSigner {
     fn author(&self) -> PrincipalId {
-        self.0
+        self.0.principal
     }
     fn device_seq(&self) -> u32 {
-        1
+        self.0.device_seq
     }
     fn sign(&self, message: &[u8]) -> Result<Signature, String> {
-        Ok(Signature::Ed25519(noise::<64>(message)))
+        Ok(self.0.sign_message(message))
     }
 }
 
@@ -99,14 +103,25 @@ impl Environment for TestEnv {
 }
 
 fn core_with(seed: u64) -> Core {
-    let core =
-        Core::open_in_memory(Arc::new(TestSigner(ME)), Arc::new(TestEnv::new(seed))).expect("core");
+    let core = Core::open_in_memory(
+        Arc::new(TestSigner(common::me())),
+        Arc::new(TestEnv::new(seed)),
+    )
+    .expect("core");
+    register_space(&core);
+    core
+}
+
+/// Registers `SPACE` and installs every fixture identity's key log, since
+/// verified intake (#191) refuses a frame from a principal the cache holds no
+/// key log for.
+fn register_space(core: &Core) {
     core.register_space(SpaceConfig {
         space_id: SPACE,
         visibility: SpaceVisibility::PublicSigned,
     })
     .expect("register");
-    core
+    common::install_fixture_identities(core.cache());
 }
 
 /// Canonical CBOR of `NodePayload::Message`, exactly what a Hub decodes
@@ -122,28 +137,21 @@ fn message_payload(body: &str) -> Vec<u8> {
     }))
 }
 
-/// A node by someone else, published straight into the Hub.
+/// A node by someone else, published straight into the Hub. Really signed by
+/// the `other()` identity's certified device, so verified intake accepts it.
 fn foreign(parents: Vec<NodeId>, n: u64, body: &str) -> WireNode {
-    let payload = message_payload(body);
-    let mut envelope = Node {
-        version: PROTOCOL_VERSION,
-        space_id: SPACE,
+    // Keep high-entropy nonce bytes (zstd-compression realism for the link
+    // budget test) while staying deterministic per `n`.
+    let nonce = noise::<16>(&n.to_be_bytes());
+    let identity = common::other();
+    identity.node_with_nonce(
+        SPACE,
         parents,
-        author: OTHER,
-        device_seq: 1,
-        authored_at_ms: 1_700_000_000_000 + i64::try_from(n).expect("small"),
-        kind: NodeKind::Message,
-        target: None,
-        payload_digest: payload_digest(&payload),
-        payload_len: u32::try_from(payload.len()).expect("small"),
-        client_nonce: noise::<16>(&n.to_be_bytes()),
-        signature: Signature::Ed25519([0; 64]),
-    };
-    envelope.signature = Signature::Ed25519(noise::<64>(&node_id(&envelope).0));
-    WireNode {
-        envelope,
-        payload: Some(payload),
-    }
+        NodeKind::Message,
+        nonce,
+        body,
+        1_700_000_000_000 + i64::try_from(n).expect("small"),
+    )
 }
 
 fn create_topic(topic_id: TopicId, root: NodeId, slug: &str, at_ms: i64) -> SignedNamingOp {
@@ -647,7 +655,10 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         } else {
             tip = hub.publish(&foreign(vec![tip], n, BODIES[(n as usize) % 8]));
         }
-        continuous.sync(&hub).expect("live");
+        let sync_result = continuous.sync(&hub).expect("live");
+        if !sync_result.failures.is_empty() {
+            panic!("sync failures at n={n}: {:?}", sync_result.failures);
+        }
         n += 1;
     }
     let gap = hub.cursor().seq;
@@ -685,6 +696,7 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         space: Some(SPACE),
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
+        seqs: None,
     };
     let replayed = fresh.replay(&log).expect("replay");
     assert_eq!(replayed.nodes, hub.node_count());
@@ -980,6 +992,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         space: Some(SPACE),
         frames: vec![Frame::NamingOp(op.clone())],
         cursor: None,
+        seqs: None,
     };
     let outcome = core.replay(&first).expect("op first");
     assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
@@ -987,6 +1000,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         space: Some(SPACE),
         frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
         cursor: None,
+        seqs: None,
     };
     core.replay(&second).expect("node second");
 
@@ -1011,6 +1025,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         space: Some(SPACE),
         frames: hub.frames(),
         cursor: None,
+        seqs: None,
     };
     core.replay(&seeded).expect("seed");
     other.replay(&seeded).expect("seed");
@@ -1025,12 +1040,14 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         space: Some(SPACE),
         frames: vec![Frame::Node(header.clone())],
         cursor: None,
+        seqs: None,
     })
     .expect("header");
     core.replay(&FrameLog {
         space: Some(SPACE),
         frames: vec![Frame::Node(full.clone())],
         cursor: None,
+        seqs: None,
     })
     .expect("body");
 
@@ -1039,6 +1056,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             space: Some(SPACE),
             frames: vec![Frame::Node(full), Frame::Node(header)],
             cursor: None,
+            seqs: None,
         })
         .expect("body first");
 
@@ -1394,13 +1412,13 @@ fn a_queued_draft_remembers_its_target_topic_across_a_restart() {
     let hub = FakeHub::new(5_000);
     let general = topic(0x75);
     let (_, reply) = one_room(&hub, general);
-    let mut core =
-        Core::open(&path, Arc::new(TestSigner(ME)), Arc::new(TestEnv::new(33))).expect("open");
-    core.register_space(SpaceConfig {
-        space_id: SPACE,
-        visibility: SpaceVisibility::PublicSigned,
-    })
-    .expect("register");
+    let mut core = Core::open(
+        &path,
+        Arc::new(TestSigner(common::me())),
+        Arc::new(TestEnv::new(33)),
+    )
+    .expect("open");
+    register_space(&core);
     core.sync(&hub).expect("sync");
     let new_topic = PostTarget::NewTopic {
         topic_id: topic(0x76),
@@ -1414,8 +1432,12 @@ fn a_queued_draft_remembers_its_target_topic_across_a_restart() {
         .expect("reply");
     drop(core);
 
-    let core =
-        Core::open(&path, Arc::new(TestSigner(ME)), Arc::new(TestEnv::new(34))).expect("reopen");
+    let core = Core::open(
+        &path,
+        Arc::new(TestSigner(common::me())),
+        Arc::new(TestEnv::new(34)),
+    )
+    .expect("reopen");
     let queued = core.cache().outbox().expect("outbox");
     assert_eq!(queued.len(), 2);
     assert_eq!(queued[0].target_topic.as_ref(), Some(&new_topic));
@@ -1613,7 +1635,7 @@ fn a_purged_payload_is_distinguishable_from_an_empty_one() {
         })
         .expect("register");
     for wire in [&root, &empty, &header_only] {
-        cache.ingest_node(wire).expect("ingest");
+        common::ingest(&mut cache, wire).expect("ingest");
     }
     let purged_row = cache
         .node(SPACE, node_id(&header_only.envelope))
@@ -1861,7 +1883,7 @@ fn a_naming_op_is_signed_and_replays_to_the_same_partition() {
         let before = pending.len();
         let mut remaining = Vec::new();
         for wire in pending {
-            match fresh.cache_mut().ingest_node(&wire) {
+            match common::ingest(fresh.cache_mut(), &wire) {
                 Ok(_) => {},
                 Err(CoreError::ParentMissing(_)) => remaining.push(wire),
                 Err(error) => panic!("ingest: {error:?}"),
@@ -1956,16 +1978,11 @@ fn a_cold_sync_of_1000_messages_fits_the_cell_link_budget() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut client = Core::open(
         &dir.path().join("cold.sqlite"),
-        Arc::new(TestSigner(ME)),
+        Arc::new(TestSigner(common::me())),
         Arc::new(TestEnv::new(1)),
     )
     .expect("open");
-    client
-        .register_space(SpaceConfig {
-            space_id: SPACE,
-            visibility: SpaceVisibility::PublicSigned,
-        })
-        .expect("register");
+    register_space(&client);
     let link = Throttled::new(&hub, CongestionController::RateBased);
     let started = Instant::now();
     let result = client.sync(&link).expect("cold sync");
@@ -2025,12 +2042,9 @@ fn a_crash_mid_flush_posts_every_draft_exactly_once_after_reopen() {
 
     let mut ids = Vec::new();
     {
-        let mut core = Core::open(&path, Arc::new(TestSigner(ME)), env.clone()).expect("open");
-        core.register_space(SpaceConfig {
-            space_id: SPACE,
-            visibility: SpaceVisibility::PublicSigned,
-        })
-        .expect("register");
+        let mut core =
+            Core::open(&path, Arc::new(TestSigner(common::me())), env.clone()).expect("open");
+        register_space(&core);
         core.sync(&hub).expect("sync");
         let mut parent = root;
         for body in ["first", "second", "third"] {
@@ -2049,7 +2063,7 @@ fn a_crash_mid_flush_posts_every_draft_exactly_once_after_reopen() {
     }
     hub.state.borrow_mut().fail_after_commit = None;
 
-    let mut core = Core::open(&path, Arc::new(TestSigner(ME)), env).expect("reopen");
+    let mut core = Core::open(&path, Arc::new(TestSigner(common::me())), env).expect("reopen");
     let queued: Vec<_> = core.cache().outbox().expect("outbox");
     assert_eq!(queued.len(), 2, "the unacked drafts survived the restart");
     assert_eq!(queued[0].attempts, 1, "the failed attempt was recorded");
@@ -2102,8 +2116,13 @@ fn an_ack_is_mirrored_before_the_outbox_row_is_dropped() {
     hub.state.borrow_mut().accept_orphans = true;
 
     let orphan = foreign(vec![NodeId([7; 32])], 920, "a parent i never saw");
-    let write = PendingWrite::new(SPACE, ME, [0x5a; 16], orphan.envelope.parents.clone())
-        .with_body(orphan.envelope.kind, None, Vec::new(), 920);
+    let write = PendingWrite::new(
+        SPACE,
+        me_principal(),
+        [0x5a; 16],
+        orphan.envelope.parents.clone(),
+    )
+    .with_body(orphan.envelope.kind, None, Vec::new(), 920);
     let write = PendingWrite {
         wire: Some(orphan),
         ..write
@@ -2123,7 +2142,7 @@ fn an_ack_is_mirrored_before_the_outbox_row_is_dropped() {
         1,
         "the acknowledged row is still queued, not silently dropped"
     );
-    assert_eq!(queued[0].key(), (SPACE, ME, [0x5a; 16]));
+    assert_eq!(queued[0].key(), (SPACE, me_principal(), [0x5a; 16]));
 }
 
 #[test]
@@ -2348,7 +2367,7 @@ fn a_created_topic_is_what_lets_a_carve_preview_plan_instead_of_unknown_node() {
     let mut fresh = core_with(71);
     for id in [root, reply] {
         let wire = core.cache().node(SPACE, id).expect("read").expect("row");
-        fresh.cache_mut().ingest_node(&wire).expect("ingest");
+        common::ingest(fresh.cache_mut(), &wire).expect("ingest");
     }
     assert!(fresh.topics(SPACE).expect("topics").is_empty());
     let mut log = FrameLog::new(SPACE);
@@ -2512,7 +2531,7 @@ fn the_create_topic_op_a_shell_writes_matches_the_one_a_hub_stores() {
         }
     );
     assert_eq!(op.space_id, SPACE);
-    assert_eq!(op.actor, ME);
+    assert_eq!(op.actor, me_principal());
 }
 
 #[test]
@@ -2673,6 +2692,7 @@ fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() 
         space: Some(SPACE),
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
+        seqs: None,
     };
     replayer.replay(&log).expect("replay");
     assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
@@ -2734,16 +2754,10 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
     );
 
     let mut continuous = core_with(91);
-    continuous.cache_mut().ingest_node(&y_root).expect("y root");
-    continuous
-        .cache_mut()
-        .ingest_node(&withheld_root)
-        .expect("withheld root");
+    common::ingest(continuous.cache_mut(), &y_root).expect("y root");
+    common::ingest(continuous.cache_mut(), &withheld_root).expect("withheld root");
     for op in [&create_y, &create_x, &rename_x, &rename_y] {
-        continuous
-            .cache_mut()
-            .ingest_naming_op(op)
-            .expect("hub seq order");
+        common::ingest_op(continuous.cache_mut(), op).expect("hub seq order");
     }
 
     // Two-log client: the first log has the three later ops but none of the
@@ -2759,6 +2773,7 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
             Frame::NamingOp(rename_y.clone()),
         ],
         cursor: None,
+        seqs: None,
     };
     let outcome = split.replay(&first).expect("first log");
     assert_eq!(
@@ -2781,6 +2796,7 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
         space: Some(SPACE),
         frames: vec![Frame::Node(withheld_root.clone())],
         cursor: None,
+        seqs: None,
     };
     split.replay(&second).expect("second log");
     let state = split.cache().space_state(SPACE).expect("state");

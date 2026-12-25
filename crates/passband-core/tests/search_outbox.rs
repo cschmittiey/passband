@@ -11,7 +11,7 @@
 
 mod common;
 
-use common::{AUTHOR, SPACE, node};
+use common::{SPACE, node};
 use passband_core::{PendingWrite, SpaceCache, SpaceConfig};
 use passband_proto::{MessagePayload, NodeKind, NodePayload, SpaceVisibility, canonical_cbor};
 
@@ -33,9 +33,11 @@ fn public_bodies_are_searchable_and_e2ee_bodies_are_not() {
 
     let secret = "the recovery phrase is amber harbour";
     let mut public_cache = public;
-    public_cache
-        .ingest_node(&node(vec![], NodeKind::Message, 1, secret, 1_000))
-        .expect("public ingest");
+    common::ingest(
+        &mut public_cache,
+        &node(vec![], NodeKind::Message, 1, secret, 1_000),
+    )
+    .expect("public ingest");
 
     let hits = public_cache.search(SPACE, "amber", 10).expect("search");
     assert_eq!(hits.len(), 1, "a public body must be indexed");
@@ -47,9 +49,11 @@ fn public_bodies_are_searchable_and_e2ee_bodies_are_not() {
 
     // The same body in an E2EE space must leave no trace in the plaintext index.
     let mut private_cache = e2ee;
-    private_cache
-        .ingest_node(&node(vec![], NodeKind::Message, 2, secret, 1_000))
-        .expect("e2ee ingest");
+    common::ingest(
+        &mut private_cache,
+        &node(vec![], NodeKind::Message, 2, secret, 1_000),
+    )
+    .expect("e2ee ingest");
     assert!(
         private_cache
             .search(SPACE, "amber", 10)
@@ -65,12 +69,9 @@ fn public_bodies_are_searchable_and_e2ee_bodies_are_not() {
 fn a_non_text_payload_is_stored_but_not_indexed() {
     // Media references and opaque blobs must not be shredded into tokens.
     let mut cache = cache_with(SpaceVisibility::PublicSigned);
-    let mut wire = node(vec![], NodeKind::Message, 1, "placeholder", 1_000);
-    wire.payload = Some(vec![0xde, 0xad, 0xbe, 0xef]);
-    wire.envelope.payload_digest =
-        passband_proto::payload_digest(&wire.payload.clone().expect("p"));
-    wire.envelope.payload_len = 4;
-    cache.ingest_node(&wire).expect("ingest");
+    let identity = common::default_author();
+    let wire = identity.raw_message(SPACE, vec![0xde, 0xad, 0xbe, 0xef], 1, 1_000);
+    common::ingest(&mut cache, &wire).expect("ingest");
     assert!(
         cache.search(SPACE, "dead", 10).expect("search").is_empty(),
         "binary payloads must not be indexed as text"
@@ -93,7 +94,7 @@ fn the_outbox_survives_a_restart_and_posts_exactly_once() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cache.sqlite");
 
-    let write = PendingWrite::new(SPACE, AUTHOR, [0x0a; 16], vec![]).with_body(
+    let write = PendingWrite::new(SPACE, common::author(), [0x0a; 16], vec![]).with_body(
         NodeKind::Message,
         None,
         canonical_cbor(&NodePayload::Message(MessagePayload {
@@ -138,14 +139,18 @@ fn the_outbox_survives_a_restart_and_posts_exactly_once() {
     // One failed attempt is recorded, then the ack drops the row exactly once.
     assert_eq!(
         cache
-            .record_attempt(SPACE, AUTHOR, [0x0a; 16])
+            .record_attempt(SPACE, common::author(), [0x0a; 16])
             .expect("attempt"),
         Some(1)
     );
-    assert!(cache.acknowledge(SPACE, AUTHOR, [0x0a; 16]).expect("ack"));
+    assert!(
+        cache
+            .acknowledge(SPACE, common::author(), [0x0a; 16])
+            .expect("ack")
+    );
     assert!(
         !cache
-            .acknowledge(SPACE, AUTHOR, [0x0a; 16])
+            .acknowledge(SPACE, common::author(), [0x0a; 16])
             .expect("second ack"),
         "a second ack is a no-op, so a duplicate Hub ack cannot resurrect the write"
     );
@@ -167,7 +172,7 @@ fn outbox_order_follows_authoring_across_a_restart() {
             .expect("register");
         for nonce in nonces {
             cache
-                .enqueue(&PendingWrite::new(SPACE, AUTHOR, nonce, vec![]))
+                .enqueue(&PendingWrite::new(SPACE, common::author(), nonce, vec![]))
                 .expect("enqueue");
         }
     }
@@ -189,9 +194,7 @@ fn outbox_order_follows_authoring_across_a_restart() {
 fn a_search_snippet_escapes_attacker_html_and_keeps_its_highlight_tags() {
     let mut cache = cache_with(SpaceVisibility::PublicSigned);
     let body = "<img src=x onerror=alert(document.domain)> amber alert";
-    cache
-        .ingest_node(&node(vec![], NodeKind::Message, 1, body, 1_000))
-        .expect("ingest");
+    common::ingest(&mut cache, &node(vec![], NodeKind::Message, 1, body, 1_000)).expect("ingest");
 
     let hits = cache.search(SPACE, "amber", 10).expect("search");
     assert_eq!(hits.len(), 1);
@@ -231,9 +234,11 @@ fn a_body_with_highlight_sentinels_cannot_unbalance_the_markup() {
     {
         let mut cache = cache_with(SpaceVisibility::PublicSigned);
         let nonce = u8::try_from(nonce).unwrap();
-        cache
-            .ingest_node(&node(vec![], NodeKind::Message, nonce, body, 1_000))
-            .expect("ingest");
+        common::ingest(
+            &mut cache,
+            &node(vec![], NodeKind::Message, nonce, body, 1_000),
+        )
+        .expect("ingest");
         let hits = cache.search(SPACE, "amber", 10).expect("search");
         let mut open = false;
         for tag in hits[0].snippet.split('<').skip(1) {

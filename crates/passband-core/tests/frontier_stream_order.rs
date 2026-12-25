@@ -26,25 +26,22 @@ use passband_core::transport::{
 };
 use passband_core::{Core, Environment, NodeSigner, SpaceConfig};
 use passband_proto::{
-    Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
-    PROTOCOL_VERSION, PrincipalId, Signature, SignedNamingOp, SpaceId, SpaceVisibility,
-    StreamCursor, TopicId, WireNode, canonical_cbor, node_id, payload_digest,
+    Frame, LensKind, NamingOpKind, NodeId, NodeKind, PrincipalId, Signature, SignedNamingOp,
+    SpaceId, SpaceVisibility, StreamCursor, TopicId, WireNode, node_id,
 };
 
-const ME: PrincipalId = PrincipalId([0x44; 32]);
-const OTHER: PrincipalId = PrincipalId([0x55; 32]);
-
-struct TestSigner(PrincipalId);
+/// Signs with the fixture `me()` identity's certified device key.
+struct TestSigner(common::Identity);
 
 impl NodeSigner for TestSigner {
     fn author(&self) -> PrincipalId {
-        self.0
+        self.0.principal
     }
     fn device_seq(&self) -> u32 {
-        1
+        self.0.device_seq
     }
     fn sign(&self, message: &[u8]) -> Result<Signature, String> {
-        Ok(Signature::Ed25519(noise::<64>(message)))
+        Ok(self.0.sign_message(message))
     }
 }
 
@@ -62,57 +59,17 @@ impl Environment for TestEnv {
     }
 }
 
-fn splitmix(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-fn noise<const N: usize>(seed: &[u8]) -> [u8; N] {
-    let mut state = seed.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
-    });
-    let mut out = [0_u8; N];
-    for chunk in out.chunks_mut(8) {
-        let word = splitmix(&mut state).to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
-    }
-    out
-}
-
-fn payload(body: &str) -> Vec<u8> {
-    canonical_cbor(&NodePayload::Message(MessagePayload {
-        body: body.to_owned(),
-        quotes: Vec::new(),
-        cross_posts: Vec::new(),
-        attachments: Vec::new(),
-        emote_refs: Vec::new(),
-    }))
-}
-
+/// A node authored by the fixture `other()` identity and really signed, so
+/// verified intake (#191) accepts it after the client fetched its key log.
 fn wire(parents: Vec<NodeId>, nonce: u8, body: &str) -> WireNode {
-    let payload = payload(body);
-    let mut envelope = Node {
-        version: PROTOCOL_VERSION,
-        space_id: SPACE,
+    common::other().node(
+        SPACE,
         parents,
-        author: OTHER,
-        device_seq: 1,
-        authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
-        kind: NodeKind::Message,
-        target: None,
-        payload_digest: payload_digest(&payload),
-        payload_len: u32::try_from(payload.len()).expect("small"),
-        client_nonce: [nonce; 16],
-        signature: Signature::Ed25519([0; 64]),
-    };
-    envelope.signature = Signature::Ed25519(noise::<64>(&node_id(&envelope).0));
-    WireNode {
-        envelope,
-        payload: Some(payload),
-    }
+        NodeKind::Message,
+        nonce,
+        body,
+        1_700_000_000_000 + i64::from(nonce),
+    )
 }
 
 /// A Hub that keeps one interleaved log — nodes and naming ops at their shared
@@ -221,7 +178,7 @@ fn core() -> Core {
 /// A client whose clock reads `now`, for ops authored on a skewed device.
 fn core_at(now: i64) -> Core {
     let core = Core::open_in_memory(
-        Arc::new(TestSigner(ME)),
+        Arc::new(TestSigner(common::me())),
         Arc::new(TestEnv {
             now: AtomicI64::new(now),
         }),
@@ -232,6 +189,7 @@ fn core_at(now: i64) -> Core {
         visibility: SpaceVisibility::PublicSigned,
     })
     .expect("register");
+    common::install_fixture_identities(core.cache());
     core
 }
 

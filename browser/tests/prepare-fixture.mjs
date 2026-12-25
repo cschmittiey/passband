@@ -75,8 +75,23 @@ function main() {
     node_id: id,
   }));
 
+  // Every author's key log at its head: verified intake (#191) needs the chain
+  // to check each node's device before the cache stores it. The Tier 1 guest
+  // has no ordered stream, so its verifier uses RFC 002 §2.5.4's evidence-free
+  // fallback (`RuleOneOnly`) for the one author with a revoked device.
+  const keylogs = [];
+  const authorsDir = path.join(tier1Dir, 'authors');
+  for (const principal of fs.readdirSync(authorsDir).sort()) {
+    for (const name of ['keylog.cbor', 'keylog-after-rotation.cbor']) {
+      const keylogPath = path.join(authorsDir, principal, name);
+      if (!fs.existsSync(keylogPath)) continue;
+      keylogs.push({ principal, cbor: fs.readFileSync(keylogPath).toString('hex') });
+    }
+  }
+
   const doc = {
     space,
+    keylogs,
     records,
     unlisted_records: unlistedRecords,
     points: {

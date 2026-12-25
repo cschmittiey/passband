@@ -2907,7 +2907,9 @@ dependencies = [
  "ed25519-consensus",
  "getrandom 0.4.3",
  "minicbor",
+ "ml-dsa",
  "passband-conformance",
+ "passband-crypto",
  "passband-dag",
  "passband-proto",
  "passband-sdk-handler",
@@ -2993,6 +2995,9 @@ dependencies = [
 name = "passband-mcp"
 version = "0.1.0"
 dependencies = [
+ "ed25519-consensus",
+ "minicbor",
+ "ml-dsa",
  "passband-core",
  "passband-dag",
  "passband-proto",
