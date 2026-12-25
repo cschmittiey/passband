@@ -42,7 +42,7 @@ use crate::transport::{
     FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
     TransportError, frontier_frames_with_seqs,
 };
-use crate::{Ingest, SpaceCache, SpaceConfig};
+use crate::{Ingest, IntakeVerifier, SpaceCache, SpaceConfig, Verified};
 
 /// How a restored-topic request ended (`Core::restore_topic`).
 ///
@@ -858,7 +858,7 @@ impl Core {
             // caller's `immediately` rolls every write here back.
             // `ingest_naming_op` reads and replays inside this same
             // transaction, so it sees exactly `before`.
-            let _ = cache.ingest_naming_op(&record)?;
+            let _ = cache.ingest_naming_op(&Verified::locally_signed(record))?;
             // `ingest_naming_op` only says the op was stored: an op the replay
             // skipped reports `Skipped`, and replying `Applied` to one would be
             // the silent divergence this path exists to prevent. So the
@@ -1216,7 +1216,10 @@ impl Core {
                     // leaves a row whose node is already mirrored: the
                     // timeline hides it, and the next flush resubmits the same
                     // bytes, which the Hub dedupes.
-                    if let Err(error) = self.cache.ingest_node(wire) {
+                    if let Err(error) = self
+                        .cache
+                        .ingest_node(&Verified::locally_signed(wire.clone()))
+                    {
                         // The Hub holds it but the mirror cannot store it
                         // yet: leave the row (the next flush retries the same
                         // bytes), but count the failure so the shell shows
@@ -1320,7 +1323,9 @@ impl Core {
                     space: Some(space),
                     frames,
                     cursor: Some(current.clone()),
+                    seqs: Some((from.seq + 1..=current.seq).collect()),
                 };
+                self.prefetch_key_logs(transport, &log)?;
                 let outcome = self.cache.atomically(|cache| {
                     let outcome = apply_log(cache, &log)?;
                     cache.set_cursor(space, current.clone())?;
@@ -1362,7 +1367,7 @@ impl Core {
                     // writes (RFC 001 §3.6). A reply that carries no positions
                     // is the legacy two-list shape, and re-sorting it is the only
                     // honest thing left (RFC 003 §1.4).
-                    let (frames, stream_ordered, _) = frontier_frames_with_seqs(&reply);
+                    let (frames, stream_ordered, seqs) = frontier_frames_with_seqs(&reply);
                     cursor = reply.current;
                     if frames.is_empty() {
                         break;
@@ -1375,17 +1380,20 @@ impl Core {
                             space: Some(space),
                             frames,
                             cursor: None,
+                            seqs: Some(seqs),
                         }
                     } else {
                         FrameLog {
                             space: Some(space),
                             frames: causal_order(&self.cache, &frames)?,
                             cursor: None,
+                            seqs: None,
                         }
                     };
                     // The admission anchors ride with the nodes: a merge whose
                     // parents sit in two topics has no derivable home without
                     // them (issue #69), so they land in the same savepoint.
+                    self.prefetch_key_logs(transport, &log)?;
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;
                         if !reply.merge_anchors.is_empty() {
@@ -1449,6 +1457,73 @@ impl Core {
         }
     }
 
+    /// Fetches the key log of every principal that appears in `log` and that
+    /// this client has not already certified, so [`apply_log`] can check each
+    /// frame's author device (#191).
+    ///
+    /// A client that has never synced a Space holds no key logs, and a frame
+    /// from an author it cannot resolve is refused. The transport is the only
+    /// source (a Tier 1 `/keylogs/{principal}/{head}` response, or the session
+    /// equivalent a #137 transport adds); a transport that supplies `None`
+    /// leaves the author uncertified and `apply_log` refuses that frame.
+    ///
+    /// # Errors
+    /// [`CoreError::Transport`] when the request failed, and the key-log
+    /// verification error when a fetched log does not replay.
+    fn prefetch_key_logs(
+        &mut self,
+        transport: &dyn HubTransport,
+        log: &FrameLog,
+    ) -> Result<(), CoreError> {
+        let Some(space) = log.space else {
+            return Ok(());
+        };
+        let mut wanted: BTreeSet<PrincipalId> = BTreeSet::new();
+        for frame in &log.frames {
+            match frame {
+                passband_proto::Frame::Node(wire) => {
+                    wanted.insert(wire.envelope.author);
+                },
+                passband_proto::Frame::NamingOp(op) => {
+                    wanted.insert(op.actor);
+                },
+                passband_proto::Frame::Record(record) => {
+                    wanted.insert(record.signer());
+                },
+                _ => {},
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let held: BTreeSet<PrincipalId> = self
+            .cache
+            .stored_key_logs()?
+            .into_iter()
+            .map(|(principal, _)| principal)
+            .collect();
+        let missing: Vec<PrincipalId> = wanted
+            .into_iter()
+            .filter(|principal| !held.contains(principal))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut verifier = IntakeVerifier::load(&self.cache, space)?;
+        let mut installed = false;
+        for principal in missing {
+            let Some(key_log) = transport.author_key_log(principal)? else {
+                continue;
+            };
+            verifier.install_key_log(&key_log)?;
+            installed = true;
+        }
+        if installed {
+            verifier.commit(&mut self.cache)?;
+        }
+        Ok(())
+    }
+
     /// Applies a recorded frame log (an archive, a test capture, a peer's
     /// export) through the same path a delta sync uses.
     ///
@@ -1472,9 +1547,16 @@ impl Core {
         // Parents before children and nodes before the ops that name them:
         // an archive's frame order is whatever the exporter wrote, and this is
         // the same ordering the frontier path applies.
+        //
+        // `causal_order` re-orders frames, so a log that carried stream
+        // positions no longer knows which `seq` belongs to which frame. Drop
+        // them rather than pair a position with the wrong frame: an archive
+        // replayed out of stream order has no evidence to offer (#191).
         let frames = causal_order(&self.cache, &log.frames)?;
+        let reordered = frames != log.frames;
         let log = FrameLog {
             frames,
+            seqs: if reordered { None } else { log.seqs.clone() },
             ..log.clone()
         };
         self.cache.atomically(|cache| {
@@ -1605,7 +1687,7 @@ fn apply_restore_plan(
         records.push(record);
     }
     for record in &records {
-        match cache.ingest_naming_op(record)? {
+        match cache.ingest_naming_op(&Verified::locally_signed(record.clone()))? {
             Ingest::Inserted => {},
             other => {
                 return Err(CoreError::Corrupt(format!(
@@ -1665,7 +1747,7 @@ fn quotes_of(payload: &[u8]) -> Vec<passband_proto::PartialQuote> {
 mod tests {
     use super::*;
     use passband_dag::ownership::resolve;
-    use passband_proto::{LensKind, SpaceVisibility};
+    use passband_proto::{LensKind, SignedNamingOp, SpaceVisibility};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -1737,6 +1819,21 @@ mod tests {
         core
     }
 
+    /// Test fixture nodes carry placeholder signatures; this is the
+    /// crate-internal "locally signed" door (#191). Real signature verification
+    /// is exercised by the integration suites in `tests/`.
+    fn ingest(cache: &mut SpaceCache, wire: &WireNode) {
+        cache
+            .ingest_node(&Verified::locally_signed(wire.clone()))
+            .expect("node");
+    }
+
+    fn ingest_op(cache: &mut SpaceCache, op: &SignedNamingOp) {
+        cache
+            .ingest_naming_op(&Verified::locally_signed(op.clone()))
+            .expect("naming op");
+    }
+
     fn node(parents: Vec<NodeId>, nonce: u8, at_ms: i64) -> WireNode {
         let payload = canonical_cbor(&passband_proto::NodePayload::Message(
             passband_proto::MessagePayload {
@@ -1786,9 +1883,9 @@ mod tests {
         let r1_id = node_id(&r1.envelope);
         let d_root = node(Vec::new(), 3, 1_200);
         let d_root_id = node_id(&d_root.envelope);
-        core.cache_mut().ingest_node(&root).expect("root");
-        core.cache_mut().ingest_node(&r1).expect("r1");
-        core.cache_mut().ingest_node(&d_root).expect("d root");
+        ingest(core.cache_mut(), &root);
+        ingest(core.cache_mut(), &r1);
+        ingest(core.cache_mut(), &d_root);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -1855,7 +1952,7 @@ mod tests {
         let (a, r1, request) = consumed_move_fixture(&mut core);
         // A reply joins the moved run after the move (intervening edit).
         let late = node(vec![r1], 9, 5_000);
-        core.cache_mut().ingest_node(&late).expect("late reply");
+        ingest(core.cache_mut(), &late);
         let before = core.cache().snapshot(SPACE).expect("snapshot");
         let outcome = core.restore_topic(SPACE, &request).expect("restore");
         assert_eq!(
@@ -1938,7 +2035,7 @@ mod tests {
         // equivalent needed: this IS the live graph).
         let late = node(vec![r1], 7, 4_000);
         let late_id = node_id(&late.envelope);
-        core.cache_mut().ingest_node(&late).expect("late reply");
+        ingest(core.cache_mut(), &late);
         let expected = crate::ApplyExpectation::Move {
             destination: general,
             source: a,
@@ -1989,8 +2086,8 @@ mod tests {
         let g_root_id = node_id(&g_root.envelope);
         let a = node(vec![g_root_id], 2, 1_100);
         let a_id = node_id(&a.envelope);
-        core.cache_mut().ingest_node(&g_root).expect("g root");
-        core.cache_mut().ingest_node(&a).expect("a");
+        ingest(core.cache_mut(), &g_root);
+        ingest(core.cache_mut(), &a);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2023,7 +2120,7 @@ mod tests {
         // An ordinary reply `late` whose parent is `a` lands in X.
         let late = node(vec![a_id], 3, 1_200);
         let late_id = node_id(&late.envelope);
-        core.cache_mut().ingest_node(&late).expect("late reply");
+        ingest(core.cache_mut(), &late);
         assert_eq!(
             resolve(&core.cache().space_state(SPACE).expect("state"))
                 .home
@@ -2132,9 +2229,9 @@ mod tests {
         let h_root_id = node_id(&h_root.envelope);
         let t_root = node(vec![h_root_id], 3, 1_200);
         let t_root_id = node_id(&t_root.envelope);
-        core.cache_mut().ingest_node(&g_root).expect("g root");
-        core.cache_mut().ingest_node(&h_root).expect("h root");
-        core.cache_mut().ingest_node(&t_root).expect("t root");
+        ingest(core.cache_mut(), &g_root);
+        ingest(core.cache_mut(), &h_root);
+        ingest(core.cache_mut(), &t_root);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2220,10 +2317,10 @@ mod tests {
         let t_root_id = node_id(&t_root.envelope);
         let o_root = node(Vec::new(), 4, 1_250);
         let o_root_id = node_id(&o_root.envelope);
-        core.cache_mut().ingest_node(&root).expect("root");
-        core.cache_mut().ingest_node(&r1).expect("r1");
-        core.cache_mut().ingest_node(&t_root).expect("t root");
-        core.cache_mut().ingest_node(&o_root).expect("outside root");
+        ingest(core.cache_mut(), &root);
+        ingest(core.cache_mut(), &r1);
+        ingest(core.cache_mut(), &t_root);
+        ingest(core.cache_mut(), &o_root);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2342,7 +2439,7 @@ mod tests {
         let h_root = node(Vec::new(), 3, 1_200);
         let h_root_id = node_id(&h_root.envelope);
         for wire in [&g_root, &a, &h_root] {
-            core.cache_mut().ingest_node(wire).expect("node");
+            ingest(core.cache_mut(), wire);
         }
         core.apply_naming_op(
             SPACE,
@@ -2492,7 +2589,7 @@ mod tests {
         let t_root = node(vec![h_root_id], 3, 1_200);
         let t_root_id = node_id(&t_root.envelope);
         for wire in [&g_root, &h_root, &t_root] {
-            core.cache_mut().ingest_node(wire).expect("node");
+            ingest(core.cache_mut(), wire);
         }
         for (topic_id, root_id, slug) in [(g, g_root_id, "g"), (t, t_root_id, "t")] {
             core.apply_naming_op(
@@ -2595,7 +2692,7 @@ mod tests {
         let g = topic(0x10);
         let g_root = node(Vec::new(), 1, 1_000);
         let g_root_id = node_id(&g_root.envelope);
-        core.cache_mut().ingest_node(&g_root).expect("root");
+        ingest(core.cache_mut(), &g_root);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2691,7 +2788,7 @@ mod tests {
         let t2_root = node(Vec::new(), 4, 1_300);
         let t2_root_id = node_id(&t2_root.envelope);
         for wire in [&g_root, &a, &t1_root, &t2_root] {
-            core.cache_mut().ingest_node(wire).expect("node");
+            ingest(core.cache_mut(), wire);
         }
         for (topic_id, root_id, slug) in [
             (g, g_root_id, "g"),
@@ -2752,8 +2849,8 @@ mod tests {
         };
         b_move.op_id = minicbor::bytes::ByteArray::from(b_move.compute_op_id());
 
-        core.cache_mut().ingest_naming_op(&a_move).expect("seq 10");
-        core.cache_mut().ingest_naming_op(&b_move).expect("seq 11");
+        ingest_op(core.cache_mut(), &a_move);
+        ingest_op(core.cache_mut(), &b_move);
         let homes = resolve(&core.cache().space_state(SPACE).expect("state"));
         assert_eq!(
             homes.home.get(&a_id),
@@ -2812,8 +2909,8 @@ mod tests {
         let g_root_id = node_id(&g_root.envelope);
         let a = node(vec![g_root_id], 2, 1_100);
         let a_id = node_id(&a.envelope);
-        core.cache_mut().ingest_node(&g_root).expect("g root");
-        core.cache_mut().ingest_node(&a).expect("a");
+        ingest(core.cache_mut(), &g_root);
+        ingest(core.cache_mut(), &a);
         core.apply_naming_op(
             SPACE,
             NamingOpKind::CreateTopic {
@@ -2837,7 +2934,7 @@ mod tests {
         // Ordinary reply `late` whose parent is `a` lands in X.
         let late = node(vec![a_id], 3, 1_200);
         let late_id = node_id(&late.envelope);
-        core.cache_mut().ingest_node(&late).expect("late reply");
+        ingest(core.cache_mut(), &late);
         assert_eq!(
             resolve(&core.cache().space_state(SPACE).expect("state"))
                 .home

@@ -62,6 +62,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 ed25519-consensus = "2.1"
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 passband-conformance.workspace = true
 passband-dag.workspace = true
 tempfile = "3.27.0"
@@ -163,6 +164,14 @@ fn uses_native_only_crates() {
 }
 """
 
+TESTS_COMMON_RS = """\
+pub fn signs_hybrid_keylog() {
+    let _ = ml_dsa::Keypair::expanded_key(&ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(
+        &[7u8; 32].into(),
+    ));
+}
+"""
+
 EXAMPLE_RS = """\
 fn main() {
     let _ = ed25519_consensus::SigningKey::from([0u8; 32]);
@@ -174,6 +183,7 @@ BASE_FILES = {
     "crates/passband-core/src/lib.rs": LIB_RS,
     "crates/passband-core/src/engine.rs": ENGINE_RS,
     "crates/passband-core/tests/engine.rs": TESTS_ENGINE_RS,
+    "crates/passband-core/tests/common/mod.rs": TESTS_COMMON_RS,
     "crates/passband-core/examples/native_demo.rs": EXAMPLE_RS,
     "browser/core/Cargo.toml": BROWSER_CORE_MANIFEST,
     "browser/wasm/Cargo.toml": WASM_MANIFEST,

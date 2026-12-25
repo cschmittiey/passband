@@ -170,7 +170,8 @@ REQUIRED = {
 NATIVE_ONLY_DEV = {
     "tempfile": "integration tests (`tests/**`) only; shared unit tests use a std-only TempDir",
     "passband-conformance": "integration tests (`tests/**`) only (link-budget simulation)",
-    "ed25519-consensus": "examples (`examples/native_demo.rs`) only (fixture key generation)",
+    "ed25519-consensus": "examples (`examples/native_demo.rs`) and `tests/common` only (fixture key generation)",
+    "ml-dsa": "`tests/common` only: hybrid key-log fixture signing (#191)",
 }
 
 # Cargo accepts both spellings for the table name.

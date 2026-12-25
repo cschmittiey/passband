@@ -5032,3 +5032,73 @@ async fn missing_policy_signer_head_fails_closed_at_policy_and_board(pool: PgPoo
         "the board must fail closed when an entry author has no key-log head"
     );
 }
+
+/// #191: verified intake accepts the sealed Tier 1 fixture. Every one of the
+/// 500 posts and three naming ops passes `IntakeVerifier` against the fixture's
+/// own key logs (the rotating principal's longer log included), under the
+/// Tier 1 evidence-free fallback (RFC 002 §2.5.4) a guest with no ordered
+/// stream uses. The unlisted Space's nodes pass the same check.
+#[test]
+fn the_tier1_fixture_passes_verified_intake() {
+    let fixture = tier1::fixture::load().expect("the sealed fixture loads");
+    let mut cache = passband_core::SpaceCache::open_in_memory().expect("cache");
+    cache
+        .register_space(passband_core::SpaceConfig {
+            space_id: fixture.space,
+            visibility: passband_proto::SpaceVisibility::PublicSigned,
+        })
+        .expect("register");
+    let mut verifier =
+        passband_core::IntakeVerifier::load(&cache, fixture.space).expect("verifier");
+    verifier.allow_evidence_free();
+    for author in &fixture.authors {
+        verifier
+            .install_key_log(&author.log)
+            .expect("key log installs");
+        if let Some(longer) = &author.rotated_log {
+            verifier
+                .install_key_log(longer)
+                .expect("rotated key log installs");
+        }
+    }
+    for wire in &fixture.posts {
+        verifier
+            .ingest_node(&mut cache, wire, None)
+            .unwrap_or_else(|error| panic!("a fixture post failed intake: {error}"));
+    }
+    for op in &fixture.naming {
+        verifier
+            .ingest_naming_op(&mut cache, op, None)
+            .unwrap_or_else(|error| panic!("a fixture naming op failed intake: {error}"));
+    }
+    assert_eq!(
+        cache.linear_stream(fixture.space).expect("stream").len(),
+        fixture.posts.len()
+    );
+
+    let mut unlisted = passband_core::SpaceCache::open_in_memory().expect("cache");
+    unlisted
+        .register_space(passband_core::SpaceConfig {
+            space_id: fixture::UNLISTED_SPACE,
+            visibility: passband_proto::SpaceVisibility::UnlistedAuthGated,
+        })
+        .expect("register");
+    let mut unlisted_verifier =
+        passband_core::IntakeVerifier::load(&unlisted, fixture::UNLISTED_SPACE).expect("verifier");
+    unlisted_verifier.allow_evidence_free();
+    for author in &fixture.authors {
+        unlisted_verifier
+            .install_key_log(&author.log)
+            .expect("key log installs");
+        if let Some(longer) = &author.rotated_log {
+            unlisted_verifier
+                .install_key_log(longer)
+                .expect("rotated key log installs");
+        }
+    }
+    for wire in &fixture.unlisted {
+        unlisted_verifier
+            .ingest_node(&mut unlisted, wire, None)
+            .unwrap_or_else(|error| panic!("an unlisted fixture post failed intake: {error}"));
+    }
+}

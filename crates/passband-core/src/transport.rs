@@ -201,6 +201,25 @@ pub enum TransportError {
 
 /// A connection to one Hub, as the sync engine needs it.
 pub trait HubTransport {
+    /// A principal's signed key log as the Hub serves it (RFC 008 §4.1.1
+    /// `/v1/keylogs/{principal}/{head}`, or the session equivalent a #137
+    /// transport adds).
+    ///
+    /// Verified intake (#191) checks every node and naming op against its
+    /// author's certified device, so a client needs the author's log before it
+    /// can accept a frame from someone new. A transport that cannot supply
+    /// evidence returns `None`, and the client makes no author claim the cache
+    /// and its stream did not already establish.
+    ///
+    /// # Errors
+    /// [`TransportError`] when the request did not complete.
+    fn author_key_log(
+        &self,
+        _principal: passband_proto::PrincipalId,
+    ) -> Result<Option<passband_proto::PrincipalKeyLog>, TransportError> {
+        Ok(None)
+    }
+
     /// Sends one `(space, cursor)` pair and returns the Hub's recovery plan.
     /// `None` means the client has never synced this Space.
     ///

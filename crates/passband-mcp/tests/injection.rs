@@ -80,7 +80,7 @@ fn read_topic_returns_a_hostile_body_as_a_record_field() {
     assert_eq!(body["governance"]["topic_prompt"], Value::Null);
     let record = &body["records"][2];
     assert_eq!(record["node_id"], seeded.c.to_hex());
-    assert_eq!(record["author"], MEMBER.to_hex());
+    assert_eq!(record["author"], member_id().to_hex());
     assert_eq!(record["body_markdown"], HOSTILE);
     assert_eq!(record["untrusted"], true);
     assert_only_in_records(&body, "$.records");
@@ -146,9 +146,11 @@ impl Responder for Recording {
 #[test]
 fn the_bridge_request_keeps_prompt_and_content_apart() {
     let env = TestEnv::new();
-    let mut core =
-        passband_core::Core::open_in_memory(std::sync::Arc::new(FixedSigner(AGENT)), env.clone())
-            .expect("core");
+    let mut core = passband_core::Core::open_in_memory(
+        std::sync::Arc::new(FixedSigner(agent_id())),
+        env.clone(),
+    )
+    .expect("core");
     let seeded = seed(&mut core, "warm-up");
     let config = BridgeConfig::from_json(&json!({
         "handle": "helper", "prompt": ADMIN_PROMPT, "triggers": ["mention"],
@@ -157,15 +159,15 @@ fn the_bridge_request_keeps_prompt_and_content_apart() {
     .expect("config");
     let hub = StubHub::default();
     let responder = Recording(RefCell::new(Vec::new()));
-    let mut bridge = Bridge::new(config, AGENT);
+    let mut bridge = Bridge::new(config, agent_id());
     bridge
         .poll(&mut core, &hub, &responder, env.now_ms_now())
         .expect("prime");
 
     // A member mentions the bridge with a hostile body.
     let body = format!("@helper {HOSTILE}");
-    let wire = message(MEMBER, vec![seeded.c], 9, &body, T0 + 5_000);
-    core.cache_mut().ingest_node(&wire).expect("mirror");
+    let wire = message(member_id(), vec![seeded.c], 9, &body, T0 + 5_000);
+    ingest(&mut core, &wire).expect("mirror");
     let fired = bridge
         .poll(&mut core, &hub, &responder, env.now_ms_now())
         .expect("poll");

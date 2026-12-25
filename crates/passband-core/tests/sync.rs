@@ -23,6 +23,10 @@ fn cache() -> SpaceCache {
             visibility: SpaceVisibility::PublicSigned,
         })
         .expect("register");
+    // Every frame a log carries is verified before it is stored (#191), so the
+    // cache must hold the fixture authors' key logs first — what a client
+    // fetched as evidence before replaying the stream.
+    common::install_fixture_identities(&cache);
     cache
 }
 
@@ -144,7 +148,7 @@ fn replaying_the_same_log_twice_changes_nothing() {
 #[test]
 // r[verify req-syn-02]
 fn a_record_in_the_download_stream_is_accepted_and_not_ingested() {
-    use passband_proto::{DelegationId, DelegationRevoke, PrincipalId, Signature, SignedRecord};
+    use passband_proto::{DelegationId, DelegationRevoke, SignedRecord};
 
     let frames = stream();
     let split = 6;
@@ -152,15 +156,18 @@ fn a_record_in_the_download_stream_is_accepted_and_not_ingested() {
     let mut without = FrameLog::new(SPACE);
     for (i, frame) in frames.iter().enumerate() {
         if i == split {
-            with_record.push(Frame::Record(SignedRecord::DelegationRevoke {
-                revoke: DelegationRevoke {
-                    cert_id: DelegationId([0x5A; 32]),
-                    delegator: PrincipalId([0x5B; 32]),
-                    delegator_device_seq: 1,
-                    revoked_at_ms: 1_500,
-                    signature: Signature::Ed25519([0; 64]),
-                },
-            }));
+            // Really signed by the `other()` identity's certified device: a
+            // record with a placeholder signature is refused by intake (#191).
+            let identity = common::other();
+            let mut revoke = DelegationRevoke {
+                cert_id: DelegationId([0x5A; 32]),
+                delegator: identity.principal,
+                delegator_device_seq: identity.device_seq,
+                revoked_at_ms: 1_500,
+                signature: passband_proto::Signature::Ed25519([0; 64]),
+            };
+            revoke.signature = identity.sign(&revoke);
+            with_record.push(Frame::Record(SignedRecord::DelegationRevoke { revoke }));
         }
         with_record.push(frame.clone());
         without.push(frame.clone());
@@ -333,8 +340,7 @@ fn a_missing_parent_inside_a_log_is_an_error_not_a_partial_apply() {
 /// Hub's seq order put it (T2), not where timestamp order would (T1).
 #[test]
 fn a_sync_batch_keeps_hub_seq_order_for_racing_skew_timestamped_moves() {
-    use minicbor::bytes::ByteArray;
-    use passband_proto::{LensKind, NamingOpKind, PrincipalId, Signature, SignedNamingOp};
+    use passband_proto::{LensKind, NamingOpKind};
 
     let mut cache = cache();
     let root = node(vec![], NodeKind::Message, 1, "g root", 1_000);
@@ -389,38 +395,27 @@ fn a_sync_batch_keeps_hub_seq_order_for_racing_skew_timestamped_moves() {
     first.push(Frame::NamingOp(create_t2));
     apply_log(&mut cache, &first).expect("setup batch");
 
-    // A: fast clock (LATER timestamp), Hub seq first.
-    let mut a_move = SignedNamingOp {
-        op_id: ByteArray::from([0u8; 32]),
-        space_id: SPACE,
-        actor: PrincipalId([0x44; 32]),
-        device_seq: 1,
-        prev_op_id: Some(ByteArray::from(head)),
-        authored_at_ms: 70_000,
-        op: NamingOpKind::Move {
+    // A: fast clock (LATER timestamp), Hub seq first. Signed by the `me()`
+    // identity's certified device; B by `other()`'s (verified intake, #191).
+    let a_move = common::me().naming_op(
+        SPACE,
+        Some(head),
+        70_000,
+        NamingOpKind::Move {
             tops: vec![a_id],
             dest_topic: t1,
         },
-        proposal_ref: None,
-        signature: Signature::Ed25519([0xAB; 64]),
-    };
-    a_move.op_id = ByteArray::from(a_move.compute_op_id());
+    );
     // B: honest clock (EARLIER timestamp), Hub seq second.
-    let mut b_move = SignedNamingOp {
-        op_id: ByteArray::from([0u8; 32]),
-        space_id: SPACE,
-        actor: PrincipalId([0x55; 32]),
-        device_seq: 1,
-        prev_op_id: Some(ByteArray::from(head)),
-        authored_at_ms: 10_000,
-        op: NamingOpKind::Move {
+    let b_move = common::other().naming_op(
+        SPACE,
+        Some(head),
+        10_000,
+        NamingOpKind::Move {
             tops: vec![a_id],
             dest_topic: t2,
         },
-        proposal_ref: None,
-        signature: Signature::Ed25519([0xCD; 64]),
-    };
-    b_move.op_id = ByteArray::from(b_move.compute_op_id());
+    );
 
     let mut racing = FrameLog::new(SPACE);
     racing.push(Frame::NamingOp(a_move));

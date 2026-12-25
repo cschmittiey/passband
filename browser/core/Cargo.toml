@@ -33,6 +33,7 @@ uniffi = []
 [dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }
 minicbor = { version = "2", features = ["std"] }
+passband-crypto = { path = "../../crates/passband-crypto", default-features = false, features = ["ml-dsa"] }
 passband-dag = { path = "../../crates/passband-dag" }
 passband-proto = { path = "../../crates/passband-proto" }
 passband-sdk-handler = { path = "../../crates/passband-sdk-handler", default-features = false }

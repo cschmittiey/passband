@@ -87,7 +87,7 @@ fn open_core(
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join(format!("{name}.sqlite"));
     let signer = Arc::new(StubSigner {
-        author: common::AUTHOR.0.to_vec(),
+        author: common::author().0.to_vec(),
     });
     // #160: a fixed clock so naming-op ids and authored times are deterministic.
     let core = PassbandCore::open_with_clock(
