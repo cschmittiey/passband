@@ -141,12 +141,23 @@ impl Identity {
     }
 
     pub fn naming(&self, space: SpaceId, op: NamingOpKind) -> SignedNamingOp {
+        self.naming_after(space, op, None)
+    }
+
+    /// A naming op chained after `prev` via `prev_op_id`, which is the link the
+    /// Hub's deterministic replay order walks.
+    pub fn naming_after(
+        &self,
+        space: SpaceId,
+        op: NamingOpKind,
+        prev: Option<[u8; 32]>,
+    ) -> SignedNamingOp {
         let mut record = SignedNamingOp {
             op_id: [0; 32].into(),
             space_id: space,
             actor: self.id(),
             device_seq: super::DEVICE_SEQ,
-            prev_op_id: None,
+            prev_op_id: prev.map(Into::into),
             authored_at_ms: super::T0,
             op,
             proposal_ref: None,

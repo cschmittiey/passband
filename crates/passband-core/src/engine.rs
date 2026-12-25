@@ -42,7 +42,7 @@ use crate::transport::{
     FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
     TransportError, frontier_frames_with_seqs,
 };
-use crate::{Ingest, SpaceCache, SpaceConfig, Verified};
+use crate::{Ingest, IntakeVerifier, SpaceCache, SpaceConfig, Verified};
 
 /// How a restored-topic request ended (`Core::restore_topic`).
 ///
@@ -1325,6 +1325,7 @@ impl Core {
                     cursor: Some(current.clone()),
                     seqs: Some((from.seq + 1..=current.seq).collect()),
                 };
+                self.prefetch_key_logs(transport, &log)?;
                 let outcome = self.cache.atomically(|cache| {
                     let outcome = apply_log(cache, &log)?;
                     cache.set_cursor(space, current.clone())?;
@@ -1392,6 +1393,7 @@ impl Core {
                     // The admission anchors ride with the nodes: a merge whose
                     // parents sit in two topics has no derivable home without
                     // them (issue #69), so they land in the same savepoint.
+                    self.prefetch_key_logs(transport, &log)?;
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;
                         if !reply.merge_anchors.is_empty() {
@@ -1453,6 +1455,73 @@ impl Core {
                 })
             },
         }
+    }
+
+    /// Fetches the key log of every principal that appears in `log` and that
+    /// this client has not already certified, so [`apply_log`] can check each
+    /// frame's author device (#191).
+    ///
+    /// A client that has never synced a Space holds no key logs, and a frame
+    /// from an author it cannot resolve is refused. The transport is the only
+    /// source (a Tier 1 `/keylogs/{principal}/{head}` response, or the session
+    /// equivalent a #137 transport adds); a transport that supplies `None`
+    /// leaves the author uncertified and `apply_log` refuses that frame.
+    ///
+    /// # Errors
+    /// [`CoreError::Transport`] when the request failed, and the key-log
+    /// verification error when a fetched log does not replay.
+    fn prefetch_key_logs(
+        &mut self,
+        transport: &dyn HubTransport,
+        log: &FrameLog,
+    ) -> Result<(), CoreError> {
+        let Some(space) = log.space else {
+            return Ok(());
+        };
+        let mut wanted: BTreeSet<PrincipalId> = BTreeSet::new();
+        for frame in &log.frames {
+            match frame {
+                passband_proto::Frame::Node(wire) => {
+                    wanted.insert(wire.envelope.author);
+                },
+                passband_proto::Frame::NamingOp(op) => {
+                    wanted.insert(op.actor);
+                },
+                passband_proto::Frame::Record(record) => {
+                    wanted.insert(record.signer());
+                },
+                _ => {},
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut held: BTreeSet<PrincipalId> = self
+            .cache
+            .stored_key_logs()?
+            .into_iter()
+            .map(|(principal, _)| principal)
+            .collect();
+        let missing: Vec<PrincipalId> = wanted
+            .into_iter()
+            .filter(|principal| !held.contains(principal))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut verifier = IntakeVerifier::load(&self.cache, space)?;
+        let mut installed = false;
+        for principal in missing {
+            let Some(key_log) = transport.author_key_log(principal)? else {
+                continue;
+            };
+            verifier.install_key_log(&key_log)?;
+            installed = true;
+        }
+        if installed {
+            verifier.commit(&mut self.cache)?;
+        }
+        Ok(())
     }
 
     /// Applies a recorded frame log (an archive, a test capture, a peer's
