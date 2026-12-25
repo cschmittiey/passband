@@ -2203,7 +2203,8 @@ async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: Pg
         },
         Some(*create_g.op_id),
     );
-    let seeded_setup = seed_certified_naming(&store, SPACE, &identity, &[name_c.clone()]).await;
+    let seeded_setup =
+        seed_certified_naming(&store, SPACE, &identity, std::slice::from_ref(&name_c)).await;
     assert_eq!(seeded_setup.appended.len(), 1);
 
     // A real client syncs the setup (nodes + Create G + Name C) through the
