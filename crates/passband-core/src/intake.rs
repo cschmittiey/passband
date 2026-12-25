@@ -385,6 +385,7 @@ impl IntakeVerifier {
     ///
     /// # Errors
     /// [`CoreError::Unverified`] naming the rule that refused it.
+    // r[impl req-cry-01]
     pub fn verify_node(
         &mut self,
         wire: &WireNode,
@@ -430,6 +431,7 @@ impl IntakeVerifier {
     ///
     /// # Errors
     /// [`CoreError::Unverified`] naming the rule that refused it.
+    // r[impl req-dag-13]
     pub fn verify_naming_op(
         &mut self,
         op: &SignedNamingOp,

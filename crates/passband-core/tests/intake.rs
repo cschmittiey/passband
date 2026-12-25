@@ -45,6 +45,8 @@ fn cache() -> SpaceCache {
 
 /// The review's first reproduction: a `CreateTopic` with a zero signature whose
 /// `actor` is another principal must be refused, not applied.
+// r[verify req-cry-01]
+// r[verify req-dag-13]
 #[test]
 fn a_zero_signature_create_topic_by_another_principal_is_refused_before_storage() {
     let mut cache = cache();
@@ -109,6 +111,8 @@ fn a_zero_signature_create_topic_by_another_principal_is_refused_before_storage(
 /// A naming op signed by a *different* identity than its `actor` is a forgery:
 /// a valid signature from `me` must not authenticate an op attributed to
 /// `other`.
+// r[verify req-cry-01]
+// r[verify req-dag-13]
 #[test]
 fn an_op_signed_by_the_wrong_device_is_refused() {
     let mut cache = cache();
@@ -155,6 +159,7 @@ fn an_op_signed_by_the_wrong_device_is_refused() {
 
 /// The review's second reproduction: a node whose payload does not match its
 /// `payload_digest` was stored. Intake must refuse it before storage.
+// r[verify req-cry-11]
 #[test]
 fn a_node_whose_payload_contradicts_its_digest_is_refused() {
     let mut cache = cache();
@@ -188,6 +193,7 @@ fn a_node_whose_payload_contradicts_its_digest_is_refused() {
 /// `NodeId`, so the signature check is also what the digest commitment rests on.
 /// A node whose payload changed after signing is refused for its payload, and a
 /// node re-signed by the wrong device is refused for its signature.
+// r[verify req-cry-01]
 #[test]
 fn a_node_signed_by_another_device_is_refused() {
     let mut cache = cache();
@@ -214,6 +220,7 @@ fn a_node_signed_by_another_device_is_refused() {
 
 /// A node from a principal the cache has no key log for is refused: the client
 /// cannot know the device is certified.
+// r[verify req-cry-01]
 #[test]
 fn a_node_from_an_unknown_principal_is_refused() {
     let mut cache = configured_space(); // deliberately no key logs
@@ -230,6 +237,7 @@ fn a_node_from_an_unknown_principal_is_refused() {
 
 /// A node authored after its device certificate expires is refused
 /// (RFC 002 §2.5.2 device rule 3).
+// r[verify req-cry-01]
 #[test]
 fn a_node_after_device_expiry_is_refused() {
     let mut cache = configured_space();
@@ -255,6 +263,7 @@ fn a_node_after_device_expiry_is_refused() {
 /// the revocation (RFC 002 §2.5.4 rule 1), and a later-arriving record stamped
 /// before the revocation is admissible only when stream evidence places it
 /// earlier than the revocation (rule 2).
+// r[verify req-cry-01]
 #[test]
 fn a_revoked_device_cannot_author_after_revocation_and_stream_evidence_decides_before_it() {
     let identity = common::default_author();
@@ -336,6 +345,7 @@ const COMMON_DEVICE_SEQ: u32 = 1;
 /// A `Frame::Record` carrying a `KeyLogEntry` extends the principal's key log
 /// only when it is the next entry in order; a skipped position or a fork is
 /// refused, and it is never silently skipped.
+// r[verify req-cry-01]
 #[test]
 fn a_streamed_key_log_entry_must_be_the_next_one_in_order() {
     let mut cache = configured_space();
@@ -395,6 +405,7 @@ fn a_streamed_key_log_entry_must_be_the_next_one_in_order() {
 
 /// A `CapabilityGrant` record with a placeholder signature is refused, while
 /// the same grant properly signed by its issuer's certified device is accepted.
+// r[verify req-cry-01]
 #[test]
 fn a_capability_grant_record_must_carry_a_real_signature() {
     use passband_proto::{Capability, CapabilityGrant, CapabilityScope, GrantId};
@@ -438,6 +449,7 @@ fn a_capability_grant_record_must_carry_a_real_signature() {
 /// A whole valid log — nodes, a naming op and a record — verifies and applies,
 /// and the verifier writes the key logs and admission evidence it used so the
 /// next log is checked against the same state.
+// r[verify req-dag-13]
 #[test]
 fn valid_signed_frames_apply_and_leave_evidence_for_the_next_log() {
     let mut cache = configured_space();
@@ -497,6 +509,8 @@ fn valid_signed_frames_apply_and_leave_evidence_for_the_next_log() {
 /// A delta batch whose last frame is tampered with fails as a whole: the
 /// earlier valid frames in the same savepoint roll back, and the cursor stays
 /// where it was.
+// r[verify req-cry-01]
+// r[verify req-dag-13]
 #[test]
 fn a_tampered_frame_rolls_back_the_whole_batch_and_the_cursor_stays() {
     let mut cache = cache();
