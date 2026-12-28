@@ -5064,16 +5064,17 @@ fn the_tier1_fixture_passes_verified_intake() {
                 .expect("rotated key log installs");
         }
     }
-    let chain: Vec<passband_core::GovernanceChainEntry> = [&fixture.policy_genesis, &fixture.policy_signed]
-        .iter()
-        .map(|(wire, records)| passband_core::GovernanceChainEntry {
-            wire: wire.clone(),
-            approvals: tier1::fixture::approvals(records)
-                .into_iter()
-                .cloned()
-                .collect(),
-        })
-        .collect();
+    let chain: Vec<passband_core::GovernanceChainEntry> =
+        [&fixture.policy_genesis, &fixture.policy_signed]
+            .iter()
+            .map(|(wire, records)| passband_core::GovernanceChainEntry {
+                wire: wire.clone(),
+                approvals: tier1::fixture::approvals(records)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            })
+            .collect();
     verifier
         .install_governance_chain(&chain)
         .expect("fixture governance chain verifies");
@@ -5116,6 +5117,16 @@ fn the_tier1_fixture_passes_verified_intake() {
                 .install_key_log(longer)
                 .expect("rotated key log installs");
         }
+    }
+    let (wire, approvals) = &fixture.unlisted_genesis;
+    unlisted_verifier
+        .install_governance_chain(&[passband_core::GovernanceChainEntry {
+            wire: wire.clone(),
+            approvals: fixture::approvals(approvals).into_iter().cloned().collect(),
+        }])
+        .unwrap();
+    for record in &fixture.unlisted_grants {
+        unlisted_verifier.verify_record(record, None).unwrap();
     }
     for wire in &fixture.unlisted {
         unlisted_verifier

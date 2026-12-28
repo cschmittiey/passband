@@ -168,7 +168,7 @@ struct Authority {
 /// cache's own parent check enforces causality, so a mis-ordered batch fails
 /// loudly instead of being silently reordered.
 #[wasm_bindgen]
-pub fn test_ingest_fixture_authority(
+pub fn test_ingest_fixture(
     path: &str,
     space_hex: &str,
     visibility: u8,
@@ -195,41 +195,51 @@ pub fn test_ingest_fixture_authority(
     // checks each node's author device against the key logs the reader fetched.
     let mut verifier = passband_core::IntakeVerifier::load(&cache, space).map_err(err)?;
     verifier.allow_evidence_free();
-    for log in &keylogs {
-        let bytes = decode_hex(&log.cbor)?;
-        let key_log: passband_proto::PrincipalKeyLog =
-            canonical_decode(&bytes).map_err(core_decode)?;
-        // A rotating principal's longer log supersedes its stored head; the
-        // install merges prefixes and extends, refusing any fork.
-        verifier.install_key_log(&key_log).map_err(err)?;
-    }
-    if !authority.governance.is_empty() {
-        let chain = authority
-            .governance
-            .iter()
-            .map(|entry| {
-                let wire = decode_wire_node(&decode_hex(&entry.wire)?).map_err(core_decode)?;
-                let approvals = entry
-                    .approvals
-                    .iter()
-                    .map(|bytes| {
-                        canonical_decode::<passband_proto::GovernanceApproval>(
-                            &decode_hex(bytes)?,
-                        )
-                        .map_err(core_decode)
-                    })
-                    .collect::<Result<Vec<_>, CoreError>>()?;
-                Ok(passband_core::GovernanceChainEntry { wire, approvals })
-            })
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        verifier.install_governance_chain(&chain).map_err(err)?;
-    }
-    for record in &authority.records {
-        let signed: passband_proto::SignedRecord =
-            canonical_decode(&decode_hex(record)?).map_err(core_decode)?;
-        verifier.verify_record(&signed, None).map_err(err)?;
-    }
+    (|| -> Result<(), CoreError> {
+        for log in &keylogs {
+            let bytes = decode_hex(&log.cbor)?;
+            let key_log: passband_proto::PrincipalKeyLog =
+                canonical_decode(&bytes).map_err(core_decode)?;
+            // A rotating principal's longer log supersedes its stored head; the
+            // install merges prefixes and extends, refusing any fork.
+            verifier.install_key_log(&key_log)?;
+        }
+        if !authority.governance.is_empty() {
+            let chain = authority
+                .governance
+                .iter()
+                .map(|entry| {
+                    let wire = decode_wire_node(&decode_hex(&entry.wire)?).map_err(core_decode)?;
+                    let approvals = entry
+                        .approvals
+                        .iter()
+                        .map(|bytes| {
+                            match canonical_decode::<passband_proto::SignedRecord>(&decode_hex(
+                                bytes,
+                            )?)
+                            .map_err(core_decode)?
+                            {
+                                passband_proto::SignedRecord::GovernanceApproval { approval } => {
+                                    Ok(approval)
+                                },
+                                _ => Err(CoreError::Corrupt("expected governance approval".into())),
+                            }
+                        })
+                        .collect::<Result<Vec<_>, CoreError>>()?;
+                    Ok(passband_core::GovernanceChainEntry { wire, approvals })
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            verifier.install_governance_chain(&chain)?;
+        }
+        for record in &authority.records {
+            let signed: passband_proto::SignedRecord =
+                canonical_decode(&decode_hex(record)?).map_err(core_decode)?;
+            verifier.verify_record(&signed, None)?;
+        }
 
+        Ok(())
+    })()
+    .map_err(err)?;
     let mut outcome = SyncOutcome::default();
     let mut stored = verifier;
     cache

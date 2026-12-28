@@ -327,9 +327,8 @@ fn a_missing_parent_inside_a_log_is_an_error_not_a_partial_apply() {
     log.push(Frame::Node(grandchild));
     let err = apply_log(&mut cache, &log).expect_err("must fail");
     assert!(matches!(err, passband_core::CoreError::ParentMissing(_)));
-    // The first frame did land; the failure is reported, not hidden. The caller
-    // re-syncs, and idempotency makes that harmless.
-    assert_eq!(cache.linear_stream(SPACE).expect("stream").len(), 1);
+    // The public entry point must roll back even without an outer transaction.
+    assert!(cache.linear_stream(SPACE).expect("stream").is_empty());
     let _ = ownership::resolve;
 }
 

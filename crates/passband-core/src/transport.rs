@@ -151,7 +151,7 @@ pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Ve
             .map(Frame::Node)
             .collect();
         frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
-        frames.extend(reply.records.iter().cloned().map(Frame::Record));
+        frames.splice(0..0, reply.records.iter().cloned().map(Frame::Record));
         return (frames, false, Vec::new());
     }
     let mut ordered = reply.stream.clone();

@@ -68,7 +68,10 @@ pub const LABELS: usize = 150;
 ///
 /// The public Space's identity is **not** a constant: it is the `NodeId` of the
 /// governance genesis anchor, derived at load time (`REQ-CRY-12`).
-pub const UNLISTED_SPACE: SpaceId = SpaceId([0xA2; 32]);
+pub const UNLISTED_SPACE: SpaceId = SpaceId([
+    0x3e, 0xfa, 0xec, 0xda, 0x5f, 0xef, 0xb3, 0xda, 0xe1, 0x25, 0x84, 0x45, 0xba, 0x1d, 0x90, 0xf3,
+    0x24, 0x11, 0x81, 0x0b, 0xdf, 0xd0, 0x85, 0x33, 0x65, 0x23, 0x81, 0xbf, 0xcf, 0x7d, 0x89, 0xf1,
+]);
 /// The E2EE Space: ciphertext only, never a plaintext DAG.
 pub const E2EE_SPACE: SpaceId = SpaceId([0xA3; 32]);
 
@@ -225,9 +228,10 @@ pub struct Tier1Fixture {
     pub extra_label: FixtureLabel,
     /// The naming ops that open the three topics.
     pub naming: Vec<SignedNamingOp>,
-    /// The capability grants the steward issued to the three topic authors
-    /// (#191 review round 1).
+    /// Post for every author; NameTopic only for the three topic creators.
     pub grants: Vec<SignedRecord>,
+    pub unlisted_genesis: (WireNode, Vec<SignedRecord>),
+    pub unlisted_grants: Vec<SignedRecord>,
     /// The topic slugs, in the order the naming ops create them.
     pub topic_slugs: Vec<String>,
 }
@@ -460,7 +464,14 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
     let (layering_target, layering) = read_layering(dir)?;
     let extra_label = read_extra_label(dir)?;
     let naming = read_naming(dir)?;
-    let grants = read_grants(dir)?;
+    let grants = read_grants(dir, "policy_grants")?;
+    let unlisted_grants = read_grants(dir, "unlisted_grants")?;
+    let unlisted_genesis = read_policy_dir(dir, "unlisted_genesis")?;
+    if passband_proto::node_id(&unlisted_genesis.0.envelope).0 != UNLISTED_SPACE.0 {
+        return Err(LoadError::new(
+            "unlisted genesis does not anchor its Space".to_owned(),
+        ));
+    }
     let topic_slugs = read_text(dir, "points/topics")?
         .lines()
         .map(str::to_owned)
@@ -491,6 +502,8 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
         extra_label,
         naming,
         grants,
+        unlisted_genesis,
+        unlisted_grants,
         topic_slugs,
     })
 }
@@ -687,16 +700,16 @@ fn read_policies(dir: &Path) -> Loaded<Policies> {
 
 /// The steward's capability grants: `(count, record-i.cbor)` under
 /// `policy_grants/`.
-fn read_grants(dir: &Path) -> Loaded<Vec<SignedRecord>> {
-    let count = read_text(dir, "policy_grants/count")
-        .map_err(|error| LoadError::new(format!("policy_grants/count: {error}")))?
+fn read_grants(dir: &Path, prefix: &str) -> Loaded<Vec<SignedRecord>> {
+    let count = read_text(dir, &format!("{prefix}/count"))
+        .map_err(|error| LoadError::new(format!("{prefix}/count: {error}")))?
         .parse::<usize>()
-        .map_err(|error| LoadError::new(format!("policy_grants/count: {error}")))?;
+        .map_err(|error| LoadError::new(format!("{prefix}/count: {error}")))?;
     let mut out = Vec::with_capacity(count);
     for index in 0..count {
         out.push(read_cbor::<SignedRecord>(
             dir,
-            &format!("policy_grants/record-{index:02}.cbor"),
+            &format!("{prefix}/record-{index:02}.cbor"),
         )?);
     }
     Ok(out)

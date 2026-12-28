@@ -38,6 +38,9 @@ struct AcceptHub {
 }
 
 impl FfiTransport for AcceptHub {
+    fn author_key_log(&self, _: Vec<u8>) -> Result<Option<Vec<Vec<u8>>>, FfiError> {
+        Ok(None)
+    }
     fn plan_sync(
         &self,
         _space: Vec<u8>,
@@ -52,7 +55,9 @@ impl FfiTransport for AcceptHub {
         _leaves: Vec<FfiLeaf>,
     ) -> Result<FfiFrontierReply, FfiError> {
         Ok(FfiFrontierReply {
-            batch: Vec::new(),
+            batches: Vec::new(),
+            seqs: None,
+            governance: Vec::new(),
             missing_from_hub: Vec::new(),
             current: FfiCursor { epoch: 0, seq: 0 },
         })
@@ -619,4 +624,112 @@ fn local_naming_ops_chain_prev_op_id_for_rapid_undo() {
     // Reopening the database reproduces the same distinct, chained chain.
     let reopened = persisted_naming_chain(&dir, "rapid_undo");
     assert_eq!(reopened, chain);
+}
+
+// Neither signer is installed in the empty database. All evidence must cross UniFFI.
+#[test]
+fn cold_frontier_fetches_authority_and_refreshes_a_known_author() {
+    use passband_core::{ffi::FfiGovernanceEntry, wire::encode_batch};
+    use passband_proto::{Frame, NodeKind, SignedRecord, canonical_cbor};
+    struct Cold {
+        revoke: bool,
+        sent: Mutex<bool>,
+    }
+    impl Cold {
+        fn cursor(&self) -> FfiCursor {
+            FfiCursor {
+                epoch: 91,
+                seq: if self.revoke { 3 } else { 2 },
+            }
+        }
+    }
+    impl FfiTransport for Cold {
+        fn author_key_log(&self, principal: Vec<u8>) -> Result<Option<Vec<Vec<u8>>>, FfiError> {
+            for id in [common::default_author(), common::other()] {
+                if principal == id.principal.0 {
+                    let mut entries = id.log.entries().to_vec();
+                    if self.revoke && id.principal == common::other().principal {
+                        entries.push(id.revoke_entry(id.device_seq, 500));
+                    }
+                    return Ok(Some(entries.iter().map(canonical_cbor).collect()));
+                }
+            }
+            panic!("unexpected principal")
+        }
+        fn plan_sync(
+            &self,
+            _: Vec<u8>,
+            cursor: Option<FfiCursor>,
+        ) -> Result<FfiSyncReply, FfiError> {
+            assert_eq!(cursor.map(|c| c.seq), self.revoke.then_some(2));
+            Ok(FfiSyncReply::FrontierDiff {
+                current: self.cursor(),
+            })
+        }
+        fn frontier(&self, _: Vec<u8>, _: Vec<FfiLeaf>) -> Result<FfiFrontierReply, FfiError> {
+            let mut reply = FfiFrontierReply {
+                batches: vec![],
+                seqs: Some(vec![]),
+                governance: vec![],
+                missing_from_hub: vec![],
+                current: self.cursor(),
+            };
+            if std::mem::replace(&mut *self.sent.lock().unwrap(), true) {
+                return Ok(reply);
+            }
+            let steward = common::default_author();
+            let member = common::other();
+            let entry = common::fixture_governance_chain(&steward).remove(0);
+            reply.governance.push(FfiGovernanceEntry {
+                wire: canonical_cbor(&entry.wire),
+                approvals: entry.approvals.iter().map(canonical_cbor).collect(),
+            });
+            let grant = common::fixture_grants(&steward, std::slice::from_ref(&member)).remove(0);
+            reply.batches.push(encode_batch(&[Frame::Record(
+                SignedRecord::CapabilityGrant { grant },
+            )]));
+            let post = member.node(
+                common::SPACE,
+                vec![],
+                NodeKind::Message,
+                if self.revoke { 2 } else { 1 },
+                "cold",
+                if self.revoke { 501 } else { 100 },
+            );
+            reply.batches.push(encode_batch(&[Frame::Node(post)]));
+            reply.seqs = Some(vec![1, self.cursor().seq]);
+            Ok(reply)
+        }
+        fn submit(
+            &self,
+            _: Vec<u8>,
+            _: Option<FfiPostTarget>,
+        ) -> Result<FfiSubmitOutcome, FfiError> {
+            unreachable!()
+        }
+    }
+    let (core, _, _, dir) = open_core("cold");
+    let hub = |revoke| {
+        Arc::new(Cold {
+            revoke,
+            sent: Mutex::new(false),
+        })
+    };
+    assert_eq!(core.sync(hub(false)).expect("cold sync").nodes, 1);
+    let before = persisted_snapshot(&dir, "cold");
+    let error = core
+        .sync(hub(true))
+        .expect_err("must refresh a known principal");
+    assert!(error.to_string().contains("revoked"), "{error:?}");
+    assert_eq!(persisted_snapshot(&dir, "cold"), before);
+    let cache = passband_core::SpaceCache::open(&dir.path().join("cold.sqlite")).unwrap();
+    assert_eq!(cache.cursor(common::SPACE).unwrap().unwrap().seq, 2);
+    assert_eq!(cache.admission_epoch(common::SPACE).unwrap(), 91);
+    assert!(
+        cache
+            .stored_key_logs()
+            .unwrap()
+            .iter()
+            .all(|(_, log)| log.len() == 2)
+    );
 }

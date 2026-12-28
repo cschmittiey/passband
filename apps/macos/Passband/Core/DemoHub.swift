@@ -13,6 +13,7 @@ import Foundation
 /// A real Hub connection (WebSocket/WebTransport frame sessions, PR #82)
 /// replaces this in M1-13e.
 final class DemoHub: FfiTransport, @unchecked Sendable {
+    func authorKeyLog(principal _: Data) throws -> [Data]? { nil }
     // Mutable state is only touched with `lock` held; core calls the
     // transport from whatever thread runs the flush.
     private let lock = NSLock()

@@ -158,9 +158,8 @@ pub fn governance_payload(wire: &WireNode) -> Result<GovernancePayload, CoreErro
             wire.envelope.kind
         )));
     }
-    wire.verify_payload().map_err(|error| {
-        CoreError::Unverified(format!("governance payload mismatch: {error}"))
-    })?;
+    wire.verify_payload()
+        .map_err(|error| CoreError::Unverified(format!("governance payload mismatch: {error}")))?;
     let Some(bytes) = wire.payload.as_deref() else {
         return Err(CoreError::Unverified(
             "governance node carries no payload".to_owned(),
@@ -244,7 +243,7 @@ pub fn verify_governance_chain(
             CoreError::Unverified(format!("governance node is invalid: {error}"))
         })?;
         let keyset_payload = prior.as_ref().unwrap_or(&payload);
-        verify_governance(
+        let tally = verify_governance(
             envelope,
             &entry.approvals,
             PriorKeyset::of(keyset_payload),
@@ -255,8 +254,14 @@ pub fn verify_governance_chain(
             CoreError::Unverified(format!("governance chain entry {index} refused: {error}"))
         })?;
         state.times.insert(id, envelope.authored_at_ms);
-        state.approvals.insert(id, entry.approvals.clone());
-        state.chain.push(entry.clone());
+        // The quorum verifier tolerates extra invalid or duplicate signatures.
+        // Never retain ignored approvals as verified evidence.
+        let mut verified = entry.clone();
+        for ignored in tally.ignored().iter().rev() {
+            verified.approvals.remove(ignored.index);
+        }
+        state.approvals.insert(id, verified.approvals.clone());
+        state.chain.push(verified);
         prior = Some(payload);
         previous_id = Some(id);
     }
@@ -345,7 +350,7 @@ impl Grants {
             let replace = match book.active.get(&slot) {
                 Some(current) => {
                     (grant.issued_at_ms, grant.grant_id) > (current.issued_at_ms, current.grant_id)
-                }
+                },
                 None => true,
             };
             if replace {
@@ -446,8 +451,7 @@ impl Grants {
         capability: Capability,
         at_ms: i64,
     ) -> bool {
-        self.effective(subject, scope, at_ms)
-            .contains(&capability)
+        self.effective(subject, scope, at_ms).contains(&capability)
     }
 
     fn key(&self, scope: &CapabilityScope) -> Option<ScopeKey> {
@@ -455,7 +459,7 @@ impl Grants {
             CapabilityScope::Space { id } if id == self.space => Some(ScopeKey::Space),
             CapabilityScope::Topic { space_id, topic_id } if space_id == self.space => {
                 Some(ScopeKey::Topic(topic_id))
-            }
+            },
             _ => None,
         }
     }
@@ -477,14 +481,11 @@ impl Delegations {
     /// Records one verified certificate, keyed by `cert_id`. Idempotent for an
     /// identical duplicate.
     ///
-    /// Refuses a conflicting certificate under the same `cert_id`, and a
-    /// certificate whose `delegator` is already a `delegate` of one the stream
-    /// carries: RFC 002 §2.5.5 says "a cert is valid only under a device key of
-    /// its own delegator, and a `DelegationRef` resolves exactly one cert whose
-    /// `delegate == Node.author`. Verifiers MUST NOT follow chains."
+    /// Authority checks resolve one exact cert, never a chain. Being another
+    /// principal's delegate does not remove one's own capabilities.
     ///
     /// # Errors
-    /// [`CoreError::Unverified`] when the certificate is equivocal or transitive.
+    /// [`CoreError::Unverified`] when the certificate is equivocal.
     pub fn insert_cert(&mut self, cert: DelegationCert) -> Result<bool, CoreError> {
         if let Some(held) = self.certs.get(&cert.cert_id) {
             if held != &cert {
@@ -495,25 +496,15 @@ impl Delegations {
             }
             return Ok(false);
         }
-        for held in self.certs.values() {
-            if held.delegate == cert.delegator {
-                return Err(CoreError::Unverified(format!(
-                    "delegation certificate {} re-delegates authority held under {}",
-                    cert.cert_id, held.cert_id
-                )));
-            }
-        }
         self.certs.insert(cert.cert_id, cert);
         Ok(true)
     }
 
     /// Records one signed revocation, deduplicated by `(cert_id, revoked_at_ms)`.
     pub fn insert_revoke(&mut self, revoke: DelegationRevoke) -> bool {
-        if self
-            .revokes
-            .iter()
-            .any(|held| held.cert_id == revoke.cert_id && held.revoked_at_ms == revoke.revoked_at_ms)
-        {
+        if self.revokes.iter().any(|held| {
+            held.cert_id == revoke.cert_id && held.revoked_at_ms == revoke.revoked_at_ms
+        }) {
             return false;
         }
         self.revokes.push(revoke);

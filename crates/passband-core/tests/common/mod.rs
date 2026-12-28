@@ -442,7 +442,10 @@ pub fn fixture_governance_chain(steward: &Identity) -> Vec<passband_core::Govern
 /// Every capability the fixture principals need to author the streams the tests
 /// build, granted at Space scope by the fixture steward.
 #[must_use]
-pub fn fixture_grants(steward: &Identity, subjects: &[Identity]) -> Vec<passband_proto::CapabilityGrant> {
+pub fn fixture_grants(
+    steward: &Identity,
+    subjects: &[Identity],
+) -> Vec<passband_proto::CapabilityGrant> {
     use passband_proto::{Capability, CapabilityGrant, CapabilityScope, GrantId, SortedSet};
     let capabilities: SortedSet<Capability> = [
         Capability::Post,
@@ -569,11 +572,17 @@ fn ensure_author(cache: &SpaceCache, principal: PrincipalId) {
         return;
     }
     let identities = default_identities();
-    if !identities.iter().any(|identity| identity.principal == principal) {
+    if !identities
+        .iter()
+        .any(|identity| identity.principal == principal)
+    {
         panic!("no fixture identity for principal {principal}");
     }
     for identity in &identities {
-        if !held.iter().any(|(existing, _)| *existing == identity.principal) {
+        if !held
+            .iter()
+            .any(|(existing, _)| *existing == identity.principal)
+        {
             cache
                 .store_principal_key_log(&identity.log)
                 .expect("store key log");

@@ -15,8 +15,8 @@
 //! * [`IntakeVerifier::verify_naming_op`] checks `op_id` against the signed
 //!   content, the actor's device at `authored_at_ms`, the
 //!   `passband:v1:naming-op` signature, and — as the same function replayed by
-//!   the Hub — that the actor holds the capability the op costs, taking it
-//!   from the Space's grant book or from an approved Proposal's pairing
+//!   the Hub - that the actor holds the capability the op costs. Proposal
+//!   references additionally require DecideProposals
 //!   (`REQ-DAG-13`, RFC 005 §2.1, §2.2).
 //! * [`IntakeVerifier::verify_record`] handles the ordered authority records of
 //!   RFC 002 §2.5.8: a `KeyLogEntry` extends the principal's key log in order
@@ -46,15 +46,14 @@
 use std::collections::BTreeMap;
 
 use passband_crypto::{
-    AdmissionView, CryptoError, IdentityState, KeyLogEntry, KeyLogOp,
-    KeyLogResolver, NodeVerifier, PrincipalKeyLog, authorize_device_at, replay_key_log_entries,
-    verify_delegation_revoke_signature, verify_handle_claim,
-    verify_operator_attestation, verify_signed_object,
+    AdmissionView, CryptoError, IdentityState, KeyLogEntry, KeyLogOp, KeyLogResolver, NodeVerifier,
+    PrincipalKeyLog, authorize_device_at, replay_key_log_entries,
+    verify_delegation_revoke_signature, verify_handle_claim, verify_operator_attestation,
+    verify_signed_object,
 };
 use passband_proto::{
-    Capability, CapabilityScope, DelegationCert, DelegationId, NodeId,
-    NamingOpKind, NodeKind, PrincipalId, SignedNamingOp, SignedRecord, SpaceId,
-    TopicId, WireNode, node_id,
+    Capability, CapabilityScope, DelegationCert, DelegationId, NamingOpKind, NodeId, NodeKind,
+    PrincipalId, SignedNamingOp, SignedRecord, SpaceId, TopicId, WireNode, node_id,
 };
 
 use crate::Ingest;
@@ -113,21 +112,16 @@ pub struct StreamScope {
 /// Who was admitted where in one `(space, epoch)` ordered stream
 /// (RFC 002 §2.5.4 rule 2).
 ///
-/// `admitted` maps a signer at its own timestamp to the lowest stream position
-/// that admitted it; `revoked` maps a signer to the lowest stream position that
-/// carried a revocation for it. Both keep the earliest position, so a re-upload
-/// at a later position can never make an object look newer than the first copy
-/// did. Evidence from one epoch never answers for another: a failover mints a
-/// fresh epoch whose `seq` values count from a new start, so mixing them would
-/// compare unrelated numbers.
+/// A timestamp is not an object identity. Bind the first position to the
+/// canonical signed object (not the optional body), and restrict the view
+/// to its signer so a nested delegation cannot borrow a proposal's evidence.
 #[derive(Debug, Clone, Default)]
 pub struct Admission {
     scope: Option<StreamScope>,
-    admitted: BTreeMap<(PrincipalId, u32, i64), u64>,
+    admitted: BTreeMap<[u8; 32], u64>,
+    current: Option<(PrincipalId, [u8; 32])>,
+    candidate: Option<u64>,
     revoked: BTreeMap<(PrincipalId, u32), u64>,
-    /// `NodeId` → `authored_at_ms` for governance nodes, so an approval naming
-    /// one can be checked at its device window.
-    governance_times: BTreeMap<NodeId, i64>,
 }
 
 impl Admission {
@@ -157,43 +151,30 @@ impl Admission {
         }
     }
 
-    /// Records that `seq` admitted an object signed by `(signer, device_seq)` at
-    /// `authored_at_ms`.
-    pub fn admit(&mut self, signer: PrincipalId, device_seq: u32, authored_at_ms: i64, seq: u64) {
-        let slot = self
-            .admitted
-            .entry((signer, device_seq, authored_at_ms))
-            .or_insert(seq);
-        *slot = (*slot).min(seq);
+    fn select(&mut self, signer: PrincipalId, bytes: &[u8]) {
+        self.current = Some((signer, passband_proto::payload_digest(bytes)));
     }
-
-    /// Records that `seq` carried a revocation for `(signer, device_seq)`.
+    fn admit(&mut self, seq: u64) {
+        if let Some((_, id)) = self.current {
+            let slot = self.admitted.entry(id).or_insert(seq);
+            *slot = (*slot).min(seq);
+        }
+    }
     pub fn revoke(&mut self, signer: PrincipalId, device_seq: u32, seq: u64) {
         let slot = self.revoked.entry((signer, device_seq)).or_insert(seq);
         *slot = (*slot).min(seq);
     }
 
     /// Records a governance node's `authored_at_ms`.
-    pub fn note_governance(&mut self, node: NodeId, authored_at_ms: i64) {
-        self.governance_times.insert(node, authored_at_ms);
-    }
-
-    /// Whether any position is recorded at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.admitted.is_empty() && self.revoked.is_empty()
     }
 
     /// The admitted objects and revocations as stored rows.
-    #[must_use]
-    pub fn admitted_rows(&self) -> Vec<(PrincipalId, u32, i64, u64)> {
-        self.admitted
-            .iter()
-            .map(|((principal, device_seq, at_ms), seq)| (*principal, *device_seq, *at_ms, *seq))
-            .collect()
+    pub fn admitted_rows(&self) -> impl Iterator<Item = (&[u8; 32], &u64)> {
+        self.admitted.iter()
     }
-
-    /// The revocations as stored rows.
     #[must_use]
     pub fn revoked_rows(&self) -> Vec<(PrincipalId, u32, u64)> {
         self.revoked
@@ -207,14 +188,15 @@ impl Admission {
     pub fn from_rows(
         space: SpaceId,
         epoch: u64,
-        admitted: BTreeMap<(PrincipalId, u32, i64), u64>,
+        admitted: BTreeMap<[u8; 32], u64>,
         revoked: BTreeMap<(PrincipalId, u32), u64>,
     ) -> Self {
         Self {
             scope: Some(StreamScope { space, epoch }),
             admitted,
             revoked,
-            governance_times: BTreeMap::new(),
+            current: None,
+            candidate: None,
         }
     }
 }
@@ -227,9 +209,15 @@ impl AdmissionView for Admission {
         &self,
         principal: &PrincipalId,
         device_seq: u32,
-        authored_at_ms: i64,
+        _authored_at_ms: i64,
     ) -> bool {
-        let Some(admitted) = self.admitted.get(&(*principal, device_seq, authored_at_ms)) else {
+        let Some((signer, id)) = self.current else {
+            return false;
+        };
+        if signer != *principal {
+            return false;
+        }
+        let Some(admitted) = self.admitted.get(&id).or(self.candidate.as_ref()) else {
             return false;
         };
         self.revoked
@@ -273,6 +261,7 @@ pub struct IntakeVerifier {
     /// cursorless archive has none, so its frames are never used as evidence
     /// and it takes RFC 002 §2.5.4's rule-1-only fallback.
     has_stream: bool,
+    encrypted: bool,
     /// Whether the admission view has changed in this pass.
     evidence_changed: bool,
     /// Whether the grant book changed and must be written back.
@@ -307,6 +296,7 @@ impl IntakeVerifier {
             delegations: Delegations::default(),
             changed: Vec::new(),
             has_stream: false,
+            encrypted: false,
             evidence_changed: false,
             grants_changed: false,
             delegations_changed: false,
@@ -325,6 +315,8 @@ impl IntakeVerifier {
     /// [`CoreError::Sqlite`] when the cache cannot be read.
     pub fn load(cache: &crate::SpaceCache, space: SpaceId) -> Result<Self, CoreError> {
         let mut verifier = Self::empty(space);
+        verifier.encrypted =
+            cache.visibility(space)? == Some(passband_proto::SpaceVisibility::E2eePrivate);
         for (principal, entries) in cache.stored_key_logs()? {
             let state = replay_key_log_entries(&entries).map_err(|error| {
                 CoreError::Corrupt(format!(
@@ -384,6 +376,7 @@ impl IntakeVerifier {
     /// stored positions (they count in the old stream), keeping rule 2 closed
     /// rather than comparing `seq` values from two unrelated counters.
     pub fn set_epoch(&mut self, epoch: u64) {
+        self.evidence_changed |= self.epoch != Some(epoch);
         self.epoch = Some(epoch);
         self.admission.rebind(self.space, epoch);
     }
@@ -467,7 +460,7 @@ impl IntakeVerifier {
             let Some(existing) = held.get(index) else {
                 break;
             };
-            if existing.entry_digest() != entry.entry_digest() {
+            if existing != entry {
                 return Err(CoreError::Unverified(format!(
                     "key log for {principal} forks at log_seq {index}"
                 )));
@@ -528,112 +521,43 @@ impl IntakeVerifier {
     /// # Errors
     /// [`CoreError::Unverified`] when a link that appears ready does not verify.
     pub fn advance_governance_chain(&mut self, space: SpaceId) -> Result<(), CoreError> {
-        let mut advanced = false;
-        // Anchor: a pending governance node whose NodeId is the SpaceId, in the
-        // all-zero sentinel Space with no parents.
-        if self.governance.chain.is_empty() {
-            let anchor = self
-                .governance
-                .pending
-                .iter()
-                .find(|(id, wire)| {
-                    id.0 == space.0
-                        && wire.envelope.space_id == SpaceId([0; 32])
-                        && wire.envelope.parents.is_empty()
-                })
-                .map(|(id, _)| *id);
-            if let Some(id) = anchor {
-                let wire = self.governance.pending.remove(&id).expect("just found");
-                let approvals = self
-                    .governance
-                    .approvals
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_default();
-                let entry = crate::authority::GovernanceChainEntry { wire, approvals };
-                let state = crate::authority::verify_governance_chain(
-                    space,
-                    std::slice::from_ref(&entry),
-                    &self.states,
-                    self.admission_view(),
-                )?;
-                self.governance.chain = state.chain;
-                advanced = true;
+        let head = self.governance.head_id();
+        for (&id, wire) in &self.governance.pending {
+            if !match head {
+                None => id.0 == space.0 && wire.envelope.parents.is_empty(),
+                Some(prev) => wire.envelope.parents.as_slice() == [prev],
+            } {
+                continue;
             }
-        }
-        // Successors: each parented on the current head. Walk until nothing
-        // more can advance; a successor whose approvals are short stays pending
-        // and is retried next pass.
-        loop {
-            if !advanced && self.governance.chain.is_empty() {
-                break;
-            }
-            let Some(head_id) = self.governance.head_id() else {
-                break;
-            };
-            let next = self
+            let keyset = self
                 .governance
-                .pending
-                .iter()
-                .find(|(_, wire)| {
-                    wire.envelope.space_id == space
-                        && wire.envelope.parents.as_slice() == [head_id]
-                })
-                .map(|(id, _)| *id);
-            let Some(next_id) = next else {
-                break;
-            };
-            let wire = self.governance.pending.get(&next_id).cloned().expect("just found");
+                .head_keyset()
+                .unwrap_or(crate::authority::Keyset::of(&governance_payload(wire)?));
             let approvals = self
                 .governance
                 .approvals
-                .get(&next_id)
+                .get(&id)
                 .cloned()
                 .unwrap_or_default();
-            let prior = self
-                .governance
-                .chain
-                .last()
-                .map(|entry| crate::authority::governance_payload(&entry.wire))
-                .transpose()?
-                .expect("chain has a head");
-            let current_head_wire = self
-                .governance
-                .chain
-                .last()
-                .map(|entry| entry.wire.clone())
-                .expect("chain has a head");
-            let mut entries: Vec<crate::authority::GovernanceChainEntry> =
-                self.governance.chain.clone();
-            entries.push(crate::authority::GovernanceChainEntry {
+            let votes: std::collections::BTreeSet<_> = approvals
+                .iter()
+                .map(|a| a.steward)
+                .filter(|p| keyset.stewards.contains(p))
+                .collect();
+            if votes.len() < usize::from(keyset.threshold) {
+                continue;
+            }
+            let mut chain = self.governance.chain.clone();
+            chain.push(crate::authority::GovernanceChainEntry {
                 wire: wire.clone(),
                 approvals,
             });
-            match crate::authority::verify_governance_chain(
-                space,
-                &entries,
-                &self.states,
-                self.admission_view(),
-            ) {
-                Ok(state) => {
-                    let _ = (prior, current_head_wire);
-                    self.governance.pending.remove(&next_id);
-                    self.governance.chain = state.chain;
-                    advanced = true;
-                },
-                // Not enough approvals yet: keep it pending for a later pass.
-                Err(_) => break,
-            }
-        }
-        if advanced {
-            let governors = self.governance.governors();
-            self.grants.set_governors(governors);
-            self.governance_changed = true;
+            self.install_governance_chain(&chain)?;
+            break;
         }
         Ok(())
     }
 
-    /// The grant book held.
     #[must_use]
     pub const fn grants(&self) -> &Grants {
         &self.grants
@@ -668,28 +592,25 @@ impl IntakeVerifier {
             self.admission_view(),
         )?;
         let governors = state.governors();
-        self.governance = state;
+        if entries.len() < self.governance.chain.len()
+            || !self
+                .governance
+                .chain
+                .iter()
+                .zip(entries)
+                .all(|(a, b)| node_id(&a.wire.envelope) == node_id(&b.wire.envelope))
+        {
+            return Err(CoreError::Unverified("governance rollback or fork".into()));
+        }
+        for entry in &state.chain {
+            self.governance
+                .pending
+                .remove(&node_id(&entry.wire.envelope));
+        }
+        self.governance.chain = state.chain;
+        self.governance.times.extend(state.times);
+        self.governance.approvals.extend(state.approvals);
         self.grants.set_governors(governors);
-        self.governance_changed = true;
-        Ok(())
-    }
-
-    /// Records a governance node's own authored time and payload so a later
-    /// `GovernanceApproval` for it can be checked, and a later chain advance
-    /// verified (RFC 002 §4).
-    ///
-    /// # Errors
-    /// [`CoreError::Unverified`] when the node is not a well-formed governance
-    /// node.
-    pub fn note_governance_node(&mut self, wire: &WireNode) -> Result<(), CoreError> {
-        let payload = governance_payload(wire)?;
-        let id = node_id(&wire.envelope);
-        self.governance.times.insert(id, wire.envelope.authored_at_ms);
-        // A single governance node seen in the stream may already be the anchor
-        // or may be an isolated node whose chain we cannot establish on its own.
-        // Keep it for approval checks either way; the chain itself is installed
-        // explicitly (frontier/import) or advanced incrementally below.
-        let _ = payload;
         self.governance_changed = true;
         Ok(())
     }
@@ -715,6 +636,8 @@ impl IntakeVerifier {
             .map_err(|error| CoreError::Unverified(format!("node envelope is invalid: {error}")))?;
         wire.verify_payload()
             .map_err(|error| CoreError::Unverified(format!("node payload mismatch: {error}")))?;
+        self.admission
+            .select(envelope.author, &passband_proto::canonical_cbor(envelope));
         let devices = self.resolver();
         let verifier = NodeVerifier::with_admission(&devices, self.admission_view());
         let device = verifier
@@ -722,7 +645,14 @@ impl IntakeVerifier {
             .map_err(|error| self.refuse("node", error))?;
         verify_signed_object(&device.signer, envelope, &envelope.signature)
             .map_err(|error| self.refuse("node", error))?;
-        if envelope.kind == NodeKind::Governance {
+        self.check_node_authority(wire)?;
+        if envelope.kind == NodeKind::Governance
+            && !self
+                .governance
+                .chain
+                .iter()
+                .any(|g| node_id(&g.wire.envelope) == node_id(envelope))
+        {
             // A governance node carries authority only through the verified
             // chain (RFC 002 §4). Validate its payload shape here so a malformed
             // one cannot be stored and later read as policy; the head moves only
@@ -737,26 +667,34 @@ impl IntakeVerifier {
                 .or_insert_with(|| wire.clone());
             self.governance_changed = true;
         }
-        if let Some(seq) = seq.filter(|_| self.has_stream) {
-            let preferred = preferred_admit_seq(
-                self,
-                envelope.author,
-                envelope.device_seq,
-                envelope.authored_at_ms,
-            );
-            let seq = preferred.unwrap_or(seq);
-            self.admission.admit(
-                envelope.author,
-                envelope.device_seq,
-                envelope.authored_at_ms,
-                seq,
-            );
-            self.evidence_changed = true;
-        }
-        self.check_node_authority(wire)?;
+        self.admit_current(seq);
         Ok(Verified {
             value: wire.clone(),
         })
+    }
+
+    // A refreshed log may already contain a revocation later in this snapshot.
+    // Only index exact entries of the previously verified chain. The record is
+    // still processed in order; a bad suffix rolls back the entire savepoint.
+    pub(crate) fn index_revocations(&mut self, frames: &[passband_proto::Frame], seqs: &[u64]) {
+        for (frame, seq) in frames.iter().zip(seqs) {
+            if let passband_proto::Frame::Record(SignedRecord::KeyLogEntry { principal, entry }) =
+                frame
+                && let KeyLogOp::DeviceCertRevoke { device_seq, .. } = &entry.op
+                && self
+                    .entries
+                    .get(principal)
+                    .and_then(|log| log.get(usize::try_from(entry.log_seq).ok()?))
+                    == Some(entry)
+            {
+                self.admission.revoke(*principal, *device_seq, *seq);
+            }
+        }
+    }
+
+    // A candidate position is not persisted until all checks pass.
+    pub(crate) fn set_candidate(&mut self, seq: Option<u64>) {
+        self.admission.candidate = seq;
     }
 
     /// The capability and authorship rules a node kind requires, the same
@@ -779,6 +717,12 @@ impl IntakeVerifier {
     /// a client can check deterministically, and its scope is Space scope except
     /// for `Moderate` on `Redact`/`ModRemoved` which is the target's home topic
     /// (a topic scope includes a live Space-level grant).
+    fn admit_current(&mut self, seq: Option<u64>) {
+        if let Some(seq) = seq.filter(|_| self.has_stream) {
+            self.admission.admit(seq);
+            self.evidence_changed = true;
+        }
+    }
     fn check_node_authority(&self, wire: &WireNode) -> Result<(), CoreError> {
         use passband_proto::{Capability, CapabilityScope, NodeKind, NodePayload};
         let envelope = &wire.envelope;
@@ -796,8 +740,38 @@ impl IntakeVerifier {
         };
         // A node of another Space is not this verifier's to judge; `apply_log`
         // refuses a cross-Space frame before this point.
+        if envelope.kind == NodeKind::Governance {
+            let payload = governance_payload(wire)?;
+            let id = node_id(envelope);
+            if self
+                .governance
+                .chain
+                .iter()
+                .any(|g| node_id(&g.wire.envelope) == id)
+            {
+                return Ok(());
+            }
+            let authorized = match self.governance.head_id() {
+                None => {
+                    envelope.space_id == SpaceId([0; 32])
+                        && id.0 == self.space.0
+                        && envelope.parents.is_empty()
+                        && payload.stewards.contains(&envelope.author)
+                },
+                Some(prev) => {
+                    envelope.space_id == self.space
+                        && envelope.parents.as_slice() == [prev]
+                        && self.governance.governors().contains(&envelope.author)
+                },
+            };
+            return if authorized {
+                Ok(())
+            } else {
+                Err(CoreError::Unverified("unanchored governance node".into()))
+            };
+        }
         if envelope.space_id != self.space {
-            return Ok(());
+            return Err(CoreError::Unverified("foreign node".into()));
         }
         // The target's home topic, when the target is known, for topic-scoped
         // `Moderate` checks.
@@ -813,23 +787,26 @@ impl IntakeVerifier {
         // A `Proposal` may be submitted `on_behalf_of` a delegation: its
         // capability is held by the delegator, and the delegation certificate
         // must be held, live and unrevoked (RFC 005 §2.2).
-        let payload = || -> Option<NodePayload> {
-            wire.payload
-                .as_deref()
-                .and_then(|bytes| passband_proto::canonical_decode::<NodePayload>(bytes).ok())
-        };
+        let payload = wire
+            .payload
+            .as_deref()
+            .filter(|_| !self.encrypted)
+            .map(passband_proto::canonical_decode::<NodePayload>)
+            .transpose()
+            .map_err(|e| CoreError::Unverified(format!("invalid node payload: {e}")))?;
+        if payload
+            .as_ref()
+            .is_some_and(|body| body.kind() != envelope.kind)
+        {
+            return Err(CoreError::Unverified("node payload kind mismatch".into()));
+        }
         match envelope.kind {
             NodeKind::Edit => {
                 let target = envelope.target.ok_or_else(|| {
-                    CoreError::Unverified(format!(
-                        "edit {} names no target",
-                        node_id(envelope)
-                    ))
+                    CoreError::Unverified(format!("edit {} names no target", node_id(envelope)))
                 })?;
                 let Some(owner) = self.authors.get(&target) else {
-                    // Unknown target: `ingest_node` refuses it as a missing
-                    // parent, which is the exact verdict; not this rule.
-                    return Ok(());
+                    return Err(CoreError::Unverified("unknown edit target".into()));
                 };
                 if *owner != envelope.author {
                     return Err(CoreError::Unverified(format!(
@@ -847,26 +824,37 @@ impl IntakeVerifier {
                     ))
                 })?;
                 let Some(owner) = self.authors.get(&target) else {
-                    return Ok(());
+                    return Err(CoreError::Unverified("unknown annotation target".into()));
                 };
                 if *owner == envelope.author {
                     return Ok(());
                 }
                 require(Capability::Moderate, &target_scope(Some(target)))
             },
-            NodeKind::Reaction => require(Capability::React, &space_scope),
+            NodeKind::Reaction => {
+                if !envelope
+                    .target
+                    .is_some_and(|id| self.authors.contains_key(&id))
+                {
+                    return Err(CoreError::Unverified("unknown reaction target".into()));
+                }
+                require(Capability::React, &target_scope(envelope.target))
+            },
             NodeKind::Crystallize => require(Capability::Crystallize, &space_scope),
             NodeKind::Vote | NodeKind::ProposalDecision => {
                 require(Capability::DecideProposals, &space_scope)
             },
-            NodeKind::Governance => require(Capability::ManageCapabilities, &space_scope),
+            NodeKind::Governance => unreachable!("checked against the prior steward set"),
             NodeKind::Proposal => {
-                let Some(NodePayload::Proposal(proposal)) = payload() else {
+                let Some(NodePayload::Proposal(proposal)) = payload else {
                     return Err(CoreError::Unverified(format!(
                         "proposal {} does not decode as a ProposalPayload",
                         node_id(envelope)
                     )));
                 };
+                if proposal.target_space != self.space {
+                    return Err(CoreError::Unverified("foreign proposal".into()));
+                }
                 let (proposer, scope) = match &proposal.on_behalf_of {
                     None => (envelope.author, space_scope),
                     Some(reference) => {
@@ -903,7 +891,10 @@ impl IntakeVerifier {
                         )
                     },
                 };
-                if self.grants.holds(proposer, &scope, Capability::Propose, at_ms) {
+                if self
+                    .grants
+                    .holds(proposer, &scope, Capability::Propose, at_ms)
+                {
                     Ok(())
                 } else {
                     Err(CoreError::Unverified(format!(
@@ -912,7 +903,7 @@ impl IntakeVerifier {
                 }
             },
             NodeKind::SystemEvent => {
-                let Some(NodePayload::SystemEvent(event)) = payload() else {
+                let Some(NodePayload::SystemEvent(event)) = payload else {
                     return Err(CoreError::Unverified(format!(
                         "system event {} does not decode as a SystemEventPayload",
                         node_id(envelope)
@@ -924,9 +915,9 @@ impl IntakeVerifier {
                     SystemEventNeed::ManageCapabilities => {
                         require(Capability::ManageCapabilities, &space_scope)
                     },
-                    SystemEventNeed::Refused(reason) => {
-                        Err(CoreError::Unverified(format!("system event refused: {reason}")))
-                    },
+                    SystemEventNeed::Refused(reason) => Err(CoreError::Unverified(format!(
+                        "system event refused: {reason}"
+                    ))),
                 }
             },
             _ => require(Capability::Post, &space_scope),
@@ -1049,6 +1040,11 @@ impl IntakeVerifier {
         op: &SignedNamingOp,
         seq: Option<u64>,
     ) -> Result<Verified<SignedNamingOp>, CoreError> {
+        if op.space_id != self.space {
+            return Err(CoreError::Unverified("foreign naming op".into()));
+        }
+        self.admission
+            .select(op.actor, &passband_proto::canonical_cbor(op));
         op.validate()
             .map_err(|error| CoreError::Unverified(format!("naming op is malformed: {error}")))?;
         let devices = self.resolver();
@@ -1063,13 +1059,7 @@ impl IntakeVerifier {
         verify_signed_object(&device.signer, op, &op.signature)
             .map_err(|error| self.refuse("naming op", error))?;
         self.check_naming_authority(op)?;
-        if let Some(seq) = seq.filter(|_| self.has_stream) {
-            let preferred = preferred_admit_seq(self, op.actor, op.device_seq, op.authored_at_ms);
-            let seq = preferred.unwrap_or(seq);
-            self.admission
-                .admit(op.actor, op.device_seq, op.authored_at_ms, seq);
-            self.evidence_changed = true;
-        }
+        self.admit_current(seq);
         Ok(Verified { value: op.clone() })
     }
 
@@ -1084,7 +1074,10 @@ impl IntakeVerifier {
     fn check_naming_authority(&self, op: &SignedNamingOp) -> Result<(), CoreError> {
         let scope = Self::scope_for_naming(self.space, &op.op);
         let capability = Self::capability_for_naming(&op.op);
-        if !self.grants.holds(op.actor, &scope, capability, op.authored_at_ms) {
+        if !self
+            .grants
+            .holds(op.actor, &scope, capability, op.authored_at_ms)
+        {
             return Err(CoreError::Unverified(format!(
                 "naming op refused: {} holds no {capability:?} in {scope:?}",
                 op.actor
@@ -1095,13 +1088,17 @@ impl IntakeVerifier {
         // grant book is what decides whether the actor may open the topic.
         if op.proposal_ref.is_some() {
             let space_scope = CapabilityScope::Space { id: self.space };
-            if !self
-                .grants
-                .holds(op.actor, &space_scope, Capability::DecideProposals, op.authored_at_ms)
-                && !self
-                    .grants
-                    .holds(op.actor, &scope, Capability::DecideProposals, op.authored_at_ms)
-            {
+            if !self.grants.holds(
+                op.actor,
+                &space_scope,
+                Capability::DecideProposals,
+                op.authored_at_ms,
+            ) && !self.grants.holds(
+                op.actor,
+                &scope,
+                Capability::DecideProposals,
+                op.authored_at_ms,
+            ) {
                 return Err(CoreError::Unverified(format!(
                     "naming op refused: {} holds no DecideProposals to approve a proposal",
                     op.actor
@@ -1124,6 +1121,8 @@ impl IntakeVerifier {
         record: &SignedRecord,
         seq: Option<u64>,
     ) -> Result<Verified<SignedRecord>, CoreError> {
+        self.admission
+            .select(record.signer(), &passband_proto::canonical_cbor(record));
         match record {
             SignedRecord::KeyLogEntry { principal, entry } => {
                 self.apply_key_log_entry(*principal, entry)?;
@@ -1165,22 +1164,6 @@ impl IntakeVerifier {
                 if self.delegations.insert_cert(cert.clone())? {
                     self.delegations_changed = true;
                 }
-                if let Some(seq) = seq.filter(|_| self.has_stream) {
-                    let preferred = preferred_admit_seq(
-                        self,
-                        cert.delegator,
-                        cert.delegator_device_seq,
-                        cert.issued_at_ms,
-                    );
-                    let seq = preferred.unwrap_or(seq);
-                    self.admission.admit(
-                        cert.delegator,
-                        cert.delegator_device_seq,
-                        cert.issued_at_ms,
-                        seq,
-                    );
-                    self.evidence_changed = true;
-                }
             },
             SignedRecord::DelegationRevoke { revoke } => {
                 let devices = self.resolver();
@@ -1200,22 +1183,6 @@ impl IntakeVerifier {
                 if self.delegations.insert_revoke(revoke.clone()) {
                     self.delegations_changed = true;
                 }
-                if let Some(seq) = seq.filter(|_| self.has_stream) {
-                    let preferred = preferred_admit_seq(
-                        self,
-                        revoke.delegator,
-                        revoke.delegator_device_seq,
-                        revoke.revoked_at_ms,
-                    );
-                    let seq = preferred.unwrap_or(seq);
-                    self.admission.admit(
-                        revoke.delegator,
-                        revoke.delegator_device_seq,
-                        revoke.revoked_at_ms,
-                        seq,
-                    );
-                    self.evidence_changed = true;
-                }
             },
             SignedRecord::CapabilityGrant { grant } => {
                 grant.validate().map_err(|error| {
@@ -1224,7 +1191,8 @@ impl IntakeVerifier {
                 let admission = if self.has_stream {
                     self.grants.admit(grant, &self.states, &self.admission)?
                 } else {
-                    self.grants.admit(grant, &self.states, &passband_crypto::RuleOneOnly)?
+                    self.grants
+                        .admit(grant, &self.states, &passband_crypto::RuleOneOnly)?
                 };
                 if admission == GrantAdmission::Applied {
                     self.grants_changed = true;
@@ -1232,22 +1200,6 @@ impl IntakeVerifier {
                         grant: grant.clone(),
                         admission,
                     });
-                }
-                if let Some(seq) = seq.filter(|_| self.has_stream) {
-                    let preferred = preferred_admit_seq(
-                        self,
-                        grant.issued_by,
-                        grant.issuer_device_seq,
-                        grant.issued_at_ms,
-                    );
-                    let seq = preferred.unwrap_or(seq);
-                    self.admission.admit(
-                        grant.issued_by,
-                        grant.issuer_device_seq,
-                        grant.issued_at_ms,
-                        seq,
-                    );
-                    self.evidence_changed = true;
                 }
             },
             SignedRecord::GovernanceApproval { approval } => {
@@ -1278,21 +1230,15 @@ impl IntakeVerifier {
                 verify_signed_object(&device.signer, approval, &approval.signature)
                     .map_err(|error| self.refuse("governance approval", error))?;
                 if self.governance.retain_approval(approval.clone()) {
+                    self.advance_governance_chain(self.space)?;
                     self.governance_changed = true;
                 }
             },
         }
+        self.admit_current(seq);
         Ok(Verified {
             value: record.clone(),
         })
-    }
-
-    /// Remembers a governance node's authored time so a following
-    /// `GovernanceApproval` can be checked against the right device window.
-    pub fn note_governance_time(&mut self, node: NodeId, authored_at_ms: i64) {
-        self.governance.times.insert(node, authored_at_ms);
-        self.admission.note_governance(node, authored_at_ms);
-        self.governance_changed = true;
     }
 
     fn refuse(&self, what: &str, error: CryptoError) -> CoreError {
@@ -1319,7 +1265,7 @@ impl IntakeVerifier {
                         entry.log_seq
                     ))
                 })?;
-            return if existing.entry_digest() == entry.entry_digest() {
+            return if existing == entry {
                 Ok(())
             } else {
                 Err(CoreError::Unverified(format!(
@@ -1371,8 +1317,14 @@ impl IntakeVerifier {
         wire: &WireNode,
         seq: Option<u64>,
     ) -> Result<Ingest, CoreError> {
+        if wire.envelope.target.is_some() || wire.envelope.kind == NodeKind::SystemEvent {
+            self.refresh_homes(cache)?;
+        }
         let verified = self.verify_node(wire, seq)?;
         let outcome = cache.ingest_node(&verified)?;
+        if wire.envelope.target.is_none() {
+            self.remember_author(node_id(&wire.envelope), wire.envelope.author);
+        }
         self.commit(cache)?;
         Ok(outcome)
     }
@@ -1397,13 +1349,14 @@ impl IntakeVerifier {
 
     /// Records a node's author for a later `CreateTopic`/`Edit`/`Redact`
     /// authorship decision in the same pass.
-    pub fn remember_author(&mut self, node: NodeId, author: PrincipalId) {
+    pub(crate) fn remember_author(&mut self, node: NodeId, author: PrincipalId) {
         self.authors.insert(node, author);
     }
 
     /// Records a node's home topic for the same pass's scope decisions.
-    pub fn remember_home(&mut self, node: NodeId, topic: TopicId) {
-        self.targets.insert(node, topic);
+    pub(crate) fn refresh_homes(&mut self, cache: &crate::SpaceCache) -> Result<(), CoreError> {
+        self.targets = cache.node_homes(self.space)?;
+        Ok(())
     }
 
     /// The home topic of `node` as known to this pass, if any.
@@ -1440,22 +1393,6 @@ impl IntakeVerifier {
     }
 }
 
-/// Keep an earlier recorded position when a re-delivered frame arrives at a
-/// later seq, so the first admission survives.
-fn preferred_admit_seq(
-    verifier: &IntakeVerifier,
-    principal: PrincipalId,
-    device_seq: u32,
-    authored_at_ms: i64,
-) -> Option<u64> {
-    verifier
-        .admission
-        .admitted
-        .get(&(principal, device_seq, authored_at_ms))
-        .copied()
-}
-
-/// The `NodeId` a wire node is stored under.
 #[must_use]
 pub fn verified_node_id(wire: &WireNode) -> NodeId {
     node_id(&wire.envelope)
@@ -1472,7 +1409,10 @@ pub fn capability_for_naming_op(op: &NamingOpKind) -> Capability {
 /// action's own topic when it names one, else the Space. Mirrors
 /// `passband_hub::proposals::action_scope`.
 #[must_use]
-pub fn passband_core_scope(space: SpaceId, action: &passband_proto::ProposedAction) -> CapabilityScope {
+pub fn passband_core_scope(
+    space: SpaceId,
+    action: &passband_proto::ProposedAction,
+) -> CapabilityScope {
     use passband_proto::ProposedAction;
     let topic = match action {
         ProposedAction::MoveRun { dest_topic, .. } => Some(*dest_topic),
@@ -1526,7 +1466,9 @@ pub fn system_event_requirement(
             if *principal == author {
                 SystemEventNeed::AnyMember
             } else {
-                SystemEventNeed::Refused("a member cannot announce another principal's join or leave")
+                SystemEventNeed::Refused(
+                    "a member cannot announce another principal's join or leave",
+                )
             }
         },
         E::Kicked { .. } | E::Banned { .. } | E::Muted { .. } => {

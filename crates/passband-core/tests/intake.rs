@@ -335,7 +335,7 @@ fn a_revoked_device_cannot_author_after_revocation_and_stream_evidence_decides_b
         bare.verify_node(&early, None).is_ok(),
         "rule 1 alone accepts a record stamped before the cutoff"
     );
-     bare.verify_node(&late, None)
+    bare.verify_node(&late, None)
         .expect_err("rule 1 alone still refuses a record at the cutoff");
 }
 
@@ -550,4 +550,294 @@ fn single_frame_log(frame: Frame) -> FrameLog {
     let mut log = FrameLog::new(SPACE);
     log.push(frame);
     log
+}
+
+fn grant_to(issuer: &common::Identity, subject: &common::Identity) -> Frame {
+    let grant = common::fixture_grants(issuer, std::slice::from_ref(subject)).remove(0);
+    Frame::Record(SignedRecord::CapabilityGrant { grant })
+}
+
+#[test]
+fn signed_but_unauthorized_frames_never_change_the_cache() {
+    let steward = common::default_author();
+    let outsider = common::other();
+    let mut cache = configured_space();
+    common::install(&cache, &[&steward, &outsider]);
+    common::install_fixture_authority(&cache, std::slice::from_ref(&steward));
+    let root = steward.node(SPACE, vec![], NodeKind::Message, 1, "root", 100);
+    let id = node_id(&root.envelope);
+    let op = outsider.naming_op(
+        SPACE,
+        None,
+        200,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(5),
+            root: id,
+            slug: "forbidden".into(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    for forbidden in [
+        Frame::NamingOp(op),
+        grant_to(&outsider, &outsider),
+        Frame::Node(outsider.node(SPACE, vec![], NodeKind::Message, 2, "no post", 101)),
+    ] {
+        let mut log = FrameLog::new(SPACE);
+        log.frames = vec![
+            Frame::Node(root.clone()),
+            forbidden,
+            grant_to(&steward, &outsider),
+        ];
+        assert!(matches!(
+            apply_log(&mut cache, &log),
+            Err(CoreError::Unverified(_))
+        ));
+        assert!(cache.linear_stream(SPACE).unwrap().is_empty());
+        assert!(cache.space_state(SPACE).unwrap().topics.is_empty());
+    }
+}
+
+#[test]
+fn verified_approval_in_a_later_batch_unlocks_only_subsequent_grants() {
+    let steward = common::default_author();
+    let mut cache = configured_space();
+    common::install(&cache, &[&steward]);
+    let genesis = common::fixture_governance_chain(&steward).remove(0);
+    let mut log = FrameLog::new(SPACE);
+    log.push(Frame::Node(genesis.wire));
+    apply_log(&mut cache, &log).expect("hold the signed anchor pending quorum");
+    let mut second = FrameLog::new(SPACE);
+    second.push(grant_to(&steward, &steward));
+    assert!(apply_log(&mut cache, &second).is_err());
+    second.frames.insert(
+        0,
+        Frame::Record(SignedRecord::GovernanceApproval {
+            approval: genesis.approvals[0].clone(),
+        }),
+    );
+    second.push(Frame::Node(steward.node(
+        SPACE,
+        vec![],
+        NodeKind::Message,
+        1,
+        "authorized",
+        100,
+    )));
+    apply_log(&mut cache, &second).expect("approval before grant before post");
+    assert_eq!(cache.linear_stream(SPACE).unwrap().len(), 1);
+    assert_eq!(cache.stored_governance(SPACE).unwrap().chain.len(), 1);
+}
+
+#[test]
+fn stream_positions_cannot_be_reused_after_failover_or_by_a_different_node() {
+    let author = common::default_author();
+    let mut cache = cache();
+    let early = author.node(SPACE, vec![], NodeKind::Message, 1, "early", 100);
+    let mut log = FrameLog::new(SPACE);
+    log.frames = vec![
+        Frame::Node(early.clone()),
+        Frame::Record(SignedRecord::KeyLogEntry {
+            principal: author.principal,
+            entry: author.revoke_entry(author.device_seq, 200),
+        }),
+    ];
+    log.seqs = Some(vec![1, 2]);
+    log.cursor = Some(StreamCursor { epoch: 97, seq: 2 });
+    apply_log(&mut cache, &log).unwrap();
+    log.frames = vec![Frame::Node(author.node(
+        SPACE,
+        vec![],
+        NodeKind::Message,
+        2,
+        "different",
+        100,
+    ))];
+    log.seqs = Some(vec![3]);
+    log.cursor = Some(StreamCursor { epoch: 97, seq: 3 });
+    assert!(
+        apply_log(&mut cache, &log).is_err(),
+        "same timestamp is not proof"
+    );
+    log.frames = vec![Frame::Node(early)];
+    log.cursor = Some(StreamCursor { epoch: 2, seq: 3 });
+    assert!(
+        apply_log(&mut cache, &log).is_err(),
+        "no evidence in new epoch"
+    );
+    log.seqs = None;
+    log.cursor = None;
+    apply_log(&mut cache, &log).expect("no stream uses rule one");
+}
+
+#[test]
+fn a_delegation_revoke_survives_reopen_without_revoking_the_delegator() {
+    use passband_proto::{
+        DelegatedAction, DelegationCert, DelegationId, DelegationRef, DelegationRevoke,
+        ProposalPayload, ProposedAction,
+    };
+    let mut cache = cache();
+    let owner = common::default_author();
+    let delegate = common::other();
+    let action = ProposedAction::Poll {
+        question: "which?".into(),
+        options: vec!["a".into(), "b".into()],
+        multi_select: false,
+        allow_change_until_close: true,
+        closes_at_ms: 900,
+    };
+    let mut cert = DelegationCert {
+        cert_id: DelegationId([0; 32]),
+        delegator: owner.principal,
+        delegator_device_seq: owner.device_seq,
+        delegate: delegate.principal,
+        space_scope: Some(SPACE),
+        allowed_actions: [DelegatedAction::Propose {
+            action_kind: action.kind(),
+        }]
+        .into_iter()
+        .collect(),
+        issued_at_ms: 10,
+        expires_at_ms: 1000,
+        delegator_signature: Signature::Ed25519([0; 64]),
+    };
+    cert.cert_id = DelegationId(cert.compute_cert_id());
+    cert.delegator_signature = owner.sign(&cert);
+    let mut revoke = DelegationRevoke {
+        cert_id: cert.cert_id,
+        delegator: owner.principal,
+        delegator_device_seq: owner.device_seq,
+        revoked_at_ms: 500,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    revoke.signature = owner.sign(&revoke);
+    let payload = NodePayload::Proposal(ProposalPayload {
+        target_space: SPACE,
+        summary: "vote".into(),
+        action,
+        on_behalf_of: Some(DelegationRef {
+            cert_id: cert.cert_id,
+            delegator: owner.principal,
+        }),
+        expires_at_ms: None,
+    });
+    let proposal = |at, nonce| {
+        let mut n = delegate.node(SPACE, vec![], NodeKind::Proposal, nonce, "", at);
+        let bytes = canonical_cbor(&payload);
+        n.envelope.payload_digest = passband_proto::payload_digest(&bytes);
+        n.envelope.payload_len = u32::try_from(bytes.len()).unwrap();
+        n.envelope.signature = delegate.sign(&n.envelope);
+        n.payload = Some(bytes);
+        Frame::Node(n)
+    };
+    let mut log = FrameLog::new(SPACE);
+    log.frames = vec![
+        Frame::Record(SignedRecord::DelegationCert { cert }),
+        proposal(100, 1),
+        Frame::Record(SignedRecord::DelegationRevoke { revoke }),
+    ];
+    log.seqs = Some(vec![1, 2, 3]);
+    apply_log(&mut cache, &log).unwrap();
+    log.seqs = Some(vec![4]);
+    for at in [600, 200] {
+        log.frames = vec![proposal(at, 2)];
+        assert!(matches!(
+            apply_log(&mut cache, &log),
+            Err(CoreError::Unverified(_))
+        ));
+    }
+    log.frames = vec![Frame::Node(owner.node(
+        SPACE,
+        vec![],
+        NodeKind::Message,
+        3,
+        "not revoked",
+        600,
+    ))];
+    apply_log(&mut cache, &log).unwrap();
+}
+
+#[test]
+fn a_certified_stranger_cannot_edit_or_redact_another_authors_message() {
+    use passband_proto::{EditPayload, RedactPayload};
+    let mut cache = configured_space();
+    let owner = common::default_author();
+    let other = common::other();
+    common::install(&cache, &[&owner, &other]);
+    common::install_fixture_authority(&cache, std::slice::from_ref(&owner));
+    let root = owner.node(SPACE, vec![], NodeKind::Message, 1, "original", 100);
+    let target = node_id(&root.envelope);
+    apply_log(&mut cache, &single_frame_log(Frame::Node(root))).unwrap();
+    for (kind, body) in [
+        (
+            NodeKind::Edit,
+            NodePayload::Edit(EditPayload::Message(MessagePayload {
+                body: "edited".into(),
+                quotes: vec![],
+                cross_posts: vec![],
+                attachments: vec![],
+                emote_refs: vec![],
+            })),
+        ),
+        (
+            NodeKind::Redact,
+            NodePayload::Redact(RedactPayload { reason: None }),
+        ),
+    ] {
+        let change = |who: &common::Identity| {
+            single_frame_log(Frame::Node(who.annotation(
+                SPACE,
+                kind,
+                body.clone(),
+                if kind == NodeKind::Edit { 2 } else { 3 },
+                Some(target),
+                200,
+            )))
+        };
+        let before = cache.snapshot(SPACE).unwrap();
+        assert!(matches!(
+            apply_log(&mut cache, &change(&other)),
+            Err(CoreError::Unverified(_))
+        ));
+        assert_eq!(cache.snapshot(SPACE).unwrap(), before);
+        apply_log(&mut cache, &change(&owner)).expect("owner can annotate");
+    }
+}
+
+#[test]
+fn full_key_log_does_not_hide_earlier_stream_admission() {
+    let author = common::other();
+    let mut cache = cache();
+    let revoke = author.revoke_entry(author.device_seq, 500);
+    let mut entries = author.log.entries().to_vec();
+    entries.push(revoke.clone());
+    cache
+        .store_principal_key_log(&passband_proto::PrincipalKeyLog::new(entries).unwrap())
+        .unwrap();
+    let early = author.node(SPACE, vec![], NodeKind::Message, 1, "early", 100);
+    let mut log = FrameLog::new(SPACE);
+    log.frames = vec![
+        Frame::Node(early),
+        Frame::Record(SignedRecord::KeyLogEntry {
+            principal: author.principal,
+            entry: revoke,
+        }),
+    ];
+    log.seqs = Some(vec![5, 9]);
+    log.cursor = Some(StreamCursor { epoch: 3, seq: 9 });
+    apply_log(&mut cache, &log).expect("this snapshot supplies the matching revoke after the post");
+    assert_eq!(cache.linear_stream(SPACE).unwrap().len(), 1);
+}
+
+#[test]
+fn a_signature_over_a_mislabelled_payload_is_not_authority() {
+    let actor = common::default_author();
+    let mut cache = cache();
+    let mut node = actor.node(SPACE, vec![], NodeKind::Post, 1, "not a message", 100);
+    node.envelope.kind = NodeKind::Message;
+    node.envelope.signature = actor.sign(&node.envelope);
+    assert!(matches!(
+        apply_log(&mut cache, &single_frame_log(Frame::Node(node))),
+        Err(CoreError::Unverified(_))
+    ));
+    assert!(cache.linear_stream(SPACE).unwrap().is_empty());
 }

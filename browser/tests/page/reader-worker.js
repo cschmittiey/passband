@@ -98,7 +98,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         1,
         JSON.stringify(fixture.unlisted_records),
         JSON.stringify(fixture.keylogs),
-        JSON.stringify({ governance: [], records: [] }),
+        JSON.stringify(fixture.unlisted_authority),
       );
     }
 

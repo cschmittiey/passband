@@ -46,6 +46,9 @@ const OUTSIDE_CLOSURE: &str = "WITH RECURSIVE known(node_id) AS (
 /// One consistent read for a frontier diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontierSnapshot {
+    /// Authority and governance from the same repeatable read as the cursor.
+    pub records: Vec<(passband_proto::SignedRecord, i64)>,
+    pub governance: Vec<super::GovernanceChainNode>,
     pub cursor: StreamCursor,
     /// The requested leaves this Space has stored.
     pub known: BTreeSet<NodeId>,
@@ -267,8 +270,16 @@ impl HubStore {
         .bind(space.0.as_slice())
         .fetch_all(&mut *tx)
         .await?;
+        let records:Vec<(Vec<u8>,i64)>=sqlx::query_as("SELECT payload_cbor, seq FROM space_events WHERE space_id=$1 AND event_kind=$2 ORDER BY seq")
+            .bind(space.0.as_slice()).bind(EventKind::Record as i16).fetch_all(&mut *tx).await?;
+        let governance = Self::read_governance(&mut tx, space).await?;
         tx.commit().await?;
         Ok(FrontierSnapshot {
+            governance,
+            records: records
+                .into_iter()
+                .map(|(bytes, seq)| Ok((canonical_decode(&bytes)?, seq)))
+                .collect::<Result<_, StoreError>>()?,
             cursor: cursor_from_row(epoch, seq)?,
             known: known
                 .into_iter()

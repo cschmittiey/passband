@@ -113,6 +113,27 @@ impl FrameLog {
 /// [`CoreError::Unverified`] when a frame fails a check, or
 /// [`CoreError::Corrupt`] when the log cannot be applied as given.
 pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
+    cache.atomically(|cache| apply_prefetched(cache, log, None, &[]))
+}
+
+/// Called inside the same savepoint as cursor installation.
+pub(crate) fn apply_prefetched(
+    cache: &mut SpaceCache,
+    log: &FrameLog,
+    frontier: Option<&StreamCursor>,
+    logs: &[passband_crypto::PrincipalKeyLog],
+) -> Result<SyncOutcome, CoreError> {
+    let stream = frontier.or(log.cursor.as_ref());
+    if let Some(seqs) = &log.seqs
+        && (seqs.len() != log.frames.len()
+            || seqs.first() == Some(&0)
+            || seqs.windows(2).any(|w| w[0] >= w[1])
+            || seqs
+                .last()
+                .is_some_and(|n| stream.is_some_and(|c| *n > c.seq)))
+    {
+        return Err(CoreError::Unverified("invalid stream positions".into()));
+    }
     let mut outcome = SyncOutcome {
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
@@ -125,76 +146,45 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
     let mut verifier = match log.space {
         Some(space) => {
             let mut verifier = IntakeVerifier::load(cache, space)?;
+            for key_log in logs {
+                verifier.install_key_log(key_log)?;
+            }
             if !log.governance.is_empty() {
                 verifier.install_governance_chain(&log.governance)?;
             }
-            // Positions must line up with frames to be evidence at all. When
-            // they do, the pass is bound to the epoch the sender's cursor names
-            // (RFC 002 §2.5.4 scopes evidence per `(space, epoch)`): a delta
-            // batch carries the epoch in its cursor, and a frontier reply
-            // carries it in the reply's cursor. Without positions the pass
-            // takes the RFC's rule-1-only fallback, which is the honest answer
-            // for a cursorless archive or a legacy seq-less frontier.
-            let has_positions = log
-                .seqs
-                .as_ref()
-                .is_some_and(|seqs| seqs.len() == log.frames.len());
-            if has_positions {
-                if let Some(cursor) = &log.cursor {
-                    verifier.set_epoch(cursor.epoch);
-                } else {
-                    // A frontier round has no final cursor, but its positions
-                    // were minted by the Hub stream the plan named; if the cache
-                    // holds evidence for an epoch, keep it.
-                    let held = cache.admission_epoch(space)?;
-                    verifier.set_epoch(held);
-                }
+            if log.seqs.is_some() {
+                verifier.set_epoch(
+                    stream.map_or_else(|| verifier.epoch().unwrap_or_default(), |c| c.epoch),
+                );
             }
-            verifier.set_stream_evidence(has_positions);
+            verifier.set_stream_evidence(log.seqs.is_some());
+            if let Some(seqs) = &log.seqs {
+                verifier.index_revocations(&log.frames, seqs);
+            }
             verifier
         },
         None => IntakeVerifier::empty(SpaceId([0; 32])),
     };
     for (index, frame) in log.frames.iter().enumerate() {
         let seq = log.seq_of(index);
+        verifier.set_candidate(seq);
         match frame {
             Frame::Node(wire) => {
-                // Same rule as for naming ops below: `ingest_node` writes into
-                // whichever Space the envelope names, so a mis-routed node
-                // would otherwise land silently in another registered Space.
-                if let Some(space) = log.space
-                    && wire.envelope.space_id != space
+                if wire.envelope.target.is_some()
+                    || wire.envelope.kind == passband_proto::NodeKind::SystemEvent
                 {
-                    return Err(CoreError::Corrupt(
-                        "node belongs to another Space".to_owned(),
-                    ));
+                    verifier.refresh_homes(cache)?;
                 }
                 let verified = verifier.verify_node(wire, seq)?;
                 if wire.envelope.kind == passband_proto::NodeKind::Governance {
-                    // A governance node in the Space stream is either the anchor
-                    // consumed by the seed, or an in-Space successor. Its
-                    // authored time is recorded for approval checks; the head
-                    // advances only when the chain's approvals reach quorum,
-                    // which `advance_governance_chain` below decides.
-                    verifier.note_governance_time(
-                        passband_proto::node_id(&wire.envelope),
-                        wire.envelope.authored_at_ms,
-                    );
+                    continue;
                 }
-                // Remember the author before storage, so a following
-                // `CreateTopic` in this same batch can judge root authorship.
-                verifier.remember_author(
-                    passband_proto::node_id(&wire.envelope),
-                    wire.envelope.author,
-                );
                 count(cache.ingest_node(&verified)?, &mut outcome);
-                if let Some(topic) = cache.node_homes(if let Some(space) = log.space {
-                    space
-                } else {
-                    wire.envelope.space_id
-                })?.get(&passband_proto::node_id(&wire.envelope)).copied()
-                {
-                    verifier.remember_home(passband_proto::node_id(&wire.envelope), topic);
+                if wire.envelope.target.is_none() {
+                    verifier.remember_author(
+                        passband_proto::node_id(&wire.envelope),
+                        wire.envelope.author,
+                    );
                 }
             },
             Frame::NamingOp(op) => {
@@ -301,7 +291,9 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
     for (index, frame) in frames.iter().enumerate() {
         match frame {
             Frame::Node(WireNode { envelope, .. }) => {
-                headers.push((passband_proto::node_id(envelope), envelope.parents.clone()))
+                let mut dependencies = envelope.parents.clone();
+                dependencies.extend(envelope.target);
+                headers.push((passband_proto::node_id(envelope), dependencies))
             },
             Frame::NamingOp(_) => ops.push(index),
             _ => rest.push(frame.clone()),
@@ -375,7 +367,16 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
             // that still carries its body. The body must win, or the batch's
             // stored bytes would depend on frame order (REQ-SYN-02).
             let keep_new = match by_id.get(&id) {
-                Some(Frame::Node(held)) => wire.payload.is_some() && held.payload.is_none(),
+                Some(Frame::Node(held)) => {
+                    if held.envelope != wire.envelope
+                        || (held.payload.is_some()
+                            && wire.payload.is_some()
+                            && held.payload != wire.payload)
+                    {
+                        return Err(CoreError::Unverified("conflicting duplicate node".into()));
+                    }
+                    wire.payload.is_some() && held.payload.is_none()
+                },
                 _ => true,
             };
             if keep_new {

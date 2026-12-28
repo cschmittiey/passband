@@ -42,7 +42,7 @@ use crate::transport::{
     FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
     TransportError, frontier_frames_with_seqs,
 };
-use crate::{Ingest, IntakeVerifier, SpaceCache, SpaceConfig, Verified};
+use crate::{Ingest, SpaceCache, SpaceConfig, Verified};
 
 /// How a restored-topic request ended (`Core::restore_topic`).
 ///
@@ -1326,9 +1326,9 @@ impl Core {
                     seqs: Some((from.seq + 1..=current.seq).collect()),
                     governance: Vec::new(),
                 };
-                self.prefetch_key_logs(transport, &log)?;
+                let logs = Self::prefetch_key_logs(transport, &log)?;
                 let outcome = self.cache.atomically(|cache| {
-                    let outcome = apply_log(cache, &log)?;
+                    let outcome = crate::sync::apply_prefetched(cache, &log, None, &logs)?;
                     cache.set_cursor(space, current.clone())?;
                     Ok(outcome)
                 })?;
@@ -1390,7 +1390,13 @@ impl Core {
                     } else {
                         FrameLog {
                             space: Some(space),
-                            frames: causal_order(&self.cache, &frames)?,
+                            frames: reply
+                                .records
+                                .iter()
+                                .cloned()
+                                .map(passband_proto::Frame::Record)
+                                .chain(causal_order(&self.cache, &frames[reply.records.len()..])?)
+                                .collect(),
                             cursor: None,
                             seqs: None,
                             governance: reply.governance.clone(),
@@ -1402,9 +1408,10 @@ impl Core {
                     // stream mentions — including refreshing a known principal
                     // whose log has since been extended (a device rotation
                     // changes which device a later frame was signed by).
-                    self.prefetch_key_logs(transport, &log)?;
+                    let logs = Self::prefetch_key_logs(transport, &log)?;
                     let applied = self.cache.atomically(|cache| {
-                        let applied = apply_log(cache, &log)?;
+                        let applied =
+                            crate::sync::apply_prefetched(cache, &log, Some(&cursor), &logs)?;
                         if !reply.merge_anchors.is_empty() {
                             cache.record_merge_anchors(space, &reply.merge_anchors)?;
                         }
@@ -1427,9 +1434,9 @@ impl Core {
                     // temporary gap permanently. Only `duplicates` (rows
                     // already mirrored) means the reply taught us nothing.
                     let progress = applied.nodes + applied.naming_ops + applied.skipped_ops;
-                    let shrunk = applied.duplicates;
+
                     merge_outcome(&mut outcome, applied);
-                    if progress == 0 && shrunk > 0 {
+                    if progress == 0 {
                         break;
                     }
                     if rounds >= MAX_FRONTIER_ROUNDS {
@@ -1483,70 +1490,42 @@ impl Core {
     /// [`CoreError::Transport`] when the request failed, and the key-log
     /// verification error when a fetched log does not replay.
     fn prefetch_key_logs(
-        &mut self,
         transport: &dyn HubTransport,
         log: &FrameLog,
-    ) -> Result<(), CoreError> {
-        let Some(space) = log.space else {
-            return Ok(());
-        };
-        let mut wanted: BTreeSet<PrincipalId> = BTreeSet::new();
+    ) -> Result<Vec<passband_proto::PrincipalKeyLog>, CoreError> {
+        use passband_proto::{Frame, SignedRecord};
+        let mut wanted = BTreeSet::new();
+        for entry in &log.governance {
+            wanted.insert(entry.wire.envelope.author);
+            wanted.extend(entry.approvals.iter().map(|approval| approval.steward));
+        }
         for frame in &log.frames {
             match frame {
-                passband_proto::Frame::Node(wire) => {
+                Frame::Node(wire) => {
                     wanted.insert(wire.envelope.author);
                 },
-                passband_proto::Frame::NamingOp(op) => {
+                Frame::NamingOp(op) => {
                     wanted.insert(op.actor);
                 },
-                passband_proto::Frame::Record(record) => {
+                Frame::Record(record) => {
                     wanted.insert(record.signer());
+                    if let SignedRecord::OperatorAttestation { attestation } = record {
+                        wanted.insert(attestation.agent);
+                    }
                 },
                 _ => {},
             }
         }
-        if wanted.is_empty() && log.governance.is_empty() {
-            return Ok(());
-        }
-        let held: BTreeMap<PrincipalId, Vec<passband_proto::KeyLogEntry>> = self
-            .cache
-            .stored_key_logs()?
-            .into_iter()
-            .collect();
-        let mut to_install = Vec::new();
+        let mut logs = Vec::new();
         for principal in wanted {
-            let Some(key_log) = transport.author_key_log(principal)? else {
-                continue;
-            };
-            // Skip a log the cache already holds unchanged: replaying an
-            // identical chain is pure cost (and each replay re-verifies the
-            // hybrid key-log signatures).
-            let unchanged = held.get(&principal).is_some_and(|existing| {
-                existing.len() == key_log.entries().len()
-                    && existing
-                        .iter()
-                        .zip(key_log.entries())
-                        .all(|(a, b)| a.entry_digest() == b.entry_digest())
-            });
-            if !unchanged {
-                to_install.push(key_log);
+            if let Some(log) = transport.author_key_log(principal)? {
+                if log.principal_id() != principal {
+                    return Err(protocol("wrong principal in fetched key log"));
+                }
+                logs.push(log);
             }
         }
-        if to_install.is_empty() && log.governance.is_empty() {
-            return Ok(());
-        }
-        let mut verifier = IntakeVerifier::load(&self.cache, space)?;
-        for key_log in to_install {
-            verifier.install_key_log(&key_log)?;
-        }
-        // The governance chain rides with a frontier reply so a cold client can
-        // certify the stewards who root its grant book (RFC 002 §4). A chain
-        // that does not verify is refused before anything is applied.
-        if !log.governance.is_empty() {
-            verifier.install_governance_chain(&log.governance)?;
-        }
-        verifier.commit(&self.cache)?;
-        Ok(())
+        Ok(logs)
     }
 
     /// Applies a recorded frame log (an archive, a test capture, a peer's
@@ -1569,22 +1548,19 @@ impl Core {
         if self.cache.visibility(space)?.is_none() {
             return Err(CoreError::UnknownSpace(space));
         }
-        // Parents before children and nodes before the ops that name them:
-        // an archive's frame order is whatever the exporter wrote, and this is
-        // the same ordering the frontier path applies.
-        //
-        // `causal_order` re-orders frames, so a log that carried stream
-        // positions no longer knows which `seq` belongs to which frame. Drop
-        // them rather than pair a position with the wrong frame: an archive
-        // replayed out of stream order has no evidence to offer (#191).
-        let frames = causal_order(&self.cache, &log.frames)?;
-        let reordered = frames != log.frames;
-        let log = FrameLog {
-            frames,
-            seqs: if reordered { None } else { log.seqs.clone() },
-            ..log.clone()
-        };        self.cache.atomically(|cache| {
-            let outcome = apply_log(cache, &log)?;            if let Some(cursor) = &log.cursor {
+        // Stream positions and authority transitions are ordering barriers.
+        let mut log = log.clone();
+        if log.seqs.is_none()
+            && !log
+                .frames
+                .iter()
+                .any(|f| matches!(f, passband_proto::Frame::Record(_)))
+        {
+            log.frames = causal_order(&self.cache, &log.frames)?;
+        }
+        self.cache.atomically(|cache| {
+            let outcome = apply_log(cache, &log)?;
+            if let Some(cursor) = &log.cursor {
                 cache.set_cursor(space, cursor.clone())?;
             }
             Ok(outcome)

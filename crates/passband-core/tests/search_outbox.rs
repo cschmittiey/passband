@@ -68,11 +68,18 @@ fn public_bodies_are_searchable_and_e2ee_bodies_are_not() {
 
 #[test]
 fn a_non_text_payload_is_stored_but_not_indexed() {
-    // Media references and opaque blobs must not be shredded into tokens.
-    let mut cache = cache_with(SpaceVisibility::PublicSigned);
+    // Ciphertext is opaque. The same bytes cannot be a public Message.
+    let mut cache = cache_with(SpaceVisibility::E2eePrivate);
     let identity = common::default_author();
     let wire = identity.raw_message(SPACE, vec![0xde, 0xad, 0xbe, 0xef], 1, 1_000);
+    let mut public = cache_with(SpaceVisibility::PublicSigned);
+    assert!(matches!(
+        common::ingest(&mut public, &wire),
+        Err(passband_core::CoreError::Unverified(_))
+    ));
+    assert!(public.linear_stream(SPACE).unwrap().is_empty());
     common::ingest(&mut cache, &wire).expect("ingest");
+    assert_eq!(cache.linear_stream(SPACE).unwrap().len(), 1);
     assert!(
         cache.search(SPACE, "dead", 10).expect("search").is_empty(),
         "binary payloads must not be indexed as text"

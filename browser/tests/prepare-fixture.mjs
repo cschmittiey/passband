@@ -102,15 +102,15 @@ function main() {
     }
     return { wire: fs.readFileSync(path.join(dir, 'governance.cbor')).toString('hex'), approvals };
   };
-  const grantsDir = path.join(tier1Dir, 'policy_grants');
-  const grantCount = parseInt(fs.readFileSync(path.join(grantsDir, 'count'), 'utf8').trim(), 10);
-  const grantRecords = [];
-  for (let i = 0; i < grantCount; i++) {
-    grantRecords.push(fs.readFileSync(path.join(grantsDir, `record-${String(i).padStart(2, '0')}.cbor`)).toString('hex'));
-  }
+  const readGrants = (name) => {
+    const dir = path.join(tier1Dir, name);
+    const count = Number(fs.readFileSync(path.join(dir, 'count'), 'utf8'));
+    return Array.from({ length: count }, (_, i) =>
+      fs.readFileSync(path.join(dir, `record-${String(i).padStart(2, '0')}.cbor`)).toString('hex'));
+  };
   const authority = {
     governance: [readPolicyDir('policy_genesis'), readPolicyDir('policy_signed')],
-    records: grantRecords,
+    records: readGrants('policy_grants'),
   };
 
   const doc = {
@@ -119,6 +119,10 @@ function main() {
     authority,
     records,
     unlisted_records: unlistedRecords,
+    unlisted_authority: {
+      governance: [readPolicyDir('unlisted_genesis')],
+      records: readGrants('unlisted_grants'),
+    },
     points: {
       posts: order.length,
       merge: mergeId,

@@ -53,11 +53,11 @@ pub mod wire;
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!("passband_core");
 
+pub use authority::{GovernanceChainEntry, GovernanceState, Grants, Keyset};
 pub use engine::{
     Ack, AppliedNaming, ApplyExpectation, Core, Draft, EntryStatus, Environment, FlushReport,
     NodeSigner, RestoreOutcome, SpaceSync, SyncPath, SyncResult, SystemEnvironment, TimelineEntry,
 };
-pub use authority::{GovernanceChainEntry, GovernanceState, Grants, Keyset};
 pub use error::CoreError;
 pub use intake::{Admission, IntakeVerifier, Verified};
 pub use outbox::PendingWrite;
@@ -361,12 +361,12 @@ impl SpaceCache {
         Ok(())
     }
 
-    /// Replaces one principal's stored key-log entries with `entries`, the
+    /// Extends one principal's stored key log to match `entries`, the
     /// signed chain a verifier just accepted (#191).
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
-    pub fn store_key_log(
+    pub(crate) fn store_key_log(
         &self,
         principal: passband_proto::PrincipalId,
         entries: &[passband_proto::KeyLogEntry],
@@ -375,14 +375,23 @@ impl SpaceCache {
         // `SpaceCache::atomically`, where `BEGIN` is illegal.
         self.conn.execute_batch("SAVEPOINT passband_key_log")?;
         let result = (|| -> Result<(), CoreError> {
-            self.conn.execute(
-                "DELETE FROM key_log_entries WHERE principal = ?1",
-                params![principal.0.as_slice()],
+            let mut previous = self.conn.prepare(
+                "SELECT body FROM key_log_entries WHERE principal = ?1 ORDER BY log_seq",
             )?;
+            let held = previous.query_map(params![principal.0.as_slice()], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+            let mut next = entries.iter();
+            for row in held {
+                let existing = row?;
+                if next.next().map(passband_proto::canonical_cbor).as_ref() != Some(&existing) {
+                    return Err(CoreError::Unverified("key log fork or rollback".into()));
+                }
+            }
             let mut insert = self.conn.prepare(
                 "INSERT INTO key_log_entries (principal, log_seq, body) VALUES (?1, ?2, ?3)",
             )?;
-            for entry in entries {
+            for entry in next {
                 insert.execute(params![
                     principal.0.as_slice(),
                     i64::try_from(entry.log_seq).unwrap_or(i64::MAX),
@@ -438,7 +447,8 @@ impl SpaceCache {
         Ok(out)
     }
 
-    /// Stores one principal's key log as a whole, replacing what was held.
+    /// Verifies a principal's full key log and appends only new entries.
+    /// Forks and rollbacks return [`CoreError::Unverified`] without changing the log.
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
@@ -446,6 +456,11 @@ impl SpaceCache {
         &self,
         log: &passband_proto::PrincipalKeyLog,
     ) -> Result<(), CoreError> {
+        let state = passband_crypto::replay_key_log_entries(log.entries())
+            .map_err(|e| CoreError::Unverified(format!("invalid key log: {e}")))?;
+        if state.principal_id() != log.principal_id() {
+            return Err(CoreError::Unverified("key log identity mismatch".into()));
+        }
         self.store_key_log(log.principal_id(), log.entries())
     }
 
@@ -462,48 +477,24 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn stored_admission(&self, space: SpaceId) -> Result<crate::intake::Admission, CoreError> {
-        let epoch: Option<i64> = self.conn.query_row(
-            "SELECT MAX(epoch) FROM (
-                 SELECT epoch FROM admission_evidence WHERE space_id = ?1
-                 UNION ALL
-                 SELECT epoch FROM revocation_evidence WHERE space_id = ?1
-                 UNION ALL
-                 SELECT epoch FROM stream_epoch WHERE space_id = ?1
-             )",
-            params![space.0.as_slice()],
-            |row| row.get(0),
-        )?;
-        let epoch = u64::try_from(epoch.unwrap_or(0)).unwrap_or(0);
+        let epoch = self.admission_epoch(space)?;
+        let key = i64::from_ne_bytes(epoch.to_ne_bytes());
         let mut admitted = BTreeMap::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT principal, device_seq, authored_at_ms, seq FROM admission_evidence
-             WHERE space_id = ?1 AND epoch = ?2",
-        )?;
-        let rows = stmt.query_map(params![space.0.as_slice(), i64::try_from(epoch).unwrap_or(i64::MAX)], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (principal, device_seq, at_ms, seq) = row?;
-            admitted.insert(
-                (
-                    passband_proto::PrincipalId(id_of(&principal)?.0),
-                    u32::try_from(device_seq).unwrap_or(0),
-                    at_ms,
-                ),
-                seq as u64,
-            );
+        let mut stmt = self
+            .conn
+            .prepare("SELECT object_id,seq FROM admitted_objects WHERE space_id=?1 AND epoch=?2")?;
+        for row in stmt.query_map(params![space.0.as_slice(), key], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (id, seq) = row?;
+            admitted.insert(id_of(&id)?.0, seq as u64);
         }
         let mut revoked = BTreeMap::new();
         let mut stmt = self.conn.prepare(
-            "SELECT principal, device_seq, seq FROM revocation_evidence
+            "SELECT principal, device_seq, seq FROM stream_revocations
              WHERE space_id = ?1 AND epoch = ?2",
         )?;
-        let rows = stmt.query_map(params![space.0.as_slice(), i64::try_from(epoch).unwrap_or(i64::MAX)], |row| {
+        let rows = stmt.query_map(params![space.0.as_slice(), key], |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, i64>(1)?,
@@ -520,7 +511,9 @@ impl SpaceCache {
                 seq as u64,
             );
         }
-        Ok(crate::intake::Admission::from_rows(space, epoch, admitted, revoked))
+        Ok(crate::intake::Admission::from_rows(
+            space, epoch, admitted, revoked,
+        ))
     }
 
     /// The epoch the stored admission evidence belongs to (0 when none is
@@ -529,10 +522,15 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed read.
     pub fn admission_epoch(&self, space: SpaceId) -> Result<u64, CoreError> {
-        Ok(self
-            .stored_admission(space)?
-            .scope()
-            .map_or(0, |scope| scope.epoch))
+        let key: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT epoch FROM stream_epoch WHERE space_id=?1",
+                params![space.0.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(key.map_or(0, |i| u64::from_ne_bytes(i.to_ne_bytes())))
     }
 
     /// Writes an admission view's evidence for `space` in the view's own
@@ -542,7 +540,7 @@ impl SpaceCache {
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write, or
     /// [`CoreError::Unverified`] when the view names another Space.
-    pub fn store_admission(
+    pub(crate) fn store_admission(
         &self,
         space: SpaceId,
         admission: &crate::intake::Admission,
@@ -555,30 +553,27 @@ impl SpaceCache {
                 "admission evidence belongs to another Space".to_owned(),
             ));
         }
-        let epoch = i64::try_from(scope.epoch).unwrap_or(i64::MAX);
+        let epoch = i64::from_ne_bytes(scope.epoch.to_ne_bytes());
         self.conn.execute_batch("SAVEPOINT passband_admission")?;
         let result = (|| -> Result<(), CoreError> {
             {
                 let mut insert = self.conn.prepare(
-                    "INSERT INTO admission_evidence (space_id, epoch, principal, device_seq, authored_at_ms, seq)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(space_id, epoch, principal, device_seq, authored_at_ms)
-                     DO UPDATE SET seq = MIN(seq, excluded.seq)",
+                    "INSERT INTO admitted_objects(space_id,epoch,object_id,seq) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(space_id,epoch,object_id) DO UPDATE SET seq=MIN(seq,excluded.seq)",
                 )?;
-                for (principal, device_seq, at_ms, seq) in admission.admitted_rows() {
+                for (id, seq) in admission.admitted_rows() {
                     insert.execute(params![
                         space.0.as_slice(),
                         epoch,
-                        principal.0.as_slice(),
-                        i64::from(device_seq),
-                        at_ms,
-                        i64::try_from(seq).unwrap_or(i64::MAX),
+                        id.as_slice(),
+                        i64::try_from(*seq)
+                            .map_err(|_| CoreError::Corrupt("invalid stream position".into()))?
                     ])?;
                 }
             }
             {
                 let mut insert = self.conn.prepare(
-                    "INSERT INTO revocation_evidence (space_id, epoch, principal, device_seq, seq)
+                    "INSERT INTO stream_revocations (space_id, epoch, principal, device_seq, seq)
                      VALUES (?1, ?2, ?3, ?4, ?5)
                      ON CONFLICT(space_id, epoch, principal, device_seq)
                      DO UPDATE SET seq = MIN(seq, excluded.seq)",
@@ -598,7 +593,7 @@ impl SpaceCache {
                 // its own scope.
                 self.conn.execute(
                     "INSERT INTO stream_epoch (space_id, epoch) VALUES (?1, ?2)
-                     ON CONFLICT(space_id) DO UPDATE SET epoch = MAX(epoch, excluded.epoch)",
+                     ON CONFLICT(space_id) DO UPDATE SET epoch = excluded.epoch",
                     params![space.0.as_slice(), epoch],
                 )?;
             }
@@ -634,9 +629,9 @@ impl SpaceCache {
         space: SpaceId,
     ) -> Result<BTreeMap<NodeId, passband_proto::PrincipalId>, CoreError> {
         let mut out = BTreeMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT node_id, author_id FROM nodes WHERE space_id = ?1")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT node_id, author_id FROM nodes WHERE space_id = ?1 AND target_id IS NULL",
+        )?;
         let rows = stmt.query_map(params![space.0.as_slice()], |row| {
             Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
@@ -656,7 +651,10 @@ impl SpaceCache {
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
-    pub fn stored_governance(&self, space: SpaceId) -> Result<crate::authority::GovernanceState, CoreError> {
+    pub fn stored_governance(
+        &self,
+        space: SpaceId,
+    ) -> Result<crate::authority::GovernanceState, CoreError> {
         use std::collections::BTreeMap;
         let mut state = crate::authority::GovernanceState::default();
         let mut stmt = self.conn.prepare(
@@ -684,7 +682,8 @@ impl SpaceCache {
                 state.pending.insert(node, wire);
             }
         }
-        let mut approvals: BTreeMap<NodeId, Vec<passband_proto::GovernanceApproval>> = BTreeMap::new();
+        let mut approvals: BTreeMap<NodeId, Vec<passband_proto::GovernanceApproval>> =
+            BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT governance_node, body FROM governance_approvals WHERE space_id = ?1",
         )?;
@@ -695,15 +694,11 @@ impl SpaceCache {
             let (node, body) = row?;
             let approval: passband_proto::GovernanceApproval =
                 passband_proto::canonical_decode(&body)?;
-            approvals
-                .entry(id_of(&node)?)
-                .or_default()
-                .push(approval);
+            approvals.entry(id_of(&node)?).or_default().push(approval);
         }
         state.approvals = approvals;
-        chain_entries.sort_by_key(|(index, wire)| {
-            (*index, passband_proto::node_id(&wire.envelope))
-        });
+        chain_entries
+            .sort_by_key(|(index, wire)| (*index, passband_proto::node_id(&wire.envelope)));
         for (_, wire) in chain_entries {
             let id = passband_proto::node_id(&wire.envelope);
             let entry_approvals = state.approvals.get(&id).cloned().unwrap_or_default();
@@ -720,7 +715,7 @@ impl SpaceCache {
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
-    pub fn store_governance(
+    pub(crate) fn store_governance(
         &self,
         space: SpaceId,
         governance: &crate::authority::GovernanceState,
@@ -792,8 +787,9 @@ impl SpaceCache {
         match result {
             Ok(()) => self.conn.execute_batch("RELEASE passband_governance")?,
             Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO passband_governance; RELEASE passband_governance")?;
+                self.conn.execute_batch(
+                    "ROLLBACK TO passband_governance; RELEASE passband_governance",
+                )?;
                 return Err(error);
             },
         }
@@ -825,7 +821,7 @@ impl SpaceCache {
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
-    pub fn store_grants(
+    pub(crate) fn store_grants(
         &self,
         space: SpaceId,
         grants: &crate::authority::Grants,
@@ -836,9 +832,9 @@ impl SpaceCache {
                 "DELETE FROM grants WHERE space_id = ?1",
                 params![space.0.as_slice()],
             )?;
-            let mut insert = self
-                .conn
-                .prepare("INSERT INTO grants (space_id, subject, scope_key, body) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut insert = self.conn.prepare(
+                "INSERT INTO grants (space_id, subject, scope_key, body) VALUES (?1, ?2, ?3, ?4)",
+            )?;
             for grant in grants.active_grants() {
                 let scope_key = match grant.scope {
                     passband_proto::CapabilityScope::Space { .. } => "space".to_owned(),
@@ -897,7 +893,7 @@ impl SpaceCache {
     ///
     /// # Errors
     /// Returns [`CoreError::Sqlite`] on a failed write.
-    pub fn store_delegations(
+    pub(crate) fn store_delegations(
         &self,
         space: SpaceId,
         delegations: &crate::authority::Delegations,
@@ -943,8 +939,9 @@ impl SpaceCache {
         match result {
             Ok(()) => self.conn.execute_batch("RELEASE passband_delegations")?,
             Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO passband_delegations; RELEASE passband_delegations")?;
+                self.conn.execute_batch(
+                    "ROLLBACK TO passband_delegations; RELEASE passband_delegations",
+                )?;
                 return Err(error);
             },
         }
@@ -2123,25 +2120,16 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             PRIMARY KEY (principal, log_seq)
         );
 
-        -- Stream admission evidence for RFC 002 §2.5.4 rule 2: the earliest
-        -- `seq` that admitted a signer at its own timestamp, and the earliest
-        -- `seq` that carried a revocation for it. Scoped per Space because one
-        -- client mirrors several.
-        CREATE TABLE IF NOT EXISTS admission_evidence (
-            space_id       BLOB    NOT NULL REFERENCES spaces (space_id),
-            principal      BLOB    NOT NULL CHECK (length(principal) = 32),
-            device_seq     INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
-            authored_at_ms INTEGER NOT NULL,
-            seq            INTEGER NOT NULL,
-            PRIMARY KEY (space_id, principal, device_seq, authored_at_ms)
+        -- Never promote legacy unscoped positions to a known stream.
+        CREATE TABLE IF NOT EXISTS admitted_objects (
+            space_id BLOB NOT NULL REFERENCES spaces (space_id),
+            epoch INTEGER NOT NULL, object_id BLOB NOT NULL CHECK(length(object_id)=32),
+            seq INTEGER NOT NULL, PRIMARY KEY(space_id, epoch, object_id)
         );
-
-        CREATE TABLE IF NOT EXISTS revocation_evidence (
-            space_id   BLOB    NOT NULL REFERENCES spaces (space_id),
-            principal  BLOB    NOT NULL CHECK (length(principal) = 32),
-            device_seq INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
-            seq        INTEGER NOT NULL,
-            PRIMARY KEY (space_id, principal, device_seq)
+        CREATE TABLE IF NOT EXISTS stream_revocations (
+            space_id BLOB NOT NULL REFERENCES spaces (space_id), epoch INTEGER NOT NULL,
+            principal BLOB NOT NULL CHECK(length(principal)=32), device_seq INTEGER NOT NULL,
+            seq INTEGER NOT NULL, PRIMARY KEY(space_id, epoch, principal, device_seq)
         );
 
         -- The stream epoch the admission evidence belongs to (RFC 002 §2.5.4
@@ -2232,64 +2220,6 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
     if !has_anchor {
         conn.execute_batch(
             "ALTER TABLE nodes ADD COLUMN merge_anchor BLOB CHECK (merge_anchor IS NULL OR length(merge_anchor) = 32);",
-        )?;
-    }
-    // #191 review round 1: admission evidence is scoped to `(space, epoch)`
-    // (RFC 002 §2.5.4). A cache written before that column existed keeps its
-    // rows under epoch 0, which is what an unstamped first stream was.
-    let has_admission_epoch: bool = conn
-        .prepare("SELECT 1 FROM pragma_table_info('admission_evidence') WHERE name = 'epoch'")?
-        .exists([])?;
-    if !has_admission_epoch {
-        conn.execute_batch(
-            "ALTER TABLE admission_evidence ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
-             ALTER TABLE revocation_evidence ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;",
-        )?;
-    }
-    // A pre-epoch cache's primary keys did not include `epoch`. SQLite cannot
-    // alter a primary key in place, so rebuild both tables once with the
-    // scoped key, keeping every row.
-    let scoped: bool = conn
-        .query_row(
-            "SELECT instr(sql, 'epoch, principal') > 0 FROM sqlite_master
-             WHERE type = 'table' AND name = 'admission_evidence'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
-    if !scoped {
-        conn.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             BEGIN;
-             CREATE TABLE admission_evidence_scoped (
-                 space_id       BLOB    NOT NULL REFERENCES spaces (space_id),
-                 epoch          INTEGER NOT NULL,
-                 principal      BLOB    NOT NULL CHECK (length(principal) = 32),
-                 device_seq     INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
-                 authored_at_ms INTEGER NOT NULL,
-                 seq            INTEGER NOT NULL,
-                 PRIMARY KEY (space_id, epoch, principal, device_seq, authored_at_ms)
-             );
-             INSERT INTO admission_evidence_scoped
-                 SELECT space_id, epoch, principal, device_seq, authored_at_ms, seq
-                 FROM admission_evidence;
-             DROP TABLE admission_evidence;
-             ALTER TABLE admission_evidence_scoped RENAME TO admission_evidence;
-             CREATE TABLE revocation_evidence_scoped (
-                 space_id   BLOB    NOT NULL REFERENCES spaces (space_id),
-                 epoch      INTEGER NOT NULL,
-                 principal  BLOB    NOT NULL CHECK (length(principal) = 32),
-                 device_seq INTEGER NOT NULL CHECK (device_seq BETWEEN 0 AND 4294967295),
-                 seq        INTEGER NOT NULL,
-                 PRIMARY KEY (space_id, epoch, principal, device_seq)
-             );
-             INSERT INTO revocation_evidence_scoped
-                 SELECT space_id, epoch, principal, device_seq, seq
-                 FROM revocation_evidence;
-             DROP TABLE revocation_evidence;
-             ALTER TABLE revocation_evidence_scoped RENAME TO revocation_evidence;
-             COMMIT;
-             PRAGMA foreign_keys = ON;",
         )?;
     }
     // A cache that briefly carried the retracted `node_watermark` column keeps

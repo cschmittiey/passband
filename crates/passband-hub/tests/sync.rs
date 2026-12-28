@@ -40,7 +40,6 @@ fn sync_steward() -> common::seed::Identity {
     common::seed::Identity::new(0x99)
 }
 
-
 /// An authorship index with nothing in it, for admissions that do not need the
 /// `Edit`/`Redact` rule. A `const` rather than a temporary, because
 /// `GrantAdmission` borrows it for the whole write.
@@ -2126,7 +2125,12 @@ async fn seed_capability_grant(
     grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
     grant.signature = common::sign(&steward.device, &grant);
     store
-        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant: grant.clone() })
+        .append_record(
+            SPACE,
+            &SignedRecord::CapabilityGrant {
+                grant: grant.clone(),
+            },
+        )
         .await
         .unwrap();
     grant
@@ -2317,6 +2321,38 @@ impl passband_core::Environment for FixedEnv {
 /// (applied) and sequences all three.  A real `passband-core` client syncing
 /// that stream must reach the Hub's state (G = `g2`) with nothing waiting, so a
 /// later local rename is accepted instead of refused `Stale` by the barrier.
+#[sqlx::test(migrations = false)]
+async fn cold_frontier_carries_stewards_and_grants_before_content(pool: PgPool) {
+    use passband_hub::sync::FrontierFrame;
+    let member = common::seed::Identity::new(11);
+    let store = store_with_key_log(&pool, SPACE, &member).await;
+    let root = member.message(SPACE, 0, vec![], "cold root");
+    post_certified_root(&store, SPACE, &member, &root, topic(1), "general").await;
+    let reply = frontier_diff(
+        &store,
+        SPACE,
+        &FrontierExchange {
+            client_leaves: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.governance,
+        store.governance_chain(SPACE).await.unwrap()
+    );
+    assert!(!reply.governance.is_empty());
+    assert!(
+        matches!(reply.stream.as_slice(),[FrontierFrame::Record{record,..},FrontierFrame::Node{..},FrontierFrame::Naming{..}] if matches!(record.as_ref(),SignedRecord::CapabilityGrant{grant} if grant.subject==member.id()))
+    );
+    assert!(
+        reply
+            .stream
+            .windows(2)
+            .all(|pair| pair[0].seq() < pair[1].seq())
+    );
+}
+
 #[sqlx::test(migrations = false)]
 async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: PgPool) {
     // Verified intake (#191): the client checks every frame's author device, so

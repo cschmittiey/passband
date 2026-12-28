@@ -182,7 +182,11 @@ pub fn install_identities(core: &Core) {
         &node_id(&node).0,
     ));
     let genesis_id = node_id(&node);
-    assert_eq!(genesis_id.0, SPACE.0, "fixture genesis derives SPACE, got {:?}", genesis_id);
+    assert_eq!(
+        genesis_id.0, SPACE.0,
+        "fixture genesis derives SPACE, got {:?}",
+        genesis_id
+    );
     let wire = passband_proto::wire_node(node, &NodePayload::Governance(payload))
         .expect("valid governance node");
     let mut approval = passband_proto::GovernanceApproval {

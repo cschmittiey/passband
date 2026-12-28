@@ -58,8 +58,6 @@ pub const DEVICE_SEQ: u32 = 1;
 pub const SECOND_DEVICE_SEQ: u32 = 2;
 /// The device issued **mid-fixture** to the rotating principal.
 pub const THIRD_DEVICE_SEQ: u32 = 3;
-/// The unlisted Space, reusing the public Space's slugs and one node body.
-pub const UNLISTED_SPACE: SpaceId = SpaceId([0xA2; 32]);
 /// The E2EE Space: ciphertext only, never a plaintext DAG.
 pub const E2EE_SPACE: SpaceId = SpaceId([0xA3; 32]);
 
@@ -565,9 +563,10 @@ pub struct Tier1Fixture {
     pub extra_label: FixtureLabel,
     /// The naming ops that open the three topics.
     pub naming: Vec<SignedNamingOp>,
-    /// The capability grants the steward issued to the three topic authors
-    /// (#191 review round 1).
+    /// Post for every author; NameTopic only for the three topic creators.
     pub grants: Vec<SignedRecord>,
+    pub unlisted_grants: Vec<SignedRecord>,
+    pub unlisted_genesis: (WireNode, Vec<SignedRecord>),
 }
 
 impl Tier1Fixture {
@@ -635,7 +634,11 @@ impl Tier1Fixture {
         // is the tree the RFC describes.
         for (space, name, nodes) in [
             (self.space, "space_public", &self.posts),
-            (UNLISTED_SPACE, "space_unlisted", &self.unlisted),
+            (
+                self.unlisted[0].envelope.space_id,
+                "space_unlisted",
+                &self.unlisted,
+            ),
         ] {
             put(
                 format!("{name}/space_id.hex"),
@@ -724,6 +727,7 @@ impl Tier1Fixture {
         // chain is not present is a head whose authority is merely asserted.
         for (prefix, (node, records)) in [
             ("policy_genesis", &self.policy_genesis),
+            ("unlisted_genesis", &self.unlisted_genesis),
             ("policy_signed", &self.policy_signed),
         ] {
             put(
@@ -749,15 +753,20 @@ impl Tier1Fixture {
             "policy_unsigned/approvals".to_owned(),
             self.policy_unsigned.1.len().to_string().into_bytes(),
         );
-        put(
-            "policy_grants/count".to_owned(),
-            self.grants.len().to_string().into_bytes(),
-        );
-        for (index, record) in self.grants.iter().enumerate() {
+        for (prefix, grants) in [
+            ("policy_grants", &self.grants),
+            ("unlisted_grants", &self.unlisted_grants),
+        ] {
             put(
-                format!("policy_grants/record-{index:02}.cbor"),
-                passband_proto::canonical_cbor(record),
+                format!("{prefix}/count"),
+                grants.len().to_string().into_bytes(),
             );
+            for (index, record) in grants.iter().enumerate() {
+                put(
+                    format!("{prefix}/record-{index:02}.cbor"),
+                    passband_proto::canonical_cbor(record),
+                );
+            }
         }
         // The pointers the tests would otherwise have to search for, recorded as
         // the file names they are: this is what makes the artifact self-describing
@@ -862,7 +871,8 @@ pub fn build() -> Tier1Fixture {
     // The governance chain first: its genesis anchor's `NodeId` *is* the public
     // Space's identity (RFC 002 §4, REQ-CRY-12), so the Space cannot be named
     // before its genesis exists.
-    let built_policy = build_policy(&authors[0]);
+    let built_policy = build_policy(&authors[0], SpaceVisibility::PublicSigned);
+    let unlisted_policy = build_policy(&authors[0], SpaceVisibility::UnlistedAuthGated);
     let space = built_policy.space;
     let policy_genesis = (built_policy.genesis, built_policy.genesis_approvals);
     let policy_signed = (built_policy.head, built_policy.head_approvals);
@@ -978,7 +988,7 @@ pub fn build() -> Tier1Fixture {
     for (index, _) in roots.iter().enumerate() {
         let author = &authors[index];
         unlisted.push(author.post(
-            UNLISTED_SPACE,
+            unlisted_policy.space,
             u32::try_from(index).expect("small index"),
             vec![],
             DEVICE_SEQ,
@@ -988,7 +998,7 @@ pub fn build() -> Tier1Fixture {
         ));
     }
     unlisted.push(authors[0].post(
-        UNLISTED_SPACE,
+        unlisted_policy.space,
         9_000,
         vec![node_id(&unlisted[0].envelope)],
         DEVICE_SEQ,
@@ -1068,56 +1078,44 @@ pub fn build() -> Tier1Fixture {
         })
         .collect();
 
-    // The steward's grants: the three authors who signed the `CreateTopic` ops
-    // hold every capability they need, granted at Space scope.
-    let mut grants = Vec::new();
-    for author in &authors[..3] {
-        let mut grant = passband_proto::CapabilityGrant {
-            grant_id: passband_proto::GrantId::from_bytes([0; 32]),
-            subject: author.id,
-            scope: passband_proto::CapabilityScope::Space { id: space },
-            capabilities: [
-                passband_proto::Capability::Post,
-                passband_proto::Capability::React,
-                passband_proto::Capability::NameTopic,
-                passband_proto::Capability::MoveRun,
-                passband_proto::Capability::RenameTopic,
-                passband_proto::Capability::UnnameTopic,
-                passband_proto::Capability::Crystallize,
-                passband_proto::Capability::ApplyLabel,
-                passband_proto::Capability::Moderate,
-                passband_proto::Capability::UpdatePrompt,
-                passband_proto::Capability::Propose,
-                passband_proto::Capability::DecideProposals,
-                passband_proto::Capability::Speak,
-                passband_proto::Capability::Video,
-                passband_proto::Capability::ScreenShare,
-                passband_proto::Capability::Invite,
-                passband_proto::Capability::ManageCapabilities,
-            ]
-            .into_iter()
-            .collect(),
-            issued_by: authors[0].id,
-            issuer_device_seq: DEVICE_SEQ,
-            issued_at_ms: T0,
-            expires_at_ms: None,
-            signature: Signature::Ed25519([0; 64]),
-        };
-        grant.grant_id = passband_proto::GrantId::from_bytes(grant.compute_grant_id());
-        let digest = grant.compute_grant_id();
-        grant.signature = Signature::Ed25519(
-            authors[0].devices[&DEVICE_SEQ]
-                .sign(
-                    &[
-                        b"passband:v1:capability-grant".as_slice(),
-                        &digest,
-                    ]
-                    .concat(),
-                )
-                .to_bytes(),
-        );
-        grants.push(SignedRecord::CapabilityGrant { grant });
-    }
+    // Derive subjects from the signed objects, not the size of the author pool.
+    let issue = |id, nodes: &[WireNode], ops: &[SignedNamingOp]| {
+        let mut grants = Vec::new();
+        for subject in nodes
+            .iter()
+            .map(|n| n.envelope.author)
+            .collect::<BTreeSet<_>>()
+        {
+            let mut capabilities = vec![passband_proto::Capability::Post];
+            if ops.iter().any(|op| op.actor == subject) {
+                capabilities.push(passband_proto::Capability::NameTopic);
+            }
+            let mut grant = passband_proto::CapabilityGrant {
+                grant_id: passband_proto::GrantId::from_bytes([0; 32]),
+                subject,
+                scope: passband_proto::CapabilityScope::Space { id },
+                capabilities: capabilities.into_iter().collect(),
+                issued_by: authors[0].id,
+                issuer_device_seq: DEVICE_SEQ,
+                issued_at_ms: T0,
+                expires_at_ms: None,
+                signature: Signature::Ed25519([0; 64]),
+            };
+            grant.grant_id = passband_proto::GrantId::from_bytes(grant.compute_grant_id());
+            grant.signature = Signature::Ed25519(
+                authors[0].devices[&DEVICE_SEQ]
+                    .sign(&signing_message(
+                        passband_proto::CapabilityGrant::CONTEXT,
+                        &grant.signing_digest(),
+                    ))
+                    .to_bytes(),
+            );
+            grants.push(SignedRecord::CapabilityGrant { grant });
+        }
+        grants
+    };
+    let grants = issue(space, &posts, &naming);
+    let unlisted_grants = issue(unlisted_policy.space, &unlisted, &[]);
 
     Tier1Fixture {
         authors,
@@ -1138,6 +1136,8 @@ pub fn build() -> Tier1Fixture {
         extra_label,
         naming,
         grants,
+        unlisted_grants,
+        unlisted_genesis: (unlisted_policy.genesis, unlisted_policy.genesis_approvals),
     }
 }
 
@@ -1440,9 +1440,9 @@ struct BuiltPolicy {
     head_approvals: Vec<SignedRecord>,
 }
 
-fn build_policy(steward: &Author) -> BuiltPolicy {
+fn build_policy(steward: &Author, visibility: SpaceVisibility) -> BuiltPolicy {
     let payload = NodePayload::Governance(GovernancePayload {
-        visibility: SpaceVisibility::PublicSigned,
+        visibility,
         steward_threshold: 1,
         stewards: vec![steward.id],
         active_hubs: vec!["https://hub.example".to_owned()],

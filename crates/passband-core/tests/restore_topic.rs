@@ -42,6 +42,9 @@ struct AcceptHub {
 }
 
 impl FfiTransport for AcceptHub {
+    fn author_key_log(&self, _: Vec<u8>) -> Result<Option<Vec<Vec<u8>>>, FfiError> {
+        Ok(None)
+    }
     fn plan_sync(
         &self,
         _space: Vec<u8>,
@@ -55,7 +58,9 @@ impl FfiTransport for AcceptHub {
         _leaves: Vec<FfiLeaf>,
     ) -> Result<FfiFrontierReply, FfiError> {
         Ok(FfiFrontierReply {
-            batch: Vec::new(),
+            batches: Vec::new(),
+            seqs: None,
+            governance: Vec::new(),
             missing_from_hub: Vec::new(),
             current: FfiCursor { epoch: 0, seq: 0 },
         })
