@@ -675,7 +675,16 @@ fn a_delegation_revoke_survives_reopen_without_revoking_the_delegator() {
         DelegatedAction, DelegationCert, DelegationId, DelegationRef, DelegationRevoke,
         ProposalPayload, ProposedAction,
     };
-    let mut cache = cache();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("delegation.sqlite");
+    let mut cache = SpaceCache::open(&path).unwrap();
+    cache
+        .register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .unwrap();
+    common::install_fixture_identities(&cache);
     let owner = common::default_author();
     let delegate = common::other();
     let action = ProposedAction::Poll {
@@ -731,12 +740,20 @@ fn a_delegation_revoke_survives_reopen_without_revoking_the_delegator() {
     };
     let mut log = FrameLog::new(SPACE);
     log.frames = vec![
-        Frame::Record(SignedRecord::DelegationCert { cert }),
+        Frame::Record(SignedRecord::DelegationCert { cert: cert.clone() }),
         proposal(100, 1),
-        Frame::Record(SignedRecord::DelegationRevoke { revoke }),
+        Frame::Record(SignedRecord::DelegationRevoke {
+            revoke: revoke.clone(),
+        }),
     ];
     log.seqs = Some(vec![1, 2, 3]);
     apply_log(&mut cache, &log).unwrap();
+    drop(cache);
+
+    let mut cache = SpaceCache::open(&path).expect("reopen after revocation");
+    let held = cache.stored_delegations(SPACE).unwrap();
+    assert_eq!(held.cert(&cert.cert_id), Some(&cert));
+    assert_eq!(held.revokes(), std::slice::from_ref(&revoke));
     log.seqs = Some(vec![4]);
     for at in [600, 200] {
         log.frames = vec![proposal(at, 2)];
