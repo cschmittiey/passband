@@ -33,7 +33,13 @@ use passband_proto::{
 };
 use sqlx::PgPool;
 
-const SPACE: SpaceId = SpaceId([0x51; 32]);
+const SPACE: SpaceId = common::SYNC_SPACE;
+
+/// The fixture steward whose governance genesis derives [`SPACE`].
+fn sync_steward() -> common::seed::Identity {
+    common::seed::Identity::new(0x99)
+}
+
 
 /// An authorship index with nothing in it, for admissions that do not need the
 /// `Edit`/`Redact` rule. A `const` rather than a temporary, because
@@ -1899,6 +1905,9 @@ struct FramesTransport {
     /// cold client asks the transport for the log of any author it has not
     /// certified yet.
     key_logs: BTreeMap<passband_proto::PrincipalId, passband_proto::PrincipalKeyLog>,
+    /// The Space's verified governance chain, genesis first (RFC 002 §4), so a
+    /// cold client can certify the stewards who root its grant book (#191).
+    governance: Vec<passband_core::GovernanceChainEntry>,
 }
 
 impl passband_core::HubTransport for FramesTransport {
@@ -1977,10 +1986,16 @@ impl passband_core::HubTransport for FramesTransport {
                         seq: *seq,
                         frame: Frame::NamingOp(op.clone()),
                     }),
+                    Frame::Record(record) => Some(passband_core::transport::FrontierFrame {
+                        seq: *seq,
+                        frame: Frame::Record(record.clone()),
+                    }),
                     _ => None,
                 })
                 .collect(),
             merge_anchors: Vec::new(),
+            records: Vec::new(),
+            governance: self.governance.clone(),
             current: self.current.clone(),
         })
     }
@@ -2002,6 +2017,16 @@ async fn frames_transport(store: &HubStore, space: SpaceId) -> FramesTransport {
     let frames = store.frames_between(space, 0, cursor.seq).await.unwrap();
     let key_logs: BTreeMap<passband_proto::PrincipalId, passband_proto::PrincipalKeyLog> =
         store.key_logs().await.unwrap().into_iter().collect();
+    let governance: Vec<passband_core::GovernanceChainEntry> = store
+        .governance_chain(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|node| passband_core::GovernanceChainEntry {
+            wire: node.wire,
+            approvals: node.approvals,
+        })
+        .collect();
     FramesTransport {
         frames,
         epoch: cursor.epoch,
@@ -2010,7 +2035,101 @@ async fn frames_transport(store: &HubStore, space: SpaceId) -> FramesTransport {
             seq: cursor.seq,
         },
         key_logs,
+        governance,
     }
+}
+
+/// The fixture steward's governance genesis and its approval: a parentless
+/// `Governance` node in the zero sentinel Space whose `NodeId` is [`SPACE`]
+/// (`REQ-CRY-12`), signed by [`sync_steward`]'s device (RFC 002 §4).
+fn sync_governance_chain() -> Vec<passband_core::GovernanceChainEntry> {
+    let steward = sync_steward();
+    let payload = passband_proto::NodePayload::Governance(passband_proto::GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: 1,
+        stewards: vec![steward.id()],
+        active_hubs: vec!["https://hub.example".to_owned()],
+        mirror_hubs: vec![],
+        forked_from: None,
+    });
+    let bytes = canonical_cbor(&payload);
+    let mut node = passband_proto::Node {
+        version: passband_proto::PROTOCOL_VERSION,
+        space_id: SpaceId([0; 32]),
+        author: steward.id(),
+        parents: vec![],
+        device_seq: common::DEVICE_SEQ,
+        authored_at_ms: common::T0 + 100,
+        kind: passband_proto::NodeKind::Governance,
+        target: None,
+        payload_digest: passband_proto::payload_digest(&bytes),
+        payload_len: u32::try_from(bytes.len()).unwrap(),
+        client_nonce: [0x60; 16],
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    node.signature = common::sign(&steward.device, &node);
+    let id = node_id(&node);
+    assert_eq!(id.0, SPACE.0, "fixture genesis derives SPACE");
+    let wire = passband_proto::wire_node(node, &payload).expect("valid governance node");
+    let mut approval = passband_proto::GovernanceApproval {
+        governance_node: id,
+        steward: steward.id(),
+        device_seq: common::DEVICE_SEQ,
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    approval.signature = common::sign(&steward.device, &approval);
+    vec![passband_core::GovernanceChainEntry {
+        wire,
+        approvals: vec![approval],
+    }]
+}
+
+/// Grants every Space-scope capability to `subject` from the fixture steward,
+/// and appends the `CapabilityGrant` to the Space stream so a synced client
+/// replays it before the ops it authorizes (#191 review round 1).
+async fn seed_capability_grant(
+    store: &HubStore,
+    identity: &common::seed::Identity,
+) -> passband_proto::CapabilityGrant {
+    use passband_proto::{Capability, CapabilityGrant, CapabilityScope, GrantId};
+    let steward = sync_steward();
+    let capabilities = [
+        Capability::Post,
+        Capability::React,
+        Capability::NameTopic,
+        Capability::MoveRun,
+        Capability::RenameTopic,
+        Capability::UnnameTopic,
+        Capability::Crystallize,
+        Capability::ApplyLabel,
+        Capability::Moderate,
+        Capability::UpdatePrompt,
+        Capability::Propose,
+        Capability::DecideProposals,
+        Capability::Speak,
+        Capability::Video,
+        Capability::ScreenShare,
+        Capability::Invite,
+        Capability::ManageCapabilities,
+    ];
+    let mut grant = CapabilityGrant {
+        grant_id: GrantId::from_bytes([0; 32]),
+        subject: identity.id(),
+        scope: CapabilityScope::Space { id: SPACE },
+        capabilities: capabilities.into_iter().collect(),
+        issued_by: steward.id(),
+        issuer_device_seq: common::DEVICE_SEQ,
+        issued_at_ms: 1,
+        expires_at_ms: None,
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+    grant.signature = common::sign(&steward.device, &grant);
+    store
+        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant: grant.clone() })
+        .await
+        .unwrap();
+    grant
 }
 
 /// Posts `root` as a new topic `topic_id` from a certified identity, using the
@@ -2140,6 +2259,26 @@ async fn store_with_key_log(
         .store_key_log(&identity.state, identity.log())
         .await
         .unwrap();
+    // The steward's key log and its verified governance chain (RFC 002 §4), so
+    // the cold client's grant book has governors to root in (#191).
+    let steward = sync_steward();
+    store
+        .store_key_log(&steward.state, steward.log())
+        .await
+        .unwrap();
+    let chain: Vec<passband_hub::store::GovernanceChainNode> = sync_governance_chain()
+        .into_iter()
+        .map(|entry| passband_hub::store::GovernanceChainNode {
+            wire: entry.wire,
+            approvals: entry.approvals,
+        })
+        .collect();
+    let head = node_id(&chain[0].wire.envelope);
+    store
+        .commit_governance_chain(space, &chain, Some(head))
+        .await
+        .unwrap();
+    seed_capability_grant(&store, identity).await;
     store
 }
 

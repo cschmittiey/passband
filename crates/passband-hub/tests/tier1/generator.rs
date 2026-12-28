@@ -565,6 +565,9 @@ pub struct Tier1Fixture {
     pub extra_label: FixtureLabel,
     /// The naming ops that open the three topics.
     pub naming: Vec<SignedNamingOp>,
+    /// The capability grants the steward issued to the three topic authors
+    /// (#191 review round 1).
+    pub grants: Vec<SignedRecord>,
 }
 
 impl Tier1Fixture {
@@ -746,6 +749,16 @@ impl Tier1Fixture {
             "policy_unsigned/approvals".to_owned(),
             self.policy_unsigned.1.len().to_string().into_bytes(),
         );
+        put(
+            "policy_grants/count".to_owned(),
+            self.grants.len().to_string().into_bytes(),
+        );
+        for (index, record) in self.grants.iter().enumerate() {
+            put(
+                format!("policy_grants/record-{index:02}.cbor"),
+                passband_proto::canonical_cbor(record),
+            );
+        }
         // The pointers the tests would otherwise have to search for, recorded as
         // the file names they are: this is what makes the artifact self-describing
         // instead of requiring the generator's constants.
@@ -1055,6 +1068,57 @@ pub fn build() -> Tier1Fixture {
         })
         .collect();
 
+    // The steward's grants: the three authors who signed the `CreateTopic` ops
+    // hold every capability they need, granted at Space scope.
+    let mut grants = Vec::new();
+    for author in &authors[..3] {
+        let mut grant = passband_proto::CapabilityGrant {
+            grant_id: passband_proto::GrantId::from_bytes([0; 32]),
+            subject: author.id,
+            scope: passband_proto::CapabilityScope::Space { id: space },
+            capabilities: [
+                passband_proto::Capability::Post,
+                passband_proto::Capability::React,
+                passband_proto::Capability::NameTopic,
+                passband_proto::Capability::MoveRun,
+                passband_proto::Capability::RenameTopic,
+                passband_proto::Capability::UnnameTopic,
+                passband_proto::Capability::Crystallize,
+                passband_proto::Capability::ApplyLabel,
+                passband_proto::Capability::Moderate,
+                passband_proto::Capability::UpdatePrompt,
+                passband_proto::Capability::Propose,
+                passband_proto::Capability::DecideProposals,
+                passband_proto::Capability::Speak,
+                passband_proto::Capability::Video,
+                passband_proto::Capability::ScreenShare,
+                passband_proto::Capability::Invite,
+                passband_proto::Capability::ManageCapabilities,
+            ]
+            .into_iter()
+            .collect(),
+            issued_by: authors[0].id,
+            issuer_device_seq: DEVICE_SEQ,
+            issued_at_ms: T0,
+            expires_at_ms: None,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        grant.grant_id = passband_proto::GrantId::from_bytes(grant.compute_grant_id());
+        let digest = grant.compute_grant_id();
+        grant.signature = Signature::Ed25519(
+            authors[0].devices[&DEVICE_SEQ]
+                .sign(
+                    &[
+                        b"passband:v1:capability-grant".as_slice(),
+                        &digest,
+                    ]
+                    .concat(),
+                )
+                .to_bytes(),
+        );
+        grants.push(SignedRecord::CapabilityGrant { grant });
+    }
+
     Tier1Fixture {
         authors,
         space,
@@ -1073,6 +1137,7 @@ pub fn build() -> Tier1Fixture {
         layering,
         extra_label,
         naming,
+        grants,
     }
 }
 

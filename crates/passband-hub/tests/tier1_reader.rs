@@ -5050,6 +5050,9 @@ fn the_tier1_fixture_passes_verified_intake() {
         .expect("register");
     let mut verifier =
         passband_core::IntakeVerifier::load(&cache, fixture.space).expect("verifier");
+    // The guest has no ordered stream, so the evidence-free fallback applies
+    // (RFC 002 §2.5.4), and it verifies the governance chain and the steward's
+    // grants itself before accepting any naming op (#191 review round 1).
     verifier.allow_evidence_free();
     for author in &fixture.authors {
         verifier
@@ -5060,6 +5063,24 @@ fn the_tier1_fixture_passes_verified_intake() {
                 .install_key_log(longer)
                 .expect("rotated key log installs");
         }
+    }
+    let chain: Vec<passband_core::GovernanceChainEntry> = [&fixture.policy_genesis, &fixture.policy_signed]
+        .iter()
+        .map(|(wire, records)| passband_core::GovernanceChainEntry {
+            wire: wire.clone(),
+            approvals: tier1::fixture::approvals(records)
+                .into_iter()
+                .cloned()
+                .collect(),
+        })
+        .collect();
+    verifier
+        .install_governance_chain(&chain)
+        .expect("fixture governance chain verifies");
+    for record in &fixture.grants {
+        verifier
+            .verify_record(record, None)
+            .expect("fixture grant verifies");
     }
     for wire in &fixture.posts {
         verifier

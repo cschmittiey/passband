@@ -283,7 +283,7 @@ fn a_revoked_device_cannot_author_after_revocation_and_stream_evidence_decides_b
     // Stream order: key-log entries, then `early` at seq 3, then the revocation
     // at seq 4. The early node is admitted before the revocation exists, so the
     // evidence check passes.
-    let mut cache = configured_space();
+    let mut cached = cache();
     let mut log = FrameLog::new(SPACE);
     log.push(Frame::Record(SignedRecord::KeyLogEntry {
         principal: identity.principal,
@@ -299,14 +299,14 @@ fn a_revoked_device_cannot_author_after_revocation_and_stream_evidence_decides_b
         entry: revoke,
     }));
     log.seqs = Some(vec![1, 2, 3, 4]);
-    apply_log(&mut cache, &log).expect("early node is admitted before the revocation");
+    apply_log(&mut cached, &log).expect("early node is admitted before the revocation");
 
     // `late` at the revocation timestamp is refused even though the stream has
     // the full key log.
     let mut log = FrameLog::new(SPACE);
-    log.push(Frame::Node(late));
+    log.push(Frame::Node(late.clone()));
     log.seqs = Some(vec![5]);
-    let error = apply_log(&mut cache, &log).expect_err("a node at the revocation must be refused");
+    let error = apply_log(&mut cached, &log).expect_err("a node at the revocation must be refused");
     assert!(
         matches!(&error, CoreError::Unverified(message) if message.contains("revoked")),
         "expected a device-revocation refusal, got {error:?}"
@@ -319,20 +319,24 @@ fn a_revoked_device_cannot_author_after_revocation_and_stream_evidence_decides_b
     let mut log = FrameLog::new(SPACE);
     log.push(Frame::Node(unseen));
     log.seqs = Some(vec![6]);
-    let error = apply_log(&mut cache, &log)
+    let error = apply_log(&mut cached, &log)
         .expect_err("a pre-revocation node with no admission evidence must be refused");
     assert!(matches!(&error, CoreError::Unverified(_)), "{error:?}");
 
-    // And with no stream positions at all, the verifier records no evidence, so
-    // a fresh verifier refuses the earlier-stamped node rather than assuming it
-    // was admitted early.
-    let bare_state = configured_space();
+    // And with no stream positions at all (a cursorless archive, a legacy
+    // seq-less frontier), the pass uses RFC 002 §2.5.4's rule-1-only fallback:
+    // the node stamped strictly before the cutoff is accepted, while the one at
+    // the cutoff is refused by rule 1 alone.
+    let bare_state = cache();
     bare_state.store_principal_key_log(&full).expect("key log");
     let mut bare = IntakeVerifier::load(&bare_state, SPACE).expect("verifier");
+    bare.set_stream_evidence(false);
     assert!(
-        bare.verify_node(&early, None).is_err(),
-        "a revocation needs admission evidence for an earlier timestamp"
+        bare.verify_node(&early, None).is_ok(),
+        "rule 1 alone accepts a record stamped before the cutoff"
     );
+     bare.verify_node(&late, None)
+        .expect_err("rule 1 alone still refuses a record at the cutoff");
 }
 
 /// The device sequence the fixture identity certifies.
@@ -452,7 +456,9 @@ fn a_capability_grant_record_must_carry_a_real_signature() {
 // r[verify req-dag-13]
 #[test]
 fn valid_signed_frames_apply_and_leave_evidence_for_the_next_log() {
-    let mut cache = configured_space();
+    // The cache holds the fixture's governance chain and the capability grant
+    // its steward issued, exactly as a synced client has after a frontier.
+    let mut cache = cache();
     let author = common::default_author();
 
     let first = author.node(SPACE, vec![], NodeKind::Message, 1, "root", 1_000);
@@ -470,15 +476,7 @@ fn valid_signed_frames_apply_and_leave_evidence_for_the_next_log() {
         },
     );
 
-    // The cache starts empty: the stream itself carries the key log as Record
-    // frames before the first node, exactly as a Hub-ordered download does.
     let mut log = FrameLog::new(SPACE);
-    for entry in author.log.entries() {
-        log.push(Frame::Record(SignedRecord::KeyLogEntry {
-            principal: author.principal,
-            entry: entry.clone(),
-        }));
-    }
     log.push(Frame::Node(first));
     log.push(Frame::NamingOp(create));
     log.push(Frame::Node(reply));

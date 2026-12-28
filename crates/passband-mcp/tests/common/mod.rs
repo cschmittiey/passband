@@ -21,7 +21,10 @@ use passband_proto::{
 };
 use serde_json::Value;
 
-pub const SPACE: SpaceId = SpaceId([0x11; 32]);
+pub const SPACE: SpaceId = SpaceId([
+    0x95, 0xec, 0xd0, 0x66, 0x4e, 0xfc, 0x5f, 0xdc, 0x05, 0xd0, 0xa7, 0x07, 0xab, 0x59, 0x79, 0xac,
+    0x0f, 0xee, 0xdf, 0x2d, 0xb4, 0x2a, 0xb5, 0xc3, 0x46, 0x2b, 0xdc, 0x44, 0x98, 0xd9, 0x53, 0x05,
+]);
 pub const T0: i64 = 1_800_000_000_000;
 
 /// One fixture principal with a real key log and a certified Ed25519 device
@@ -138,13 +141,114 @@ pub fn agent_id() -> PrincipalId {
     agent().principal
 }
 
-/// Installs both fixture key logs into `core`'s cache.
+/// Installs both fixture key logs into `core`'s cache, then the fixture
+/// authority: the `agent()` principal is the Space's sole steward (its
+/// `NodeId`-derived genesis is [`SPACE`]), and it grants both fixture principals
+/// every Space-scope capability through the verified `IntakeVerifier` path
+/// (#191 review round 1).
 pub fn install_identities(core: &Core) {
-    for identity in [member(), agent()] {
+    let identities = [member(), agent()];
+    for identity in &identities {
         core.cache()
             .store_principal_key_log(&identity.log)
             .expect("store key log");
     }
+    let steward = agent();
+    let payload = passband_proto::GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: 1,
+        stewards: vec![steward.principal],
+        active_hubs: vec!["https://hub.example".to_owned()],
+        mirror_hubs: vec![],
+        forked_from: None,
+    };
+    let bytes = canonical_cbor(&NodePayload::Governance(payload.clone()));
+    let mut node = Node {
+        version: passband_proto::PROTOCOL_VERSION,
+        space_id: SpaceId([0; 32]),
+        author: steward.principal,
+        parents: vec![],
+        device_seq: steward.device_seq,
+        authored_at_ms: T0 + 100,
+        kind: NodeKind::Governance,
+        target: None,
+        payload_digest: payload_digest(&bytes),
+        payload_len: u32::try_from(bytes.len()).expect("small payload"),
+        client_nonce: [0x60; 16],
+        signature: Signature::Ed25519([0; 64]),
+    };
+    node.signature = steward.sign_message(&passband_proto::signing_message(
+        passband_proto::SignatureContext::Node,
+        &node_id(&node).0,
+    ));
+    let genesis_id = node_id(&node);
+    assert_eq!(genesis_id.0, SPACE.0, "fixture genesis derives SPACE, got {:?}", genesis_id);
+    let wire = passband_proto::wire_node(node, &NodePayload::Governance(payload))
+        .expect("valid governance node");
+    let mut approval = passband_proto::GovernanceApproval {
+        governance_node: genesis_id,
+        steward: steward.principal,
+        device_seq: steward.device_seq,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    approval.signature = steward.sign_message(&passband_proto::signing_message(
+        passband_proto::SignatureContext::Governance,
+        &approval.governance_node.0,
+    ));
+    let chain = vec![passband_core::GovernanceChainEntry {
+        wire,
+        approvals: vec![approval],
+    }];
+    let mut verifier = passband_core::IntakeVerifier::load(core.cache(), SPACE).expect("verifier");
+    verifier
+        .install_governance_chain(&chain)
+        .expect("governance chain verifies");
+    for subject in [member().principal, agent().principal] {
+        let capabilities: passband_proto::SortedSet<passband_proto::Capability> = [
+            passband_proto::Capability::Post,
+            passband_proto::Capability::React,
+            passband_proto::Capability::NameTopic,
+            passband_proto::Capability::MoveRun,
+            passband_proto::Capability::RenameTopic,
+            passband_proto::Capability::UnnameTopic,
+            passband_proto::Capability::Crystallize,
+            passband_proto::Capability::ApplyLabel,
+            passband_proto::Capability::Moderate,
+            passband_proto::Capability::UpdatePrompt,
+            passband_proto::Capability::Propose,
+            passband_proto::Capability::DecideProposals,
+            passband_proto::Capability::Speak,
+            passband_proto::Capability::Video,
+            passband_proto::Capability::ScreenShare,
+            passband_proto::Capability::Invite,
+            passband_proto::Capability::ManageCapabilities,
+        ]
+        .into_iter()
+        .collect();
+        let mut grant = passband_proto::CapabilityGrant {
+            grant_id: passband_proto::GrantId::from_bytes([0; 32]),
+            subject,
+            scope: passband_proto::CapabilityScope::Space { id: SPACE },
+            capabilities,
+            issued_by: steward.principal,
+            issuer_device_seq: steward.device_seq,
+            issued_at_ms: 1,
+            expires_at_ms: None,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        grant.grant_id = passband_proto::GrantId::from_bytes(grant.compute_grant_id());
+        grant.signature = steward.sign_message(&passband_proto::signing_message(
+            passband_proto::SignatureContext::CapabilityGrant,
+            &grant.compute_grant_id(),
+        ));
+        verifier
+            .verify_record(
+                &passband_proto::SignedRecord::CapabilityGrant { grant },
+                None,
+            )
+            .expect("fixture grant verifies");
+    }
+    verifier.commit(core.cache()).expect("commit authority");
 }
 
 /// Verifies `wire` against `core`'s stored key logs and stores it.
@@ -231,6 +335,8 @@ impl HubTransport for StubHub {
             stream: Vec::new(),
             merge_anchors: Vec::new(),
             current: StreamCursor { epoch: 1, seq: 0 },
+            records: Vec::new(),
+            governance: Vec::new(),
         })
     }
 

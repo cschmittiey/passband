@@ -89,9 +89,34 @@ function main() {
     }
   }
 
+  // The Space's governance chain and the steward's signed authority records
+  // (#191 review round 1): a reader checks every naming op's capability grant,
+  // so the chain (genesis + head, each with its approvals) and the grants
+  // travel beside the page. Without them a naming op is rightly refused.
+  const readPolicyDir = (prefix) => {
+    const dir = path.join(tier1Dir, prefix);
+    const count = parseInt(fs.readFileSync(path.join(dir, 'approvals'), 'utf8').trim(), 10);
+    const approvals = [];
+    for (let i = 0; i < count; i++) {
+      approvals.push(fs.readFileSync(path.join(dir, `record-${String(i).padStart(2, '0')}.cbor`)).toString('hex'));
+    }
+    return { wire: fs.readFileSync(path.join(dir, 'governance.cbor')).toString('hex'), approvals };
+  };
+  const grantsDir = path.join(tier1Dir, 'policy_grants');
+  const grantCount = parseInt(fs.readFileSync(path.join(grantsDir, 'count'), 'utf8').trim(), 10);
+  const grantRecords = [];
+  for (let i = 0; i < grantCount; i++) {
+    grantRecords.push(fs.readFileSync(path.join(grantsDir, `record-${String(i).padStart(2, '0')}.cbor`)).toString('hex'));
+  }
+  const authority = {
+    governance: [readPolicyDir('policy_genesis'), readPolicyDir('policy_signed')],
+    records: grantRecords,
+  };
+
   const doc = {
     space,
     keylogs,
+    authority,
     records,
     unlisted_records: unlistedRecords,
     points: {

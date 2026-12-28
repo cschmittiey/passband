@@ -23,6 +23,7 @@ fn cache_with(visibility: SpaceVisibility) -> SpaceCache {
             visibility,
         })
         .expect("register");
+    common::install_fixture_identities(&cache);
     cache
 }
 

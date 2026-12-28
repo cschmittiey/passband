@@ -373,6 +373,8 @@ impl HubTransport for FakeHub {
                 epoch: state.epoch,
                 seq: state.log.len() as u64,
             },
+            records: Vec::new(),
+            governance: Vec::new(),
         })
     }
 
@@ -444,6 +446,8 @@ fn reply_without_bodies(missing_from_hub: Vec<NodeId>, current: StreamCursor) ->
         stream: Vec::new(),
         merge_anchors: Vec::new(),
         current,
+            records: Vec::new(),
+            governance: Vec::new(),
     }
 }
 
@@ -697,7 +701,8 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     let replayed = fresh.replay(&log).expect("replay");
     assert_eq!(replayed.nodes, hub.node_count());
     assert_same_state(&continuous, &fresh, &[general, side], "recorded log");
@@ -993,7 +998,8 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::NamingOp(op.clone())],
         cursor: None,
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     let outcome = core.replay(&first).expect("op first");
     assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
     let second = FrameLog {
@@ -1001,7 +1007,8 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         frames: vec![Frame::Node(hub.state.borrow().nodes[&root].clone())],
         cursor: None,
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     core.replay(&second).expect("node second");
 
     assert_eq!(
@@ -1026,7 +1033,8 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: hub.frames(),
         cursor: None,
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     core.replay(&seeded).expect("seed");
     other.replay(&seeded).expect("seed");
     let full = foreign(vec![tip], 40_000, "purged then refetched");
@@ -1041,14 +1049,16 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         frames: vec![Frame::Node(header.clone())],
         cursor: None,
         seqs: None,
-    })
+            governance: Vec::new(),
+        })
     .expect("header");
     core.replay(&FrameLog {
         space: Some(SPACE),
         frames: vec![Frame::Node(full.clone())],
         cursor: None,
         seqs: None,
-    })
+            governance: Vec::new(),
+        })
     .expect("body");
 
     other
@@ -1057,6 +1067,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             frames: vec![Frame::Node(full), Frame::Node(header)],
             cursor: None,
             seqs: None,
+            governance: Vec::new(),
         })
         .expect("body first");
 
@@ -2693,7 +2704,8 @@ fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() 
         frames: hub.frames(),
         cursor: Some(hub.cursor()),
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     replayer.replay(&log).expect("replay");
     assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
 }
@@ -2774,7 +2786,8 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
         ],
         cursor: None,
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     let outcome = split.replay(&first).expect("first log");
     assert_eq!(
         outcome.naming_ops, 1,
@@ -2797,7 +2810,8 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
         frames: vec![Frame::Node(withheld_root.clone())],
         cursor: None,
         seqs: None,
-    };
+            governance: Vec::new(),
+        };
     split.replay(&second).expect("second log");
     let state = split.cache().space_state(SPACE).expect("state");
     assert_eq!(

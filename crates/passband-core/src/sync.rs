@@ -57,6 +57,12 @@ pub struct FrameLog {
     /// before it. `None` means the log carries no positions (a legacy frontier
     /// reply, or an archive that was re-ordered), so no evidence is recorded.
     pub seqs: Option<Vec<u64>>,
+    /// The Space's verified governance chain (genesis anchor first, head last),
+    /// when the transport delivered it alongside the frames (a frontier reply
+    /// carries it so a truly empty cache can certify the stewards who root the
+    /// grant book, RFC 002 §4). A delta batch leaves this empty because the
+    /// client already has the chain from its earlier sync.
+    pub governance: Vec<crate::authority::GovernanceChainEntry>,
 }
 
 impl FrameLog {
@@ -68,6 +74,7 @@ impl FrameLog {
             frames: Vec::new(),
             cursor: None,
             seqs: None,
+            governance: Vec::new(),
         }
     }
 
@@ -110,13 +117,39 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
     };
+    if let Some(space) = log.space
+        && cache.visibility(space)?.is_none()
+    {
+        return Err(CoreError::UnknownSpace(space));
+    }
     let mut verifier = match log.space {
         Some(space) => {
             let mut verifier = IntakeVerifier::load(cache, space)?;
+            if !log.governance.is_empty() {
+                verifier.install_governance_chain(&log.governance)?;
+            }
+            // Positions must line up with frames to be evidence at all. When
+            // they do, the pass is bound to the epoch the sender's cursor names
+            // (RFC 002 §2.5.4 scopes evidence per `(space, epoch)`): a delta
+            // batch carries the epoch in its cursor, and a frontier reply
+            // carries it in the reply's cursor. Without positions the pass
+            // takes the RFC's rule-1-only fallback, which is the honest answer
+            // for a cursorless archive or a legacy seq-less frontier.
             let has_positions = log
                 .seqs
                 .as_ref()
                 .is_some_and(|seqs| seqs.len() == log.frames.len());
+            if has_positions {
+                if let Some(cursor) = &log.cursor {
+                    verifier.set_epoch(cursor.epoch);
+                } else {
+                    // A frontier round has no final cursor, but its positions
+                    // were minted by the Hub stream the plan named; if the cache
+                    // holds evidence for an epoch, keep it.
+                    let held = cache.admission_epoch(space)?;
+                    verifier.set_epoch(held);
+                }
+            }
             verifier.set_stream_evidence(has_positions);
             verifier
         },
@@ -138,12 +171,31 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                 }
                 let verified = verifier.verify_node(wire, seq)?;
                 if wire.envelope.kind == passband_proto::NodeKind::Governance {
+                    // A governance node in the Space stream is either the anchor
+                    // consumed by the seed, or an in-Space successor. Its
+                    // authored time is recorded for approval checks; the head
+                    // advances only when the chain's approvals reach quorum,
+                    // which `advance_governance_chain` below decides.
                     verifier.note_governance_time(
                         passband_proto::node_id(&wire.envelope),
                         wire.envelope.authored_at_ms,
                     );
                 }
+                // Remember the author before storage, so a following
+                // `CreateTopic` in this same batch can judge root authorship.
+                verifier.remember_author(
+                    passband_proto::node_id(&wire.envelope),
+                    wire.envelope.author,
+                );
                 count(cache.ingest_node(&verified)?, &mut outcome);
+                if let Some(topic) = cache.node_homes(if let Some(space) = log.space {
+                    space
+                } else {
+                    wire.envelope.space_id
+                })?.get(&passband_proto::node_id(&wire.envelope)).copied()
+                {
+                    verifier.remember_home(passband_proto::node_id(&wire.envelope), topic);
+                }
             },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
@@ -162,10 +214,10 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             },
             // An ordered authority record (RFC 002 §2.5.4, §2.5.8). Verified
             // before anything else happens; a `KeyLogEntry` extends the
-            // principal's log, and a `DelegationRevoke` records its position
-            // so a later record from that device is refused. No other record
-            // has a cache table yet (#78), so after verifying it is accepted
-            // without a store — never skipped unverified.
+            // principal's log, a `CapabilityGrant` enters the Space's grant
+            // book (which the next naming op is checked against), a
+            // `DelegationCert`/`DelegationRevoke` is retained and applied, and a
+            // `GovernanceApproval` is retained so a split chain can complete.
             Frame::Record(record) => {
                 verifier.verify_record(record, seq)?;
             },
@@ -186,7 +238,12 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
             },
         }
     }
-    if log.space.is_some() {
+    if let Some(space) = log.space {
+        // A governance successor whose approvals were split from its node
+        // across batches can only be verified once both halves are retained.
+        // `advance_governance_chain` re-walks the retained chain plus any
+        // pending link whose approvals now reach the prior keyset's threshold.
+        verifier.advance_governance_chain(space)?;
         verifier.commit(cache)?;
     }
     // An op that arrived ahead of the node it names was stored but not

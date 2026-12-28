@@ -1324,6 +1324,7 @@ impl Core {
                     frames,
                     cursor: Some(current.clone()),
                     seqs: Some((from.seq + 1..=current.seq).collect()),
+                    governance: Vec::new(),
                 };
                 self.prefetch_key_logs(transport, &log)?;
                 let outcome = self.cache.atomically(|cache| {
@@ -1369,7 +1370,10 @@ impl Core {
                     // honest thing left (RFC 003 §1.4).
                     let (frames, stream_ordered, seqs) = frontier_frames_with_seqs(&reply);
                     cursor = reply.current;
-                    if frames.is_empty() {
+                    if frames.is_empty()
+                        && reply.governance.is_empty()
+                        && reply.merge_anchors.is_empty()
+                    {
                         break;
                     }
                     let log = if stream_ordered {
@@ -1381,6 +1385,7 @@ impl Core {
                             frames,
                             cursor: None,
                             seqs: Some(seqs),
+                            governance: reply.governance.clone(),
                         }
                     } else {
                         FrameLog {
@@ -1388,11 +1393,15 @@ impl Core {
                             frames: causal_order(&self.cache, &frames)?,
                             cursor: None,
                             seqs: None,
+                            governance: reply.governance.clone(),
                         }
                     };
-                    // The admission anchors ride with the nodes: a merge whose
-                    // parents sit in two topics has no derivable home without
-                    // them (issue #69), so they land in the same savepoint.
+                    // A frontier reply is the cold path: it is where an empty
+                    // cache first learns the Space's authority. Install the
+                    // governance chain and fetch any principal's key log the
+                    // stream mentions — including refreshing a known principal
+                    // whose log has since been extended (a device rotation
+                    // changes which device a later frame was signed by).
                     self.prefetch_key_logs(transport, &log)?;
                     let applied = self.cache.atomically(|cache| {
                         let applied = apply_log(cache, &log)?;
@@ -1457,15 +1466,18 @@ impl Core {
         }
     }
 
-    /// Fetches the key log of every principal that appears in `log` and that
-    /// this client has not already certified, so [`apply_log`] can check each
-    /// frame's author device (#191).
+    /// Fetches the key log of every principal that appears in `log` (a node's
+    /// author, a naming op's actor, a record's signer) so [`apply_log`] can
+    /// check each frame's device (#191).
     ///
-    /// A client that has never synced a Space holds no key logs, and a frame
-    /// from an author it cannot resolve is refused. The transport is the only
-    /// source (a Tier 1 `/keylogs/{principal}/{head}` response, or the session
-    /// equivalent a #137 transport adds); a transport that supplies `None`
-    /// leaves the author uncertified and `apply_log` refuses that frame.
+    /// The log is fetched for every mentioned principal, not only for those the
+    /// cache has not certified yet: a principal's log can be *extended* — a new
+    /// device issued, a device revoked — and a frame signed by the new device
+    /// would otherwise be refused. Installing an unchanged log is a no-op
+    /// (`IntakeVerifier::install_key_log` merges prefixes), so a re-fetch costs
+    /// one round trip and never rewrites state. A transport that supplies `None`
+    /// leaves the principal's log as the cache has it; a frame it cannot
+    /// resolve is refused by `apply_log`, never assumed valid.
     ///
     /// # Errors
     /// [`CoreError::Transport`] when the request failed, and the key-log
@@ -1493,34 +1505,47 @@ impl Core {
                 _ => {},
             }
         }
-        if wanted.is_empty() {
+        if wanted.is_empty() && log.governance.is_empty() {
             return Ok(());
         }
-        let held: BTreeSet<PrincipalId> = self
+        let held: BTreeMap<PrincipalId, Vec<passband_proto::KeyLogEntry>> = self
             .cache
             .stored_key_logs()?
             .into_iter()
-            .map(|(principal, _)| principal)
             .collect();
-        let missing: Vec<PrincipalId> = wanted
-            .into_iter()
-            .filter(|principal| !held.contains(principal))
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let mut verifier = IntakeVerifier::load(&self.cache, space)?;
-        let mut installed = false;
-        for principal in missing {
+        let mut to_install = Vec::new();
+        for principal in wanted {
             let Some(key_log) = transport.author_key_log(principal)? else {
                 continue;
             };
+            // Skip a log the cache already holds unchanged: replaying an
+            // identical chain is pure cost (and each replay re-verifies the
+            // hybrid key-log signatures).
+            let unchanged = held.get(&principal).is_some_and(|existing| {
+                existing.len() == key_log.entries().len()
+                    && existing
+                        .iter()
+                        .zip(key_log.entries())
+                        .all(|(a, b)| a.entry_digest() == b.entry_digest())
+            });
+            if !unchanged {
+                to_install.push(key_log);
+            }
+        }
+        if to_install.is_empty() && log.governance.is_empty() {
+            return Ok(());
+        }
+        let mut verifier = IntakeVerifier::load(&self.cache, space)?;
+        for key_log in to_install {
             verifier.install_key_log(&key_log)?;
-            installed = true;
         }
-        if installed {
-            verifier.commit(&mut self.cache)?;
+        // The governance chain rides with a frontier reply so a cold client can
+        // certify the stewards who root its grant book (RFC 002 §4). A chain
+        // that does not verify is refused before anything is applied.
+        if !log.governance.is_empty() {
+            verifier.install_governance_chain(&log.governance)?;
         }
+        verifier.commit(&self.cache)?;
         Ok(())
     }
 
@@ -1558,10 +1583,8 @@ impl Core {
             frames,
             seqs: if reordered { None } else { log.seqs.clone() },
             ..log.clone()
-        };
-        self.cache.atomically(|cache| {
-            let outcome = apply_log(cache, &log)?;
-            if let Some(cursor) = &log.cursor {
+        };        self.cache.atomically(|cache| {
+            let outcome = apply_log(cache, &log)?;            if let Some(cursor) = &log.cursor {
                 cache.set_cursor(space, cursor.clone())?;
             }
             Ok(outcome)

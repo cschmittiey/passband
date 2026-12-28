@@ -25,7 +25,18 @@ use passband_proto::{
     next_rotation_digest, node_id, payload_digest, signing_message,
 };
 
-pub const SPACE: SpaceId = SpaceId([0x11; 32]);
+pub const SPACE: SpaceId = SpaceId([
+    0xce, 0x9e, 0x32, 0x21, 0x63, 0x0e, 0xb6, 0xd4, 0xc4, 0xaa, 0xc4, 0xa7, 0xad, 0xe0, 0x1a, 0xe0,
+    0x3c, 0xc3, 0x97, 0xe8, 0x61, 0x8d, 0x15, 0x8e, 0xf9, 0xef, 0x97, 0x68, 0xca, 0xa6, 0x28, 0x5b,
+]);
+/// The fixture's governance genesis (RFC 002 §4, `REQ-CRY-12`): a parentless
+/// `Governance` node in the all-zero sentinel Space, authored by
+/// [`default_author`], whose `NodeId` is exactly [`SPACE`]. `install_fixture_authority`
+/// installs it and the capability grants it roots, so the fixture's naming ops
+/// pass verified intake's authority check.
+pub const GOVERNANCE_NONCE: u8 = 0x60;
+/// The `authored_at_ms` the fixture genesis carries.
+pub const GOVERNANCE_AT_MS: i64 = T0 + 100;
 /// One principal's signing keys and the certified device that signs for it.
 #[derive(Clone)]
 pub struct Identity {
@@ -365,13 +376,134 @@ pub fn install(cache: &SpaceCache, identities: &[&Identity]) {
 }
 
 /// Installs every fixture identity's key log into `cache` (what a client gets
-/// from a key-log response, a seed, or the stream before it verifies frames).
+/// from a key-log response, a seed, or the stream before it verifies frames),
+/// then the fixture authority: the governance chain and the capability grants
+/// its steward issued to the three fixture principals.
+///
+/// The authority is *verified* through the same `IntakeVerifier` path a synced
+/// client uses — the genesis is checked against the RFC 002 §4 anchor rule and
+/// the grants through `verify_record` — not written straight into the tables.
 pub fn install_fixture_identities(cache: &SpaceCache) {
-    for identity in [default_author(), other(), me()] {
-        cache
-            .store_principal_key_log(&identity.log)
-            .expect("store key log");
+    let all = default_identities();
+    install(cache, &all.iter().collect::<Vec<_>>());
+    install_fixture_authority(cache, &all);
+}
+
+/// The fixture's governance genesis node and its steward approval.
+///
+/// `default_author` is the sole steward at threshold 1; the genesis lives in the
+/// all-zero sentinel Space and its `NodeId` is [`SPACE`] (`REQ-CRY-12`).
+#[must_use]
+pub fn fixture_governance_chain(steward: &Identity) -> Vec<passband_core::GovernanceChainEntry> {
+    let payload = passband_proto::GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: 1,
+        stewards: vec![steward.principal],
+        active_hubs: vec!["https://hub.example".to_owned()],
+        mirror_hubs: Vec::new(),
+        forked_from: None,
+    };
+    let payload_bytes = canonical_cbor(&NodePayload::Governance(payload.clone()));
+    let mut node = passband_proto::Node {
+        version: passband_proto::PROTOCOL_VERSION,
+        space_id: SpaceId([0; 32]),
+        author: steward.principal,
+        parents: Vec::new(),
+        device_seq: steward.device_seq,
+        authored_at_ms: GOVERNANCE_AT_MS,
+        kind: NodeKind::Governance,
+        target: None,
+        payload_digest: passband_proto::payload_digest(&payload_bytes),
+        payload_len: u32::try_from(payload_bytes.len()).expect("small payload"),
+        client_nonce: nonce_field(GOVERNANCE_NONCE),
+        signature: Signature::Ed25519([0; 64]),
+    };
+    node.signature = steward.sign(&node);
+    let id = node_id(&node);
+    assert_eq!(
+        id.0, SPACE.0,
+        "the fixture genesis must derive SPACE (REQ-CRY-12)"
+    );
+    let wire = passband_proto::wire_node(node, &NodePayload::Governance(payload))
+        .expect("valid governance node");
+    let mut approval = passband_proto::GovernanceApproval {
+        governance_node: id,
+        steward: steward.principal,
+        device_seq: steward.device_seq,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    approval.signature = steward.sign(&approval);
+    vec![passband_core::GovernanceChainEntry {
+        wire,
+        approvals: vec![approval],
+    }]
+}
+
+/// Every capability the fixture principals need to author the streams the tests
+/// build, granted at Space scope by the fixture steward.
+#[must_use]
+pub fn fixture_grants(steward: &Identity, subjects: &[Identity]) -> Vec<passband_proto::CapabilityGrant> {
+    use passband_proto::{Capability, CapabilityGrant, CapabilityScope, GrantId, SortedSet};
+    let capabilities: SortedSet<Capability> = [
+        Capability::Post,
+        Capability::React,
+        Capability::NameTopic,
+        Capability::MoveRun,
+        Capability::RenameTopic,
+        Capability::UnnameTopic,
+        Capability::Crystallize,
+        Capability::ApplyLabel,
+        Capability::Moderate,
+        Capability::UpdatePrompt,
+        Capability::Propose,
+        Capability::DecideProposals,
+        Capability::Speak,
+        Capability::Video,
+        Capability::ScreenShare,
+        Capability::Invite,
+        Capability::ManageCapabilities,
+    ]
+    .into_iter()
+    .collect();
+    let mut out = Vec::new();
+    for subject in subjects {
+        let mut grant = CapabilityGrant {
+            grant_id: GrantId::from_bytes([0; 32]),
+            subject: subject.principal,
+            scope: CapabilityScope::Space { id: SPACE },
+            capabilities: capabilities.clone(),
+            issued_by: steward.principal,
+            issuer_device_seq: steward.device_seq,
+            issued_at_ms: 1,
+            expires_at_ms: None,
+            signature: Signature::Ed25519([0; 64]),
+        };
+        grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+        grant.signature = steward.sign(&grant);
+        out.push(grant);
     }
+    out
+}
+
+/// Installs the fixture governance chain and grants into `cache` through the
+/// verified path.
+pub fn install_fixture_authority(cache: &SpaceCache, identities: &[Identity]) {
+    let Some(steward) = identities.first() else {
+        return;
+    };
+    let mut verifier = IntakeVerifier::load(cache, SPACE).expect("verifier");
+    verifier
+        .install_governance_chain(&fixture_governance_chain(steward))
+        .expect("fixture governance chain verifies");
+    for grant in fixture_grants(steward, identities) {
+        verifier
+            .verify_record(
+                &passband_proto::SignedRecord::CapabilityGrant { grant },
+                None,
+            )
+            .expect("fixture grant verifies");
+    }
+    verifier.commit(cache).expect("commit fixture authority");
 }
 
 /// A verifier loaded from `cache`'s stored key logs, ready to verify frames.
@@ -404,6 +536,11 @@ pub fn ingest(
     cache: &mut SpaceCache,
     wire: &WireNode,
 ) -> Result<passband_core::Ingest, passband_core::CoreError> {
+    if cache.visibility(wire.envelope.space_id)?.is_none() {
+        return Err(passband_core::CoreError::UnknownSpace(
+            wire.envelope.space_id,
+        ));
+    }
     ensure_author(cache, wire.envelope.author);
     let mut verifier = verifier(cache);
     verifier.ingest_node(cache, wire, None)
@@ -423,16 +560,28 @@ pub fn ingest_op(
 /// `principal`, unless the cache already has one.
 fn ensure_author(cache: &SpaceCache, principal: PrincipalId) {
     let held = cache.stored_key_logs().expect("stored key logs");
-    if held.iter().any(|(existing, _)| *existing == principal) {
+    let has_author = held.iter().any(|(existing, _)| *existing == principal);
+    let has_authority = cache
+        .stored_governance(SPACE)
+        .map(|state| !state.chain.is_empty())
+        .unwrap_or(false);
+    if has_author && has_authority {
         return;
     }
-    let identity = default_identities()
-        .into_iter()
-        .find(|identity| identity.principal == principal)
-        .unwrap_or_else(|| panic!("no fixture identity for principal {principal}"));
-    cache
-        .store_principal_key_log(&identity.log)
-        .expect("store key log");
+    let identities = default_identities();
+    if !identities.iter().any(|identity| identity.principal == principal) {
+        panic!("no fixture identity for principal {principal}");
+    }
+    for identity in &identities {
+        if !held.iter().any(|(existing, _)| *existing == identity.principal) {
+            cache
+                .store_principal_key_log(&identity.log)
+                .expect("store key log");
+        }
+    }
+    if !has_authority {
+        install_fixture_authority(cache, &identities);
+    }
 }
 
 /// Every default fixture identity a test may author as.

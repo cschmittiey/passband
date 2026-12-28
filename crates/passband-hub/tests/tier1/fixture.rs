@@ -225,6 +225,9 @@ pub struct Tier1Fixture {
     pub extra_label: FixtureLabel,
     /// The naming ops that open the three topics.
     pub naming: Vec<SignedNamingOp>,
+    /// The capability grants the steward issued to the three topic authors
+    /// (#191 review round 1).
+    pub grants: Vec<SignedRecord>,
     /// The topic slugs, in the order the naming ops create them.
     pub topic_slugs: Vec<String>,
 }
@@ -457,6 +460,7 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
     let (layering_target, layering) = read_layering(dir)?;
     let extra_label = read_extra_label(dir)?;
     let naming = read_naming(dir)?;
+    let grants = read_grants(dir)?;
     let topic_slugs = read_text(dir, "points/topics")?
         .lines()
         .map(str::to_owned)
@@ -486,6 +490,7 @@ pub fn load_from(dir: &Path) -> Loaded<Tier1Fixture> {
         layering: (layering_target, layering),
         extra_label,
         naming,
+        grants,
         topic_slugs,
     })
 }
@@ -678,6 +683,23 @@ fn read_policies(dir: &Path) -> Loaded<Policies> {
         read_policy_dir(dir, "policy_signed")?,
         read_policy_dir(dir, "policy_unsigned")?,
     ))
+}
+
+/// The steward's capability grants: `(count, record-i.cbor)` under
+/// `policy_grants/`.
+fn read_grants(dir: &Path) -> Loaded<Vec<SignedRecord>> {
+    let count = read_text(dir, "policy_grants/count")
+        .map_err(|error| LoadError::new(format!("policy_grants/count: {error}")))?
+        .parse::<usize>()
+        .map_err(|error| LoadError::new(format!("policy_grants/count: {error}")))?;
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        out.push(read_cbor::<SignedRecord>(
+            dir,
+            &format!("policy_grants/record-{index:02}.cbor"),
+        )?);
+    }
+    Ok(out)
 }
 
 fn read_naming(dir: &Path) -> Loaded<Vec<SignedNamingOp>> {

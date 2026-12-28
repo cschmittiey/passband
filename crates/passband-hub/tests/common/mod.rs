@@ -16,6 +16,15 @@ use passband_proto::{
 };
 use sqlx::PgPool;
 
+/// The `passband_core` client-sync Space: derived from the fixture steward's
+/// governance genesis (`REQ-CRY-12`), so the client verifies the chain and the
+/// grants it roots (#191 review round 1). `tests/sync.rs`'s `SPACE` is this
+/// value.
+pub const SYNC_SPACE: SpaceId = SpaceId([
+    0xb3, 0x70, 0x5a, 0xdd, 0x18, 0x37, 0xb4, 0x11, 0x27, 0xe0, 0x87, 0xd5, 0xb7, 0x1e, 0xea, 0x95,
+    0xb1, 0xca, 0x23, 0x96, 0x8e, 0xbb, 0x38, 0x85, 0xc4, 0xe6, 0x13, 0x68, 0xc8, 0xd9, 0x2f, 0x90,
+]);
+
 pub const AUTHOR: PrincipalId = PrincipalId([3; 32]);
 /// A principal with a certified device but (by default) no capability grant, so
 /// a test can tell "the signature did not verify" apart from "a grant refused".
@@ -95,13 +104,13 @@ impl passband_crypto::DeviceResolver for FixtureDevices {
 /// `STRANGER` holds none.
 pub fn author_book() -> passband_hub::agents::GrantBook {
     use passband_proto::Capability;
-    let mut book = passband_hub::agents::GrantBook::new(SpaceId([0x51; 32]), [AUTHOR]);
+    let mut book = passband_hub::agents::GrantBook::new(SYNC_SPACE, [AUTHOR]);
     book.admit(
         capability_grant(
             AUTHOR,
             &key(),
             AUTHOR,
-            SpaceId([0x51; 32]),
+            SYNC_SPACE,
             &[
                 Capability::Post,
                 Capability::React,

@@ -17,7 +17,8 @@
 //! success, per `REQ-SYN-07`).
 
 use passband_proto::{
-    Frame, NodeId, RefusalCode, SignedNamingOp, SpaceId, StreamCursor, TopicId, WireNode,
+    Frame, NodeId, RefusalCode, SignedNamingOp, SignedRecord, SpaceId, StreamCursor, TopicId,
+    WireNode,
 };
 
 pub use passband_dag::PostTarget;
@@ -65,6 +66,15 @@ pub struct FrontierReply {
     pub missing_from_hub: Vec<NodeId>,
     /// The full verified `SignedNamingOp` log; replay dedupes by `op_id`.
     pub naming_ops: Vec<SignedNamingOp>,
+    /// The Space's ordered authority records — capability grants, delegation
+    /// certificates/revocations, governance approvals (RFC 002 §2.5.8). A cold
+    /// client has none, and without them it could not verify the very frames
+    /// the reply delivers: a grant is what authorizes a naming op. The `seq`
+    /// pairs with a `stream` entry so their stream position is evidence.
+    pub records: Vec<SignedRecord>,
+    /// The Space's verified governance chain, genesis anchor first (RFC 002 §4),
+    /// so a cold client can certify the stewards who root its grant book.
+    pub governance: Vec<crate::GovernanceChainEntry>,
     /// Cursor the diff was taken at; the client resumes deltas from here.
     pub current: StreamCursor,
     /// The Hub's **shared** `seq` for both halves, one entry per frame above.
@@ -127,8 +137,13 @@ pub fn frontier_frames(reply: &FrontierReply) -> (Vec<Frame>, bool) {
 /// what makes its catch-up replay interleaved instead of nodes-first (#131).
 pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Vec<u64>) {
     if reply.stream.is_empty()
-        && (!reply.missing_from_client.is_empty() || !reply.naming_ops.is_empty())
+        && (!reply.missing_from_client.is_empty()
+            || !reply.naming_ops.is_empty()
+            || !reply.records.is_empty())
     {
+        // Legacy two-list shape: nodes first, then the naming log, then the
+        // authority records as `Frame::Record` (a grant must precede the op it
+        // authorizes, which the recovery order gives).
         let mut frames: Vec<Frame> = reply
             .missing_from_client
             .iter()
@@ -136,6 +151,7 @@ pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Ve
             .map(Frame::Node)
             .collect();
         frames.extend(reply.naming_ops.iter().cloned().map(Frame::NamingOp));
+        frames.extend(reply.records.iter().cloned().map(Frame::Record));
         return (frames, false, Vec::new());
     }
     let mut ordered = reply.stream.clone();

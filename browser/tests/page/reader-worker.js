@@ -86,6 +86,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         2,
         JSON.stringify(fixture.records),
         JSON.stringify(fixture.keylogs),
+        JSON.stringify(fixture.authority || { governance: [], records: [] }),
       );
     }
 
@@ -97,6 +98,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         1,
         JSON.stringify(fixture.unlisted_records),
         JSON.stringify(fixture.keylogs),
+        JSON.stringify({ governance: [], records: [] }),
       );
     }
 
@@ -112,6 +114,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
         2,
         JSON.stringify(records),
         JSON.stringify(fixture.keylogs),
+        JSON.stringify(fixture.authority || { governance: [], records: [] }),
       );
     }
 
@@ -213,6 +216,7 @@ async function runPhase(mod, phase, db, poolDir, capacity, payload) {
           2,
           JSON.stringify(fixture.records),
           JSON.stringify(fixture.keylogs),
+          JSON.stringify(fixture.authority || { governance: [], records: [] }),
         );
         return JSON.stringify({ failed: false, report: JSON.parse(report) });
       } catch (error) {

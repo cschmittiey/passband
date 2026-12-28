@@ -144,6 +144,18 @@ struct KeyLog {
     cbor: String,
 }
 
+#[derive(serde::Deserialize)]
+struct AuthorityChainEntry {
+    wire: String,
+    approvals: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct Authority {
+    governance: Vec<AuthorityChainEntry>,
+    records: Vec<String>,
+}
+
 /// Registers `space` with `PublicSigned` visibility and ingests the supplied
 /// record batch through production cache APIs inside one savepoint.
 ///
@@ -156,18 +168,20 @@ struct KeyLog {
 /// cache's own parent check enforces causality, so a mis-ordered batch fails
 /// loudly instead of being silently reordered.
 #[wasm_bindgen]
-pub fn test_ingest_fixture(
+pub fn test_ingest_fixture_authority(
     path: &str,
     space_hex: &str,
     visibility: u8,
     fixture_json: &str,
     keylogs_json: &str,
+    authority_json: &str,
 ) -> Result<String, JsError> {
     let space =
         SpaceId::from_hex(space_hex).map_err(|error| JsError::new(&format!("space: {error}")))?;
     let visibility = visibility_of(visibility)?;
     let records: Vec<Record> = serde_json::from_str(fixture_json).map_err(json_err)?;
     let keylogs: Vec<KeyLog> = serde_json::from_str(keylogs_json).map_err(json_err)?;
+    let authority: Authority = serde_json::from_str(authority_json).map_err(json_err)?;
     let mut cache = SpaceCache::open(Path::new(path)).map_err(err)?;
     cache
         .register_space(SpaceConfig {
@@ -188,6 +202,32 @@ pub fn test_ingest_fixture(
         // A rotating principal's longer log supersedes its stored head; the
         // install merges prefixes and extends, refusing any fork.
         verifier.install_key_log(&key_log).map_err(err)?;
+    }
+    if !authority.governance.is_empty() {
+        let chain = authority
+            .governance
+            .iter()
+            .map(|entry| {
+                let wire = decode_wire_node(&decode_hex(&entry.wire)?).map_err(core_decode)?;
+                let approvals = entry
+                    .approvals
+                    .iter()
+                    .map(|bytes| {
+                        canonical_decode::<passband_proto::GovernanceApproval>(
+                            &decode_hex(bytes)?,
+                        )
+                        .map_err(core_decode)
+                    })
+                    .collect::<Result<Vec<_>, CoreError>>()?;
+                Ok(passband_core::GovernanceChainEntry { wire, approvals })
+            })
+            .collect::<Result<Vec<_>, CoreError>>()?;
+        verifier.install_governance_chain(&chain).map_err(err)?;
+    }
+    for record in &authority.records {
+        let signed: passband_proto::SignedRecord =
+            canonical_decode(&decode_hex(record)?).map_err(core_decode)?;
+        verifier.verify_record(&signed, None).map_err(err)?;
     }
 
     let mut outcome = SyncOutcome::default();

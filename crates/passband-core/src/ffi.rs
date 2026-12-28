@@ -683,6 +683,8 @@ impl HubTransport for TransportAdapter<'_> {
             // anchors (#69). Keep the cursor, but use seq-less recovery.
             stream: Vec::new(),
             merge_anchors: Vec::new(),
+            records: Vec::new(),
+            governance: Vec::new(),
         })
     }
 

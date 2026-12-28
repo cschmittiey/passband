@@ -163,6 +163,8 @@ impl HubTransport for StreamHub {
             // The Hub's own `merge_homes`: the continuing side it recorded when
             // it admitted `q` (RFC 001 §3.4).
             merge_anchors: self.merge_anchors.lock().expect("anchors").clone(),
+            records: Vec::new(),
+            governance: Vec::new(),
         })
     }
 

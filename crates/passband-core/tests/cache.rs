@@ -21,6 +21,7 @@ fn cache() -> SpaceCache {
             visibility: SpaceVisibility::PublicSigned,
         })
         .expect("register space");
+    common::install_fixture_identities(&cache);
     cache
 }
 
@@ -263,6 +264,7 @@ fn layer2_survives_reopening_the_file() {
                 visibility: SpaceVisibility::PublicSigned,
             })
             .expect("register");
+        common::install_fixture_identities(&cache);
         common::ingest(&mut cache, &root).expect("root");
         common::ingest_op(&mut cache, &op).expect("op");
     }
