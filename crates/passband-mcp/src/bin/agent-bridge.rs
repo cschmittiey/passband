@@ -66,7 +66,7 @@ fn run(path: &str) -> Result<(), StartError> {
         for fired in bridge.poll(&mut core, &session, &responder, now)? {
             let what = match (&fired.reply, &fired.error) {
                 (Some(node), _) => format!("replied {node}"),
-                (None, Some(error)) => format!("the responder failed: {error}"),
+                (None, Some(error)) => format!("no reply: {error}"),
                 (None, None) => "the responder chose not to reply".to_owned(),
             };
             eprintln!(

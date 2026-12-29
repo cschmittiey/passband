@@ -339,3 +339,32 @@ fn a_queued_reply_is_retried_on_the_next_pass() {
     assert!(poll(&mut core).is_empty(), "nothing new fired");
     assert_eq!(hub.posts().len(), 1);
 }
+
+/// What a responder says depends on what strangers write to it, so a reply that cannot
+/// be posted must not stop the bridge.
+#[test]
+fn a_reply_that_is_too_long_is_reported_and_the_bridge_goes_on() {
+    struct Rambling;
+    impl Responder for Rambling {
+        fn respond(&self, _request: &Value) -> Result<Option<String>, String> {
+            Ok(Some("x".repeat(passband_proto::MAX_NODE_BYTES)))
+        }
+    }
+    let (mut core, env) = core();
+    let seeded = seed(&mut core, "c");
+    let hub = StubHub::default();
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["mention"] })).expect("cfg"),
+        agent_id(),
+    );
+    bridge
+        .poll(&mut core, &hub, &Rambling, env.now_ms())
+        .expect("prime");
+    let ask = message(member_id(), vec![seeded.c], 9, "@helper go on", T0 + 5_000);
+    ingest(&mut core, &ask).expect("mirror");
+    let fired = bridge
+        .poll(&mut core, &hub, &Rambling, env.now_ms())
+        .expect("still running");
+    assert_eq!(fired[0].reply, None);
+    assert!(fired[0].error.is_some());
+}

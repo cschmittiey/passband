@@ -2,15 +2,15 @@
 //!
 //! [`HubTransport`] is shaped after the Hub's own sync contract
 //! (`passband_hub::sync::{plan_sync, frontier_diff}` and the live Post path), so
-//! a real network adapter is a thin byte-ferrying layer and the engine logic is
-//! the same code a test drives against an in-memory Hub.
+//! a real network adapter (`net::HubSession`, behind the `net` feature) is a
+//! thin layer and the engine logic is the same code a test drives against an
+//! in-memory Hub.
 //!
 //! It is deliberately synchronous:
 //!
 //! * the cache under it (`rusqlite`) is synchronous, so an async trait would
 //!   only add a runtime to a crate that has no other use for one;
-//! * a native shell implements it as a UniFFI foreign trait (see `ffi`), where a
-//!   blocking call from a background thread is the simplest correct contract.
+//! * a native shell reaches it through UniFFI (see `ffi`), where a blocking call from a background thread is the simplest correct contract.
 //!
 //! A transport never decides anything. It moves frames; the engine checks every
 //! answer (an acknowledgement for the wrong `NodeId` is a protocol error, not a
@@ -53,9 +53,9 @@ pub struct FrontierRequest {
 
 /// Hub half of a frontier exchange.
 ///
-/// The Hub's `FrontierReply` names missing nodes by id; a transport adapter
-/// fetches their bodies before handing the reply in, so the engine always sees
-/// whole signed nodes (there is no wire frame for the exchange yet, #69).
+/// On the wire a `Frame::FrontierReply` header names positions and the frames follow it
+/// (RFC 003 §2.3.1). A transport joins the two, so the engine always sees whole signed
+/// objects with their positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontierReply {
     /// Nodes outside the ancestor closure of the client's leaves, in stream
@@ -218,8 +218,7 @@ pub enum TransportError {
 /// A connection to one Hub, as the sync engine needs it.
 pub trait HubTransport {
     /// A principal's signed key log as the Hub serves it (RFC 008 §4.1.1
-    /// `/v1/keylogs/{principal}/{head}`, or the session equivalent a #137
-    /// transport adds).
+    /// `/v1/keylogs/{principal}/{head}`, or `Frame::KeyLogRequest` on a session).
     ///
     /// Verified intake (#191) checks every node and naming op against its
     /// author's certified device, so a client needs the author's log before it

@@ -111,6 +111,8 @@ A refused message leaves nothing behind on the Hub, so you can fix the cause and
 - Add a second device, or renew a device certificate after its 365 days.
 - Show the conversation. `passband-founder` only posts. The [web reader](../apps/web) can display a public Space.
 
+You can also read and post through an AI assistant, or run a helper bot. See [Agents on a real Hub](agents.md).
+
 ## Back up the Hub
 
 Back up the PostgreSQL database. It holds the Space, its history, and who may post. A Hub that is stopped or crashes picks up where it left off when you start it again with the same database and `--hub-url`.

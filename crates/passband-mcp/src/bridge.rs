@@ -357,7 +357,7 @@ pub struct Fired {
     pub reply_parents: Vec<NodeId>,
     /// The reply node the bridge queued, if the responder answered.
     pub reply: Option<NodeId>,
-    /// The responder's error, if it failed.
+    /// Why there is no reply: the responder failed, or said something unpostable.
     pub error: Option<String>,
 }
 
@@ -433,8 +433,10 @@ impl Bridge {
             let (reply, error) = match responder.respond(&request) {
                 Ok(Some(text)) => {
                     let draft = Draft::text(space, reply_parents.clone(), &text).in_topic(topic);
-                    let write = core.enqueue(draft)?;
-                    (write.node_id(), None)
+                    match core.enqueue(draft) {
+                        Ok(write) => (write.node_id(), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    }
                 },
                 Ok(None) => (None, None),
                 Err(error) => (None, Some(error)),
