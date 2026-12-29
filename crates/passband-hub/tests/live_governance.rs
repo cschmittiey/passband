@@ -2049,7 +2049,7 @@ async fn a_live_foreign_edit_redact_or_governance_node_is_refused(pool: PgPool) 
 
 // r[verify req-agt-01]
 #[sqlx::test(migrations = false)]
-async fn a_bare_create_topic_op_is_refused_and_opens_no_topic(pool: PgPool) {
+async fn a_bare_create_topic_op_opens_no_topic(pool: PgPool) {
     let mut world = World::new();
     let namer = world.member(0x3D);
     let store = prepared(&pool, &world).await;
@@ -2057,19 +2057,19 @@ async fn a_bare_create_topic_op_is_refused_and_opens_no_topic(pool: PgPool) {
     let hub = hub(store.clone(), &world);
     let mut session = session_for(&hub, &world, &namer).await;
 
-    // A `CreateTopic` is a Post's companion, never a direct op: admitting one would
-    // seat a topic with nothing in it and no signed root to justify it.
+    // A `CreateTopic` is a Post's companion, never a direct op: it waits for its root,
+    // because applying it alone would seat a topic with nothing in it.
     let topic = topic_id(16);
     let create = world.create_topic_op(&namer, topic, world.graph.a);
     let before = (counts(&pool).await, store.space_state(SPACE).await.unwrap());
     assert_eq!(
         hub.dispatch(&mut session, Frame::NamingOp(create)).await,
-        refused(RefusalCode::DisconnectedRun)
+        empty()
     );
     assert_eq!(
         (counts(&pool).await, store.space_state(SPACE).await.unwrap()),
         before,
-        "a refused CreateTopic writes no topic and no event"
+        "a CreateTopic with no root writes no topic and no event"
     );
 }
 

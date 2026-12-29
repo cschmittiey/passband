@@ -90,6 +90,7 @@ mod identities;
 mod keylog;
 #[cfg(feature = "mls")]
 mod mls;
+mod possession;
 mod signatures;
 mod spaceid;
 mod verifier;
@@ -145,6 +146,7 @@ pub use passband_proto::{
     RuntimeKind, Signature, SignatureContext, SignatureError, SignatureScheme, SignedObject,
     SpaceId, SpaceVisibility, agent_metadata_digest, encode_hex, signing_message,
 };
+pub use possession::{EXPORTER_CONTEXT, EXPORTER_LABEL, possession_digest, sign_possession};
 pub use spaceid::{GENESIS_SENTINEL, genesis_space_id, space_id, space_id_from_signed_bytes};
 
 pub use contexts::{

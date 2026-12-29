@@ -22,6 +22,8 @@
 
 use std::net::SocketAddr;
 
+pub use passband_crypto::{EXPORTER_CONTEXT, EXPORTER_LABEL};
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{StatusCode, header};
@@ -187,11 +189,6 @@ pub fn exporter_for(
         .ok()?;
     Some(output.to_vec())
 }
-
-/// `tls-exporter` label (RFC 9266 §2).
-pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-Channel-Binding";
-/// Context mixed into the exporter so it cannot be reused for another purpose.
-pub const EXPORTER_CONTEXT: &[u8] = b"passband:v1:hello-possession";
 
 /// Runs the frame session for one already-upgraded connection.
 ///

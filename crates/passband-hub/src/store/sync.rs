@@ -71,9 +71,16 @@ pub struct BoardTopic {
 impl HubStore {
     /// Visibility tier fixed at Space registration.
     pub async fn space_visibility(&self, space: SpaceId) -> Result<SpaceVisibility, StoreError> {
+        Self::space_visibility_in(&self.pool, space).await
+    }
+
+    pub(super) async fn space_visibility_in<'c>(
+        executor: impl sqlx::PgExecutor<'c>,
+        space: SpaceId,
+    ) -> Result<SpaceVisibility, StoreError> {
         let kind: i16 = sqlx::query_scalar("SELECT kind FROM spaces WHERE space_id = $1")
             .bind(space.0.as_slice())
-            .fetch_optional(&self.pool)
+            .fetch_optional(executor)
             .await?
             .ok_or(StoreError::UnknownSpace(space))?;
         u8::try_from(kind)

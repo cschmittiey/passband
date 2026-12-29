@@ -39,6 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+pub use passband_crypto::{possession_digest, sign_possession};
 use passband_proto::SignatureContext;
 use passband_proto::{DeviceCert, Hello, PrincipalId, Signature};
 
@@ -76,29 +77,6 @@ pub enum PossessionError {
     ExpiredDevice,
     /// Only `Hello::Authenticated` carries a possession proof.
     NotAuthenticated,
-}
-
-/// The digest a `Hello` possession signature covers.
-///
-/// `exporter` is the raw TLS exporter bytes. Both ends derive them from the
-/// same handshake under the same label, so a signature is good on exactly one
-/// connection.
-#[must_use]
-pub fn possession_digest(hub_nonce: &[u8; 32], exporter: &[u8]) -> [u8; 32] {
-    // Canonical CBOR `[domain, nonce, exporter]`, written explicitly so the
-    // preimage has one definition and does not depend on a struct only this
-    // module decodes.
-    let mut encoder = minicbor::Encoder::new(Vec::new());
-    encoder
-        .array(3)
-        .expect("array header fits")
-        .str(SignatureContext::HelloPossession.as_str())
-        .expect("the domain is a short ASCII string")
-        .bytes(hub_nonce)
-        .expect("32 bytes fit")
-        .bytes(exporter)
-        .expect("exporter bytes fit");
-    blake3::hash(&encoder.into_writer()).into()
 }
 
 /// A nonce this Hub issued, and the connection it was issued to.
@@ -256,6 +234,21 @@ pub fn verify_possession(
     now_ms: i64,
     resolve: impl FnOnce(PrincipalId, u32) -> Option<ClaimedDevice>,
 ) -> Result<ClaimedDevice, PossessionError> {
+    let cert = verify_claim(hello, exporter, nonces, now_ms)?;
+    resolve(cert.principal, cert.device_seq)
+        .filter(|known| *known == ClaimedDevice::from_cert(cert))
+        .ok_or(PossessionError::UnknownDevice)
+}
+
+/// Check the connection-bound proof before doing database work. This proves
+/// possession ONLY: the returned certificate is an unsigned claim. The caller
+/// must still match it against an independently authenticated device.
+pub(crate) fn verify_claim<'a>(
+    hello: &'a Hello,
+    exporter: Option<&[u8]>,
+    nonces: &NonceStore,
+    now_ms: i64,
+) -> Result<&'a DeviceCert, PossessionError> {
     let Hello::Authenticated {
         device_cert,
         hub_nonce,
@@ -285,19 +278,7 @@ pub fn verify_possession(
         return Err(PossessionError::ExpiredDevice);
     }
     nonces.redeem(hub_nonce, exporter)?;
-    let device = resolve(device_cert.principal, device_cert.device_seq)
-        .ok_or(PossessionError::UnknownDevice)?;
-    // The certificate and the resolved device must name the same keys: a
-    // certificate must not be able to borrow another device's actual key.
-    if device.ed25519 != *device_cert.device_ed25519
-        || device.ml_dsa_65.as_deref()
-            != device_cert
-                .device_ml_dsa_65
-                .as_ref()
-                .map(|key| key.as_bytes())
-    {
-        return Err(PossessionError::UnknownDevice);
-    }
+    let device = ClaimedDevice::from_cert(device_cert);
     let digest = possession_digest(hub_nonce, exporter);
     verify_device_signature(
         SignatureContext::HelloPossession,
@@ -306,7 +287,7 @@ pub fn verify_possession(
         possession_signature,
     )
     .map_err(|_| PossessionError::BadSignature)?;
-    Ok(device)
+    Ok(device_cert.as_ref())
 }
 
 /// Checks a possession signature against a device's certified keys.
@@ -327,26 +308,6 @@ fn verify_device_signature(
         device.ml_dsa_65.as_deref(),
         signature,
     )
-}
-
-/// Builds the signature a client must put in `Hello::Authenticated`.
-///
-/// Lives here so the end-to-end test and the future client cannot disagree
-/// about the preimage. A client crate will call it (or re-implement it against
-/// the RFC); it is not secret key material, just a signer.
-///
-/// # Errors
-/// Any signature error the caller's signer reports.
-pub fn sign_possession(
-    hub_nonce: &[u8; 32],
-    exporter: &[u8],
-    sign: impl FnOnce(&[u8]) -> Signature,
-) -> Signature {
-    let digest = possession_digest(hub_nonce, exporter);
-    sign(&passband_proto::signing_message(
-        SignatureContext::HelloPossession,
-        &digest,
-    ))
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ pub struct StreamCursor {
 Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 1. On connect, client sends `Hello { space_cursors: Vec<(SpaceId, StreamCursor)>, device_cert }`.
    - A `DeviceCert` is public, so on its own it proves nothing. `Hello` MUST also prove possession of the device key: a signature over a Hub-issued nonce, bound to the connection through the TLS exporter (RFC 9266 `tls-exporter`) where the platform exposes it (`REQ-SYN-08`).
+   - `Frame` has no way to deliver the nonce (#69), so v1 sends it over HTTP. `GET /v1/hello-nonce`, on the same connection that will carry the `Hello`, returns 32 bytes as lowercase hex. The nonce is single-use and not cacheable. The signature is under `passband:v1:hello-possession` and covers `BLAKE3(canonical_cbor(["passband:v1:hello-possession", nonce, exporter]))`. `exporter` is 32 bytes exported with label `EXPORTER-Channel-Binding` and context `passband:v1:hello-possession`.
 2. Hub replies with `HelloAck { server_time_ms, deltas_available: Vec<SpaceSyncStatus> }`:
    - If `client.epoch == hub.epoch` and `hub.seq - client.seq <= DELTA_WINDOW` (e.g., 5,000 events), Hub streams ONLY the exact missed delta frames immediately.
    - If `epoch` changed (e.g., after failover) or gap exceeds `DELTA_WINDOW`, Hub streams a compact **frontier diff** (comparing client's known leaf `NodeId`s against Hub's current `leaves` — fetching only missing DAG subgraphs!).

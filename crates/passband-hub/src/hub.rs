@@ -29,12 +29,11 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use passband_proto::{
-    Frame, Hello, PrincipalId, RefusalCode, Signature, SignatureContext, SpaceId,
-};
+use passband_proto::{Frame, Hello, PrincipalId, RefusalCode, SpaceId};
 
-use crate::admission::{ClaimedDevice, NonceStore, verify_possession};
+use crate::admission::{ClaimedDevice, NonceStore, verify_claim, verify_possession};
 use crate::fanout::{Fanout, GuestAdmission, GuestGate};
+use crate::live_governance::Verified;
 use crate::pump::CapacityPermit;
 pub use crate::pump::FrameService;
 use crate::ratelimit::AttemptLimiter;
@@ -42,7 +41,7 @@ use crate::seed::{
     BlobSink, GrantAdmission, HubMode, ImportOutcome, NoBlobs, TargetAuthor, accept_import,
 };
 use crate::session::{DeliveryStream, GuestDenial, Reaction, Session, SessionHost};
-use crate::store::{HubStore, SignatureVerifier, StoreError, VerifiedNode};
+use crate::store::{HubStore, StoreError, VerifiedNode};
 use crate::sync::{SyncDirective, accept_heal_push, plan_sync};
 use crate::writer::SpaceWriter;
 use crate::{DEFAULT_DELTA_WINDOW, StreamCursor};
@@ -124,8 +123,8 @@ pub trait DeviceResolver: Send + Sync {
     fn resolve(&self, principal: PrincipalId, device_seq: u32) -> Option<ClaimedDevice>;
 }
 
-/// A resolver over a fixed table. The membership store (RFC 005) is not in this
-/// slice, so this is where a deployment plugs its replayed key log in.
+/// A resolver over a fixed table, for a caller that already holds one. `serve`
+/// reads the stored key logs instead ([`LiveHub::from_store`]).
 #[derive(Default)]
 pub struct StaticDevices {
     devices: BTreeMap<(PrincipalId, u32), ClaimedDevice>,
@@ -152,6 +151,16 @@ impl DeviceResolver for StaticDevices {
     }
 }
 
+/// Where a live Hub's certified devices come from.
+#[derive(Clone)]
+pub(crate) enum DeviceSource {
+    /// The signed key logs in the store, read again for every verdict. A device
+    /// registered or revoked while the Hub runs takes effect on the next frame.
+    KeyLog,
+    /// A table the caller supplied. It carries no expiry or revocation marks.
+    Fixed(Arc<dyn DeviceResolver>),
+}
+
 /// A live Hub: the store, the fan-out, and one ordered reader per Space.
 #[derive(Clone)]
 pub struct LiveHub {
@@ -162,7 +171,7 @@ pub struct LiveHub {
     gate: GuestGate,
     nonces: NonceStore,
     writers: Arc<Mutex<BTreeMap<SpaceId, Arc<SpaceWriter>>>>,
-    pub(crate) devices: Arc<dyn DeviceResolver>,
+    devices: DeviceSource,
     seeds: Arc<dyn SeedSource>,
     mode: HubMode,
     /// Execution ops waiting for the decision that names them, keyed by
@@ -183,6 +192,18 @@ impl LiveHub {
         config: LiveConfig,
         devices: Arc<dyn DeviceResolver>,
     ) -> Self {
+        Self::build(store, fanout, config, DeviceSource::Fixed(devices))
+    }
+
+    /// Builds the Hub `serve` runs: every device is resolved from the signed key
+    /// logs this Hub stores (RFC 002 §2.5.3), so no device table is configured
+    /// and none can go stale.
+    #[must_use]
+    pub fn from_store(store: HubStore, fanout: Fanout, config: LiveConfig) -> Self {
+        Self::build(store, fanout, config, DeviceSource::KeyLog)
+    }
+
+    fn build(store: HubStore, fanout: Fanout, config: LiveConfig, devices: DeviceSource) -> Self {
         let limits = AttemptLimiter::new(config.limits);
         let gate = GuestGate::new(config.guests);
         Self {
@@ -200,7 +221,7 @@ impl LiveHub {
         }
     }
 
-    /// Builds a Hub whose device table comes from a key-log replay.
+    /// Builds a Hub over a fixed device table.
     #[must_use]
     pub fn with_devices(
         store: HubStore,
@@ -270,6 +291,20 @@ impl LiveHub {
             .contains_key(&(space, proposal))
     }
 
+    /// The device table a verdict taken now has to use.
+    ///
+    /// # Errors
+    /// A stored key log that no longer replays, or a database failure.
+    pub(crate) async fn verifier(&self) -> Result<Verified, StoreError> {
+        Ok(match &self.devices {
+            DeviceSource::Fixed(devices) => Verified::Fixed(devices.clone()),
+            DeviceSource::KeyLog => Verified::KeyLog {
+                devices: Arc::new(self.store.device_table().await?),
+                now_ms: self.now_ms(),
+            },
+        })
+    }
+
     /// The ordered reader for `space`, started on first use.
     ///
     /// One per Space per Hub: two readers would interleave two independent cursor
@@ -300,7 +335,9 @@ impl LiveHub {
 
     /// Wakes the Space's reader, if one exists.
     ///
-    /// Deliberately not `writer(...)`: see the comment at the call site.
+    /// Deliberately not `writer(...)`: a reader exists because somebody subscribed.
+    /// One created here would start after the commit it is meant to announce, and
+    /// skip it.
     fn notify_reader(&self, space: SpaceId) {
         let writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(writer) = writers.get(&space) {
@@ -324,34 +361,6 @@ impl LiveHub {
         Ok(DeliveryStream::from_subscription(
             self.fanout.subscribe_member(space),
         ))
-    }
-
-    /// Builds the Layer 2 write set a live Post has to commit with its node.
-    /// The node's placement is derived by the pure engine from the Space's
-    /// current state, so the result carries both the cursor it was derived at and
-    /// the ref changes; `append_post` refuses it if the Space moved meanwhile.
-    ///
-    /// Returned owned (not as a `PostPlan`) so the borrow the plan needs is taken
-    /// at the call site for exactly the length of the commit, rather than leaked
-    /// or lifetime-laundered.
-    async fn plan_post(
-        &self,
-        space: SpaceId,
-        verified: &VerifiedNode<'_>,
-    ) -> Result<(StreamCursor, crate::store::RefChanges), RefusalCode> {
-        let state = self.store.space_state(space).await.map_err(plan_refusal)?;
-        let base = self.store.space_cursor(space).await.map_err(plan_refusal)?;
-        let envelope = &verified.wire().envelope;
-        let admission = crate::layer2::admit(
-            &state,
-            verified.node_id(),
-            envelope.parents.clone(),
-            envelope.kind,
-            envelope.target,
-            envelope.authored_at_ms,
-        )
-        .map_err(RefusalCode::from)?;
-        Ok((base, admission.refs))
     }
 
     /// Merges one `HealPush`: Layer 1 plus the Layer 2 log it carries.
@@ -384,15 +393,11 @@ impl LiveHub {
             });
         };
         let admission = GrantAdmission::new(grants, authors, clock_ms());
-        let ack = match accept_heal_push(
-            &self.store,
-            space,
-            &DeviceSignatures(self.devices.clone()),
-            &admission,
-            push,
-        )
-        .await
-        {
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
+        let ack = match accept_heal_push(&self.store, space, &devices, &admission, push).await {
             Ok(ack) => ack,
             Err(error) => return refusal(error),
         };
@@ -465,21 +470,38 @@ impl SessionHost for LiveHub {
         exporter: Option<&[u8]>,
         now_ms: i64,
     ) -> Result<Vec<SpaceId>, RefusalCode> {
-        let devices = self.devices.clone();
-        verify_possession(
-            hello,
-            exporter,
-            &self.nonces,
-            now_ms,
-            move |principal, seq| devices.resolve(principal, seq),
-        )
-        .map_err(|_| RefusalCode::PermissionDenied {
+        let denied = || RefusalCode::PermissionDenied {
             capability: passband_proto::Capability::Post,
-        })?;
+        };
+        match &self.devices {
+            DeviceSource::Fixed(devices) => {
+                verify_possession(hello, exporter, &self.nonces, now_ms, |principal, seq| {
+                    devices.resolve(principal, seq)
+                })
+                .map_err(|_| denied())?;
+            },
+            DeviceSource::KeyLog => {
+                // Possession first: it costs one signature check, so a stranger
+                // cannot make the Hub replay key logs.
+                let cert =
+                    verify_claim(hello, exporter, &self.nonces, now_ms).map_err(|_| denied())?;
+                // The certificate in a `Hello` is unsigned (RFC 002 §2.5.1). Every
+                // field, expiry included, has to be the one the root signed, and a
+                // known revocation refuses whatever time it carries (§2.5.4).
+                let state = self
+                    .store
+                    .key_log_state(cert.principal)
+                    .await
+                    .map_err(|_| denied())?;
+                state
+                    .as_ref()
+                    .and_then(|state| state.device(cert.device_seq))
+                    .filter(|device| device.cert() == cert && device.revoked_at_ms().is_none())
+                    .ok_or_else(denied)?;
+            },
+        }
         let Hello::Authenticated { space_cursors, .. } = hello else {
-            return Err(RefusalCode::PermissionDenied {
-                capability: passband_proto::Capability::Post,
-            });
+            return Err(denied());
         };
         if space_cursors.len() > crate::fanout::MAX_MEMBER_SPACES {
             return Err(RefusalCode::PermissionDenied {
@@ -546,7 +568,7 @@ impl FrameService for LiveHub {
         hello: &Hello,
         exporter: Option<&[u8]>,
     ) -> Result<(Session, Reaction), Reaction> {
-        Session::hello(self, peer, hello, exporter, clock_ms()).await
+        Session::hello(self, peer, hello, exporter, self.now_ms()).await
     }
 
     async fn dispatch(&self, session: &mut Session, frame: Frame) -> Reaction {
@@ -567,23 +589,26 @@ impl FrameService for LiveHub {
                         capability: passband_proto::Capability::Post,
                     });
                 }
+                let devices = match self.verifier().await {
+                    Ok(devices) => devices,
+                    Err(error) => return refusal(error),
+                };
                 let bytes = passband_proto::canonical_cbor(&wire);
-                let verified =
-                    match VerifiedNode::verify(&bytes, &DeviceSignatures(self.devices.clone())) {
-                        Ok(verified) => verified,
-                        Err(StoreError::UnverifiedSignature) => {
-                            // A bad signature is a forgery, not a protocol error.
-                            return Reaction::refuse(RefusalCode::PermissionDenied {
-                                capability: passband_proto::Capability::Post,
-                            });
-                        },
-                        Err(error) => return refusal(error),
-                    };
+                let verified = match VerifiedNode::verify(&bytes, &devices) {
+                    Ok(verified) => verified,
+                    Err(StoreError::UnverifiedSignature) => {
+                        // A bad signature is a forgery, not a protocol error.
+                        return Reaction::refuse(RefusalCode::PermissionDenied {
+                            capability: passband_proto::Capability::Post,
+                        });
+                    },
+                    Err(error) => return refusal(error),
+                };
                 // A `Proposal`, a `Vote` and a `ProposalDecision` are Layer 1 nodes
                 // whose admission is the governance engine's, not a Post's placement
                 // (RFC 005 §4). They are dispatched before the Post path because a
                 // decision's execution commits several objects in one transaction,
-                // which `append_post` cannot express.
+                // which a Post cannot express.
                 if matches!(
                     verified.wire().envelope.kind,
                     passband_proto::NodeKind::Proposal
@@ -593,55 +618,11 @@ impl FrameService for LiveHub {
                     return self.dispatch_governance(space, &verified).await;
                 }
                 // Kind and authorship rules a Post must not skip (RFC 001 §2.3).
-                // The `HealPush` path enforces these in `GrantAdmission`; the live
-                // path used to enforce none, so any session could store and fan
-                // out another member's `Edit`, a non-moderator `Redact`, or a
-                // `Governance`-kind node naming itself sole steward.
                 if let Err(code) = self.live_kind_rules(space, &verified).await {
                     return Reaction::refuse(code);
                 }
-                // Layer 2 admission. A live Post seats its node in a topic, and
-                // that placement is derived by the pure engine, not carried on
-                // the wire — so the node has to travel with the ref changes
-                // `append_post` commits (RFC 001 §3.3, `REQ-DAG-13`). The state
-                // is read at its own cursor and `append_post` refuses the plan if
-                // the Space committed in between, so this is a proposal, not a
-                // lock.
-                let (base, refs) = match self.plan_post(space, &verified).await {
-                    Ok(plan) => plan,
-                    Err(code) => return Reaction::refuse(code),
-                };
-                // Capability admission belongs to the caller (RFC 005); the
-                // store still enforces nonce reuse, lineage, visibility, and the
-                // governance fence under its Space lock, which is what a live
-                // Post must not be able to skip.
-                match self
-                    .store
-                    .append_post(
-                        space,
-                        &verified,
-                        crate::store::PostPlan {
-                            base,
-                            refs: &refs,
-                            create_topic: None,
-                        },
-                    )
+                self.dispatch_post(session, space, &verified, &devices)
                     .await
-                {
-                    Ok(_ack) => {
-                        // Only after the commit, so the reader cannot see a seq
-                        // that is not durable yet.
-                        //
-                        // This notifies an existing reader and never creates
-                        // one: a reader exists because somebody subscribed, and
-                        // without a subscriber there is nobody to publish to. A
-                        // reader created here would start at the post-commit
-                        // cursor and could quietly skip this very frame.
-                        self.notify_reader(space);
-                        Reaction::default()
-                    },
-                    Err(error) => refusal(error),
-                }
             },
             Frame::Hello(_) | Frame::HelloAck(_) => Reaction {
                 frames: Vec::new(),
@@ -663,6 +644,14 @@ impl FrameService for LiveHub {
                     return Reaction::refuse(RefusalCode::PermissionDenied {
                         capability: passband_proto::Capability::NameTopic,
                     });
+                }
+                if op.proposal_ref.is_none()
+                    && matches!(op.op, passband_proto::NamingOpKind::CreateTopic { .. })
+                {
+                    // Only a root Post opens a topic, so its `CreateTopic` waits on
+                    // this session for that root (RFC 001 §2.4).
+                    session.hold_create_topic(op);
+                    return Reaction::default();
                 }
                 self.dispatch_naming(space, &op).await
             },
@@ -706,10 +695,14 @@ impl FrameService for LiveHub {
                     });
                 };
                 let admission = GrantAdmission::new(grants, authors, clock_ms());
+                let devices = match self.verifier().await {
+                    Ok(devices) => devices,
+                    Err(error) => return refusal(error),
+                };
                 match accept_import(
                     &self.store,
                     space,
-                    &DeviceSignatures(self.devices.clone()),
+                    &devices,
                     &admission,
                     &seed,
                     self.seeds.blobs(),
@@ -766,38 +759,6 @@ fn plan_refusal(error: StoreError) -> RefusalCode {
             }
         },
         _ => RefusalCode::DisconnectedRun,
-    }
-}
-
-/// Node signature verification through the Hub's certified-device table.
-struct DeviceSignatures(Arc<dyn DeviceResolver>);
-
-impl SignatureVerifier for DeviceSignatures {
-    fn verify(
-        &self,
-        principal: PrincipalId,
-        device_seq: u32,
-        context: &'static [u8],
-        digest: &[u8; 32],
-        signature: &Signature,
-    ) -> bool {
-        let Some(device) = self.0.resolve(principal, device_seq) else {
-            return false;
-        };
-        let Some(context) = std::str::from_utf8(context)
-            .ok()
-            .and_then(SignatureContext::from_wire)
-        else {
-            return false;
-        };
-        passband_crypto::verify_signature(
-            context,
-            digest,
-            &device.ed25519,
-            device.ml_dsa_65.as_deref(),
-            signature,
-        )
-        .is_ok()
     }
 }
 

@@ -3,6 +3,9 @@
 //! Live transport tests: the QUIC/WebTransport listener and the WS listener, with
 //! real handshakes (RFC 003 §2.1, §2.3; `REQ-CRY-02` for QUIC).
 
+#[path = "common/posting.rs"]
+mod posting;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -180,10 +183,8 @@ impl passband_hub::store::SignatureVerifier for DeviceSignatures {
 
 /// A topic with a root, committed the way the naming path commits one.
 ///
-/// A live Post must be a reply: a root opens a topic, which needs the author's
-/// signed `CreateTopic` in the same transaction, and `Frame` carries no
-/// `SignedNamingOp` next to a `Node`. So the transport tests start from a topic
-/// that already exists.
+/// The transport tests are about delivery, so they start from a topic that already
+/// exists and an author allowed to reply in it.
 async fn seeded_topic(store: &HubStore, nonce: u32) -> NodeId {
     use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp};
     use passband_proto::{LensKind, NamingOpKind, SignedNamingOp, Topic};
@@ -267,6 +268,7 @@ async fn seeded_topic(store: &HubStore, nonce: u32) -> NodeId {
         )
         .await
         .expect("the seeded topic commits");
+    posting::allow_posting(store, SPACE, AUTHOR, DEVICE_SEQ, &device_key()).await;
     root_id
 }
 
@@ -415,8 +417,8 @@ async fn a_member_ws_session_is_admitted_and_a_guest_receives_its_post(pool: PgP
         panic!("expected a durable delivery");
     };
     assert_eq!(
-        cursor.seq, 3,
-        "the seeded root (1) and its CreateTopic (2) came first"
+        cursor.seq, 4,
+        "the seeded root (1), its CreateTopic (2) and the grant (3) came first"
     );
     match *frame {
         Frame::Node(node) => assert_eq!(
@@ -598,7 +600,10 @@ async fn a_webtransport_session_streams_a_post_to_a_guest(pool: PgPool) {
     let Delivery::Durable { cursor, frame } = delivery else {
         panic!("expected a durable delivery");
     };
-    assert_eq!(cursor.seq, 3, "seeded root 1, CreateTopic 2, this reply 3");
+    assert_eq!(
+        cursor.seq, 4,
+        "seeded root 1, CreateTopic 2, grant 3, this reply 4"
+    );
     match *frame {
         Frame::Node(node) => assert_eq!(
             passband_proto::node_id(&node.envelope),

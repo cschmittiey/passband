@@ -46,6 +46,15 @@ impl Identity {
     /// device it certifies is Ed25519-only, which is the shape the rest of these
     /// fixtures sign with.
     pub fn new(seed: u8) -> Self {
+        Self::build(seed, None)
+    }
+
+    /// Same chain as `new(seed)` with a root-signed revocation appended.
+    pub fn revoked(seed: u8, revoked_at_ms: i64) -> Self {
+        Self::build(seed, Some(revoked_at_ms))
+    }
+
+    fn build(seed: u8, revocation: Option<i64>) -> Self {
         let device = SigningKey::from([seed.wrapping_mul(3).wrapping_add(1); 32]);
         let root_ed = SigningKey::from([seed.wrapping_mul(5).wrapping_add(7); 32]);
         let root_ml =
@@ -82,7 +91,21 @@ impl Identity {
         };
         hybrid_sign(&mut issue, &root_ed, &root_ml);
 
-        let log = PrincipalKeyLog::new(vec![genesis, issue]).expect("well-formed log");
+        let mut entries = vec![genesis, issue];
+        if let Some(revoked_at_ms) = revocation {
+            let mut revoke = KeyLogEntry {
+                log_seq: 2,
+                prev_entry_hash: Some(ByteArray::from(entries[1].entry_digest())),
+                op: KeyLogOp::DeviceCertRevoke {
+                    device_seq: super::DEVICE_SEQ,
+                    revoked_at_ms,
+                },
+                signature: Signature::Ed25519([0; 64]),
+            };
+            hybrid_sign(&mut revoke, &root_ed, &root_ml);
+            entries.push(revoke);
+        }
+        let log = PrincipalKeyLog::new(entries).expect("well-formed log");
         let state = replay_key_log(&log).expect("the fixture log authenticates");
         Self { state, log, device }
     }
@@ -212,8 +235,15 @@ pub struct GovernanceSeed {
 /// A one-of-one keyset is the smallest real quorum, so the counting rule is
 /// exercised without pretending a single approval satisfies two seats.
 pub fn governance_seed(steward: &Identity) -> GovernanceSeed {
+    governance_seed_with_visibility(steward, SpaceVisibility::PublicSigned)
+}
+
+pub fn governance_seed_with_visibility(
+    steward: &Identity,
+    visibility: SpaceVisibility,
+) -> GovernanceSeed {
     let payload = NodePayload::Governance(GovernancePayload {
-        visibility: SpaceVisibility::PublicSigned,
+        visibility,
         steward_threshold: 1,
         stewards: vec![steward.id()],
         active_hubs: vec!["https://hub.example".to_owned()],

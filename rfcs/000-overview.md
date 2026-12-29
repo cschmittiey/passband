@@ -83,6 +83,7 @@ passband/
     passband-sdk-handler/        # Pluggable Link Handler / Unfurler SDK (Apache-2.0 OR MIT)
     passband-mcp/                # M1-12: thin MCP server adapter over passband-core, RFC 005 §5 (Apache-2.0 OR MIT)
     passband-agent-bridge/       # M1-12: optional quick-prompt agent sidecar, RFC 005 §5 (Apache-2.0 OR MIT)
+    passband-founder/            # Command-line client that founds a public Space (Apache-2.0 OR MIT)
   apps/
     macos/                       # Native macOS app (SwiftUI + AppKit) (AGPL-3.0)
     ios/                         # Native iOS/iPadOS app (SwiftUI + UIKit) (AGPL-3.0)

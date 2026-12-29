@@ -5,7 +5,9 @@
 //! `passband-hub serve` runs the TLS 1.3 listener (HTTP Tier 1 reads,
 //! `/version`, `/source.git`, the WebSocket frame endpoint) against PostgreSQL
 //! from `DATABASE_URL`, plus a QUIC/WebTransport listener when
-//! `--webtransport-listen` is given. Without `serve`, the binary reports the
+//! `--webtransport-listen` is given. `migrate` installs the schema and `space
+//! register` hosts a Space from its signed genesis; neither opens a listener.
+//! Without a subcommand, the binary reports the
 //! delta-sync policy it would apply, so operators can check a deployment
 //! without a database.
 
@@ -16,11 +18,13 @@ use std::process::ExitCode;
 use passband_hub::{DEFAULT_DELTA_WINDOW, StreamCursor, choose_plan};
 
 const USAGE: &str = "usage: passband-hub [--delta-window <events>] [--client-cursor <epoch>:<seq>]
+       passband-hub migrate
+       passband-hub space register <genesis.cbor>
        passband-hub serve --listen <addr:port> --tls-cert <chain.pem> --tls-key <key.pem>
                           [--require-pqc] [--source-mirror <bare-repo-dir>]
                           [--webtransport-listen <udp-addr:port>]
                           [--hub-url <https://hub.example>]
-       (serve reads DATABASE_URL from the environment)";
+       (migrate, space and serve read DATABASE_URL from the environment)";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ServeArgs {
@@ -77,18 +81,85 @@ fn parse_serve(mut args: impl Iterator<Item = String>) -> Result<ServeArgs, Stri
     })
 }
 
+/// Connects to `DATABASE_URL` and brings its schema up to date.
+async fn open_store(hub_url: Option<&str>) -> Result<passband_hub::store::HubStore, String> {
+    use passband_hub::store::HubStore;
+
+    let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
+    let pool = sqlx::PgPool::connect(&database_url)
+        .await
+        .map_err(|e| format!("connecting to PostgreSQL: {e}"))?;
+    // With a URL, the store can refuse a write once a newer governance head
+    // stops naming this Hub (`REQ-SYN-09`). Without one it reports the head
+    // and keeps serving, which is correct for a single-Hub deployment.
+    let store = match hub_url {
+        Some(url) => HubStore::with_url(pool, url.to_owned()),
+        None => HubStore::new(pool),
+    };
+    store.migrate().await.map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+fn migrate(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    if args.next().is_some() {
+        return Err("migrate takes no arguments".into());
+    }
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(open_store(None))?;
+    println!("Database schema is up to date.");
+    Ok(())
+}
+
+/// `passband-hub space register <genesis.cbor>`: hosts the Space a signed genesis
+/// defines. There is no flag for the Space ID or the visibility tier, because both
+/// come from the signed bytes.
+fn space(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let (Some("register"), Some(path), None) = (args.next().as_deref(), args.next(), args.next())
+    else {
+        return Err("expected: space register <genesis.cbor>".into());
+    };
+    let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
+    let bundle: passband_proto::ImportSeed = passband_proto::canonical_decode(&bytes)
+        .map_err(|e| format!("{path} is not a Space registration: {e}"))?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let registered = runtime.block_on(async {
+        let store = open_store(None).await?;
+        passband_hub::bootstrap::register_space(
+            &store,
+            &bundle,
+            passband_hub::bootstrap::random_epoch,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    })?;
+    let readers = match registered.visibility {
+        passband_proto::SpaceVisibility::PublicSigned => {
+            "Anyone can read it. This Hub stores posts as plain text"
+        },
+        _ => "This Hub cannot admit members to a gated Space yet, so nobody can read it",
+    };
+    println!(
+        "{} Space {}\n{readers}.",
+        if registered.created {
+            "Registered"
+        } else {
+            "Already registered:"
+        },
+        passband_proto::encode_hex(&registered.space.0),
+    );
+    Ok(())
+}
+
 fn serve(args: ServeArgs) -> Result<(), String> {
     use passband_hub::fanout::Fanout;
     use passband_hub::hub::{LiveConfig, LiveHub};
     use passband_hub::server::{HubServer, ServerConfig};
     use passband_hub::source_git::SourceMirror;
-    use passband_hub::store::HubStore;
     use passband_hub::tls::{HubTls, KeyExchangePolicy};
     use passband_hub::version::BuildInfo;
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-    let database_url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is not set")?;
     let chain = CertificateDer::pem_file_iter(&args.tls_cert)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|e| format!("reading {}: {e}", args.tls_cert.display()))?;
@@ -113,17 +184,7 @@ fn serve(args: ServeArgs) -> Result<(), String> {
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let pool = sqlx::PgPool::connect(&database_url)
-            .await
-            .map_err(|e| format!("connecting to PostgreSQL: {e}"))?;
-        // With a URL, the store can refuse a write once a newer governance head
-        // stops naming this Hub (`REQ-SYN-09`). Without one it reports the head
-        // and keeps serving, which is correct for a single-Hub deployment.
-        let store = match &args.hub_url {
-            Some(url) => HubStore::with_url(pool, url.clone()),
-            None => HubStore::new(pool),
-        };
-        store.migrate().await.map_err(|e| e.to_string())?;
+        let store = open_store(args.hub_url.as_deref()).await?;
         println!(
             "passband-hub {} ({}) listening on {}",
             build.version, build.commit, args.listen
@@ -134,21 +195,7 @@ fn serve(args: ServeArgs) -> Result<(), String> {
         // entry points share one store, one fan-out, and one ordered reader per
         // Space, so a write reaches a WS client and a WebTransport client through
         // the same commit-ordered path.
-        // The certified-device table comes from the membership store (RFC 005),
-        // which this slice does not have yet: a `Hello::Authenticated` is refused
-        // until it is wired here, rather than admitted against a guess.
-        let devices = passband_hub::hub::StaticDevices::default();
-        if devices.is_empty() {
-            eprintln!(
-                "passband-hub: no device table yet; member Hello frames are refused and only guest streams work"
-            );
-        }
-        let live = LiveHub::with_devices(
-            store.clone(),
-            Fanout::default(),
-            LiveConfig::default(),
-            devices,
-        );
+        let live = LiveHub::from_store(store.clone(), Fanout::default(), LiveConfig::default());
         if args.hub_url.is_none() {
             eprintln!(
                 "passband-hub: no --hub-url; governance fencing will report the head but never refuse a write (REQ-SYN-09 needs a URL to compare against)"
@@ -239,9 +286,13 @@ fn parse_cursor(value: &str) -> Result<StreamCursor, String> {
 
 fn main() -> ExitCode {
     let mut argv = std::env::args().skip(1).peekable();
-    if argv.peek().map(String::as_str) == Some("serve") {
-        argv.next();
-        let result = parse_serve(argv).and_then(serve);
+    let command = match argv.peek().map(String::as_str) {
+        Some("migrate") => Some(migrate(argv.by_ref().skip(1))),
+        Some("space") => Some(space(argv.by_ref().skip(1))),
+        Some("serve") => Some(parse_serve(argv.by_ref().skip(1)).and_then(serve)),
+        _ => None,
+    };
+    if let Some(result) = command {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
