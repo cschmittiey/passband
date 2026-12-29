@@ -155,7 +155,12 @@ impl NodeAdmission for RefuseAll {
         })
     }
 
-    fn admit_naming(&self, _space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
+    fn admit_naming(
+        &self,
+        _space: SpaceId,
+        op: &SignedNamingOp,
+        _opens_own_root: bool,
+    ) -> Result<(), RefusalCode> {
         Err(RefusalCode::PermissionDenied {
             capability: capability_for_naming(&op.op),
         })
@@ -307,8 +312,17 @@ impl NodeAdmission for GrantAdmission<'_> {
         }
     }
 
-    fn admit_naming(&self, space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
-        self.require(space, op.actor, capability_for_naming(&op.op))
+    fn admit_naming(
+        &self,
+        space: SpaceId,
+        op: &SignedNamingOp,
+        opens_own_root: bool,
+    ) -> Result<(), RefusalCode> {
+        let direct = self.require(space, op.actor, capability_for_naming(&op.op));
+        if direct.is_err() && opens_own_root {
+            return self.require(space, op.actor, Capability::Post);
+        }
+        direct
     }
 }
 
@@ -389,7 +403,8 @@ pub enum SystemEventAuthority {
     ManageCapabilities,
 }
 
-/// The capability a naming op costs.
+/// The capability a naming op costs, except the `CreateTopic` that `Post` covers
+/// ([`passband_dag::opens_own_root`]).
 #[must_use]
 pub fn capability_for_naming(op: &NamingOpKind) -> Capability {
     match op {

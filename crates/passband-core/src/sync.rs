@@ -191,7 +191,7 @@ pub(crate) fn apply_prefetched(
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                let verified = verifier.verify_naming_op(op, seq)?;
+                let verified = verifier.verify_naming_op(cache, op, seq)?;
                 match cache.ingest_naming_op(&verified)? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,

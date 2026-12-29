@@ -536,9 +536,13 @@ pub fn verified_node(verifier: &mut IntakeVerifier, wire: &WireNode) -> Verified
 
 /// Verifies `op` and returns the value `ingest_naming_op` takes.
 #[must_use]
-pub fn verified_op(verifier: &mut IntakeVerifier, op: &SignedNamingOp) -> Verified<SignedNamingOp> {
+pub fn verified_op(
+    verifier: &mut IntakeVerifier,
+    cache: &SpaceCache,
+    op: &SignedNamingOp,
+) -> Verified<SignedNamingOp> {
     verifier
-        .verify_naming_op(op, None)
+        .verify_naming_op(cache, op, None)
         .expect("fixture naming op must verify")
 }
 

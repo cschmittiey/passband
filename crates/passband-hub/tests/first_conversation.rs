@@ -5,7 +5,8 @@
 //! (issue #229, `docs/first-space.md`).
 //!
 //! Each side is its own process. They share one file, `genesis.cbor`, and a TLS
-//! connection. Nothing here writes to the database or calls a Hub function.
+//! connection. Nothing here writes to the database. The one use of Hub code is to
+//! read the finished stream back, for `passband-core` to verify as a new client.
 
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,7 +15,8 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use passband_proto::{NodePayload, canonical_decode};
+use passband_hub::store::HubStore;
+use passband_proto::{NodePayload, SpaceId, SpaceVisibility, StreamCursor, canonical_decode};
 use rustls::pki_types::{CertificateDer, ServerName};
 use sqlx::{ConnectOptions, PgPool};
 
@@ -221,6 +223,56 @@ fn fails_with(output: Output, expected: &str) {
     assert!(stderr.contains(expected), "{expected:?} not in {stderr:?}");
 }
 
+/// Everything the Hub stored for `space`, verified and applied by a client that
+/// starts with an empty cache. Returns its topics and how many messages it holds.
+async fn cold_client(pool: &PgPool, space: &str) -> (Vec<String>, usize) {
+    use passband_core::sync::{FrameLog, apply_log};
+
+    let space = SpaceId(passband_proto::decode_hex_into(space).unwrap());
+    let store = HubStore::new(pool.clone());
+    let end = store.space_cursor(space).await.unwrap();
+    let (seqs, frames) = store
+        .frames_between(space, 0, end.seq)
+        .await
+        .unwrap()
+        .into_iter()
+        .unzip();
+    let chain = store.governance_chain(space).await.unwrap();
+
+    let mut cache = passband_core::SpaceCache::open_in_memory().unwrap();
+    cache
+        .register_space(passband_core::SpaceConfig {
+            space_id: space,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .unwrap();
+    let mut verifier = passband_core::IntakeVerifier::load(&cache, space).unwrap();
+    for (_, log) in store.key_logs().await.unwrap() {
+        verifier.install_key_log(&log).unwrap();
+    }
+    verifier.commit(&cache).unwrap();
+    let log = FrameLog {
+        space: Some(space),
+        frames,
+        cursor: Some(StreamCursor {
+            epoch: end.epoch,
+            seq: end.seq,
+        }),
+        seqs: Some(seqs),
+        governance: chain
+            .into_iter()
+            .map(|node| passband_core::GovernanceChainEntry {
+                wire: node.wire,
+                approvals: node.approvals,
+            })
+            .collect(),
+    };
+    apply_log(&mut cache, &log).expect("a client accepts what the Hub accepted");
+    let state = cache.space_state(space).unwrap();
+    let topics = state.topics.values().map(|topic| topic.slug.clone());
+    (topics.collect(), cache.node_homes(space).unwrap().len())
+}
+
 async fn event_kinds(pool: &PgPool) -> Vec<i16> {
     sqlx::query_scalar("SELECT event_kind FROM space_events ORDER BY space_id, seq")
         .fetch_all(pool)
@@ -309,6 +361,10 @@ async fn an_empty_database_becomes_a_conversation_that_survives_a_restart(pool: 
     assert_eq!(posts, ["hello, is this thing on?", "it is!"]);
     let (status, _) = operator.guest_get(&format!("/v1/nodes/{reply}")).await;
     assert_eq!(status, "200", "the printed message ID is a public link");
+    assert_eq!(
+        cold_client(&pool, space).await,
+        (vec!["general".to_owned()], 2)
+    );
 }
 
 /// The founder signs which Hub hosts the Space. Another Hub can store the

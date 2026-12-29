@@ -1007,7 +1007,9 @@ impl IntakeVerifier {
         Ok(cert)
     }
 
-    /// The capability a naming op costs (RFC 005 §2.1, RFC 001 §3.3). The same
+    /// The capability a naming op costs (RFC 005 §2.1, RFC 001 §3.3). `Post` also
+    /// covers the `CreateTopic` of its author's own new root
+    /// ([`passband_dag::opens_own_root`]), which the op alone cannot show. The same
     /// mapping a Hub's grant gate uses (`passband_hub::seed::capability_for_naming`
     /// / `store::authority_load::naming_capability`) so a client replay and a
     /// Hub verdict can never disagree.
@@ -1044,9 +1046,9 @@ impl IntakeVerifier {
     ///
     /// Authority, the same function a Hub's grant gate replays:
     ///
-    /// * A `CreateTopic` is a Post's companion (`REQ-DAG-13`, RFC 001 §3.3): it
-    ///   costs `Post` in the Space when it is the local root's own companion,
-    ///   and otherwise `NameTopic`.
+    /// * A `CreateTopic` that belongs to its author's own new root costs `Post`
+    ///   in the Space (RFC 001 §2.4), and any other costs `NameTopic`. The root
+    ///   comes first in the stream, so `cache` already holds it.
     /// * Every other op costs the capability `capability_for_naming` names in
     ///   the Space (or, when the op names a topic-scoped action that can be
     ///   narrowed, the junction of Space-level and topic-level — here Space
@@ -1068,6 +1070,7 @@ impl IntakeVerifier {
     // r[impl req-dag-13]
     pub fn verify_naming_op(
         &mut self,
+        cache: &crate::SpaceCache,
         op: &SignedNamingOp,
         seq: Option<u64>,
     ) -> Result<Verified<SignedNamingOp>, CoreError> {
@@ -1091,7 +1094,7 @@ impl IntakeVerifier {
         verify_signed_object(&device.signer, op, &op.signature)
             .map_err(|error| self.refuse("naming op", error))?;
         if !self.authorized.contains(&object) {
-            self.check_naming_authority(op)?;
+            self.check_naming_authority(cache, op)?;
             self.remember_capabilities(object);
         }
         self.admit_current(seq);
@@ -1106,21 +1109,23 @@ impl IntakeVerifier {
     /// An op carrying `proposal_ref` is the approval of an executed Proposal
     /// (RFC 005 §2.2): it also needs `DecideProposals`, and the caller holding
     /// the proposal is what checks it names that proposal's action.
-    fn check_naming_authority(&self, op: &SignedNamingOp) -> Result<(), CoreError> {
+    fn check_naming_authority(
+        &self,
+        cache: &crate::SpaceCache,
+        op: &SignedNamingOp,
+    ) -> Result<(), CoreError> {
         let scope = Self::scope_for_naming(self.space, &op.op);
         let capability = Self::capability_for_naming(&op.op);
-        if !self
-            .grants
-            .holds(op.actor, &scope, capability, op.authored_at_ms)
-        {
+        let holds = |capability| {
+            self.grants
+                .holds(op.actor, &scope, capability, op.authored_at_ms)
+        };
+        if !holds(capability) && !(holds(Capability::Post) && self.opens_own_root(cache, op)?) {
             return Err(CoreError::Unverified(format!(
                 "naming op refused: {} holds no {capability:?} in {scope:?}",
                 op.actor
             )));
         }
-        // RFC 001 §3.3: a `CreateTopic` is a root `Post`'s companion; the
-        // capability is the same one the Hub charges (`NameTopic`), and the
-        // grant book is what decides whether the actor may open the topic.
         if op.proposal_ref.is_some() {
             let space_scope = CapabilityScope::Space { id: self.space };
             if !self.grants.holds(
@@ -1141,6 +1146,22 @@ impl IntakeVerifier {
             }
         }
         Ok(())
+    }
+
+    fn opens_own_root(
+        &self,
+        cache: &crate::SpaceCache,
+        op: &SignedNamingOp,
+    ) -> Result<bool, CoreError> {
+        // Reading a Space costs a pass over its graph, so only a `CreateTopic` does.
+        if !matches!(op.op, NamingOpKind::CreateTopic { .. }) {
+            return Ok(false);
+        }
+        let state = cache.space_state(self.space)?;
+        let homes = passband_dag::resolve(&state);
+        Ok(passband_dag::opens_own_root(&state, &homes, op, |root| {
+            self.authors.get(root).copied()
+        }))
     }
 
     /// Verifies one ordered authority record (RFC 002 §2.5.4, §2.5.8) and
@@ -1378,7 +1399,7 @@ impl IntakeVerifier {
         op: &SignedNamingOp,
         seq: Option<u64>,
     ) -> Result<Ingest, CoreError> {
-        let verified = self.verify_naming_op(op, seq)?;
+        let verified = self.verify_naming_op(cache, op, seq)?;
         let outcome = cache.ingest_naming_op(&verified)?;
         self.commit(cache)?;
         Ok(outcome)

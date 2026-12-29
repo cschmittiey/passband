@@ -99,6 +99,7 @@ Both fast chat messages and rich board posts are Layer 1 `Node`s:
 **Opening a topic on a live session.** No `Frame` carries `target_topic` yet (#69), so v1 clients open a top-level topic with two existing frames on one session: the signed `CreateTopic` as a `NamingOp`, then the root as a `Node`.
 - The Hub MUST hold the `CreateTopic` without a reply and judge both when the root arrives. It holds at most one per session, and a later one replaces it. One whose root never arrives is dropped with the session and never applied.
 - The `CreateTopic` MUST name that root and carry its author's signature. The author needs `Post`, which covers both objects; a `CreateTopic` that belongs to a root does not need `NameTopic`.
+- Whoever replays the log applies the same rule: clients, Mirrors, and a Hub taking history back from client copies (RFC 003 §1.4). `Post` covers a `CreateTopic` only when its actor wrote the root, the root is parentless and has no home in another topic yet, and the op has no `proposal_ref`. Any other `CreateTopic` needs `NameTopic`, so `Post` alone can never take a root back out of the topic it was moved to.
 - The Hub commits the root and then the `CreateTopic` in one transaction, or neither. The next root with a valid signature consumes the held `CreateTopic`, even if the Hub refuses that root.
 - A client that did not learn the outcome sends both again. The root's `client_nonce` makes that idempotent.
 

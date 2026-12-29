@@ -103,7 +103,7 @@ fn a_zero_signature_create_topic_by_another_principal_is_refused_before_storage(
     // The verifier is the gate, and it refuses the same op directly.
     let mut verifier = IntakeVerifier::load(&cache, SPACE).expect("verifier");
     assert!(
-        verifier.verify_naming_op(&forged, Some(1)).is_err(),
+        verifier.verify_naming_op(&cache, &forged, Some(1)).is_err(),
         "the verifier must refuse a zero-signature op"
     );
 }
@@ -803,6 +803,142 @@ fn post_in_one_topic_admits_replies_in_that_topic_only() {
         "{err:?}"
     );
     assert_eq!(cache.space_state(SPACE).unwrap(), before);
+}
+
+/// `passband-founder` grants its founder `Post` and nothing else, then sends a root
+/// and the `CreateTopic` that opens its topic. `Post` covers both (RFC 001 §2.4).
+/// It covers no other `CreateTopic` and no other naming op.
+// r[verify req-dag-13]
+// r[verify req-agt-01]
+#[test]
+fn post_opens_a_topic_for_the_authors_own_new_root_only() {
+    let mut cache = cache();
+    let (steward, writer) = (common::default_author(), common::other());
+    let post_only = |at_ms, capabilities: &[Capability]| {
+        let mut grant = common::fixture_grants(&steward, std::slice::from_ref(&writer)).remove(0);
+        grant.capabilities = capabilities.iter().copied().collect();
+        grant.issued_at_ms = at_ms;
+        grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+        grant.signature = steward.sign(&grant);
+        Frame::Record(SignedRecord::CapabilityGrant { grant })
+    };
+    let node = |author: &common::Identity, parents, nonce| {
+        let node = author.node(SPACE, parents, NodeKind::Message, nonce, "hello", 300);
+        (node_id(&node.envelope), Frame::Node(node))
+    };
+    let create = |n, root| NamingOpKind::CreateTopic {
+        topic_id: topic(n),
+        root,
+        slug: format!("topic-{n}"),
+        default_lens: LensKind::Stream,
+    };
+    let signed = |author: &common::Identity, op| author.naming_op(SPACE, None, 300, op);
+
+    // The stream a Hub sends for a Space somebody just founded.
+    let (opened, opened_root) = node(&writer, vec![], 1);
+    let mut founding = FrameLog::new(SPACE);
+    founding.frames = vec![
+        post_only(200, &[Capability::Post]),
+        opened_root,
+        Frame::NamingOp(signed(&writer, create(5, opened))),
+    ];
+    let outcome = apply_log(&mut cache, &founding).expect("Post covers the root and its topic");
+    assert_eq!((outcome.nodes, outcome.naming_ops), (1, 1));
+    assert_eq!(cache.node_homes(SPACE).unwrap()[&opened], topic(5));
+
+    // A steward moves the writer's second topic into the first. Three more nodes
+    // have no topic yet.
+    let (moved, moved_root) = node(&writer, vec![], 2);
+    let (foreign, foreign_root) = node(&steward, vec![], 3);
+    let (reply, reply_node) = node(&writer, vec![foreign], 4);
+    let (waiting, waiting_root) = node(&writer, vec![], 5);
+    let mut more = FrameLog::new(SPACE);
+    more.frames = vec![
+        moved_root,
+        Frame::NamingOp(signed(&writer, create(6, moved))),
+        Frame::NamingOp(signed(
+            &steward,
+            NamingOpKind::Move {
+                tops: vec![moved],
+                dest_topic: topic(5),
+            },
+        )),
+        foreign_root,
+        reply_node,
+        waiting_root,
+    ];
+    apply_log(&mut cache, &more).unwrap();
+    assert_eq!(cache.node_homes(SPACE).unwrap()[&moved], topic(5));
+
+    let before = cache.space_state(SPACE).unwrap();
+    let mut proposed = signed(&writer, create(7, waiting));
+    proposed.proposal_ref = Some(opened);
+    proposed.op_id = proposed.compute_op_id().into();
+    proposed.signature = writer.sign(&proposed);
+    let (absent, _) = node(&writer, vec![], 6);
+    let name = NamingOpKind::Name {
+        topic_id: topic(7),
+        tops: vec![moved],
+        slug: "carved".into(),
+        default_lens: LensKind::Stream,
+    };
+    let rename = NamingOpKind::Rename {
+        topic_id: topic(5),
+        slug: "renamed".into(),
+    };
+    let run = NamingOpKind::Move {
+        tops: vec![moved],
+        dest_topic: topic(6),
+    };
+    let unname = NamingOpKind::Unname { topic_id: topic(6) };
+    for (case, op, missing) in [
+        (
+            "another author's root",
+            signed(&writer, create(7, foreign)),
+            "NameTopic",
+        ),
+        ("a reply", signed(&writer, create(7, reply)), "NameTopic"),
+        (
+            "a root with a topic",
+            signed(&writer, create(7, opened)),
+            "NameTopic",
+        ),
+        (
+            "a root a steward moved",
+            signed(&writer, create(7, moved)),
+            "NameTopic",
+        ),
+        (
+            "a root not held",
+            signed(&writer, create(7, absent)),
+            "NameTopic",
+        ),
+        ("a proposal's op", proposed, "NameTopic"),
+        ("Name", signed(&writer, name), "NameTopic"),
+        ("Rename", signed(&writer, rename), "RenameTopic"),
+        ("Move", signed(&writer, run), "MoveRun"),
+        ("Unname", signed(&writer, unname), "UnnameTopic"),
+    ] {
+        let err = apply_log(&mut cache, &single_frame_log(Frame::NamingOp(op))).unwrap_err();
+        assert!(
+            matches!(&err, CoreError::Unverified(reason) if reason.contains(&format!("holds no {missing} "))),
+            "{case}: {err:?}"
+        );
+    }
+    assert_eq!(cache.space_state(SPACE).unwrap(), before);
+
+    // The root was posted while the grant was live. Opening it afterwards needs
+    // `Post` too.
+    let late = Frame::NamingOp(writer.naming_op(SPACE, None, 500, create(7, waiting)));
+    let on_time = Frame::NamingOp(signed(&writer, create(7, waiting)));
+    let mut revoked = FrameLog::new(SPACE);
+    revoked.frames = vec![post_only(400, &[]), late];
+    assert!(matches!(
+        apply_log(&mut cache, &revoked),
+        Err(CoreError::Unverified(_))
+    ));
+    apply_log(&mut cache, &single_frame_log(on_time)).expect("the same root while Post is held");
+    assert_eq!(cache.node_homes(SPACE).unwrap()[&waiting], topic(7));
 }
 
 #[test]

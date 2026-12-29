@@ -21,7 +21,8 @@ pub mod stream;
 
 pub use carve::{CarveClosure, CarvePlan, closure, preview, solve};
 pub use ops::{
-    PostTarget, create_topic, move_run, name, new_topic_id, placement_of, post, rename, unname,
+    PostTarget, create_topic, move_run, name, new_topic_id, opens_own_root, placement_of, post,
+    rename, unname,
 };
 pub use ownership::{Ownership, OwnershipDefect, Resolution, is_top_level, resolve};
 pub use replay::{ReplayReport, apply_one, deterministic_order, replay, replay_seq};
