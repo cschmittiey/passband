@@ -13,6 +13,9 @@
 .env.*
 !.env.example
 
+# Python bytecode (scripts/)
+__pycache__/
+
 # Local toolchain / editor state
 .rustc_info.json
 /*.code-workspace

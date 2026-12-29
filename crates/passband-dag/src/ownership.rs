@@ -258,6 +258,23 @@ fn choose_home(
     }
 }
 
+/// The one topic every parent lives in, which is where a reply to them lands
+/// (RFC 001 §2.4) and so the topic its author needs a capability in (RFC 005 §2.1).
+///
+/// `None` for a root, for a parent with no home, and for parents that span topics.
+/// `home_of` reads a partition [`resolve`] produced.
+#[must_use]
+pub fn shared_home(
+    parents: &[NodeId],
+    home_of: impl Fn(&NodeId) -> Option<TopicId>,
+) -> Option<TopicId> {
+    let (first, rest) = parents.split_first()?;
+    let home = home_of(first)?;
+    rest.iter()
+        .all(|parent| home_of(parent) == Some(home))
+        .then_some(home)
+}
+
 /// `leaves` must equal the nodes owned by the topic with no in-topic child
 /// (`REQ-DAG-03`).
 #[must_use]

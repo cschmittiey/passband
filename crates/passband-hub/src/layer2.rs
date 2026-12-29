@@ -113,7 +113,8 @@ pub fn admit(
             // A root opens a topic: that needs the signed CreateTopic.
             return Err(PostDenial::NeedsCreateTopic);
         }
-        match shared_home(state, &parents) {
+        let homes = passband_dag::ownership::resolve(state);
+        match passband_dag::ownership::shared_home(&parents, |parent| homes.home_of(parent)) {
             Some(topic_id) => (header, PostTarget::Topic(topic_id)),
             // Every parent must agree on one home for a plain reply. A
             // multi-parent merge would need the client to name the continuing
@@ -171,21 +172,6 @@ pub fn admit_root(
     )
     .map_err(PostDenial::Refused)?;
     diff(state, &after, Some(*topic_id))
-}
-
-/// The single topic every parent already lives in, if they all share one.
-fn shared_home(state: &SpaceState, parents: &[NodeId]) -> Option<TopicId> {
-    let ownership = passband_dag::ownership::resolve(state);
-    let mut home: Option<TopicId> = None;
-    for parent in parents {
-        let parent_home = ownership.home_of(parent)?;
-        match home {
-            None => home = Some(parent_home),
-            Some(existing) if existing != parent_home => return None,
-            Some(_) => {},
-        }
-    }
-    home
 }
 
 /// The Layer 2 difference between two states, as the store's write set. `opened`

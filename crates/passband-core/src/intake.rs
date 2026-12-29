@@ -740,6 +740,7 @@ impl IntakeVerifier {
     ///   `Governance` uses the steward chain; `SystemEvent` → the author's own
     ///   self-event, `Moderate` for moderation notices, `ManageCapabilities` for
     ///   `CapabilityChanged`; everything else (a plain `Message`/`Post`) → `Post`.
+    ///   A reply is judged in the topic its parents share, a root in the Space.
     ///
     /// Exact replays reuse only the capability decision, never a device,
     /// authorship or delegation check. On first admission each capability
@@ -795,16 +796,23 @@ impl IntakeVerifier {
         if envelope.space_id != self.space {
             return Err(CoreError::Unverified("foreign node".into()));
         }
+        let topic_scope = |home: Option<TopicId>| match home {
+            Some(topic_id) => CapabilityScope::Topic {
+                space_id: self.space,
+                topic_id,
+            },
+            None => CapabilityScope::Space { id: self.space },
+        };
         // The target's home topic, when the target is known, for topic-scoped
         // `Moderate` checks.
-        let target_scope = |target: Option<NodeId>| -> CapabilityScope {
-            match target.and_then(|id| self.targets.get(&id).copied()) {
-                Some(topic_id) => CapabilityScope::Topic {
-                    space_id: self.space,
-                    topic_id,
-                },
-                None => CapabilityScope::Space { id: self.space },
-            }
+        let target_scope =
+            |target: Option<NodeId>| topic_scope(target.and_then(|id| self.home_of(&id)));
+        // A reply is judged in the topic its parents share, as the Hub judges it.
+        let reply_scope = || {
+            topic_scope(passband_dag::ownership::shared_home(
+                &envelope.parents,
+                |parent| self.home_of(parent),
+            ))
         };
         // A `Proposal` may be submitted `on_behalf_of` a delegation: its
         // capability is held by the delegator, and the delegation certificate
@@ -862,7 +870,7 @@ impl IntakeVerifier {
                 }
                 require(Capability::React, &target_scope(envelope.target))
             },
-            NodeKind::Crystallize => require(Capability::Crystallize, &space_scope),
+            NodeKind::Crystallize => require(Capability::Crystallize, &reply_scope()),
             NodeKind::Vote | NodeKind::ProposalDecision => {
                 require(Capability::DecideProposals, &space_scope)
             },
@@ -943,7 +951,7 @@ impl IntakeVerifier {
                     ))),
                 }
             },
-            _ => require(Capability::Post, &space_scope),
+            _ => require(Capability::Post, &reply_scope()),
         }
     }
 
@@ -1348,9 +1356,7 @@ impl IntakeVerifier {
         wire: &WireNode,
         seq: Option<u64>,
     ) -> Result<Ingest, CoreError> {
-        if wire.envelope.target.is_some() || wire.envelope.kind == NodeKind::SystemEvent {
-            self.refresh_homes(cache)?;
-        }
+        self.refresh_homes_for(cache, wire)?;
         let verified = self.verify_node(wire, seq)?;
         let outcome = cache.ingest_node(&verified)?;
         if wire.envelope.target.is_none() {
@@ -1384,9 +1390,34 @@ impl IntakeVerifier {
         self.authors.insert(node, author);
     }
 
-    /// Records a node's home topic for the same pass's scope decisions.
-    pub(crate) fn refresh_homes(&mut self, cache: &crate::SpaceCache) -> Result<(), CoreError> {
-        self.targets = cache.node_homes(self.space)?;
+    /// Re-reads the home topics when `wire`'s scope depends on them.
+    ///
+    /// Resolving a Space costs a pass over its whole graph, so a reply only asks
+    /// for it when its author has no Space grant to settle the question.
+    pub(crate) fn refresh_homes_for(
+        &mut self,
+        cache: &crate::SpaceCache,
+        wire: &WireNode,
+    ) -> Result<(), CoreError> {
+        let envelope = &wire.envelope;
+        let space = CapabilityScope::Space { id: self.space };
+        let holds = |capability| {
+            self.grants
+                .holds(envelope.author, &space, capability, envelope.authored_at_ms)
+        };
+        let needed = match envelope.kind {
+            NodeKind::SystemEvent => true,
+            NodeKind::Message | NodeKind::Post => {
+                !envelope.parents.is_empty() && !holds(Capability::Post)
+            },
+            NodeKind::Crystallize => {
+                !envelope.parents.is_empty() && !holds(Capability::Crystallize)
+            },
+            _ => envelope.target.is_some(),
+        };
+        if needed {
+            self.targets = cache.node_homes(self.space)?;
+        }
         Ok(())
     }
 

@@ -11,11 +11,11 @@ use passband_hub::fanout::Fanout;
 use passband_hub::hub::{LiveConfig, LiveHub, StaticDevices};
 use passband_hub::pump::FrameService;
 use passband_hub::session::{Reaction, Session};
-use passband_hub::store::HubStore;
+use passband_hub::store::{HubStore, PostPlan, VerifiedNamingOp, VerifiedNode};
 use passband_proto::{
-    Capability, CapabilityScope, Frame, LensKind, MessagePayload, NamingOpKind, NodePayload,
-    ReactionPayload, RefusalCode, SignedNamingOp, SignedRecord, SpaceVisibility, TopicId, WireNode,
-    node_id,
+    Capability, CapabilityScope, CrystallizePayload, Frame, LensKind, MessagePayload, NamingOpKind,
+    NodeId, NodePayload, ReactionPayload, RefusalCode, SignedNamingOp, SignedRecord,
+    SpaceVisibility, TopicId, WireNode, canonical_cbor, node_id,
 };
 use sqlx::PgPool;
 
@@ -85,6 +85,42 @@ impl Live {
 
     async fn seq(&self) -> u64 {
         self.store.space_cursor(SPACE).await.unwrap().seq
+    }
+
+    /// Gives the writer `caps` in one topic only.
+    async fn grant_in_topic(&mut self, topic_id: TopicId, caps: &[Capability]) {
+        let scope = CapabilityScope::Topic {
+            space_id: SPACE,
+            topic_id,
+        };
+        let grant = self.world.grant_record(&self.writer, scope, caps);
+        self.store
+            .append_record(SPACE, &SignedRecord::CapabilityGrant { grant })
+            .await
+            .unwrap();
+    }
+
+    /// A second topic the steward opened. Returns its root.
+    async fn sibling(&self, topic_id: TopicId) -> NodeId {
+        let steward = &self.world.steward;
+        let keys = [steward];
+        let keys = Verifier(&keys);
+        let wire = root_at(steward, 0x5b, NOW);
+        let bytes = canonical_cbor(&wire);
+        let root = VerifiedNode::verify(&bytes, &keys).unwrap();
+        let op = opening(steward, topic_id, &wire, "sibling");
+        let state = self.store.space_state(SPACE).await.unwrap();
+        let placed =
+            passband_hub::layer2::admit_root(&state, root.node_id(), wire.envelope.kind, NOW, &op)
+                .unwrap();
+        let create = VerifiedNamingOp::verify(&canonical_cbor(&op), &keys).unwrap();
+        let plan = PostPlan {
+            base: self.store.space_cursor(SPACE).await.unwrap(),
+            refs: &placed.refs,
+            create_topic: Some(&create),
+        };
+        self.store.append_post(SPACE, &root, plan).await.unwrap();
+        root.node_id()
     }
 
     /// Sends `frames` and checks the last is refused with `code` and no frame wrote.
@@ -228,19 +264,73 @@ async fn a_reaction_needs_react_and_not_post(pool: PgPool) {
     )
     .await;
     // `React` in the target's own topic is enough.
-    let grant = live.world.grant_record(
-        &live.writer.clone(),
-        CapabilityScope::Topic {
-            space_id: SPACE,
-            topic_id: live.world.graph.topic,
-        },
-        &[Capability::React],
-    );
-    live.store
-        .append_record(SPACE, &SignedRecord::CapabilityGrant { grant })
-        .await
-        .unwrap();
+    let general = live.world.graph.topic;
+    live.grant_in_topic(general, &[Capability::React]).await;
     assert_eq!(live.send(Frame::Node(node)).await, Reaction::default());
+}
+
+/// A reply names no topic, so its scope comes from its parents' home. `Post` in one
+/// topic covers replies there and nothing else (RFC 005 §2.1).
+// r[verify req-agt-01]
+#[sqlx::test(migrations = false)]
+async fn post_in_one_topic_allows_replies_in_that_topic_only(pool: PgPool) {
+    let mut live = Live::new(&pool, &[]).await;
+    let sibling = live.sibling(topic(2)).await;
+    let (general, c) = (live.world.graph.topic, live.world.graph.c);
+    let writer = live.writer.clone();
+    let reply = message(&writer, SPACE, vec![c], "in general", 2);
+    live.refused(vec![Frame::Node(reply.clone())], NO_POST)
+        .await;
+
+    live.grant_in_topic(general, &[Capability::Post]).await;
+    let start = live.seq().await;
+    assert_eq!(
+        live.send(Frame::Node(reply.clone())).await,
+        Reaction::default()
+    );
+    assert_eq!(live.seq().await, start + 1);
+    let state = live.store.space_state(SPACE).await.unwrap();
+    let reply = node_id(&reply.envelope);
+    let homes = passband_dag::ownership::resolve(&state);
+    assert_eq!(homes.home_of(&reply), Some(general));
+
+    // Not in the sibling, not across both, and not a new topic.
+    for (parents, nonce) in [(vec![sibling], 3), (vec![reply, sibling], 4)] {
+        let node = message(&writer, SPACE, parents, "elsewhere", nonce);
+        live.refused(vec![Frame::Node(node)], NO_POST).await;
+    }
+    let root = root_at(&writer, 5, NOW);
+    let create = opening(&writer, topic(3), &root, "mine");
+    live.refused(vec![Frame::NamingOp(create), Frame::Node(root)], NO_POST)
+        .await;
+}
+
+/// `Crystallize` is the other kind that attaches to parents, under its own capability.
+#[sqlx::test(migrations = false)]
+async fn crystallize_in_one_topic_covers_that_topic_only(pool: PgPool) {
+    let mut live = Live::new(&pool, &[Capability::Post]).await;
+    let sibling = live.sibling(topic(2)).await;
+    let (general, c) = (live.world.graph.topic, live.world.graph.c);
+    live.grant_in_topic(general, &[Capability::Crystallize])
+        .await;
+    let link = |parent, nonce| {
+        let body = NodePayload::Crystallize(CrystallizePayload {
+            source_nodes: vec![c],
+            post: parent,
+        });
+        let mut node = signed_node(&live.writer, SPACE, None, NOW, nonce, &body);
+        node.envelope.parents = vec![parent];
+        node.envelope.signature = live.writer.sign(&node.envelope);
+        Frame::Node(node)
+    };
+    let (here, elsewhere) = (link(c, 2), link(sibling, 3));
+    assert_eq!(live.send(here).await, Reaction::default());
+    let capability = Capability::Crystallize;
+    live.refused(
+        vec![elsewhere],
+        RefusalCode::PermissionDenied { capability },
+    )
+    .await;
 }
 
 #[sqlx::test(migrations = false)]

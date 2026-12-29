@@ -83,9 +83,15 @@ impl LiveHub {
             NodeKind::Edit | NodeKind::Redact | NodeKind::SystemEvent
         ) {
             let authority = locked.authority(&self.store, devices).await?;
-            let home = envelope
-                .target
-                .and_then(|target| passband_dag::ownership::resolve(&graph).home_of(&target));
+            // An annotation is judged where its target lives, a reply where its
+            // parents do. A root has no topic yet, so it needs the Space grant.
+            let homes = passband_dag::ownership::resolve(&graph);
+            let home = match envelope.target {
+                Some(target) => homes.home_of(&target),
+                None => passband_dag::ownership::shared_home(&envelope.parents, |parent| {
+                    homes.home_of(parent)
+                }),
+            };
             let scope = match home {
                 Some(topic_id) => CapabilityScope::Topic {
                     space_id: space,

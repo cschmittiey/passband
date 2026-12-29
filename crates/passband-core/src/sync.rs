@@ -170,11 +170,7 @@ pub(crate) fn apply_prefetched(
         verifier.set_candidate(seq);
         match frame {
             Frame::Node(wire) => {
-                if wire.envelope.target.is_some()
-                    || wire.envelope.kind == passband_proto::NodeKind::SystemEvent
-                {
-                    verifier.refresh_homes(cache)?;
-                }
+                verifier.refresh_homes_for(cache, wire)?;
                 let verified = verifier.verify_node(wire, seq)?;
                 if wire.envelope.kind == passband_proto::NodeKind::Governance {
                     continue;
