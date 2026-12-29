@@ -203,6 +203,10 @@ async fn a_lost_acknowledgement_never_duplicates_a_post(pool: PgPool) {
     let (mut a, error) = flushing.await.unwrap();
     assert!(error.to_string().contains("transport"), "{error}");
     assert_eq!(a.core.pending(hub.space).unwrap().len(), 1, "still queued");
+    assert!(
+        !a.session.wait_for_change(Duration::ZERO),
+        "the caller already has the error, so a loop around this must not spin"
+    );
 
     // Still down: the post waits.
     let mut a = blocking(move || {
@@ -482,11 +486,11 @@ async fn a_session_cannot_catch_up_on_a_space_it_was_not_admitted_to(pool: PgPoo
 
     // The Space it was admitted to: a cursor from another epoch gets a frontier plan,
     // and live frames wait until the exchange is done.
-    let sync = Frame::SyncRequest(SyncRequest {
+    let stale = Frame::SyncRequest(SyncRequest {
         space_id: hub.space,
         cursor: Some(StreamCursor { epoch: 99, seq: 0 }),
     });
-    let reaction = live.dispatch(&mut session, sync).await;
+    let reaction = live.dispatch(&mut session, stale.clone()).await;
     let [reply] = reaction.frames.as_slice() else {
         panic!("one frame: {reaction:?}");
     };
@@ -504,4 +508,8 @@ async fn a_session_cannot_catch_up_on_a_space_it_was_not_admitted_to(pool: PgPoo
         Frame::FrontierReply(_)
     ));
     assert!(!session.awaiting_frontier(hub.space));
+
+    // `Hello` left this Space waiting too, so ask again now that it is not.
+    live.dispatch(&mut session, stale).await;
+    assert!(session.awaiting_frontier(hub.space));
 }
