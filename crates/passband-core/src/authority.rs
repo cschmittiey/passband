@@ -378,6 +378,16 @@ impl Grants {
         states: &dyn IdentityLookup,
         admission: &dyn AdmissionView,
     ) -> Result<GrantAdmission, CoreError> {
+        self.admit_or_replay(grant, states, admission, false)
+    }
+
+    pub(crate) fn admit_or_replay(
+        &mut self,
+        grant: &CapabilityGrant,
+        states: &dyn IdentityLookup,
+        admission: &dyn AdmissionView,
+        replay: bool,
+    ) -> Result<GrantAdmission, CoreError> {
         grant.validate().map_err(|error| {
             CoreError::Unverified(format!("capability grant is malformed: {error}"))
         })?;
@@ -397,6 +407,11 @@ impl Grants {
         .map_err(|error| refused("capability grant", error))?;
         verify_signed_object(&device.signer, grant, &grant.signature)
             .map_err(|error| refused("capability grant", error))?;
+        // The issuer's original authority was checked before the receipt
+        // was stored. Re-delivery must never reinstall a superseded grant.
+        if replay {
+            return Ok(GrantAdmission::Superseded);
+        }
         if !self.governors.contains(&grant.issued_by)
             && !self
                 .effective(grant.issued_by, &grant.scope, grant.issued_at_ms)

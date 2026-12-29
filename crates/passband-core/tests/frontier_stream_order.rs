@@ -141,6 +141,7 @@ impl HubTransport for StreamHub {
         let log = self.log.lock().expect("log").clone();
         let mut missing_from_client = Vec::new();
         let mut naming_ops = Vec::new();
+        let mut records = Vec::new();
         let mut stream = Vec::new();
         for (index, frame) in log.into_iter().enumerate() {
             let seq = index as u64 + 1;
@@ -151,7 +152,8 @@ impl HubTransport for StreamHub {
             match frame {
                 Frame::Node(wire) => missing_from_client.push(wire),
                 Frame::NamingOp(signed) => naming_ops.push(signed),
-                _ => unreachable!("a Hub stream carries only nodes and naming ops"),
+                Frame::Record(record) => records.push(record),
+                _ => unreachable!("unexpected control frame"),
             }
         }
         Ok(FrontierReply {
@@ -163,7 +165,7 @@ impl HubTransport for StreamHub {
             // The Hub's own `merge_homes`: the continuing side it recorded when
             // it admitted `q` (RFC 001 §3.4).
             merge_anchors: self.merge_anchors.lock().expect("anchors").clone(),
-            records: Vec::new(),
+            records,
             governance: Vec::new(),
         })
     }
@@ -199,6 +201,59 @@ fn topics(core: &Core) -> Vec<(TopicId, String)> {
     let mut rows = core.topics(SPACE).expect("topics");
     rows.sort();
     rows
+}
+
+// r[verify req-syn-02]
+// r[verify req-dag-13]
+#[test]
+fn grant_reduction_does_not_stall_frontier_confirmation() {
+    let hub = StreamHub::new();
+    let author = common::other();
+    let root =
+        hub.post(common::default_author().node(SPACE, vec![], NodeKind::Message, 1, "root", 100));
+    hub.name(author.naming_op(
+        SPACE,
+        None,
+        200,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(5),
+            root,
+            slug: "general".into(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    hub.log
+        .lock()
+        .unwrap()
+        .push(Frame::Record(common::reduce_grant(&author, 300)));
+    let mut client = core();
+    // The first response applies the op and the reduction in stream order.
+    // The confirmation response repeats the op under the reduced grant.
+    let result = client
+        .sync_space(&hub, SPACE)
+        .expect("frontier must converge");
+    assert_eq!(result.outcome.duplicates, 2);
+    assert_eq!(topics(&client), vec![(topic(5), "general".into())]);
+    let confirmed = hub.cursor();
+    assert_eq!(
+        client.cache().cursor(SPACE).unwrap(),
+        Some(confirmed.clone())
+    );
+    hub.name(author.naming_op(
+        SPACE,
+        None,
+        400,
+        NamingOpKind::Rename {
+            topic_id: topic(5),
+            slug: "forbidden".into(),
+        },
+    ));
+    assert!(matches!(
+        client.sync_space(&hub, SPACE),
+        Err(passband_core::CoreError::Unverified(_))
+    ));
+    assert_eq!(client.cache().cursor(SPACE).unwrap(), Some(confirmed));
+    assert_eq!(topics(&client), vec![(topic(5), "general".into())]);
 }
 
 /// Builds the owner's `q` counterexample on a Hub whose `seq` order is the live

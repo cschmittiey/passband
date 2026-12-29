@@ -43,7 +43,7 @@
 //! stream with positions never uses that fallback, and a stream whose epoch
 //! differs from the evidence's epoch treats the evidence as absent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use passband_crypto::{
     AdmissionView, CryptoError, IdentityState, KeyLogEntry, KeyLogOp, KeyLogResolver, NodeVerifier,
@@ -151,8 +151,10 @@ impl Admission {
         }
     }
 
-    fn select(&mut self, signer: PrincipalId, bytes: &[u8]) {
-        self.current = Some((signer, passband_proto::payload_digest(bytes)));
+    fn select(&mut self, signer: PrincipalId, bytes: &[u8]) -> [u8; 32] {
+        let id = passband_proto::payload_digest(bytes);
+        self.current = Some((signer, id));
+        id
     }
     fn admit(&mut self, seq: u64) {
         if let Some((_, id)) = self.current {
@@ -253,6 +255,12 @@ pub struct IntakeVerifier {
     governance: GovernanceState,
     /// The Space's effective capability grants (RFC 005 §2.1).
     grants: Grants,
+    // Proof of a past capability decision, not a grant or a stream position.
+    // Keyed by the exact signed envelope, op or grant record in this Space.
+    // Local drafts and legacy cache rows are not evidence. Never infer a
+    // decision from authored_at_ms: a new write can be backdated.
+    authorized: BTreeSet<[u8; 32]>,
+    newly_authorized: Vec<[u8; 32]>,
     /// Delegation certificates and revocations (RFC 002 §2.5.5).
     delegations: Delegations,
     /// principals whose log changed in this pass and must be written back.
@@ -293,6 +301,8 @@ impl IntakeVerifier {
             admission: Admission::default(),
             governance: GovernanceState::default(),
             grants: Grants::new(space, []),
+            authorized: BTreeSet::new(),
+            newly_authorized: Vec::new(),
             delegations: Delegations::default(),
             changed: Vec::new(),
             has_stream: false,
@@ -336,6 +346,7 @@ impl IntakeVerifier {
         verifier.epoch = verifier.admission.scope().map(|scope| scope.epoch);
         verifier.governance = cache.stored_governance(space)?;
         verifier.grants = cache.stored_grants(space, &verifier.governance)?;
+        verifier.authorized = cache.capability_receipts(space)?;
         verifier.delegations = cache.stored_delegations(space)?;
         for (node, topic) in cache.node_homes(space)? {
             verifier.targets.insert(node, topic);
@@ -636,7 +647,8 @@ impl IntakeVerifier {
             .map_err(|error| CoreError::Unverified(format!("node envelope is invalid: {error}")))?;
         wire.verify_payload()
             .map_err(|error| CoreError::Unverified(format!("node payload mismatch: {error}")))?;
-        self.admission
+        let object = self
+            .admission
             .select(envelope.author, &passband_proto::canonical_cbor(envelope));
         let devices = self.resolver();
         let verifier = NodeVerifier::with_admission(&devices, self.admission_view());
@@ -645,7 +657,7 @@ impl IntakeVerifier {
             .map_err(|error| self.refuse("node", error))?;
         verify_signed_object(&device.signer, envelope, &envelope.signature)
             .map_err(|error| self.refuse("node", error))?;
-        self.check_node_authority(wire)?;
+        self.check_node_authority(wire, self.authorized.contains(&object))?;
         if envelope.kind == NodeKind::Governance
             && !self
                 .governance
@@ -666,6 +678,9 @@ impl IntakeVerifier {
                 .entry(node_id(envelope))
                 .or_insert_with(|| wire.clone());
             self.governance_changed = true;
+        }
+        if envelope.kind != NodeKind::Governance {
+            self.remember_capabilities(object);
         }
         self.admit_current(seq);
         Ok(Verified {
@@ -697,6 +712,19 @@ impl IntakeVerifier {
         self.admission.candidate = seq;
     }
 
+    fn admit_current(&mut self, seq: Option<u64>) {
+        if let Some(seq) = seq.filter(|_| self.has_stream) {
+            self.admission.admit(seq);
+            self.evidence_changed = true;
+        }
+    }
+
+    fn remember_capabilities(&mut self, object: [u8; 32]) {
+        if self.authorized.insert(object) {
+            self.newly_authorized.push(object);
+        }
+    }
+
     /// The capability and authorship rules a node kind requires, the same
     /// rules a Hub's live `Post` path and its `GrantAdmission` apply
     /// (RFC 001 §2.3, RFC 005 §2.1–§2.2; #191 review round 1):
@@ -709,27 +737,21 @@ impl IntakeVerifier {
     /// * `Reaction` → `React`; `Crystallize` → `Crystallize`; `Proposal` →
     ///   `Propose` (held by the proposer: the author, or the `on_behalf_of`
     ///   delegator when present); `Vote`/`ProposalDecision` → `DecideProposals`;
-    ///   `Governance` → `ManageCapabilities`; `SystemEvent` → the author's own
+    ///   `Governance` uses the steward chain; `SystemEvent` → the author's own
     ///   self-event, `Moderate` for moderation notices, `ManageCapabilities` for
     ///   `CapabilityChanged`; everything else (a plain `Message`/`Post`) → `Post`.
     ///
-    /// Every capability is judged at the node's own `authored_at_ms`, the time
-    /// a client can check deterministically, and its scope is Space scope except
-    /// for `Moderate` on `Redact`/`ModRemoved` which is the target's home topic
-    /// (a topic scope includes a live Space-level grant).
-    fn admit_current(&mut self, seq: Option<u64>) {
-        if let Some(seq) = seq.filter(|_| self.has_stream) {
-            self.admission.admit(seq);
-            self.evidence_changed = true;
-        }
-    }
-    fn check_node_authority(&self, wire: &WireNode) -> Result<(), CoreError> {
+    /// Exact replays reuse only the capability decision, never a device,
+    /// authorship or delegation check. On first admission each capability
+    /// is judged at the node's `authored_at_ms`. A topic scope includes a
+    /// live Space-level grant.
+    fn check_node_authority(&self, wire: &WireNode, replay: bool) -> Result<(), CoreError> {
         use passband_proto::{Capability, CapabilityScope, NodeKind, NodePayload};
         let envelope = &wire.envelope;
         let at_ms = envelope.authored_at_ms;
         let space_scope = CapabilityScope::Space { id: self.space };
         let require = |capability: Capability, scope: &CapabilityScope| -> Result<(), CoreError> {
-            if self.grants.holds(envelope.author, scope, capability, at_ms) {
+            if replay || self.grants.holds(envelope.author, scope, capability, at_ms) {
                 Ok(())
             } else {
                 Err(CoreError::Unverified(format!(
@@ -891,9 +913,10 @@ impl IntakeVerifier {
                         )
                     },
                 };
-                if self
-                    .grants
-                    .holds(proposer, &scope, Capability::Propose, at_ms)
+                if replay
+                    || self
+                        .grants
+                        .holds(proposer, &scope, Capability::Propose, at_ms)
                 {
                     Ok(())
                 } else {
@@ -1043,7 +1066,8 @@ impl IntakeVerifier {
         if op.space_id != self.space {
             return Err(CoreError::Unverified("foreign naming op".into()));
         }
-        self.admission
+        let object = self
+            .admission
             .select(op.actor, &passband_proto::canonical_cbor(op));
         op.validate()
             .map_err(|error| CoreError::Unverified(format!("naming op is malformed: {error}")))?;
@@ -1058,7 +1082,10 @@ impl IntakeVerifier {
         .map_err(|error| self.refuse("naming op", error))?;
         verify_signed_object(&device.signer, op, &op.signature)
             .map_err(|error| self.refuse("naming op", error))?;
-        self.check_naming_authority(op)?;
+        if !self.authorized.contains(&object) {
+            self.check_naming_authority(op)?;
+            self.remember_capabilities(object);
+        }
         self.admit_current(seq);
         Ok(Verified { value: op.clone() })
     }
@@ -1121,7 +1148,8 @@ impl IntakeVerifier {
         record: &SignedRecord,
         seq: Option<u64>,
     ) -> Result<Verified<SignedRecord>, CoreError> {
-        self.admission
+        let object = self
+            .admission
             .select(record.signer(), &passband_proto::canonical_cbor(record));
         match record {
             SignedRecord::KeyLogEntry { principal, entry } => {
@@ -1185,15 +1213,18 @@ impl IntakeVerifier {
                 }
             },
             SignedRecord::CapabilityGrant { grant } => {
-                grant.validate().map_err(|error| {
-                    CoreError::Unverified(format!("capability grant is malformed: {error}"))
-                })?;
-                let admission = if self.has_stream {
-                    self.grants.admit(grant, &self.states, &self.admission)?
+                let evidence: &dyn AdmissionView = if self.has_stream {
+                    &self.admission
                 } else {
-                    self.grants
-                        .admit(grant, &self.states, &passband_crypto::RuleOneOnly)?
+                    &passband_crypto::RuleOneOnly
                 };
+                let admission = self.grants.admit_or_replay(
+                    grant,
+                    &self.states,
+                    evidence,
+                    self.authorized.contains(&object),
+                )?;
+                self.remember_capabilities(object);
                 if admission == GrantAdmission::Applied {
                     self.grants_changed = true;
                     self.admitted_grants.push(AdmittedGrant {
@@ -1389,7 +1420,7 @@ impl IntakeVerifier {
         if self.delegations_changed {
             cache.store_delegations(self.space, &self.delegations)?;
         }
-        Ok(())
+        cache.store_capability_receipts(self.space, &self.newly_authorized)
     }
 }
 

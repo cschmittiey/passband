@@ -796,6 +796,29 @@ impl SpaceCache {
         Ok(())
     }
 
+    fn capability_receipts(&self, space: SpaceId) -> Result<BTreeSet<[u8; 32]>, CoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT object_id FROM capability_receipts WHERE space_id = ?1")?;
+        let rows = stmt.query_map([space.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| Ok(id_of(&row?)?.0)).collect()
+    }
+
+    fn store_capability_receipts(
+        &self,
+        space: SpaceId,
+        objects: &[[u8; 32]],
+    ) -> Result<(), CoreError> {
+        let mut insert = self.conn.prepare(
+            "INSERT INTO capability_receipts (space_id, object_id) VALUES (?1, ?2)
+             ON CONFLICT (space_id, object_id) DO NOTHING",
+        )?;
+        for object in objects {
+            insert.execute(params![space.0.as_slice(), object.as_slice()])?;
+        }
+        Ok(())
+    }
+
     /// Rebuilds a Space's grant book from storage, rooted in `governance`'s
     /// chain head.
     ///
@@ -2157,6 +2180,14 @@ fn migrations(conn: &Connection) -> Result<(), CoreError> {
             body            BLOB    NOT NULL,
             PRIMARY KEY (space_id, governance_node, body)
         );
+
+        -- A verified capability decision survives replacement of the live
+        -- grant. It carries no seq and cannot prove device admission.
+        CREATE TABLE IF NOT EXISTS capability_receipts (
+            space_id  BLOB NOT NULL REFERENCES spaces (space_id),
+            object_id BLOB NOT NULL CHECK (length(object_id) = 32),
+            PRIMARY KEY (space_id, object_id)
+        ) WITHOUT ROWID;
 
         -- The Space's effective capability grants (RFC 005 §2.1), one active
         -- grant per (subject, scope).

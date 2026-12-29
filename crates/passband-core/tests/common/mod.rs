@@ -488,6 +488,17 @@ pub fn fixture_grants(
     out
 }
 
+/// Replace a principal's Space grant with a signed empty set.
+pub fn reduce_grant(subject: &Identity, at_ms: i64) -> passband_proto::SignedRecord {
+    let steward = default_author();
+    let mut grant = fixture_grants(&steward, std::slice::from_ref(subject)).remove(0);
+    grant.capabilities = std::iter::empty().collect();
+    grant.issued_at_ms = at_ms;
+    grant.grant_id = passband_proto::GrantId(grant.compute_grant_id());
+    grant.signature = steward.sign(&grant);
+    passband_proto::SignedRecord::CapabilityGrant { grant }
+}
+
 /// Installs the fixture governance chain and grants into `cache` through the
 /// verified path.
 pub fn install_fixture_authority(cache: &SpaceCache, identities: &[Identity]) {

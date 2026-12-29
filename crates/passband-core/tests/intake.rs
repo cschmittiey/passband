@@ -557,6 +557,157 @@ fn grant_to(issuer: &common::Identity, subject: &common::Identity) -> Frame {
     Frame::Record(SignedRecord::CapabilityGrant { grant })
 }
 
+// r[verify req-dag-13]
+// r[verify req-cry-01]
+#[test]
+fn grant_reduction_preserves_only_verified_history_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let mut cache = SpaceCache::open(&path).unwrap();
+    cache
+        .register_space(SpaceConfig {
+            space_id: SPACE,
+            visibility: SpaceVisibility::PublicSigned,
+        })
+        .unwrap();
+    common::install_fixture_identities(&cache);
+    let author = common::other();
+    let root = author.node(SPACE, vec![], NodeKind::Message, 1, "root", 100);
+    let id = node_id(&root.envelope);
+    let create = author.naming_op(
+        SPACE,
+        None,
+        200,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(5),
+            root: id,
+            slug: "general".into(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let mut history = FrameLog::new(SPACE);
+    history.frames = vec![Frame::Node(root.clone()), Frame::NamingOp(create.clone())];
+    let first = apply_log(&mut cache, &history).unwrap();
+    assert_eq!((first.nodes, first.naming_ops), (1, 1));
+    let before = cache.space_state(SPACE).unwrap();
+    let reduction = Frame::Record(common::reduce_grant(&author, 300));
+    apply_log(&mut cache, &single_frame_log(reduction)).unwrap();
+    drop(cache);
+
+    let mut cache = SpaceCache::open(&path).unwrap();
+    let replay = apply_log(&mut cache, &history).expect("already admitted before reduction");
+    assert_eq!(
+        (replay.nodes, replay.naming_ops, replay.duplicates),
+        (0, 0, 2)
+    );
+
+    // Neither a fresh write nor a different signed object backdated into
+    // the old grant's window can reuse this admission.
+    for at in [100, 400] {
+        let reply = author.node(SPACE, vec![id], NodeKind::Message, 2, "new", at);
+        let rename = author.naming_op(
+            SPACE,
+            None,
+            at,
+            NamingOpKind::Rename {
+                topic_id: topic(5),
+                slug: "new".into(),
+            },
+        );
+        for frame in [Frame::Node(reply), Frame::NamingOp(rename)] {
+            let err = apply_log(&mut cache, &single_frame_log(frame)).unwrap_err();
+            assert!(
+                matches!(&err, CoreError::Unverified(reason) if reason.contains("holds no")),
+                "{err:?}"
+            );
+        }
+    }
+    let mut bad_op = create;
+    bad_op.signature = Signature::Ed25519([0; 64]);
+    let mut bad_body = root;
+    bad_body.payload = Some(vec![0]);
+    for frame in [Frame::Node(bad_body), Frame::NamingOp(bad_op)] {
+        assert!(matches!(
+            apply_log(&mut cache, &single_frame_log(frame)),
+            Err(CoreError::Unverified(_))
+        ));
+    }
+    assert_eq!(cache.space_state(SPACE).unwrap(), before);
+}
+
+#[test]
+fn grant_reduction_does_not_preserve_a_rolled_back_admission() {
+    let mut cache = cache();
+    let author = common::other();
+    let log = single_frame_log(Frame::Node(author.node(
+        SPACE,
+        vec![],
+        NodeKind::Message,
+        1,
+        "not committed",
+        100,
+    )));
+    let result: Result<(), CoreError> = cache.atomically(|cache| {
+        assert_eq!(apply_log(cache, &log)?.nodes, 1);
+        Err(CoreError::Corrupt("abort after intake".into()))
+    });
+    assert!(matches!(result, Err(CoreError::Corrupt(reason)) if reason == "abort after intake"));
+    apply_log(
+        &mut cache,
+        &single_frame_log(Frame::Record(common::reduce_grant(&author, 300))),
+    )
+    .unwrap();
+    assert!(matches!(
+        apply_log(&mut cache, &log),
+        Err(CoreError::Unverified(_))
+    ));
+    assert!(cache.linear_stream(SPACE).unwrap().is_empty());
+}
+
+#[test]
+fn grant_reduction_does_not_reauthorize_new_grants_by_a_former_manager() {
+    let mut cache = cache();
+    let manager = common::other();
+    let recipient = common::Identity::new(0x55);
+    common::install(&cache, &[&recipient]);
+    let history = single_frame_log(grant_to(&manager, &recipient));
+    apply_log(&mut cache, &history).unwrap();
+    let post = |nonce| {
+        single_frame_log(Frame::Node(recipient.node(
+            SPACE,
+            vec![],
+            NodeKind::Message,
+            nonce,
+            "post",
+            100,
+        )))
+    };
+    apply_log(&mut cache, &post(1)).expect("manager's grant took effect");
+    apply_log(
+        &mut cache,
+        &single_frame_log(Frame::Record(common::reduce_grant(&recipient, 200))),
+    )
+    .unwrap();
+    apply_log(
+        &mut cache,
+        &single_frame_log(Frame::Record(common::reduce_grant(&manager, 300))),
+    )
+    .unwrap();
+    apply_log(&mut cache, &history).expect("previously verified issuer authority");
+    assert!(
+        matches!(
+            apply_log(&mut cache, &post(2)),
+            Err(CoreError::Unverified(_))
+        ),
+        "replaying the old grant cannot restore it"
+    );
+    let new_grant = grant_to(&manager, &manager);
+    assert!(matches!(
+        apply_log(&mut cache, &single_frame_log(new_grant)),
+        Err(CoreError::Unverified(_))
+    ));
+}
+
 #[test]
 fn signed_but_unauthorized_frames_never_change_the_cache() {
     let steward = common::default_author();
