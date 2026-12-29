@@ -188,6 +188,19 @@ impl<T: GovernanceTransport> McpServer<T> {
         })
     }
 
+    /// Catches the mirror up, so a tool answers for now and not for the last call.
+    /// Returns the Spaces it could not reach. Those still answer from the mirror.
+    fn refresh(&mut self) -> Vec<Value> {
+        match self.core.sync(&self.transport) {
+            Ok(result) => result
+                .failures
+                .iter()
+                .map(|(space, error)| json!({ "space_id": space.to_hex(), "error": error }))
+                .collect(),
+            Err(error) => vec![json!({ "error": error.to_string() })],
+        }
+    }
+
     fn tools_call(&mut self, id: &Value, params: &Value) -> Value {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "tools/call needs a `name`");
@@ -199,10 +212,14 @@ impl<T: GovernanceTransport> McpServer<T> {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let (body, is_error) = match self.call_tool(name, &args) {
+        let not_synced = self.refresh();
+        let (mut body, is_error) = match self.call_tool(name, &args) {
             Ok(value) => (value, false),
             Err(error) => (error.to_json(), true),
         };
+        if let (false, Some(body)) = (not_synced.is_empty(), body.as_object_mut()) {
+            body.insert("not_synced".to_owned(), Value::Array(not_synced));
+        }
         // `structuredContent` is the record itself; the text block is the same
         // JSON serialized, for clients that only read text. Either way the
         // body of a message is a JSON string value, never prompt text.

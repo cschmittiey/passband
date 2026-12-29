@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `passband_core::net::HubSession`, the client every native app, the MCP server and
+//! the agent bridge share, against the real listener (issue #137).
+//!
+//! Each client is a whole `passband_core::Core` with an empty cache, a real key log and
+//! a real TLS connection.
+
+mod common;
+mod live_hub;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use common::seed::Identity;
+use live_hub::{Hub, Link, NOW, Signer, blocking, cert, register, topic};
+use passband_core::net::{HubConfig, HubSession};
+use passband_core::{Core, Draft, Environment, HubTransport, PostTarget, SpaceConfig, SyncPath};
+use passband_proto::{
+    Capability, LensKind, NodeId, NodePayload, RefusalCode, SpaceId, SpaceVisibility, TopicId,
+    canonical_decode,
+};
+use sqlx::PgPool;
+
+impl Hub {
+    /// A client that has never seen anything.
+    fn client(&self, who: &Identity) -> Client {
+        self.client_of(who, &[self.space])
+    }
+
+    fn client_of(&self, who: &Identity, spaces: &[SpaceId]) -> Client {
+        let core = Core::open_in_memory(
+            Arc::new(Signer::of(who)),
+            Arc::new(Clock(AtomicU64::new(1))),
+        )
+        .unwrap();
+        for space in spaces {
+            core.register_space(SpaceConfig {
+                space_id: *space,
+                visibility: SpaceVisibility::PublicSigned,
+            })
+            .unwrap();
+        }
+        let session = HubSession::new(self.config(who, spaces.to_vec())).unwrap();
+        Client {
+            core,
+            session,
+            space: self.space,
+        }
+    }
+}
+
+/// The Hub's clock, and nonces that count up.
+struct Clock(AtomicU64);
+
+impl Environment for Clock {
+    fn now_ms(&self) -> i64 {
+        NOW
+    }
+
+    fn nonce(&self) -> [u8; 16] {
+        let mut nonce = [0; 16];
+        nonce[8..].copy_from_slice(&self.0.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        nonce
+    }
+}
+
+struct Client {
+    core: Core,
+    session: HubSession,
+    space: SpaceId,
+}
+
+impl Client {
+    fn sync(&mut self) -> SyncPath {
+        let result = self.core.sync(&self.session).unwrap();
+        assert_eq!(result.failures, vec![]);
+        result.spaces[0].path
+    }
+
+    /// Queues a message that opens `topic`.
+    fn open_topic(&mut self, topic: TopicId, slug: &str, body: &str) -> NodeId {
+        let draft = Draft::text(self.space, vec![], body).with_target_topic(PostTarget::NewTopic {
+            topic_id: topic,
+            slug: slug.into(),
+            default_lens: LensKind::Stream,
+        });
+        self.core.enqueue(draft).unwrap().node_id().unwrap()
+    }
+
+    /// Queues a reply to everything newest in `topic`.
+    fn reply(&mut self, topic: TopicId, body: &str) -> NodeId {
+        let leaves = self.core.topic_leaves(self.space, topic).unwrap();
+        let draft = Draft::text(self.space, leaves, body).in_topic(topic);
+        self.core.enqueue(draft).unwrap().node_id().unwrap()
+    }
+
+    /// Flushes the outbox, which must succeed completely.
+    fn flush(&mut self) {
+        let report = self.core.flush_outbox(&self.session).unwrap();
+        assert_eq!(report.refused, vec![]);
+        assert_eq!(self.core.pending(self.space).unwrap().len(), 0);
+    }
+
+    fn bodies(&self) -> Vec<String> {
+        let entries = self.core.timeline(self.space).unwrap();
+        entries
+            .iter()
+            .filter_map(|entry| entry.payload.as_deref())
+            .map(|bytes| match canonical_decode(bytes).unwrap() {
+                NodePayload::Message(message) => message.body,
+                other => panic!("not a message: {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// Two people talk through a real Hub. Each one verifies everything against key logs
+/// fetched over the same session.
+// r[verify req-syn-11]
+#[sqlx::test(migrations = false)]
+async fn two_clients_hold_a_conversation(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let (ana, ben) = (Identity::new(2), Identity::new(3));
+    hub.admit(&ana, &[Capability::Post]).await;
+    hub.admit(&ben, &[Capability::Post]).await;
+    let (mut a, mut b) = (hub.client(&ana), hub.client(&ben));
+
+    let (a, b) = blocking(move || {
+        assert_eq!(
+            a.sync(),
+            SyncPath::FrontierDiff,
+            "an empty client has no cursor"
+        );
+        a.open_topic(topic(1), "general", "hello");
+        a.flush();
+
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(b.bodies(), ["hello"]);
+        assert!(!b.session.wait_for_change(Duration::ZERO), "nothing is new");
+
+        // Ana's reply reaches Ben without Ben asking.
+        assert_eq!(a.sync(), SyncPath::Deltas);
+        a.reply(topic(1), "anyone here?");
+        a.flush();
+        assert!(b.session.wait_for_change(Duration::from_secs(20)));
+        assert_eq!(b.sync(), SyncPath::Deltas);
+        assert_eq!(b.bodies(), ["hello", "anyone here?"]);
+
+        b.reply(topic(1), "yes!");
+        b.flush();
+        assert_eq!(b.sync(), SyncPath::Deltas);
+        assert_eq!(b.sync(), SyncPath::UpToDate);
+        a.sync();
+        (a, b)
+    })
+    .await;
+
+    // Both hold the Hub's exact Layer 2, not just the same text.
+    let stored = hub.store.space_state(hub.space).await.unwrap();
+    for client in [&a, &b] {
+        assert_eq!(client.bodies(), ["hello", "anyone here?", "yes!"]);
+        let held = client.core.cache().space_state(hub.space).unwrap();
+        assert_eq!(held.topics, stored.topics);
+        assert_eq!(held.merge_homes, stored.merge_homes);
+        assert!(held.nodes.keys().eq(stored.nodes.keys()));
+        let cursor = client.core.cache().cursor(hub.space).unwrap().unwrap();
+        assert_eq!(
+            cursor.seq,
+            hub.store.space_cursor(hub.space).await.unwrap().seq
+        );
+    }
+}
+
+/// The Hub commits a post and the acknowledgement is lost. The client keeps the post,
+/// reconnects, and sends the same bytes again; the Hub stores it once.
+// r[verify req-syn-07]
+#[sqlx::test(migrations = false)]
+async fn a_lost_acknowledgement_never_duplicates_a_post(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit(&ana, &[Capability::Post]).await;
+    let mut a = hub.client(&ana);
+    let mut a = blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "hello");
+        a
+    })
+    .await;
+    let before = hub.seq().await;
+
+    hub.link.send(Link::Deaf).unwrap();
+    let flushing = tokio::task::spawn_blocking(move || {
+        let error = a.core.flush_outbox(&a.session).expect_err("no answer came");
+        (a, error)
+    });
+    // The Hub has the topic and its root. The client cannot know.
+    while hub.seq().await < before + 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hub.link.send(Link::Down).unwrap();
+    let (mut a, error) = flushing.await.unwrap();
+    assert!(error.to_string().contains("transport"), "{error}");
+    assert_eq!(a.core.pending(hub.space).unwrap().len(), 1, "still queued");
+
+    // Still down: the post waits.
+    let mut a = blocking(move || {
+        a.core
+            .flush_outbox(&a.session)
+            .expect_err("the Hub is down");
+        assert_eq!(a.core.pending(a.space).unwrap().len(), 1);
+        a
+    })
+    .await;
+
+    hub.link.send(Link::Up).unwrap();
+    let a = blocking(move || {
+        a.flush();
+        a.sync();
+        a
+    })
+    .await;
+    assert_eq!(a.bodies(), ["hello"]);
+    assert_eq!(hub.seq().await, before + 2, "the retry wrote nothing");
+}
+
+/// A dropped connection wakes a waiting client, and the next sync fetches only what it
+/// missed.
+// r[verify req-syn-02]
+#[sqlx::test(migrations = false)]
+async fn a_client_catches_up_after_the_connection_drops(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let (ana, ben) = (Identity::new(2), Identity::new(3));
+    hub.admit(&ana, &[Capability::Post]).await;
+    hub.admit(&ben, &[]).await;
+    let (mut a, mut b) = (hub.client(&ana), hub.client(&ben));
+    let (mut a, mut b) = blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "before");
+        a.flush();
+        a.sync();
+        b.sync();
+        let _ = b.session.wait_for_change(Duration::ZERO);
+        (a, b)
+    })
+    .await;
+
+    hub.link.send(Link::Down).unwrap();
+    let b = blocking(move || {
+        assert!(
+            b.session.wait_for_change(Duration::from_secs(20)),
+            "a lost connection is a reason to sync"
+        );
+        let failed = b.core.sync(&b.session).unwrap();
+        assert_eq!(failed.failures.len(), 1, "the Hub is unreachable");
+        assert!(
+            !b.session.wait_for_change(Duration::ZERO),
+            "a failed call must not wake the loop that made it"
+        );
+        b
+    })
+    .await;
+
+    hub.link.send(Link::Up).unwrap();
+    let mut b = b;
+    blocking(move || {
+        a.reply(topic(1), "during");
+        a.flush();
+        assert_eq!(
+            b.sync(),
+            SyncPath::Deltas,
+            "one missed frame, not a full diff"
+        );
+        assert_eq!(b.bodies(), ["before", "during"]);
+    })
+    .await;
+}
+
+/// A refusal comes back typed, stays on the post it belongs to, and leaves the
+/// connection usable.
+#[sqlx::test(migrations = false)]
+async fn a_refused_post_is_reported_and_the_session_goes_on(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let (ana, ben) = (Identity::new(2), Identity::new(3));
+    hub.admit(&ana, &[Capability::Post]).await;
+    hub.admit(&ben, &[]).await;
+    let (mut a, mut b) = (hub.client(&ana), hub.client(&ben));
+    let before = blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "hello");
+        a.flush();
+        b.sync();
+        // Two frames, two refusals, one verdict.
+        b.open_topic(topic(2), "mine", "let me in");
+        b.reply(topic(1), "me too");
+        let report = b.core.flush_outbox(&b.session).unwrap();
+        let denied = RefusalCode::PermissionDenied {
+            capability: Capability::Post,
+        };
+        let codes: Vec<_> = report.refused.into_iter().map(|(_, code)| code).collect();
+        assert_eq!(codes, [denied.clone(), denied]);
+        assert_eq!(b.sync(), SyncPath::UpToDate, "answers are still in step");
+        b
+    })
+    .await;
+    assert_eq!(
+        before.bodies().len(),
+        3,
+        "refused posts stay visible to their author"
+    );
+    let stored = hub.store.space_state(hub.space).await.unwrap();
+    assert_eq!(stored.nodes.len(), 1);
+}
+
+/// A Space this Hub does not host fails alone. The other Space keeps working, and
+/// nothing about the missing one is confirmed.
+// r[verify req-syn-11]
+#[sqlx::test(migrations = false)]
+async fn an_unknown_space_does_not_take_the_others_down(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit(&ana, &[Capability::Post]).await;
+    let second = register(&hub.store, &Identity::new(9)).await;
+    let elsewhere = SpaceId([0xee; 32]);
+    let mut a = hub.client_of(&ana, &[hub.space, elsewhere, second]);
+    let hosted = [hub.space, second];
+    blocking(move || {
+        let result = a.core.sync(&a.session).unwrap();
+        let synced: Vec<_> = result.spaces.iter().map(|space| space.space_id).collect();
+        assert_eq!(synced.len(), 2);
+        assert!(hosted.iter().all(|space| synced.contains(space)));
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.failures[0].0, elsewhere);
+        a.open_topic(topic(1), "general", "hello");
+        a.flush();
+    })
+    .await;
+}
+
+/// Who may connect: the certificate has to be the one in the key log, held by the
+/// device that signs, over a TLS connection the client trusts.
+// r[verify req-cry-02]
+#[sqlx::test(migrations = false)]
+async fn a_session_needs_the_real_device_and_the_real_hub(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let (ana, eve) = (Identity::new(2), Identity::new(3));
+    hub.admit(&ana, &[Capability::Post]).await;
+    let space = hub.space;
+    let fails = |config: HubConfig| async move {
+        blocking(move || {
+            HubSession::new(config)
+                .and_then(|session| session.plan_sync(space, None))
+                .expect_err("this must not connect")
+                .to_string()
+        })
+        .await
+    };
+
+    // A stranger to this Hub, with a valid identity of their own.
+    let error = fails(hub.config(&eve, vec![space])).await;
+    assert!(error.contains("permission_denied"), "{error}");
+
+    // Ana's certificate with a changed expiry is not the one her root signed.
+    let mut config = hub.config(&ana, vec![space]);
+    config.device_cert.expires_at_ms -= 1;
+    let error = fails(config).await;
+    assert!(error.contains("permission_denied"), "{error}");
+
+    // Ana's certificate in Eve's hands never leaves the machine.
+    let mut config = hub.config(&eve, vec![space]);
+    config.device_cert = cert(&ana);
+    let error = fails(config).await;
+    assert!(error.contains("different device"), "{error}");
+
+    // Another authority's root.
+    let mut config = hub.config(&ana, vec![space]);
+    let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    config.roots = Some(other.cert.pem().into_bytes());
+    let error = fails(config).await;
+    assert!(error.contains("certificate"), "{error}");
+
+    let mut config = hub.config(&ana, vec![space]);
+    config.origin = config.origin.replace("https", "http");
+    assert!(fails(config).await.contains("https"));
+
+    // The same setup, unaltered, connects.
+    let config = hub.config(&ana, vec![space]);
+    blocking(move || {
+        let session = HubSession::new(config).unwrap();
+        session.plan_sync(space, None).unwrap();
+        let log = session.author_key_log(ana.id()).unwrap().unwrap();
+        assert_eq!(&log, ana.log());
+        assert_eq!(session.author_key_log(eve.id()).unwrap(), None);
+    })
+    .await;
+}
+
+/// A long history arrives whole: many frames, several WebSocket messages.
+#[sqlx::test(migrations = false)]
+async fn a_long_history_arrives_whole(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let (ana, ben) = (Identity::new(2), Identity::new(3));
+    hub.admit(&ana, &[Capability::Post]).await;
+    hub.admit(&ben, &[]).await;
+    let (mut a, mut b, mut cold) = (hub.client(&ana), hub.client(&ben), hub.client(&ben));
+    blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "start");
+        a.flush();
+        a.sync();
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        // 40 posts of 60 kB are 2.4 MB, and one message carries about 1 MiB.
+        for n in 0..40 {
+            a.reply(topic(1), &format!("{n} {}", "x".repeat(60_000)));
+            a.flush();
+            a.sync();
+        }
+        assert_eq!(b.sync(), SyncPath::Deltas);
+        assert_eq!(cold.sync(), SyncPath::FrontierDiff);
+        assert_eq!(a.bodies().len(), 41);
+        assert_eq!(b.bodies(), a.bodies());
+        assert_eq!(cold.bodies(), a.bodies());
+    })
+    .await;
+}

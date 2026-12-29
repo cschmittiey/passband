@@ -266,3 +266,76 @@ fn a_settled_thread_fires_once() {
             .is_empty()
     );
 }
+
+/// A bridge that starts while its Hub is down has learned nothing yet. The history it
+/// finds when the Hub comes back is still history.
+#[test]
+fn a_bridge_that_starts_offline_does_not_answer_the_backlog() {
+    let (mut core, env) = core();
+    let hub = StubHub::default();
+    hub.offline.set(true);
+    let responder = Canned(RefCell::new(Vec::new()), Some("x"));
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["mention"] })).expect("cfg"),
+        agent_id(),
+    );
+    seed(&mut core, "c");
+    let mut poll = |core: &mut Core| {
+        bridge
+            .poll(core, &hub, &responder, env.now_ms())
+            .expect("poll")
+    };
+    assert!(poll(&mut core).is_empty());
+
+    // Written while the bridge could not see it.
+    let parents = core.topic_leaves(SPACE, topic(GENERAL)).expect("leaves");
+    let old = message(
+        member_id(),
+        parents,
+        9,
+        "@helper are you there?",
+        T0 + 5_000,
+    );
+    ingest(&mut core, &old).expect("mirror");
+    hub.offline.set(false);
+    assert!(poll(&mut core).is_empty(), "the backlog is not answered");
+
+    let new = message(
+        member_id(),
+        vec![node_id(&old.envelope)],
+        10,
+        "@helper now?",
+        T0 + 6_000,
+    );
+    ingest(&mut core, &new).expect("mirror");
+    assert_eq!(poll(&mut core).len(), 1);
+}
+
+/// A reply that could not be sent goes out on the next pass, whether or not anything
+/// new fires.
+#[test]
+fn a_queued_reply_is_retried_on_the_next_pass() {
+    let (mut core, env) = core();
+    let seeded = seed(&mut core, "c");
+    let hub = StubHub::default();
+    let responder = Canned(RefCell::new(Vec::new()), Some("here"));
+    let mut bridge = Bridge::new(
+        config(&json!({ "triggers": ["mention"] })).expect("cfg"),
+        agent_id(),
+    );
+    let mut poll = |core: &mut Core| {
+        bridge
+            .poll(core, &hub, &responder, env.now_ms())
+            .expect("poll")
+    };
+    poll(&mut core);
+    let ask = message(member_id(), vec![seeded.c], 9, "@helper?", T0 + 5_000);
+    ingest(&mut core, &ask).expect("mirror");
+    hub.offline.set(true);
+    assert_eq!(poll(&mut core).len(), 1);
+    assert!(hub.posts().is_empty());
+
+    hub.offline.set(false);
+    assert!(poll(&mut core).is_empty(), "nothing new fired");
+    assert_eq!(hub.posts().len(), 1);
+}

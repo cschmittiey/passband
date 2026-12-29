@@ -10,6 +10,9 @@
 //! * [`bridge`] — the optional quick-prompt sidecar (`agent-bridge` binary): a
 //!   pasted prompt plus trigger rules, run as an unprivileged client.
 //!
+//! The `passband-mcp` and `agent-bridge` binaries reach a Hub through
+//! [`passband_core::net::HubSession`], set up by [`connection`].
+//!
 //! # What this crate deliberately is not
 //!
 //! * **Not privileged.** Every write is a signed node or naming op submitted
@@ -34,6 +37,7 @@
 //! fields that say which side of the boundary they came from.
 
 pub mod bridge;
+pub mod connection;
 pub mod context;
 mod json;
 pub mod server;

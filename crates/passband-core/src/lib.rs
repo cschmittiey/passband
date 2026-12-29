@@ -18,11 +18,12 @@
 //!   them before the Hub answers, flushes the outbox, and runs the delta /
 //!   frontier-diff sync loop over a [`transport::HubTransport`].
 //! * [`wire`] — the client half of the Hub's zstd frame-batch codec.
+//! * `net` (feature `net`) — a [`transport::HubTransport`] over a real Hub's
+//!   WebSocket listener. WebTransport is not implemented on the client yet.
+//! * `keyfile` (feature `keyfile`) — a device key in a passphrase-protected file.
 //! * `ffi` (feature `uniffi`) — the generated Swift/Kotlin surface.
 //!
-//! What is not here yet: a concrete QUIC/WebSocket client (the transport is a
-//! trait a shell or a later crate implements) and the `wasm-bindgen` shim
-//! (`rusqlite`'s bundled SQLite does not build for `wasm32-unknown-unknown`).
+//! The browser build compiles this same source with its own SQLite (`browser/`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -42,6 +43,10 @@ pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
 pub mod intake;
+#[cfg(feature = "keyfile")]
+pub mod keyfile;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod outbox;
 pub mod search;
 pub mod sync;

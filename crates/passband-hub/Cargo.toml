@@ -55,8 +55,10 @@ zstd = "0.14"
 # The client engine is the *real* client: a sync regression that proves a
 # client reaches the Hub's Layer 2 after a seeded log feeds live frames through
 # the same `apply_log` a shell uses, instead of a test-local reimplementation.
-passband-core.workspace = true
+passband-core = { workspace = true, features = ["keyfile", "net"] }
 chacha20poly1305 = "0.11"
+# Speaks MCP to the real `passband-mcp` binary.
+serde_json = "1"
 # Agent fixtures replay real hybrid-signed key logs (RFC 002 §2.5.3).
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 ed25519-consensus = "2.1"
@@ -77,6 +79,11 @@ tokio-tungstenite = "0.30"
 # certificate (`dangerous-configuration`) and a server identity to hand it
 # (`self-signed`). Both are dev-only: shipping code builds its TLS from `HubTls`.
 wtransport = { version = "0.7", default-features = false, features = ["aws-lc-rs", "quinn", "self-signed", "dangerous-configuration"] }
+
+# The native surface needs UniFFI, which a plain workspace test run does not build.
+[[test]]
+name = "native_session"
+required-features = ["passband-core/uniffi"]
 
 [lints]
 workspace = true

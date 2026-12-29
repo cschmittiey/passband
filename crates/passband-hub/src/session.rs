@@ -482,6 +482,18 @@ impl Session {
         self.spaces.get(&space).copied()
     }
 
+    /// Records that an on-session answer brought the client to `cursor`, so live
+    /// frames after it may flow (RFC 003 §2.3.1).
+    pub(crate) fn caught_up(&mut self, space: SpaceId, cursor: StreamCursor) {
+        self.pending.remove(&space);
+        self.spaces.insert(space, cursor);
+    }
+
+    /// Withholds live frames for `space` until the client runs a frontier exchange.
+    pub(crate) fn owes_frontier(&mut self, space: SpaceId) {
+        self.pending.insert(space);
+    }
+
     /// Whether this session reads `space` at all.
     #[must_use]
     pub fn reads(&self, space: SpaceId) -> bool {

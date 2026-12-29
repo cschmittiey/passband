@@ -3202,7 +3202,9 @@ dependencies = [
 name = "passband-core"
 version = "0.1.0"
 dependencies = [
+ "age",
  "ed25519-consensus",
+ "futures-util",
  "getrandom 0.4.3",
  "minicbor",
  "ml-dsa",
@@ -3212,9 +3214,16 @@ dependencies = [
  "passband-proto",
  "passband-sdk-handler",
  "rusqlite",
+ "rustls",
+ "rustls-platform-verifier",
  "tempfile",
  "thiserror 2.0.24",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
  "uniffi",
+ "url",
+ "zeroize",
  "zstd",
 ]
 
@@ -3252,18 +3261,12 @@ version = "0.1.0"
 dependencies = [
  "age",
  "ed25519-consensus",
- "futures-util",
  "getrandom 0.4.3",
  "ml-dsa",
  "passband-core",
  "passband-crypto",
  "passband-proto",
  "rpassword",
- "rustls",
- "rustls-platform-verifier",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite 0.30.0",
  "url",
  "zeroize",
 ]
@@ -3299,6 +3302,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 2.0.24",

@@ -19,11 +19,10 @@
 //! # Where a write ack comes from
 //!
 //! `Frame` is pinned by `passband-proto` and has no write-ack variant; adding one
-//! is issue #69's job, not a Hub-local invention. So a successful write is
-//! acknowledged by the `Node` frame arriving on the stream with its cursor —
-//! exactly what a client needs to reconcile an optimistic outbox (RFC 003 §2.3
-//! step 4) — and a failed write is a `Refusal`. The cursor is the ack, which also
-//! means an ack can never claim a `seq` the fan-out has not published.
+//! is issue #69's job, not a Hub-local invention. A failed write is a `Refusal`,
+//! written before the session reads its next message. So over WebSocket a client
+//! follows a write with a Ping, and a Pong with no `Refusal` before it is the ack
+//! (RFC 003 §2.3 step 4). The write is committed by then.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -713,6 +712,9 @@ impl FrameService for LiveHub {
                     Err(error) => refusal(error),
                 }
             },
+            Frame::SyncRequest(request) => self.dispatch_sync(session, request).await,
+            Frame::FrontierRequest(request) => self.dispatch_frontier(session, request).await,
+            Frame::KeyLogRequest(request) => self.dispatch_key_log(request).await,
             _ => Reaction::default(),
         }
     }

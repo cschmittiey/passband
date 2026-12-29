@@ -44,10 +44,35 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
    - If `client.epoch == hub.epoch` and `hub.seq - client.seq <= DELTA_WINDOW` (e.g., 5,000 events), Hub streams ONLY the exact missed delta frames immediately.
    - If `epoch` changed (e.g., after failover) or gap exceeds `DELTA_WINDOW`, Hub streams a compact **frontier diff** (comparing client's known leaf `NodeId`s against Hub's current `leaves` — fetching only missing DAG subgraphs!).
    - `Hello` does not carry the client's known leaves, so the frontier-diff exchange MUST let the client send them (per topic, or as a set-reconciliation sketch) and MAY run bidirectionally on an `epoch` change so clients can push verified tail nodes/`SignedNamingOp`s missing from a newly promoted Hub (§1.4 `HealPush`). It MUST also deliver Layer 2 state as the verified `SignedNamingOp` suffix (or snapshot plus suffix). E2EE spaces have no Hub-visible DAG, so their recovery never uses this path: it runs on the ciphertext sequence instead, through the frames and cursor rules pinned in RFC 002 §3.4. A Hub MUST NOT answer an E2EE Space's `Hello` cursor with a frontier diff.
+   - Both paths are also available at any later moment on the same session, through the requests in §2.3.1.
 3. **Slow-subscriber safety:** If a live subscriber falls behind its outbound buffer, Hub drops live frames and sends a `ResyncRequired { current_cursor }` rather than stalling other clients; client silently catches up via delta fetch.
 4. **Optimistic client writes:** Client commits outbound messages immediately into local SQLite (`pending_outbox`) with a 16-byte `client_nonce`, renders them immediately in the UI, and retries idempotently on reconnect. Hub deduplicates by `(space_id, author, client_nonce)`.
    - A retry with the same key but a different `NodeId` is refused with `NonceReuse { existing: NodeId }`. It is never acknowledged with the old `NodeId`, which would silently drop the new message (`REQ-SYN-07`).
    - In E2EE spaces the Hub cannot see `author` or `client_nonce`, so the envelope carries its own idempotency nonce, scoped to the submitting device.
+   - **v1 has no write-acknowledgement frame** (#69). Until it does, a WebSocket client learns the verdict by order: it sends its write, then a WebSocket Ping. A Hub MUST finish judging every message, and write any `Refusal` for it, before it reads the next one. So the Pong, with no `Refusal` before it, means the write is durable. If the connection ends first, the outcome is unknown and the client resubmits the same bytes. This acknowledgement carries no `seq` and no governance head, so a client that relies on it cannot apply the fencing check of §1 (`REQ-SYN-09`) to an individual write.
+
+#### 2.3.1 Catching Up on a Live Session
+
+`Hello` offers a cursor once, and cannot carry leaves. A client that has just started, fell behind, or watches a new Space needs to ask again. These frames work at any time after `HelloAck`, on a member or guest session, for a Space that session was admitted to:
+
+| Tag | Frame | Fields |
+| --- | --- | --- |
+| 28 | `SyncRequest` | `space_id`, `cursor: Option<StreamCursor>` |
+| 29 | `SyncReply` | `space_id`, `plan`, `current: StreamCursor` |
+| 30 | `FrontierRequest` | `space_id`, `leaves: Vec<(TopicId, NodeId)>` |
+| 31 | `FrontierReply` | `space_id`, `current`, `seqs: Vec<u64>`, `missing_from_hub: Vec<NodeId>`, `governance: Vec<GovernanceLink>`, `merge_anchors: Vec<(NodeId, NodeId)>` |
+| 32 | `KeyLogRequest` | `principal` |
+| 33 | `KeyLogReply` | `principal`, `log: Option<PrincipalKeyLog>` |
+
+Tags 11–27 stay reserved for RFC 002 §3.4.3. `plan` is `UpToDate = 0`, `Deltas = 1` or `FrontierDiff = 2`. A `GovernanceLink` is one governance node and the detached approvals for it; the chain runs from the genesis to the head.
+
+- **Order matches answers to requests.** The Hub answers in the order it was asked, and writes each answer whole before it reads the next message. There are no request ids. Live frames may arrive before an answer starts, never inside one.
+- **`SyncReply`** with `Deltas` is followed by exactly `current.seq - cursor.seq` stream frames, for positions `cursor.seq + 1` to `current.seq`. With `UpToDate` or `FrontierDiff` nothing follows. A request with no cursor always gets `FrontierDiff`, because only that path carries the governance chain a new client verifies everything against.
+- **`FrontierReply`** is followed by exactly one stream frame for each entry of `seqs`, in that order. Positions matter: which topic owns a node depends on the naming ops before it. `merge_anchors` names the continued parent of a merge, as `(merge, parent)`.
+- **Live delivery.** After a `FrontierDiff` plan the Hub withholds live frames for that Space until it has answered a `FrontierRequest`. After any other answer, live frames continue from `current`.
+- **Live frames carry no position.** A client MUST NOT apply a live frame at a position it guessed. It can treat one as a signal and send a `SyncRequest`.
+- **Refusals.** A request for a Space the session was not admitted to is refused with `PermissionDenied { Invite }`, whether or not the Space exists. An E2EE Space never uses these frames (RFC 002 §3.4).
+- **Trust.** Nothing here is trusted because the Hub sent it. A client replays each key log to its `PrincipalId`, verifies the governance chain from the genesis, and checks every frame as it would a live one.
 
 ## 3. PostgreSQL Storage Schema (CNPG-Ready)
 
@@ -125,6 +150,9 @@ Following `mux`, `passband-hub` supports embedding a bare Git mirror of its exac
 
 > r[req-syn-10]
 > - **`REQ-SYN-10` Post-hoc client-seeded recovery:** Seeding an empty replacement Hub from the union of partial verified client caches (signed `WireNode`s, `SignedNamingOp`s, key logs, governance chain, and blobs) MUST reject any forged or tampered record and MUST reconstruct an identical DAG and single-home topic partition for all recovered nodes.
+
+> r[req-syn-11]
+> - **`REQ-SYN-11` Catch-up on a live session:** A client with an empty cache and nothing but one session (§2.3.1) MUST be able to reach the Hub's exact Layer 2 state for a Space it was admitted to, with every frame verified, and stay there as others write. A request for any other Space MUST be refused without revealing whether that Space exists.
 
 > r[req-wire-01]
 > - **`REQ-WIRE-01` Golden vectors:** Encoding each committed fixture reproduces its canonical CBOR hex byte-for-byte, and decoding the hex reproduces the fixture, in every implementation (Rust, Swift, Kotlin, WASM). Fixtures cover every `NodeKind`, every frame, and every `RefusalCode`.

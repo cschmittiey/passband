@@ -368,7 +368,9 @@ pub struct Bridge {
     me: PrincipalId,
     seen: BTreeSet<NodeId>,
     settled: BTreeMap<(SpaceId, TopicId), i64>,
-    primed: bool,
+    /// Spaces that have synced at least once, so what follows there is new.
+    primed: BTreeSet<SpaceId>,
+    trouble: Vec<String>,
 }
 
 impl Bridge {
@@ -381,14 +383,15 @@ impl Bridge {
             me,
             seen: BTreeSet::new(),
             settled: BTreeMap::new(),
-            primed: false,
+            primed: BTreeSet::new(),
+            trouble: Vec::new(),
         }
     }
 
     /// One pass: sync, look for triggers, ask the responder, post replies.
     ///
-    /// The first pass only learns what is already there, so starting a bridge
-    /// on a busy Space does not answer its whole history.
+    /// Until a Space has synced once, a pass only learns what is already there, so
+    /// starting a bridge on a busy Space does not answer its whole history.
     ///
     /// # Errors
     /// [`BridgeError::Core`] when the cache fails. A transport failure during
@@ -401,20 +404,22 @@ impl Bridge {
         responder: &dyn Responder,
         now_ms: i64,
     ) -> Result<Vec<Fired>, BridgeError> {
-        // Sync failures are reported per Space inside the result; a down Hub
-        // is the same as a quiet one for one pass.
-        let _ = core.sync(transport);
+        // A down Hub is the same as a quiet one for one pass.
+        let synced = core.sync(transport)?;
+        self.trouble = synced
+            .failures
+            .iter()
+            .map(|(space, error)| format!("space {space}: {error}"))
+            .collect();
         let mut due = Vec::new();
         for space in self.config.spaces.clone() {
             for (topic, _) in core.topics(space)? {
                 self.scan_topic(core, space, topic, now_ms, &mut due)?;
             }
         }
-        let first = !self.primed;
-        self.primed = true;
-        if first {
-            return Ok(Vec::new());
-        }
+        due.retain(|(_, space, ..)| self.primed.contains(space));
+        self.primed
+            .extend(synced.spaces.iter().map(|space| space.space_id));
         let mut fired = Vec::with_capacity(due.len());
         for (trigger, space, topic, reply_parents) in due {
             let context = TopicContext::read(
@@ -443,12 +448,24 @@ impl Bridge {
                 error,
             });
         }
-        if fired.iter().any(|f| f.reply.is_some()) {
-            // Refusals stay in the outbox marked refused; a transport error
-            // leaves them queued for the next pass.
-            let _ = core.flush_outbox(transport);
+        // Always, because an earlier pass may have left replies queued. A refused reply
+        // stays in the outbox, marked, and is not sent again.
+        match core.flush_outbox(transport) {
+            Ok(report) => self.trouble.extend(
+                report
+                    .refused
+                    .iter()
+                    .map(|(_, code)| format!("a reply was refused: {}", code.code())),
+            ),
+            Err(error) => self.trouble.push(error.to_string()),
         }
         Ok(fired)
+    }
+
+    /// What the Hub could not do, or refused, during the last [`Bridge::poll`].
+    #[must_use]
+    pub fn trouble(&self) -> &[String] {
+        &self.trouble
     }
 
     fn governance(&self) -> GovernanceLayers {

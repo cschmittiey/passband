@@ -18,6 +18,8 @@ use crate::StreamCursor;
 type EventRow = (i64, i16, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 /// `(space_id, envelope, payload)`.
 type NodeWithSpace = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+/// `(node_id, envelope, payload)`.
+type NodeRow = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 /// `(node_id, kind, target_id, authored_at_ms)` from `dag_nodes`.
 type HeaderRow = (Vec<u8>, i16, Option<Vec<u8>>, i64, i64);
 /// `(topic_id, slug, default_lens, original_origin)` from `topics`.
@@ -334,6 +336,30 @@ impl HubStore {
                 payload,
             },
         )))
+    }
+
+    /// The stored wire form of each of `ids` this Space holds. A purged payload comes
+    /// back as `None`.
+    pub async fn wire_nodes(
+        &self,
+        space: SpaceId,
+        ids: &[NodeId],
+    ) -> Result<BTreeMap<NodeId, WireNode>, StoreError> {
+        let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.0.to_vec()).collect();
+        let rows: Vec<NodeRow> = sqlx::query_as(
+            "SELECT node_id, envelope_cbor, payload_cbor FROM dag_nodes
+             WHERE space_id = $1 AND node_id = ANY($2::bytea[])",
+        )
+        .bind(space.0.as_slice())
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, envelope, payload)| {
+                let envelope = decode_node(&envelope)?;
+                Ok((id_from_row(id)?, WireNode { envelope, payload }))
+            })
+            .collect()
     }
 
     /// Board index for a Space (or one topic): topics with their slugs and

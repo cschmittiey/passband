@@ -6,19 +6,21 @@
 //! goes to the Hub operator, and it holds public signed records. See
 //! `docs/first-space.md`.
 
-mod client;
 mod records;
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use age::secrecy::SecretString;
+use passband_core::keyfile::{DeviceKey, SecretString, read_passphrase};
+use passband_core::net::{HubConfig, HubSession};
+use passband_core::{HubTransport, PostTarget, SignedPost, SubmitOutcome};
 use passband_proto::{
-    Frame, ImportSeed, NodeId, SignedRecord, SpaceId, WireNode, canonical_cbor, canonical_decode,
-    node_id,
+    Frame, ImportSeed, LensKind, NodeId, RefusalCode, SignedRecord, SpaceId, canonical_cbor,
+    canonical_decode, node_id,
 };
 use zeroize::Zeroizing;
 
@@ -69,21 +71,29 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let founder = Founder::open(Path::new(dir), &passphrase(false)?)?;
             let grant: SignedRecord = canonical_decode(&read(&Path::new(dir).join("grant.cbor"))?)?;
-            let root = founder.message(vec![], message)?;
-            let open = founder.device.create_topic(&root, topic)?;
-            // The grant goes alone: RFC 003 §2.2 keeps authority records out of a
-            // batch with other content. Sending it again is harmless.
-            let batches = [
-                vec![Frame::Record(grant)],
-                vec![Frame::NamingOp(open), Frame::Node(root.clone())],
-            ];
-            founder.publish(ca.as_deref(), &batches, &root)
+            let now = now_ms()?;
+            let root = SignedPost {
+                node: records::message(&founder.device, founder.space, vec![], message, now)?,
+                target: Some(PostTarget::NewTopic {
+                    topic_id: records::new_topic_id(now)?,
+                    slug: (*topic).to_owned(),
+                    default_lens: LensKind::Stream,
+                }),
+            };
+            // Sending the grant again is harmless.
+            founder.publish(ca.as_deref(), Some(grant), &root)
         },
         ["reply", dir, parent, message] => {
             let parent = NodeId::from_hex(parent).map_err(|_| "that is not a message ID")?;
             let founder = Founder::open(Path::new(dir), &passphrase(false)?)?;
-            let reply = founder.message(vec![parent], message)?;
-            founder.publish(ca.as_deref(), &[vec![Frame::Node(reply.clone())]], &reply)
+            let reply = records::message(
+                &founder.device,
+                founder.space,
+                vec![parent],
+                message,
+                now_ms()?,
+            )?;
+            founder.publish(ca.as_deref(), None, &SignedPost::without_target(reply))
         },
         _ => Err(USAGE.into()),
     }
@@ -100,7 +110,9 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
     let standby = new_key::<64>(&keys.join("standby.age"), &passphrase)?;
     let device = new_key::<32>(&keys.join("device.age"), &passphrase)?;
     let (genesis, grant) = records::found_space(&root, &standby, &device, hub, now_ms()?)?;
-    let (space, ..) = records::read_genesis(&genesis)?;
+    let (space, _, log) = records::read_genesis(&genesis)?;
+    // For `passband-mcp` and `agent-bridge`, which need no other part of the Space.
+    write_new(&dir.join("identity.cbor"), &canonical_cbor(log))?;
     write_new(&dir.join("grant.cbor"), &canonical_cbor(&grant))?;
     // Last, so a directory with a genesis in it is a complete one.
     write_new(&dir.join("genesis.cbor"), &canonical_cbor(&genesis))?;
@@ -119,56 +131,55 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
 struct Founder {
     space: SpaceId,
     hub: String,
-    device: records::Device,
+    device: Arc<DeviceKey>,
 }
 
 impl Founder {
     fn open(dir: &Path, passphrase: &SecretString) -> Result<Self> {
         let genesis: ImportSeed = canonical_decode(&read(&dir.join("genesis.cbor"))?)?;
-        let (space, hub, identity) = records::read_genesis(&genesis)?;
-        let path = dir.join("keys/device.age");
-        let seed = Zeroizing::new(
-            age::decrypt(
-                &age::scrypt::Identity::new(passphrase.clone()),
-                &read(&path)?,
-            )
-            .map_err(|e| format!("{}: {e}", path.display()))?,
-        );
-        let seed = Zeroizing::new(<[u8; 32]>::try_from(seed.as_slice())?);
+        let (space, hub, log) = records::read_genesis(&genesis)?;
+        let device = DeviceKey::open(&dir.join("keys/device.age"), passphrase, log)?;
         Ok(Self {
             space,
             hub,
-            device: records::Device::new(&seed, &identity)?,
+            device: Arc::new(device),
         })
     }
 
-    fn message(&self, parents: Vec<NodeId>, body: &str) -> Result<WireNode> {
-        self.device.message(self.space, parents, body, now_ms()?)
-    }
-
-    /// Submits each batch, then reads `posted` back as a stranger would.
-    fn publish(&self, ca: Option<&str>, batches: &[Vec<Frame>], posted: &WireNode) -> Result<()> {
-        let id = node_id(&posted.envelope);
-        let hub = client::Hub::new(&self.hub, ca)?;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let mut session = hub.session(&self.device, self.space).await?;
-                for batch in batches {
-                    session.submit(batch).await?;
-                }
-                if hub.public_node(id).await? != *posted {
-                    return Err("the Hub serves a different message under this ID".into());
-                }
-                println!(
-                    "{}\n\nPosted. Anyone can read it at {}/v1/nodes/{}",
-                    id.to_hex(),
-                    self.hub,
-                    id.to_hex(),
-                );
-                Ok(())
-            })
+    /// Submits the grant if there is one, then `post`, then reads it back as a stranger
+    /// would.
+    fn publish(
+        &self,
+        ca: Option<&str>,
+        grant: Option<SignedRecord>,
+        post: &SignedPost,
+    ) -> Result<()> {
+        let hub = HubSession::new(HubConfig {
+            origin: self.hub.clone(),
+            device_cert: self.device.cert().clone(),
+            signer: self.device.clone(),
+            spaces: vec![self.space],
+            roots: ca.map(|path| read(Path::new(path))).transpose()?,
+        })?;
+        let refused = |code: RefusalCode| format!("the Hub refused this: {}", code.code());
+        if let Some(grant) = grant
+            && let Some(code) = hub.submit_frames(self.space, vec![Frame::Record(grant)])?
+        {
+            return Err(refused(code).into());
+        }
+        if let SubmitOutcome::Refused(code) = hub.submit(post)? {
+            return Err(refused(code).into());
+        }
+        let id = node_id(&post.node.envelope);
+        if hub.public_node(id)? != post.node {
+            return Err("the Hub serves a different message under this ID".into());
+        }
+        println!(
+            "{id}\n\nPosted. Anyone can read it at {hub}/v1/nodes/{id}",
+            id = id.to_hex(),
+            hub = self.hub,
+        );
+        Ok(())
     }
 }
 
@@ -183,21 +194,13 @@ fn check_origin(text: &str) -> Result<()> {
 }
 
 fn passphrase(file: Option<&str>, new: bool) -> Result<SecretString> {
-    let text = match file {
-        Some(path) => Zeroizing::new(
-            fs::read_to_string(path)
-                .map_err(|e| format!("{path}: {e}"))?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
-        ),
-        None => {
-            let text = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
-            if new && *text != *Zeroizing::new(rpassword::prompt_password("Again: ")?) {
-                return Err("the passphrases do not match".into());
-            }
-            text
-        },
-    };
+    if let Some(path) = file {
+        return Ok(read_passphrase(Path::new(path))?);
+    }
+    let text = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
+    if new && *text != *Zeroizing::new(rpassword::prompt_password("Again: ")?) {
+        return Err("the passphrases do not match".into());
+    }
     if text.is_empty() {
         return Err("the passphrase is empty".into());
     }

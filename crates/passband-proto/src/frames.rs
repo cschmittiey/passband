@@ -2,7 +2,7 @@ use std::fmt;
 
 use minicbor::{Decode, Decoder, Encode, Encoder};
 
-use crate::wire_macros::{array_struct, expect_array, type_error};
+use crate::wire_macros::{array_struct, expect_array, numeric_enum, type_error};
 use crate::{
     Capability, NodeId, ProposalRefusal, SignedNamingOp, SpaceId, StreamCursor, SyncStatus,
     TopicId, WireNode,
@@ -148,6 +148,52 @@ array_struct!(ImportSeed {
     blobs: Vec<(minicbor::bytes::ByteArray<32>, Vec<u8>)>
 });
 
+// Catching up on a live member session (RFC 003 §2.3.1). Tags 28-33; RFC 002
+// §3.4.3 reserves 11-27 for MLS.
+
+// `cursor` is `None` when the client has never synced the Space.
+array_struct!(SyncRequest {
+    space_id: SpaceId,
+    cursor: Option<StreamCursor>
+});
+numeric_enum!(SyncPlan: u8 {
+    UpToDate = 0,
+    Deltas = 1,
+    FrontierDiff = 2
+});
+// `Deltas` is followed by exactly `current.seq - cursor.seq` stream frames.
+array_struct!(SyncReply {
+    space_id: SpaceId,
+    plan: SyncPlan,
+    current: StreamCursor
+});
+array_struct!(FrontierRequest {
+    space_id: SpaceId,
+    leaves: Vec<(TopicId, NodeId)>
+});
+// One node of a Space's governance chain and the detached approvals for it.
+array_struct!(GovernanceLink {
+    node: WireNode,
+    approvals: Vec<crate::GovernanceApproval>
+});
+// Followed by exactly one stream frame per entry of `seqs`, in that order.
+array_struct!(FrontierReply {
+    space_id: SpaceId,
+    current: StreamCursor,
+    seqs: Vec<u64>,
+    missing_from_hub: Vec<NodeId>,
+    governance: Vec<GovernanceLink>,
+    merge_anchors: Vec<(NodeId, NodeId)>
+});
+array_struct!(KeyLogRequest {
+    principal: crate::PrincipalId
+});
+// `log` is `None` when the Hub holds none for that principal.
+array_struct!(KeyLogReply {
+    principal: crate::PrincipalId,
+    log: Option<crate::PrincipalKeyLog>
+});
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hello {
     Authenticated {
@@ -228,6 +274,12 @@ pub enum Frame {
     /// Identity, delegation, capability, and governance-approval records
     /// sequenced into a Space stream (RFC 002 §2.5.4, §2.5.8).
     Record(crate::SignedRecord),
+    SyncRequest(SyncRequest),
+    SyncReply(SyncReply),
+    FrontierRequest(FrontierRequest),
+    FrontierReply(FrontierReply),
+    KeyLogRequest(KeyLogRequest),
+    KeyLogReply(KeyLogReply),
 }
 
 macro_rules! frame {
@@ -262,7 +314,13 @@ frame!(
     GuestStreamShed = 7,
     NamingOp = 8,
     Refusal = 9,
-    Record = 10
+    Record = 10,
+    SyncRequest = 28,
+    SyncReply = 29,
+    FrontierRequest = 30,
+    FrontierReply = 31,
+    KeyLogRequest = 32,
+    KeyLogReply = 33
 );
 
 // r[impl req-wire-01]

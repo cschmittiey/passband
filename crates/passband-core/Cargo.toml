@@ -18,7 +18,20 @@ crate-type = ["lib", "cdylib", "staticlib"]
 # callers do not compile the FFI scaffolding. `bindgen` is included so
 # `cargo test --features uniffi` can generate and smoke-test the Swift
 # bindings from the built library.
-uniffi = ["dep:uniffi", "uniffi/bindgen"]
+uniffi = ["dep:uniffi", "uniffi/bindgen", "net"]
+# The live Hub session (`net`, #137): TLS, WebSocket and an I/O thread. Off by
+# default because the browser build has no sockets.
+net = [
+    "dep:futures-util",
+    "dep:rustls",
+    "dep:rustls-platform-verifier",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:url",
+]
+# Device keys in age files (`keyfile`), for programs with no platform keystore.
+keyfile = ["dep:age", "dep:ed25519-consensus", "dep:zeroize"]
 
 [dependencies]
 getrandom = "0.4"
@@ -33,6 +46,18 @@ passband-proto.workspace = true
 # Keeping MLS out means this dependency resolves in the browser workspace too.
 passband-crypto = { workspace = true, default-features = false, features = ["ml-dsa"] }
 passband-sdk-handler.workspace = true
+# The `keyfile` feature.
+age = { version = "0.13", default-features = false, optional = true }
+ed25519-consensus = { version = "2.1", default-features = false, optional = true }
+zeroize = { version = "1.9", optional = true }
+# The `net` feature. aws-lc-rs is the rustls provider with X25519MLKEM768 (RFC 002 §2.4).
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "io-util"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"], optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+url = { version = "2.5", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
 # Optional; MPL-2.0 (file-level copyleft, compatible with linking from an

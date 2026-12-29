@@ -231,6 +231,14 @@ fn an_offline_hub_leaves_the_post_queued() {
     assert_eq!(out["status"], "pending");
     assert!(out["transport_error"].as_str().is_some());
     assert_eq!(server.core().cache().outbox_len().expect("outbox"), 1);
+    // A model has to be able to tell an old mirror from a quiet Space.
+    let (out, err) = tool(&mut server, "list_spaces", &json!({}));
+    assert!(!err, "the mirror still answers");
+    assert_eq!(out["not_synced"][0]["space_id"], SPACE.to_hex());
+
+    server.transport().offline.set(false);
+    let (out, _) = tool(&mut server, "list_spaces", &json!({}));
+    assert_eq!(out.get("not_synced"), None);
 }
 
 #[test]
