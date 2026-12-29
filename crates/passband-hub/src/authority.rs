@@ -109,14 +109,16 @@ pub const MAX_PENDING_REVOKES_PER_DELEGATOR: usize = 64;
 /// approved. It is not a bypass and it is not an error — a Space whose genesis the
 /// Hub has not verified has no authority to serve yet.
 ///
-/// # `threshold` is carried, not enforced
+/// # Grant issuance is not proposal approval
+///
+/// A single grant issuer can satisfy the steward route only at threshold one.
+/// Higher thresholds need consent to the grant itself, not to the genesis.
 ///
 /// `is_satisfiable` decides whether a head can be met *at all*, and
 /// [`crate::store::HubStore::quorum`] fails closed on a head that cannot. What this
 /// version does **not** do is count votes against `threshold`: RFC 005 §4 reads as
 /// one authorized approver per `ProposalDecision`, so approval is single-approver
-/// today and a threshold above one is stored and unused. That is a stated v1
-/// limitation, not an omission — a quorum-gated approval needs a ballot tally this
+/// today. That is a stated v1 limitation, not an omission — a quorum-gated approval needs a ballot tally this
 /// engine does not yet keep (see #80).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quorum {
@@ -147,7 +149,7 @@ impl Quorum {
         self.threshold > 0 && usize::from(self.threshold) <= self.stewards.len()
     }
 
-    /// Every steward, as the governors a `GrantBook` roots itself in.
+    /// All steward seats, including those that cannot issue a grant alone.
     pub fn governors(&self) -> impl Iterator<Item = PrincipalId> + '_ {
         self.stewards.iter().copied()
     }
@@ -230,7 +232,10 @@ impl SpaceAuthority {
     pub fn new(space: SpaceId, quorum: Quorum) -> Self {
         Self {
             space,
-            grants: GrantBook::new(space, quorum.governors()),
+            // RFC 005 section 2.1: a CapabilityGrant has one issuer. A lone
+            // steward is not an M-of-N quorum when M exceeds one. The normal
+            // ManageCapabilities path is checked separately by GrantBook.
+            grants: GrantBook::new(space, quorum.governors().filter(|_| quorum.threshold == 1)),
             engine: ProposalEngine::new(space, Default::default(), quorum.governors()),
             quorum,
             certs: Vec::new(),

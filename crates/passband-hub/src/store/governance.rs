@@ -4,9 +4,9 @@
 //! `REQ-SYN-09`).
 //!
 //! `spaces.governance_head` holds the `NodeId` of the newest verified
-//! governance node. The node itself is an ordinary signed `Node` in
-//! `dag_nodes`, so the Active Hub list is read from its signed payload rather
-//! than duplicated into a column that could drift from those bytes.
+//! governance node. A registered genesis lives in `governance_nodes`, not
+//! `dag_nodes`. The fence and quorum read the same signed payload whether
+//! the head lives in the chain or the DAG.
 //!
 //! The fence is checked **inside the Space write lock**, after the head row is
 //! read in the same transaction, so a head that arrives while a client is
@@ -212,6 +212,17 @@ impl HubStore {
         head: Option<NodeId>,
     ) -> Result<(), StoreError> {
         let mut write = self.write_space(space).await?;
+        Self::apply_governance_chain(&mut write, nodes, head).await?;
+        write.tx.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn apply_governance_chain(
+        write: &mut SpaceWrite,
+        nodes: &[GovernanceChainNode],
+        head: Option<NodeId>,
+    ) -> Result<(), StoreError> {
+        let space = write.id;
         write.require_visibility(false)?;
         write.require_active().await?;
         let stored: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -269,7 +280,6 @@ impl HubStore {
                 .execute(&mut *write.tx)
                 .await?;
         }
-        write.tx.commit().await?;
         Ok(())
     }
 
@@ -371,21 +381,7 @@ impl SpaceWrite {
         let (Some(head), Some(self_url)) = (self.governance_head, self.self_url.as_deref()) else {
             return Ok(());
         };
-        let payload: Option<Vec<u8>> = sqlx::query_scalar::<_, Option<Vec<u8>>>(
-            "SELECT payload_cbor FROM dag_nodes WHERE node_id = $1 AND space_id = $2",
-        )
-        .bind(head.0.as_slice())
-        .bind(self.id.0.as_slice())
-        .fetch_optional(&mut *self.tx)
-        .await?
-        .flatten();
-        // A head living in the stored governance chain (migration 0009) is not in
-        // `dag_nodes`; read its payload from the chain table so the fence sees
-        // the Active Hub list the head actually names.
-        let payload = match payload {
-            Some(payload) => Some(payload),
-            None => head_payload(&mut self.tx, self.id, head).await?,
-        };
+        let payload = head_payload(&mut self.tx, self.id, head).await?;
         let head = GovernanceHead::new(head, active_hubs(payload.as_deref())?);
         match crate::governance::check(Some(&head), Some(self_url)) {
             Ok(_) => Ok(()),
@@ -413,7 +409,7 @@ fn active_hubs(payload: Option<&[u8]>) -> Result<Vec<String>, StoreError> {
 ///
 /// A purged (`dag_nodes.payload_cbor IS NULL`) head yields `None`, which is the
 /// legal header-only state. A chain node always carries its payload.
-async fn head_payload(
+pub(super) async fn head_payload(
     conn: &mut sqlx::PgConnection,
     space: SpaceId,
     head: NodeId,
@@ -435,8 +431,17 @@ async fn head_payload(
     .bind(space.0.as_slice())
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(wire
-        .map(|wire| decode_wire_node(&wire).map(|node| node.payload))
-        .transpose()?
-        .flatten())
+    let Some(wire) = wire else {
+        return Ok(None);
+    };
+    let node = decode_wire_node(&wire)?;
+    // The chain was authenticated on write. Bind the bytes read back to the
+    // installed head before using them for either authority or fencing.
+    if node_id(&node.envelope) != head
+        || node.envelope.kind != NodeKind::Governance
+        || node.verify_payload().is_err()
+    {
+        return Err(StoreError::InvalidRow("governance head commitment"));
+    }
+    Ok(node.payload)
 }

@@ -7,7 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use passband_proto::{LensKind, MAX_PARENTS, MoveEntry, NodeId, NodeKind, RefusalCode, TopicId};
+use passband_proto::{
+    LensKind, MAX_PARENTS, MoveEntry, NamingOpKind, NodeId, NodeKind, PrincipalId, RefusalCode,
+    SignedNamingOp, TopicId,
+};
 
 use crate::carve::{self, CarvePlan};
 use crate::ownership::{self, Ownership, resolve};
@@ -263,6 +266,33 @@ pub fn create_topic(
     space.topics.insert(topic_id, topic);
     ownership::rebalance(space);
     Ok(topic_id)
+}
+
+/// Whether `op` is the `CreateTopic` that belongs to its author's own new root, so
+/// that `Post` covers it (RFC 001 §2.4). Any other `CreateTopic` costs `NameTopic`.
+///
+/// A root that already lives in another topic does not qualify. [`create_topic`]
+/// would seat it a second time, and `Post` must not undo a `Move`.
+///
+/// `space` holds the root and not yet the op, and `homes` is its [`resolve`]d
+/// partition. `author_of` is the root's verified author.
+// r[impl req-dag-13]
+#[must_use]
+pub fn opens_own_root(
+    space: &SpaceState,
+    homes: &Ownership,
+    op: &SignedNamingOp,
+    author_of: impl FnOnce(&NodeId) -> Option<PrincipalId>,
+) -> bool {
+    let NamingOpKind::CreateTopic { topic_id, root, .. } = &op.op else {
+        return false;
+    };
+    op.proposal_ref.is_none()
+        && author_of(root) == Some(op.actor)
+        && space.is_topology(root)
+        && space.nodes[root].parents.is_empty()
+        // A repeat of the op that opened the topic changes nothing.
+        && homes.home_of(root).is_none_or(|home| home == *topic_id)
 }
 
 /// Carves `tops` into a brand-new topic (RFC 001 §3.3, `REQ-DAG-06`/`07`).

@@ -32,8 +32,10 @@ mod records;
 mod sync;
 
 use chrono::{DateTime, Utc};
+use passband_crypto::IdentityState;
 use passband_proto::{
-    DecodeError, NodeId, PrincipalId, Signature, SignedRecord, SpaceId, SpaceVisibility, TopicId,
+    DecodeError, NodeId, PrincipalId, PrincipalKeyLog, Signature, SignedRecord, SpaceId,
+    SpaceVisibility, TopicId,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
@@ -200,14 +202,44 @@ impl HubStore {
         stream_epoch: u64,
     ) -> Result<(), StoreError> {
         let mut tx = lock_space(&self.pool, space).await?;
+        Self::insert_space(&mut tx, space, visibility, stream_epoch).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_space(
+        conn: &mut sqlx::PgConnection,
+        space: SpaceId,
+        visibility: SpaceVisibility,
+        stream_epoch: u64,
+    ) -> Result<(), StoreError> {
         sqlx::query("INSERT INTO spaces (space_id, kind, current_epoch) VALUES ($1, $2, $3)")
             .bind(space.0.as_slice())
             .bind(i16::from(visibility as u8))
             .bind(i64::from_ne_bytes(stream_epoch.to_ne_bytes()))
-            .execute(&mut *tx)
+            .execute(conn)
             .await?;
-        tx.commit().await?;
         Ok(())
+    }
+
+    /// Serialize even the first existence check: a racing registration must
+    /// see the winner's signed tier and epoch, not attempt another insert.
+    pub(crate) async fn begin_registration(
+        &self,
+        space: SpaceId,
+        signed: SpaceVisibility,
+        epoch: impl FnOnce() -> u64,
+    ) -> Result<(SpaceWrite, Option<SpaceVisibility>), StoreError> {
+        let mut tx = lock_space(&self.pool, space).await?;
+        let previous = match Self::space_visibility_in(&mut *tx, space).await {
+            Ok(stored) => Some(stored),
+            Err(StoreError::UnknownSpace(_)) => {
+                Self::insert_space(&mut tx, space, signed, epoch()).await?;
+                None
+            },
+            Err(error) => return Err(error),
+        };
+        Ok((self.write_space_in(tx, space).await?, previous))
     }
 
     /// Returns the current revision for a Space. A naming planner must use a
@@ -223,7 +255,15 @@ impl HubStore {
     }
 
     pub(super) async fn write_space(&self, id: SpaceId) -> Result<SpaceWrite, StoreError> {
-        let mut tx = lock_space(&self.pool, id).await?;
+        let tx = lock_space(&self.pool, id).await?;
+        self.write_space_in(tx, id).await
+    }
+
+    async fn write_space_in(
+        &self,
+        mut tx: Transaction<'static, Postgres>,
+        id: SpaceId,
+    ) -> Result<SpaceWrite, StoreError> {
         let (kind, epoch, seq, governance_head): (i16, i64, i64, Option<Vec<u8>>) = sqlx::query_as(
             "SELECT kind, current_epoch, current_seq, governance_head FROM spaces WHERE space_id = $1",
         )
@@ -377,6 +417,33 @@ impl LockedSpace {
         HubStore::commit_node(&mut self.write, verified, base).await
     }
 
+    /// The ack a node this Space already holds gets, or `None` for a new one.
+    ///
+    /// # Errors
+    /// [`StoreError::NonceReuse`], or a database failure.
+    pub(crate) async fn stored_node(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<Option<AppendAck>, StoreError> {
+        self.write.stored_node(verified).await
+    }
+
+    /// Appends a new Post with the Layer 2 changes (and any `CreateTopic`) its
+    /// plan carries. The caller has ruled out a duplicate with
+    /// [`Self::stored_node`].
+    ///
+    /// # Errors
+    /// [`StoreError::StalePlan`] when `plan.base` is not this lock's cursor, an
+    /// unjustified plan, or a database failure.
+    pub(crate) async fn append_post(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+        plan: PostPlan<'_>,
+    ) -> Result<AppendAck, StoreError> {
+        self.write.require_cursor(plan.base)?;
+        self.write.insert_post(verified, Some(plan)).await
+    }
+
     /// Commits this Space's transaction, releasing the lock.
     ///
     /// # Errors
@@ -449,6 +516,39 @@ pub(super) enum EventKind {
 }
 
 impl SpaceWrite {
+    /// Publish the Space, verified identities and genesis together. Keep the
+    /// ordinary key-log fork checks and governance fence inside this transaction.
+    pub(crate) async fn commit_registration(
+        mut self,
+        mut logs: Vec<(&IdentityState, &PrincipalKeyLog)>,
+        genesis: &GovernanceChainNode,
+    ) -> Result<StreamCursor, StoreError> {
+        // Two Spaces can share founders listed in opposite bundle orders.
+        // Take their principal locks in one order after the Space lock.
+        logs.sort_by_key(|(state, _)| state.principal_id());
+        for (state, log) in logs {
+            HubStore::store_key_log_in(&mut self.tx, state, log).await?;
+        }
+        HubStore::apply_governance_chain(&mut self, std::slice::from_ref(genesis), None).await?;
+        // Registration, unlike a partial recovery import, establishes a new
+        // Space. Its verified genesis is authoritative without a DAG event.
+        // Repair an earlier headless registration on retry, but never replace
+        // a DAG head or revive the founders over a longer chain missing its tip.
+        sqlx::query(
+            "UPDATE spaces AS s SET governance_head = g.node_id
+             FROM governance_nodes AS g
+             WHERE s.space_id = $1 AND s.governance_head IS NULL
+               AND g.space_id = s.space_id AND g.seq = 0 AND g.node_id = s.space_id
+               AND NOT EXISTS (SELECT 1 FROM governance_nodes AS later
+                               WHERE later.space_id = s.space_id AND later.seq > 0)",
+        )
+        .bind(self.id.0.as_slice())
+        .execute(&mut *self.tx)
+        .await?;
+        self.tx.commit().await?;
+        Ok(self.cursor)
+    }
+
     /// The cursor this write was opened at, read under the Space lock.
     ///
     /// The governance paths rebuild authority under the lock and then check the

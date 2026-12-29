@@ -866,6 +866,8 @@ async fn a_fragmented_websocket_message_over_the_message_limit_is_refused() {
         sent += chunk.len();
     }
     if !refused_while_sending {
+        // TLS may still hold the chunk that crosses the limit.
+        let _ = raw.flush().await;
         expect_hangup(&mut raw, "a fragmented WebSocket message over the limit").await;
     }
 }

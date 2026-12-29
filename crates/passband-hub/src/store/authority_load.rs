@@ -298,17 +298,9 @@ impl HubStore {
             return Ok(Quorum::default());
         };
         let head = id_from_row(head)?;
-        // The head's payload is the signed `GovernancePayload`; reading it from the
-        // row means a purged head yields an empty quorum rather than a decode error,
-        // which is the fail-closed direction.
-        let payload: Option<Vec<u8>> = sqlx::query_scalar::<_, Option<Vec<u8>>>(
-            "SELECT payload_cbor FROM dag_nodes WHERE node_id = $1 AND space_id = $2",
-        )
-        .bind(head.0.as_slice())
-        .bind(space.0.as_slice())
-        .fetch_optional(&mut *conn)
-        .await?
-        .flatten();
+        // The fence and the grant book must see the same signed head. In
+        // particular, a registered genesis lives only in governance_nodes.
+        let payload = super::governance::head_payload(conn, space, head).await?;
         let Some(bytes) = payload.as_deref() else {
             return Ok(Quorum::default());
         };

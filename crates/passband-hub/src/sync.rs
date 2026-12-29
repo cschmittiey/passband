@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use passband_proto::{
-    Frame, HealPush, NodeId, NodeKind, PrincipalId, RefusalCode, SignedNamingOp, SpaceId, TopicId,
-    WireNode, canonical_cbor,
+    Frame, HealPush, NamingOpKind, NodeId, NodeKind, PrincipalId, RefusalCode, SignedNamingOp,
+    SpaceId, TopicId, WireNode, canonical_cbor,
 };
 
 use crate::store::{HubStore, SignatureVerifier, StoreError, VerifiedNamingOp, VerifiedNode};
@@ -268,8 +268,16 @@ pub trait NodeAdmission {
     /// pushed `Rename` is a write somebody has to be allowed to make. The
     /// default refuses, so an admission that only knows about nodes does not
     /// silently authorize naming.
-    fn admit_naming(&self, space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
-        let _ = (space, op);
+    ///
+    /// `opens_own_root` is [`passband_dag::opens_own_root`], judged on the roots
+    /// this Hub has merged: `Post` covers that `CreateTopic` (RFC 001 §2.4).
+    fn admit_naming(
+        &self,
+        space: SpaceId,
+        op: &SignedNamingOp,
+        opens_own_root: bool,
+    ) -> Result<(), RefusalCode> {
+        let _ = (space, op, opens_own_root);
         Err(RefusalCode::PermissionDenied {
             capability: passband_proto::Capability::NameTopic,
         })
@@ -443,6 +451,21 @@ pub async fn accept_heal_push(
         }
     }
 
+    // What a `CreateTopic` is judged against: the graph with this push's nodes in it,
+    // and who wrote the roots. The ops themselves are applied later, all together, so
+    // `opened` stands in for the ones already accepted here.
+    let roots: Vec<NodeId> = push.naming_ops.iter().filter_map(created_root).collect();
+    let (state, root_authors) = if roots.is_empty() {
+        Default::default()
+    } else {
+        (
+            store.space_state(space).await?,
+            store.node_authors(space, &roots).await?,
+        )
+    };
+    let homes = passband_dag::resolve(&state);
+    let mut opened: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
+
     for op in &push.naming_ops {
         let bytes = canonical_cbor(op);
         let verdict = if op.space_id != space {
@@ -455,13 +478,22 @@ pub async fn accept_heal_push(
                 Err(other) => return Err(other),
             }
         };
+        let root = created_root(op);
+        let opens_own_root = root
+            .is_some_and(|root| opened.get(&root).is_none_or(|first| *first == *op.op_id))
+            && passband_dag::opens_own_root(&state, &homes, op, |root| {
+                root_authors.get(root).copied()
+            });
         let verdict = verdict.and_then(|()| {
             admission
-                .admit_naming(space, op)
+                .admit_naming(space, op, opens_own_root)
                 .map_err(HealRejection::Refused)
         });
         match verdict {
             Ok(()) => {
+                if let Some(root) = root {
+                    opened.entry(root).or_insert(*op.op_id);
+                }
                 // Verified afresh so the returned value owns its canonical
                 // bytes: the caller persists exactly what the actor signed.
                 match VerifiedNamingOp::verify(&bytes, verifier) {
@@ -473,4 +505,12 @@ pub async fn accept_heal_push(
         }
     }
     Ok(ack)
+}
+
+/// The root a `CreateTopic` names.
+fn created_root(op: &SignedNamingOp) -> Option<NodeId> {
+    match &op.op {
+        NamingOpKind::CreateTopic { root, .. } => Some(*root),
+        _ => None,
+    }
 }

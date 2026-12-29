@@ -1388,6 +1388,103 @@ async fn edit_and_redact_follow_the_authorship_rule(pool: PgPool) {
     );
 }
 
+/// A Hub rebuilt from client copies takes back a topic opened with `Post` alone
+/// (RFC 001 §2.4), and no other `CreateTopic` from the same author.
+// r[verify req-syn-10]
+// r[verify req-dag-13]
+#[sqlx::test(migrations = false)]
+async fn a_heal_push_opens_a_topic_for_the_authors_own_new_root_only(pool: PgPool) {
+    let store = store(&pool).await;
+    store
+        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    let mut book = GrantBook::new(SPACE, [AUTHOR]);
+    for subject in [AUTHOR, STRANGER] {
+        book.admit(
+            capability_grant(AUTHOR, &key(), subject, SPACE, &[Capability::Post]),
+            &FixtureDevices,
+            &passband_crypto::NoAdmissionEvidence,
+            T0 + 10,
+        )
+        .unwrap();
+    }
+    let admission = GrantAdmission::new(&book, EMPTY_AUTHORS, T0 + 1_000);
+    let mine = message(SPACE, 0, vec![], "mine");
+    let theirs = message_as(SPACE, 1, vec![], "theirs", STRANGER);
+    let (mine_id, theirs_id) = (node_id(&mine.envelope), node_id(&theirs.envelope));
+    let reply = message(SPACE, 2, vec![theirs_id], "a reply with no topic yet");
+    let reply_id = node_id(&reply.envelope);
+    let create = |n, root| {
+        let op = NamingOpKind::CreateTopic {
+            topic_id: topic(n),
+            root,
+            slug: format!("topic-{n}"),
+            default_lens: passband_proto::LensKind::Stream,
+        };
+        sign_op(SPACE, op, &key())
+    };
+    let push = async |nodes: Vec<WireNode>, naming_ops: Vec<SignedNamingOp>| {
+        let push = HealPush { nodes, naming_ops };
+        let ack = accept_heal_push(&store, SPACE, &FixtureVerifier, &admission, &push)
+            .await
+            .unwrap();
+        assert!(ack.rejected.is_empty(), "{:?}", ack.rejected);
+        store.seed_naming(SPACE, &ack.naming_ops).await.unwrap();
+        ack
+    };
+    let refused = |op: &SignedNamingOp| {
+        let code = RefusalCode::PermissionDenied {
+            capability: Capability::NameTopic,
+        };
+        (*op.op_id, HealRejection::Refused(code))
+    };
+
+    let (first, second) = (create(1, mine_id), create(2, mine_id));
+    let (foreign, on_reply) = (create(3, theirs_id), create(4, reply_id));
+    let ops = [&first, &second, &foreign, &on_reply].map(Clone::clone);
+    let ack = push(vec![mine.clone(), theirs, reply], ops.to_vec()).await;
+    assert_eq!(
+        ack.rejected_naming_ops,
+        [refused(&second), refused(&foreign), refused(&on_reply)]
+    );
+    let state = store.space_state(SPACE).await.unwrap();
+    assert_eq!(state.topics.keys().collect::<Vec<_>>(), [&topic(1)]);
+    assert!(state.topics[&topic(1)].origins.contains(&mine_id));
+
+    // The Hub holds the root by now, so the same answers come from the store.
+    let ack = push(vec![], vec![second.clone(), first]).await;
+    assert_eq!(ack.rejected_naming_ops, [refused(&second)]);
+    assert_eq!(store.space_state(SPACE).await.unwrap(), state);
+
+    let later = message(SPACE, 3, vec![], "posted before its topic was healed");
+    let later_id = node_id(&later.envelope);
+    push(vec![later], vec![]).await;
+    let healed = HealPush {
+        nodes: vec![],
+        naming_ops: vec![create(5, later_id)],
+    };
+    let no_grants = GrantBook::new(SPACE, [AUTHOR]);
+    let nobody = GrantAdmission::new(&no_grants, EMPTY_AUTHORS, T0 + 1_000);
+    let ack = accept_heal_push(&store, SPACE, &FixtureVerifier, &nobody, &healed)
+        .await
+        .unwrap();
+    assert_eq!(
+        ack.rejected_naming_ops,
+        [(
+            *healed.naming_ops[0].op_id,
+            HealRejection::Refused(RefusalCode::PermissionDenied {
+                capability: Capability::Post
+            })
+        )],
+        "the author's grant is gone"
+    );
+    let ack = push(vec![], healed.naming_ops).await;
+    assert!(ack.rejected_naming_ops.is_empty());
+    let state = store.space_state(SPACE).await.unwrap();
+    assert!(state.topics[&topic(5)].origins.contains(&later_id));
+}
+
 // r[verify req-syn-10]
 #[sqlx::test(migrations = false)]
 async fn a_hub_with_no_grants_fails_closed_on_a_heal_push(pool: PgPool) {

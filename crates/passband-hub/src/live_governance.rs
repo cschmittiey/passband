@@ -50,22 +50,24 @@ use crate::prompts::PromptBook;
 use crate::proposals::{ProposalError, Targets};
 use crate::session::{Reaction, Session};
 use crate::store::{
-    DecisionCommit, LoadedAuthority, LoadedDecision, NamingPlan, RefChanges, SignatureVerifier,
-    StoreError, VerifiedNamingOp, VerifiedNode, naming_capability, naming_scope,
+    DecisionCommit, KeyLogDevices, LoadedAuthority, LoadedDecision, NamingPlan, RefChanges,
+    SignatureVerifier, StoreError, VerifiedNamingOp, VerifiedNode, naming_capability, naming_scope,
 };
 
-/// Wraps the Hub's device table as the two traits the crypto layer wants.
+/// The Hub's certified devices, as the two traits the crypto layer wants.
 ///
-/// The Hub's own [`crate::hub::DeviceResolver`] answers a `Hello` (keys, no expiry
-/// marks); `passband_crypto::DeviceResolver` answers the device rules (expiry and
-/// revocation marks). One adapter, so a governance write and a node signature cannot
-/// resolve the same principal differently.
-pub(crate) struct Verified(Arc<dyn crate::hub::DeviceResolver>);
-
-impl Verified {
-    pub(crate) fn new(devices: Arc<dyn crate::hub::DeviceResolver>) -> Self {
-        Self(devices)
-    }
+/// One type, so a `Hello`, a node signature and a governance write cannot resolve
+/// the same principal differently. Take a fresh one per verdict
+/// ([`LiveHub::verifier`]): the key-log form is a snapshot.
+#[derive(Clone)]
+pub(crate) enum Verified {
+    /// A table the caller supplied, which carries no expiry or revocation marks.
+    Fixed(Arc<dyn crate::hub::DeviceResolver>),
+    /// The replayed key logs, and the Hub clock a new signature is judged at.
+    KeyLog {
+        devices: Arc<KeyLogDevices>,
+        now_ms: i64,
+    },
 }
 
 impl passband_crypto::DeviceResolver for Verified {
@@ -74,27 +76,32 @@ impl passband_crypto::DeviceResolver for Verified {
         principal: &passband_proto::PrincipalId,
         device_seq: u32,
     ) -> Option<passband_crypto::DeviceRecord> {
-        let device: ClaimedDevice = self.0.resolve(*principal, device_seq)?;
-        Some(passband_crypto::DeviceRecord {
-            principal: device.principal,
-            device_seq: device.device_seq,
-            signer: passband_crypto::Signer {
-                ed25519: device.ed25519,
-                ml_dsa_65: device.ml_dsa_65,
+        match self {
+            // Marks included: the caller judges a stored record at its signed time.
+            Self::KeyLog { devices, .. } => devices.device(principal, device_seq),
+            Self::Fixed(devices) => {
+                let device: ClaimedDevice = devices.resolve(*principal, device_seq)?;
+                Some(passband_crypto::DeviceRecord {
+                    principal: device.principal,
+                    device_seq: device.device_seq,
+                    signer: passband_crypto::Signer {
+                        ed25519: device.ed25519,
+                        ml_dsa_65: device.ml_dsa_65,
+                    },
+                    expires_at_ms: i64::MAX,
+                    revoked_at_ms: None,
+                })
             },
-            // The Hub's live table is a `Hello` projection and carries no expiry.
-            // A key log is what expires or revokes a device, and
-            // `crate::store::KeyLogDevices` is the resolver for that; until the live
-            // path is wired to one, a device here may sign for as long as its key is
-            // in the table. That is deliberately the *weaker* claim, not a shortcut
-            // past it: nothing here can un-expire a device a key log expired.
-            expires_at_ms: i64::MAX,
-            revoked_at_ms: None,
-        })
+        }
     }
 }
 
 impl SignatureVerifier for Verified {
+    /// Checks a signature on an object the Hub has not admitted yet.
+    ///
+    /// The device has to be good **now**, not at the time the object claims: the
+    /// signer picks that time, and RFC 002 §2.5.4 has a Hub that holds a revocation
+    /// refuse everything from the device it has not already admitted.
     fn verify(
         &self,
         principal: passband_proto::PrincipalId,
@@ -103,9 +110,15 @@ impl SignatureVerifier for Verified {
         digest: &[u8; 32],
         signature: &passband_proto::Signature,
     ) -> bool {
-        let Some(device) = self.0.resolve(principal, device_seq) else {
+        let Some(device) = passband_crypto::DeviceResolver::device(self, &principal, device_seq)
+        else {
             return false;
         };
+        if let Self::KeyLog { now_ms, .. } = self
+            && (device.revoked_at_ms.is_some() || device.expires_at_ms <= *now_ms)
+        {
+            return false;
+        }
         let Some(context) = std::str::from_utf8(context)
             .ok()
             .and_then(passband_proto::SignatureContext::from_wire)
@@ -115,8 +128,8 @@ impl SignatureVerifier for Verified {
         passband_crypto::verify_signature(
             context,
             digest,
-            &device.ed25519,
-            device.ml_dsa_65.as_deref(),
+            &device.signer.ed25519,
+            device.signer.ml_dsa_65.as_deref(),
             signature,
         )
         .is_ok()
@@ -174,7 +187,10 @@ impl LiveHub {
                 // A non-author `Redact` needs `Moderate`. The lock is taken only
                 // to read the authority at one stream position; nothing is
                 // written under it, and dropping it rolls nothing back.
-                let devices = Verified::new(self.devices.clone());
+                let devices = self
+                    .verifier()
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
                 let now_ms = self.now_ms();
                 let mut locked = self
                     .store
@@ -216,7 +232,10 @@ impl LiveHub {
                 else {
                     return Err(RefusalCode::DisconnectedRun);
                 };
-                let devices = Verified::new(self.devices.clone());
+                let devices = self
+                    .verifier()
+                    .await
+                    .map_err(|_| RefusalCode::DisconnectedRun)?;
                 let now_ms = self.now_ms();
                 let mut locked = self
                     .store
@@ -309,7 +328,10 @@ impl LiveHub {
         if !matches!(payload, NodePayload::Proposal(_) | NodePayload::Vote(_)) {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         }
-        let devices = Verified::new(self.devices.clone());
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
         let now_ms = self.now_ms();
         let mut locked = match self.store.lock_one(space, now_ms).await {
             Ok(locked) => locked,
@@ -387,7 +409,10 @@ impl LiveHub {
         else {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         };
-        let devices = Verified::new(self.devices.clone());
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
         let now_ms = self.now_ms();
         let mut locked = match self.store.lock_one(space, now_ms).await {
             Ok(locked) => locked,
@@ -565,7 +590,10 @@ impl LiveHub {
         op: &VerifiedNamingOp,
         proposal: passband_proto::NodeId,
     ) -> Reaction {
-        let devices = Verified::new(self.devices.clone());
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
         let now_ms = self.now_ms();
         let LoadedDecision { authority, graph } =
             match self.store.load_decision(space, &devices).await {
@@ -679,7 +707,10 @@ impl LiveHub {
                 capability: Capability::ManageCapabilities,
             });
         }
-        let devices = Verified::new(self.devices.clone());
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
         let now_ms = self.now_ms();
         // Every target Space's lock, held for the whole verdict-then-append pass, and
         // stamped with the one `now_ms` this frame is judged at.
@@ -833,7 +864,10 @@ impl LiveHub {
     /// decision is guaranteed to reject is a wasted promise — and, since only a
     /// decision removes one, an unbounded place for a member to put bytes.
     pub(crate) async fn dispatch_naming(&self, space: SpaceId, op: &SignedNamingOp) -> Reaction {
-        let devices = Verified::new(self.devices.clone());
+        let devices = match self.verifier().await {
+            Ok(devices) => devices,
+            Err(error) => return refusal(error),
+        };
         // The signature first: an op nobody signed is not a request, whatever it says.
         let verified = match VerifiedNamingOp::verified(op, &devices) {
             Ok(verified) => verified,

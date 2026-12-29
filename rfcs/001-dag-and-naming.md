@@ -96,6 +96,13 @@ Both fast chat messages and rich board posts are Layer 1 `Node`s:
 
 **Target topic.** The node itself carries no topic, so every `Post` request names a `target_topic` next to the signed node (a Layer 2 request field, not part of the node or its `NodeId`). It is required for roots and is how the rules above find "the topic". For a root that opens a new top-level topic, the target is `NewTopic { slug, default_lens }` instead of an existing `TopicId` (the only way to create a top-level topic; `Name` creates carved ones and is refused if the carve's run root is parentless). For a reply whose parents share one home, `target_topic` MUST equal that home; otherwise the Hub refuses with `UnattachedReply { suggested_topic }`. For a reply whose parents span topics, the Hub records `merge_homes[node]` = the first parent, in `parents` order, that `target_topic` owns, and refuses with `UnattachedReply` if it owns none.
 
+**Opening a topic on a live session.** No `Frame` carries `target_topic` yet (#69), so v1 clients open a top-level topic with two existing frames on one session: the signed `CreateTopic` as a `NamingOp`, then the root as a `Node`.
+- The Hub MUST hold the `CreateTopic` without a reply and judge both when the root arrives. It holds at most one per session, and a later one replaces it. One whose root never arrives is dropped with the session and never applied.
+- The `CreateTopic` MUST name that root and carry its author's signature. The author needs `Post`, which covers both objects; a `CreateTopic` that belongs to a root does not need `NameTopic`.
+- Whoever replays the log applies the same rule: clients, Mirrors, and a Hub taking history back from client copies (RFC 003 §1.4). `Post` covers a `CreateTopic` only when its actor wrote the root, the root is parentless and has no home in another topic yet, and the op has no `proposal_ref`. Any other `CreateTopic` needs `NameTopic`, so `Post` alone can never take a root back out of the topic it was moved to.
+- The Hub commits the root and then the `CreateTopic` in one transaction, or neither. The next root with a valid signature consumes the held `CreateTopic`, even if the Hub refuses that root.
+- A client that did not learn the outcome sends both again. The root's `client_nonce` makes that idempotent.
+
 ### 2.5 Admission Rules
 Hubs MUST enforce these at submit time on every node they can read (in E2EE spaces the Hub sees only ciphertext; see RFC 002 OQ-CRY-5). Clients and Mirrors MUST enforce rules 1–4 on everything they store.
 1. `parents` entries are distinct, with at most `MAX_PARENTS` entries (proposed: 16).

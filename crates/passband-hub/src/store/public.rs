@@ -182,54 +182,9 @@ impl HubStore {
         write.require_visibility(false)?;
         // r[impl req-syn-09]
         write.require_active().await?;
-        let head = write.head();
-        let existing: Option<StoredNonceRow> = sqlx::query_as(
-            "SELECT node_id, seq, payload_cbor, payload_purged
-             FROM dag_nodes WHERE space_id = $1 AND author_id = $2 AND client_nonce = $3",
-        )
-        .bind(space.0.as_slice())
-        .bind(node.author.0.as_slice())
-        .bind(node.client_nonce.as_slice())
-        .fetch_optional(&mut *write.tx)
-        .await?;
-        // r[impl req-syn-01]
-        // r[impl req-syn-07]
-        if let Some((id, seq, stored_payload, purged)) = existing {
-            let existing = id_from_row(id)?;
-            if existing != verified.node_id {
-                return Err(StoreError::NonceReuse { existing });
-            }
-            // Cross-push payload backfill (RFC 003 §3.1 `payload_purged`): a
-            // header-only copy can land first (a delta stream sends `None` for a
-            // purged payload, and a HealPush may carry the envelope before its
-            // body), and then the real copy arrives later. An explicitly purged
-            // row stays purged — that is a Hub decision, not a gap to fill — so
-            // only a row with `payload_purged = FALSE` and no stored body is
-            // backfilled, and only from a copy whose body verifies against the
-            // envelope's own commitment (checked by `VerifiedNode::verify`).
-            if stored_payload.is_none()
-                && !purged
-                && let Some(payload) = verified.wire.payload.as_deref()
-            {
-                sqlx::query(
-                    "UPDATE dag_nodes SET payload_cbor = $3,
-                        search_tsv = to_tsvector('simple', $4)
-                     WHERE node_id = $1 AND space_id = $2 AND payload_purged = FALSE",
-                )
-                .bind(verified.node_id.0.as_slice())
-                .bind(space.0.as_slice())
-                .bind(payload)
-                .bind(verified.search_text.as_deref())
-                .execute(&mut *write.tx)
-                .await?;
-            }
+        if let Some(ack) = write.stored_node(verified).await? {
             write.tx.commit().await?;
-            return Ok(AppendAck {
-                node_id: existing,
-                seq: read_seq(seq)?,
-                deduplicated: true,
-                governance_head: head,
-            });
+            return Ok(ack);
         }
 
         if let Some(plan) = plan {
@@ -242,17 +197,9 @@ impl HubStore {
         if let Some(base) = base {
             write.require_cursor(base)?;
         }
-        let seq = write.insert_node(verified).await?;
-        if let Some(plan) = plan {
-            write.apply_post_refs(plan, verified).await?;
-        }
+        let ack = write.insert_post(verified, plan).await?;
         write.tx.commit().await?;
-        Ok(AppendAck {
-            node_id: verified.node_id,
-            seq: read_seq(seq)?,
-            deduplicated: false,
-            governance_head: head,
-        })
+        Ok(ack)
     }
 
     /// Reads a single page of public DAG nodes from the shared Space sequence.
@@ -315,6 +262,88 @@ impl HubStore {
         }
         write.tx.commit().await?;
         Ok(())
+    }
+}
+
+impl SpaceWrite {
+    /// The ack a node already stored under its `(author, client_nonce)` gets, or
+    /// `None` for a new one. Backfills a payload the first copy lacked.
+    ///
+    /// # Errors
+    /// [`StoreError::NonceReuse`] when the nonce belongs to a different node, or a
+    /// database failure.
+    pub(super) async fn stored_node(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+    ) -> Result<Option<AppendAck>, StoreError> {
+        let node = &verified.wire.envelope;
+        let head = self.head();
+        let existing: Option<StoredNonceRow> = sqlx::query_as(
+            "SELECT node_id, seq, payload_cbor, payload_purged
+             FROM dag_nodes WHERE space_id = $1 AND author_id = $2 AND client_nonce = $3",
+        )
+        .bind(self.id.0.as_slice())
+        .bind(node.author.0.as_slice())
+        .bind(node.client_nonce.as_slice())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        // r[impl req-syn-01]
+        // r[impl req-syn-07]
+        if let Some((id, seq, stored_payload, purged)) = existing {
+            let existing = id_from_row(id)?;
+            if existing != verified.node_id {
+                return Err(StoreError::NonceReuse { existing });
+            }
+            // Cross-push payload backfill (RFC 003 §3.1 `payload_purged`): a
+            // header-only copy can land first (a delta stream sends `None` for a
+            // purged payload, and a HealPush may carry the envelope before its
+            // body), and then the real copy arrives later. An explicitly purged
+            // row stays purged — that is a Hub decision, not a gap to fill — so
+            // only a row with `payload_purged = FALSE` and no stored body is
+            // backfilled, and only from a copy whose body verifies against the
+            // envelope's own commitment (checked by `VerifiedNode::verify`).
+            if stored_payload.is_none()
+                && !purged
+                && let Some(payload) = verified.wire.payload.as_deref()
+            {
+                sqlx::query(
+                    "UPDATE dag_nodes SET payload_cbor = $3,
+                        search_tsv = to_tsvector('simple', $4)
+                     WHERE node_id = $1 AND space_id = $2 AND payload_purged = FALSE",
+                )
+                .bind(verified.node_id.0.as_slice())
+                .bind(self.id.0.as_slice())
+                .bind(payload)
+                .bind(verified.search_text.as_deref())
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            return Ok(Some(AppendAck {
+                node_id: existing,
+                seq: read_seq(seq)?,
+                deduplicated: true,
+                governance_head: head,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Stores a new node, then the Layer 2 rows `plan` derived for it.
+    pub(super) async fn insert_post(
+        &mut self,
+        verified: &VerifiedNode<'_>,
+        plan: Option<PostPlan<'_>>,
+    ) -> Result<AppendAck, StoreError> {
+        let seq = self.insert_node(verified).await?;
+        if let Some(plan) = plan {
+            self.apply_post_refs(plan, verified).await?;
+        }
+        Ok(AppendAck {
+            node_id: verified.node_id,
+            seq: read_seq(seq)?,
+            deduplicated: false,
+            governance_head: self.head(),
+        })
     }
 }
 

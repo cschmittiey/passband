@@ -7,6 +7,9 @@
 //! streams what the store committed, in commit order, rather than whatever a
 //! dispatching task happened to hand it.
 
+#[path = "common/posting.rs"]
+mod posting;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
@@ -217,11 +220,8 @@ async fn commit(store: &HubStore, wire: &WireNode) -> NodeId {
 
 /// A topic the live path can post into, and the root that anchors it.
 ///
-/// A live Post must be a reply: a root opens a topic, which RFC 001 §3.3 says
-/// travels with the author's signed `CreateTopic`, and `Frame` carries no
-/// `SignedNamingOp` alongside a `Node`. So a test that exercises the live write
-/// path starts from a topic the naming path already opened, which is exactly what
-/// `store::append_post` with a `create_topic` does.
+/// Seeded through `store::append_post`, so a test about replies does not depend on
+/// the live root path (`tests/first_conversation.rs` covers that one).
 async fn seeded_topic(store: &HubStore, nonce: u32) -> (NodeId, TopicId) {
     use passband_hub::store::{PostPlan, RefChanges, VerifiedNamingOp};
     use passband_proto::{LensKind, NamingOpKind, SignedNamingOp, Topic, TopicId};
@@ -436,6 +436,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     // Seed the topic before subscribing, so the stream starts after the fixture
     // rather than replaying it (the plan is the client's job, not this test's).
     let (root, _topic) = seeded_topic(&store, 1).await;
+    posting::allow_posting(&store, SPACE, AUTHOR, DEVICE_SEQ, &device_key()).await;
 
     // Subscribe before the write, exactly as the pump does after `Hello`.
     let mut guest = subscribe(&hub, SPACE).await;
@@ -462,8 +463,8 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     assert_eq!(member_cursor, guest_cursor, "one cursor for one commit");
     assert_eq!(guest_cursor.epoch, 3);
     assert_eq!(
-        guest_cursor.seq, 3,
-        "the seeded root (1) and its CreateTopic (2) came first"
+        guest_cursor.seq, 4,
+        "the seeded root (1), its CreateTopic (2) and the grant (3) came first"
     );
     for frame in [&member_frame, &guest_frame] {
         match frame {
@@ -479,7 +480,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     let reaction = hub.dispatch(&mut member, Frame::Node(second.clone())).await;
     assert!(reaction.frames.is_empty());
     let (cursor, frame) = next_durable(&mut guest).await;
-    assert_eq!(cursor.seq, 4, "the reply after this one");
+    assert_eq!(cursor.seq, 5, "the reply after this one");
     match frame {
         Frame::Node(received) => {
             assert_eq!(node_id(&received.envelope), node_id(&second.envelope))
@@ -508,10 +509,10 @@ async fn frames_are_published_in_commit_order_not_call_order(pool: PgPool) {
     let (mut writer, _) = Session::hello(&hub, PEER, &hello, Some(EXPORTER), 0)
         .await
         .expect("writer admitted");
-    // A live Post has to be a reply (a root needs a signed CreateTopic), so the
-    // fixture opens the topic *before* subscribing: the stream must start from the
+    // Replies need a topic to land in, so the fixture opens the topic *before* subscribing: the stream must start from the
     // seeded frontier, not replay it.
     let (root, _topic) = seeded_topic(&store, 9).await;
+    posting::allow_posting(&store, SPACE, AUTHOR, DEVICE_SEQ, &device_key()).await;
     let mut stream = subscribe(&hub, SPACE).await;
 
     // "second" is committed first, then "first": a publisher that used call
@@ -535,20 +536,20 @@ async fn frames_are_published_in_commit_order_not_call_order(pool: PgPool) {
     // this test is about is the *order*: every seq arrives exactly once and in
     // ascending commit order, so "second" (committed first) precedes "first".
     let mut seen = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         let (cursor, _) = next_durable(&mut stream).await;
         seen.push(cursor.seq);
     }
     assert_eq!(
         seen,
-        vec![1, 2, 3, 4, 5],
+        vec![1, 2, 3, 4, 5, 6],
         "published in commit order, got {seen:?}"
     );
     // The last three are the two direct store commits and the live one, so the
     // live write did not jump the queue or get dropped.
     assert_eq!(
-        &seen[2..],
-        &[3, 4, 5],
+        &seen[3..],
+        &[4, 5, 6],
         "the live write is published after the two earlier commits"
     );
 }
@@ -783,6 +784,7 @@ async fn a_live_post_lands_in_its_topic_and_a_reply_extends_it(pool: PgPool) {
     let store = store(&pool).await;
     let hub = hub(store.clone());
     let (root_id, topic_id) = seeded_topic(&store, 7).await;
+    posting::allow_posting(&store, SPACE, AUTHOR, DEVICE_SEQ, &device_key()).await;
 
     let nonce = hub.issue_nonce(EXPORTER);
     let hello = member_hello(StreamCursor::new(3, 0), nonce, EXPORTER);
@@ -824,10 +826,11 @@ async fn a_live_post_lands_in_its_topic_and_a_reply_extends_it(pool: PgPool) {
 }
 
 /// A live Post that would need a topic created is refused, not committed
-/// half-way: the signed `CreateTopic` a root requires is not in the frame.
+/// half-way: the signed `CreateTopic` a root requires never arrived.
 #[sqlx::test(migrations = false)]
 async fn a_live_root_post_is_refused_rather_than_committed_without_a_topic(pool: PgPool) {
     let store = store(&pool).await;
+    posting::allow_posting(&store, SPACE, AUTHOR, DEVICE_SEQ, &device_key()).await;
     let hub = hub(store.clone());
     let nonce = hub.issue_nonce(EXPORTER);
     let hello = member_hello(StreamCursor::new(3, 0), nonce, EXPORTER);
@@ -851,8 +854,8 @@ async fn a_live_root_post_is_refused_rather_than_committed_without_a_topic(pool:
     );
     assert_eq!(
         store.space_cursor(SPACE).await.unwrap().seq,
-        0,
-        "no event, no seq"
+        1,
+        "only the grant: no event, no seq"
     );
 }
 

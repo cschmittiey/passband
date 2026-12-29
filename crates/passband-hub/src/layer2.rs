@@ -20,18 +20,20 @@
 //! ones the pure engine would produce, which is what makes a live write and a
 //! replayed write agree (`REQ-DAG-13`).
 //!
+//! # Roots
+//!
+//! A root (a Post with no parents) opens a topic, and RFC 001 §3.3 requires that
+//! to travel with the author's signed `CreateTopic` in the same transaction.
+//! [`admit_root`] takes both; [`admit`] refuses a root on its own.
+//!
 //! # What this slice deliberately refuses
 //!
-//! A root (a POST with no parents) opens a topic, and RFC 001 §3.3 requires that
-//! to travel with the author's signed `CreateTopic` in the same transaction.
-//! `Frame` carries no `SignedNamingOp` alongside a `Node`, so there is nothing to
-//! commit and this refuses instead of inventing one. The naming path is what
-//! carries those, and a `NamingOp` live write needs a plan from the pure replay
-//! (issue #69's neighbour). The same goes for a reply whose parents span topics:
-//! the continuing side is a client choice that `Frame` cannot express yet.
+//! A reply whose parents span topics: the continuing side is a client choice that
+//! `Frame` cannot express yet (#69, #88). The same goes for a fresh root into a
+//! topic whose runs all moved away, which names an existing topic.
 
 use passband_dag::{NodeHeader, PostTarget, SpaceState};
-use passband_proto::{NodeId, NodeKind, RefusalCode, TopicId};
+use passband_proto::{NamingOpKind, NodeId, NodeKind, RefusalCode, SignedNamingOp, TopicId};
 
 use crate::store::RefChanges;
 
@@ -47,7 +49,7 @@ pub enum PostDenial {
     /// same code a replay would have produced.
     Refused(RefusalCode),
     /// A root would open a topic, which needs the author's signed `CreateTopic`
-    /// in the same transaction. No frame carries one yet.
+    /// in the same transaction, and none (or not this root's) came with it.
     NeedsCreateTopic,
     /// The node would change topics in a way only a naming op may (a topic
     /// disappearing, or a move-ledger row).
@@ -111,7 +113,8 @@ pub fn admit(
             // A root opens a topic: that needs the signed CreateTopic.
             return Err(PostDenial::NeedsCreateTopic);
         }
-        match shared_home(state, &parents) {
+        let homes = passband_dag::ownership::resolve(state);
+        match passband_dag::ownership::shared_home(&parents, |parent| homes.home_of(parent)) {
             Some(topic_id) => (header, PostTarget::Topic(topic_id)),
             // Every parent must agree on one home for a plain reply. A
             // multi-parent merge would need the client to name the continuing
@@ -126,33 +129,64 @@ pub fn admit(
     };
 
     passband_dag::ops::post(&mut after, header, post_target).map_err(PostDenial::Refused)?;
-    diff(state, &after)
+    diff(state, &after, None)
 }
 
-/// The single topic every parent already lives in, if they all share one.
-fn shared_home(state: &SpaceState, parents: &[NodeId]) -> Option<TopicId> {
-    let ownership = passband_dag::ownership::resolve(state);
-    let mut home: Option<TopicId> = None;
-    for parent in parents {
-        let parent_home = ownership.home_of(parent)?;
-        match home {
-            None => home = Some(parent_home),
-            Some(existing) if existing != parent_home => return None,
-            Some(_) => {},
-        }
+/// [`admit`] for a root and the signed `CreateTopic` that opens its topic
+/// (RFC 001 §2.4, §3.3).
+///
+/// Pure: the caller has verified both signatures and both capabilities.
+///
+/// # Errors
+/// [`PostDenial::NeedsCreateTopic`] when `op` does not open a topic with this
+/// root, or the engine's own refusal (`DuplicateSlug` for a taken name).
+// r[impl req-dag-13]
+pub fn admit_root(
+    state: &SpaceState,
+    node_id: NodeId,
+    kind: NodeKind,
+    authored_at_ms: i64,
+    op: &SignedNamingOp,
+) -> Result<Admission, PostDenial> {
+    let NamingOpKind::CreateTopic {
+        topic_id,
+        root,
+        slug,
+        default_lens,
+    } = &op.op
+    else {
+        return Err(PostDenial::NeedsCreateTopic);
+    };
+    if *root != node_id || kind.is_annotation() {
+        return Err(PostDenial::NeedsCreateTopic);
     }
-    home
+    let mut after = state.clone();
+    passband_dag::ops::post(
+        &mut after,
+        NodeHeader::topology(node_id, Vec::new(), kind, authored_at_ms),
+        PostTarget::NewTopic {
+            topic_id: *topic_id,
+            slug: slug.clone(),
+            default_lens: *default_lens,
+        },
+    )
+    .map_err(PostDenial::Refused)?;
+    diff(state, &after, Some(*topic_id))
 }
 
-/// The Layer 2 difference between two states, as the store's write set.
-fn diff(before: &SpaceState, after: &SpaceState) -> Result<Admission, PostDenial> {
+/// The Layer 2 difference between two states, as the store's write set. `opened`
+/// is the one topic a signed `CreateTopic` justifies.
+fn diff(
+    before: &SpaceState,
+    after: &SpaceState,
+    opened: Option<TopicId>,
+) -> Result<Admission, PostDenial> {
     let mut refs = RefChanges::default();
     for (id, row) in &after.topics {
         match before.topics.get(id) {
-            // A topic the Post created: needs the signed CreateTopic to commit.
-            None => return Err(PostDenial::NeedsCreateTopic),
+            None if opened != Some(*id) => return Err(PostDenial::NeedsCreateTopic),
             Some(old) if old == row => {},
-            Some(_) => {
+            _ => {
                 refs.topics.insert(*id, Some(row.clone()));
             },
         }

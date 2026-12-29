@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use passband_proto::{
-    Frame, Hello, HelloAck, RefusalCode, SpaceId, SpaceSyncStatus, StreamCursor as WireCursor,
+    Frame, Hello, HelloAck, RefusalCode, SignedNamingOp, SpaceId, SpaceSyncStatus,
+    StreamCursor as WireCursor,
 };
 use tokio::sync::mpsc;
 
@@ -288,6 +289,9 @@ pub struct Session {
     /// Live streams, subscribed *before* the plan so nothing committed during
     /// the plan can fall between the two.
     streams: BTreeMap<SpaceId, DeliveryStream>,
+    /// The signed `CreateTopic` this session sent and the root it is waiting for
+    /// (RFC 001 §2.4). At most one, and it dies with the session.
+    create_topic: Option<SignedNamingOp>,
     /// The guest-stream slot this session holds (RFC 008 §4.1). Dropped with the
     /// session, so the per-IP and global caps count connected readers rather than
     /// completed admissions. Held only for its `Drop`.
@@ -387,6 +391,7 @@ impl Session {
             spaces: BTreeMap::new(),
             pending: BTreeSet::new(),
             streams,
+            create_topic: None,
             _guest_permit: guest_permit,
         };
         let mut frames = Vec::new();
@@ -488,6 +493,21 @@ impl Session {
     #[must_use]
     pub fn awaiting_frontier(&self, space: SpaceId) -> bool {
         self.pending.contains(&space)
+    }
+
+    /// Keeps a `CreateTopic` for the root Post that has to follow it (RFC 001
+    /// §2.4). A second one replaces the first.
+    ///
+    /// Nothing is judged yet: the op means nothing until its root arrives, and the
+    /// verdict on both has to be taken under one Space lock.
+    pub(crate) fn hold_create_topic(&mut self, op: SignedNamingOp) {
+        self.create_topic = Some(op);
+    }
+
+    /// Takes the held `CreateTopic`, leaving none. The next root consumes it
+    /// whether or not the two match, so a stale one cannot attach to a later root.
+    pub(crate) fn take_create_topic(&mut self) -> Option<SignedNamingOp> {
+        self.create_topic.take()
     }
 
     /// Takes the live streams this session subscribed, for the pump to drive.

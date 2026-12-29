@@ -148,6 +148,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-sdk-handler` | **Implemented** (`#11` closed) | Least-authority `CapabilitySet`, SSRF guard, OpenGraph/oEmbed extractors, and the Link Handler registry. |
 | `crates/passband-sdk-lens` | **Schema landed** (M2 runtime) | Declarative `LensNode` and `LensAction` schema types exist; the `wasm32-wasip2` runner and `SignedLabel` wire objects come later. |
 | `crates/passband-mcp` (+ `agent-bridge` binary) | **Implemented** (`#12` closed) | MCP stdio server with the seven RFC 005 §5 tools over `passband-core`, structured untrusted context records (`REQ-AGT-03`), and the quick-prompt bridge (mention / thread-settle triggers, operator-supplied responder command, no provider SDK). Reaching a real Hub needs the Rust network `HubTransport` (`#137`). |
+| `crates/passband-founder` | **Implemented** (`#229`) | Creates a founder identity offline, then grants, opens a topic and posts over a live Hub session. [Host a public Space](docs/first-space.md) walks through it. No invitations or device renewal yet. |
 | `apps/macos` | **Native app in progress** (`#13` open) | SwiftUI/AppKit shell over the UniFFI bindings: Stream, Board, Command Deck, Structure inspector with the full carve flow, proposal cards, polls and votes. Next: E2EE DMs and Saved Vault (M1-13e, waiting on `#168`), then Reader/Discover and guest mode (M1-13f). |
 | `apps/web` | **Read-only public reader** (`#14` closed) | Static WASM reader for `PublicSigned` boards, threads and post permalinks served by a Hub's Tier 1 endpoints. Verifies signatures, key logs, the signed policy chain, labels and causal order before showing anything; no accounts, writing or private content. |
 | `apps/ios` | **Offline preview** (`#99` closed; `#102` open) | Bootable native SwiftUI/UIKit shell with a Core-backed offline demo. Live Hub, guest-to-passkey signup, encrypted spaces and signed decisions are tracked in `#102`. |
@@ -169,6 +170,7 @@ Passband is in active **Milestone 1** development. Nothing is pretending to be s
 | `crates/passband-sdk-lens/` | Sandboxed WASM Lens & Labeler SDK and declarative native UI schema. | `Apache-2.0 OR MIT` |
 | `crates/passband-sdk-handler/` | Pluggable Link Handler / unfurler SDK with capability declarations and SSRF guard. | `Apache-2.0 OR MIT` |
 | `crates/passband-mcp/` | MCP server adapter and the `agent-bridge` quick-prompt sidecar; unprivileged clients of the Hub protocol. | `Apache-2.0 OR MIT` |
+| `crates/passband-founder/` | Command-line client that founds a public Space and starts its first conversation. | `Apache-2.0 OR MIT` |
 | `crates/passband-hub/` | Authoritative Rust Hub server, PostgreSQL migrations/store, sync, and Mirror replication. | `AGPL-3.0-only` |
 | `apps/` | Native client shells (`macos/`, `ios/`, `android/` scaffold) and the read-only WASM public reader (`browser/wasm`, `apps/web`). | `AGPL-3.0-only` |
 | `scripts/` | Portable Bash verification and tooling scripts (`check-all.sh`, `check-licenses.sh`, `install-tracey.sh`). | — |

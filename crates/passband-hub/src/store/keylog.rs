@@ -45,19 +45,29 @@ impl HubStore {
         state: &IdentityState,
         log: &PrincipalKeyLog,
     ) -> Result<usize, StoreError> {
-        let principal = state.principal_id();
         let mut tx = self.pool.begin().await?;
+        let added = Self::store_key_log_in(&mut tx, state, log).await?;
+        tx.commit().await?;
+        Ok(added)
+    }
+
+    pub(super) async fn store_key_log_in(
+        conn: &mut sqlx::PgConnection,
+        state: &IdentityState,
+        log: &PrincipalKeyLog,
+    ) -> Result<usize, StoreError> {
+        let principal = state.principal_id();
         // Serialise per principal: two seeders racing the same chain must
         // produce one chain, not a fork that only a read would discover.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(encode($1::bytea, 'hex'), 1))")
             .bind(principal.0.as_slice())
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         let existing: Vec<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT log_seq, entry_digest FROM principal_key_log WHERE principal_id = $1",
         )
         .bind(principal.0.as_slice())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *conn)
         .await?;
         let stored: BTreeMap<i64, Vec<u8>> = existing.into_iter().collect();
 
@@ -90,11 +100,10 @@ impl HubStore {
             .bind(canonical_cbor(entry))
             .bind(&digest)
             .bind(prev)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
             added += 1;
         }
-        tx.commit().await?;
         Ok(added)
     }
 
@@ -109,15 +118,42 @@ impl HubStore {
     /// [`StoreError::InvalidRow`] for a stored atom that will not decode,
     /// [`StoreError::KeyLogFork`] when a chain's links do not line up.
     pub async fn key_log_states(&self) -> Result<Vec<IdentityState>, StoreError> {
-        let mut states = Vec::new();
-        for (principal, entries) in self.key_log_entries().await? {
-            let state = replay_key_log_entries(&entries).map_err(|_| StoreError::KeyLogFork {
-                principal,
-                log_seq: u64::try_from(entries.len()).unwrap_or(u64::MAX),
-            })?;
-            states.push(state);
+        self.key_log_entries()
+            .await?
+            .into_iter()
+            .map(|(principal, entries)| replay(principal, &entries))
+            .collect()
+    }
+
+    /// Read just this principal, including any revocations committed since the
+    /// previous Hello. A single statement sees one snapshot of the whole log.
+    pub(crate) async fn key_log_state(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<IdentityState>, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::key_log_state_in(&mut conn, principal).await
+    }
+
+    async fn key_log_state_in(
+        conn: &mut sqlx::PgConnection,
+        principal: PrincipalId,
+    ) -> Result<Option<IdentityState>, StoreError> {
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT log_seq, entry_cbor FROM principal_key_log
+             WHERE principal_id = $1 ORDER BY log_seq",
+        )
+        .bind(principal.0.as_slice())
+        .fetch_all(conn)
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
         }
-        Ok(states)
+        let entries = rows
+            .into_iter()
+            .map(|(seq, bytes)| decode_entry(seq, &bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        replay(principal, &entries).map(Some)
     }
 
     /// The certified device table, as a `DeviceResolver`.
@@ -167,14 +203,31 @@ impl HubStore {
                     .try_into()
                     .map_err(|_| StoreError::InvalidRow("key-log principal"))?,
             );
-            let entry: KeyLogEntry = passband_proto::canonical_decode(&bytes)?;
-            if entry.log_seq != u64::try_from(log_seq).unwrap_or(u64::MAX) {
-                return Err(StoreError::InvalidRow("key-log sequence"));
-            }
+            let entry = decode_entry(log_seq, &bytes)?;
             grouped.entry(principal).or_default().push(entry);
         }
         Ok(grouped.into_iter().collect())
     }
+}
+
+fn decode_entry(seq: i64, bytes: &[u8]) -> Result<KeyLogEntry, StoreError> {
+    let entry: KeyLogEntry = passband_proto::canonical_decode(bytes)?;
+    if u64::try_from(seq).ok() != Some(entry.log_seq) {
+        return Err(StoreError::InvalidRow("key-log sequence"));
+    }
+    Ok(entry)
+}
+
+/// Never trust a prefix or let the database key override the signed genesis.
+fn replay(principal: PrincipalId, entries: &[KeyLogEntry]) -> Result<IdentityState, StoreError> {
+    let state = replay_key_log_entries(entries).map_err(|_| StoreError::KeyLogFork {
+        principal,
+        log_seq: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+    })?;
+    if state.principal_id() != principal {
+        return Err(StoreError::InvalidRow("key-log principal"));
+    }
+    Ok(state)
 }
 
 /// The device table a persisted key log produces.

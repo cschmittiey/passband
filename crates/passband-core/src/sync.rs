@@ -170,11 +170,7 @@ pub(crate) fn apply_prefetched(
         verifier.set_candidate(seq);
         match frame {
             Frame::Node(wire) => {
-                if wire.envelope.target.is_some()
-                    || wire.envelope.kind == passband_proto::NodeKind::SystemEvent
-                {
-                    verifier.refresh_homes(cache)?;
-                }
+                verifier.refresh_homes_for(cache, wire)?;
                 let verified = verifier.verify_node(wire, seq)?;
                 if wire.envelope.kind == passband_proto::NodeKind::Governance {
                     continue;
@@ -195,7 +191,7 @@ pub(crate) fn apply_prefetched(
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                let verified = verifier.verify_naming_op(op, seq)?;
+                let verified = verifier.verify_naming_op(cache, op, seq)?;
                 match cache.ingest_naming_op(&verified)? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,

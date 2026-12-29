@@ -138,8 +138,7 @@ impl TargetAuthor for BTreeMap<NodeId, PrincipalId> {
 
 /// Refuses everything: the admission of a Hub with no grant book.
 ///
-/// Fail closed on purpose. A Hub whose membership store is not wired yet (this
-/// slice: [`crate::hub::StaticDevices`] is empty until #78) must refuse a
+/// Fail closed on purpose. A Hub with no grant book for a Space must refuse a
 /// `HealPush` rather than merge objects nobody is known to be allowed to write.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RefuseAll;
@@ -156,7 +155,12 @@ impl NodeAdmission for RefuseAll {
         })
     }
 
-    fn admit_naming(&self, _space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
+    fn admit_naming(
+        &self,
+        _space: SpaceId,
+        op: &SignedNamingOp,
+        _opens_own_root: bool,
+    ) -> Result<(), RefusalCode> {
         Err(RefusalCode::PermissionDenied {
             capability: capability_for_naming(&op.op),
         })
@@ -308,8 +312,17 @@ impl NodeAdmission for GrantAdmission<'_> {
         }
     }
 
-    fn admit_naming(&self, space: SpaceId, op: &SignedNamingOp) -> Result<(), RefusalCode> {
-        self.require(space, op.actor, capability_for_naming(&op.op))
+    fn admit_naming(
+        &self,
+        space: SpaceId,
+        op: &SignedNamingOp,
+        opens_own_root: bool,
+    ) -> Result<(), RefusalCode> {
+        let direct = self.require(space, op.actor, capability_for_naming(&op.op));
+        if direct.is_err() && opens_own_root {
+            return self.require(space, op.actor, Capability::Post);
+        }
+        direct
     }
 }
 
@@ -390,7 +403,8 @@ pub enum SystemEventAuthority {
     ManageCapabilities,
 }
 
-/// The capability a naming op costs.
+/// The capability a naming op costs, except the `CreateTopic` that `Post` covers
+/// ([`passband_dag::opens_own_root`]).
 #[must_use]
 pub fn capability_for_naming(op: &NamingOpKind) -> Capability {
     match op {
@@ -673,7 +687,7 @@ impl<V: SignatureVerifier> SignatureVerifier for SeedVerifier<'_, V> {
 /// parentless candidate (for example a forged clone before the genuine anchor),
 /// so all of them are offered to [`verify_governance_chain`] rather than only
 /// the first: the anchor is whichever one's author signature verifies.
-fn governance_anchors(nodes: &[WireNode]) -> Vec<&WireNode> {
+pub(crate) fn governance_anchors(nodes: &[WireNode]) -> Vec<&WireNode> {
     nodes
         .iter()
         .filter(|node| {
@@ -683,7 +697,9 @@ fn governance_anchors(nodes: &[WireNode]) -> Vec<&WireNode> {
 }
 
 /// Detached approvals indexed by the governance node they consent to.
-fn governance_approvals(records: &[SignedRecord]) -> BTreeMap<NodeId, Vec<GovernanceApproval>> {
+pub(crate) fn governance_approvals(
+    records: &[SignedRecord],
+) -> BTreeMap<NodeId, Vec<GovernanceApproval>> {
     let mut approvals: BTreeMap<NodeId, Vec<GovernanceApproval>> = BTreeMap::new();
     for record in records {
         if let SignedRecord::GovernanceApproval { approval } = record {
@@ -703,7 +719,7 @@ fn governance_approvals(records: &[SignedRecord]) -> BTreeMap<NodeId, Vec<Govern
 /// `NodeId` commits to": a tampered copy shares the genuine `NodeId`, so using its
 /// payload as the next keyset would let an uploader choose who the stewards are
 /// (`REQ-CRY-05`).
-fn verified_governance_payload(node: &WireNode) -> Option<GovernancePayload> {
+pub(crate) fn verified_governance_payload(node: &WireNode) -> Option<GovernancePayload> {
     node.verify_payload().ok()?;
     let bytes = node.payload.as_deref()?;
     match canonical_decode::<passband_proto::NodePayload>(bytes).ok()? {
@@ -733,7 +749,7 @@ fn verified_governance_payload(node: &WireNode) -> Option<GovernancePayload> {
 /// RFC 000 §7 forbids an implementation answering an open question itself, so
 /// the walk stops at the last unambiguous node, reports every competitor, and
 /// installs nothing beyond it.
-fn verify_governance_chain(
+pub(crate) fn verify_governance_chain(
     space: SpaceId,
     governance_nodes: &[WireNode],
     approvals: &BTreeMap<NodeId, Vec<GovernanceApproval>>,
@@ -892,7 +908,7 @@ fn claimed_principal(log: &PrincipalKeyLog) -> PrincipalId {
 }
 
 /// Replays one key log and keeps "cannot check" distinct from "forged".
-fn verify_key_log(log: &PrincipalKeyLog) -> Result<IdentityState, ImportRejection> {
+pub(crate) fn verify_key_log(log: &PrincipalKeyLog) -> Result<IdentityState, ImportRejection> {
     replay_key_log(log).map_err(|error| match error {
         CryptoError::MlDsaUnsupported | CryptoError::MissingMlDsa65Key => {
             ImportRejection::Unverifiable(error.to_string())

@@ -10,10 +10,13 @@ use std::collections::BTreeSet;
 
 use common::*;
 use passband_dag::carve::{closure, preview};
-use passband_dag::ops::{create_topic, move_run, name, rename, unname};
+use passband_dag::ops::{create_topic, move_run, name, opens_own_root, rename, unname};
 use passband_dag::ownership::resolve;
 use passband_dag::{NodeHeader, PostTarget, SpaceState, post, rhythm};
-use passband_proto::{LensKind, NodeKind, RefusalCode, SortedSet, TopicId};
+use passband_proto::{
+    LensKind, NamingOpKind, NodeKind, PrincipalId, RefusalCode, Signature, SignedNamingOp,
+    SortedSet, SpaceId, TopicId,
+};
 
 /// Builds `general` with a root plus a two-branch thread:
 /// `1 <- 2 <- 3`, `2 <- 4`.
@@ -1557,6 +1560,68 @@ fn create_topic_refuses_a_taken_id_an_unknown_root_and_a_duplicate_slug() {
     assert_eq!(created.original_origin, nid(7));
     assert_eq!(created.origins, BTreeSet::from([nid(7)]));
     assert_eq!(created.leaves, BTreeSet::from([nid(7)]));
+}
+
+/// Which `CreateTopic` its author's `Post` covers (RFC 001 §2.4).
+// r[verify req-dag-13]
+#[test]
+fn only_an_authors_own_unopened_root_is_covered_by_post() {
+    let (author, other) = (PrincipalId([1; 32]), PrincipalId([2; 32]));
+    let (mut space, general) = seeded();
+    for (id, parents) in [(7, vec![]), (8, vec![nid(7)])] {
+        let header = NodeHeader::topology(nid(id), parents, NodeKind::Message, 1_000);
+        space.nodes.insert(nid(id), header);
+    }
+    // Neither the reply nor the reaction has a home, like the root they hang off.
+    let reaction = NodeHeader::annotation(nid(90), NodeKind::Reaction, nid(7), 1_400);
+    space.nodes.insert(nid(90), reaction);
+    let create = |topic_id, root| SignedNamingOp {
+        op_id: [0; 32].into(),
+        space_id: SpaceId([0; 32]),
+        actor: author,
+        device_seq: 0,
+        prev_op_id: None,
+        authored_at_ms: 1_000,
+        op: NamingOpKind::CreateTopic {
+            topic_id,
+            root: nid(root),
+            slug: "fresh".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+        proposal_ref: None,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    let covered = |space: &SpaceState, op: &SignedNamingOp| {
+        opens_own_root(space, &resolve(space), op, |_| Some(author))
+    };
+
+    let open = create(tid(5), 7);
+    assert!(covered(&space, &open));
+    assert!(!opens_own_root(&space, &resolve(&space), &open, |_| Some(
+        other
+    )));
+    assert!(!opens_own_root(&space, &resolve(&space), &open, |_| None));
+    assert!(!covered(&space, &create(tid(5), 8)), "a reply");
+    assert!(!covered(&space, &create(tid(5), 90)), "an annotation");
+    assert!(!covered(&space, &create(tid(5), 200)), "an unknown node");
+    assert!(!covered(&space, &create(tid(5), 1)), "already in general");
+    let mut proposed = open.clone();
+    proposed.proposal_ref = Some(nid(1));
+    assert!(!covered(&space, &proposed));
+    let mut rename = open.clone();
+    rename.op = NamingOpKind::Rename {
+        topic_id: tid(5),
+        slug: "fresh".to_owned(),
+    };
+    assert!(!covered(&space, &rename));
+
+    assert_eq!(passband_dag::apply_one(&mut space, &open), Ok(true));
+    assert!(covered(&space, &open), "a repeat changes nothing");
+    assert!(!covered(&space, &create(tid(6), 7)));
+    move_run(&mut space, &[nid(8)], general, ctx(2_000)).expect("the reply moves");
+    move_run(&mut space, &[nid(7)], general, ctx(2_000)).expect("the root moves");
+    assert_eq!(resolve(&space).home_of(&nid(7)), Some(general));
+    assert!(!covered(&space, &open), "Post does not undo a Move");
 }
 
 #[test]
