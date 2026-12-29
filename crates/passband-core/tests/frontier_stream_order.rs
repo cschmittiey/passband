@@ -26,25 +26,22 @@ use passband_core::transport::{
 };
 use passband_core::{Core, Environment, NodeSigner, SpaceConfig};
 use passband_proto::{
-    Frame, LensKind, MessagePayload, NamingOpKind, Node, NodeId, NodeKind, NodePayload,
-    PROTOCOL_VERSION, PrincipalId, Signature, SignedNamingOp, SpaceId, SpaceVisibility,
-    StreamCursor, TopicId, WireNode, canonical_cbor, node_id, payload_digest,
+    Frame, LensKind, NamingOpKind, NodeId, NodeKind, PrincipalId, Signature, SignedNamingOp,
+    SpaceId, SpaceVisibility, StreamCursor, TopicId, WireNode, node_id,
 };
 
-const ME: PrincipalId = PrincipalId([0x44; 32]);
-const OTHER: PrincipalId = PrincipalId([0x55; 32]);
-
-struct TestSigner(PrincipalId);
+/// Signs with the fixture `me()` identity's certified device key.
+struct TestSigner(common::Identity);
 
 impl NodeSigner for TestSigner {
     fn author(&self) -> PrincipalId {
-        self.0
+        self.0.principal
     }
     fn device_seq(&self) -> u32 {
-        1
+        self.0.device_seq
     }
     fn sign(&self, message: &[u8]) -> Result<Signature, String> {
-        Ok(Signature::Ed25519(noise::<64>(message)))
+        Ok(self.0.sign_message(message))
     }
 }
 
@@ -62,57 +59,17 @@ impl Environment for TestEnv {
     }
 }
 
-fn splitmix(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-fn noise<const N: usize>(seed: &[u8]) -> [u8; N] {
-    let mut state = seed.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
-    });
-    let mut out = [0_u8; N];
-    for chunk in out.chunks_mut(8) {
-        let word = splitmix(&mut state).to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
-    }
-    out
-}
-
-fn payload(body: &str) -> Vec<u8> {
-    canonical_cbor(&NodePayload::Message(MessagePayload {
-        body: body.to_owned(),
-        quotes: Vec::new(),
-        cross_posts: Vec::new(),
-        attachments: Vec::new(),
-        emote_refs: Vec::new(),
-    }))
-}
-
+/// A node authored by the fixture `other()` identity and really signed, so
+/// verified intake (#191) accepts it after the client fetched its key log.
 fn wire(parents: Vec<NodeId>, nonce: u8, body: &str) -> WireNode {
-    let payload = payload(body);
-    let mut envelope = Node {
-        version: PROTOCOL_VERSION,
-        space_id: SPACE,
+    common::other().node(
+        SPACE,
         parents,
-        author: OTHER,
-        device_seq: 1,
-        authored_at_ms: 1_700_000_000_000 + i64::from(nonce),
-        kind: NodeKind::Message,
-        target: None,
-        payload_digest: payload_digest(&payload),
-        payload_len: u32::try_from(payload.len()).expect("small"),
-        client_nonce: [nonce; 16],
-        signature: Signature::Ed25519([0; 64]),
-    };
-    envelope.signature = Signature::Ed25519(noise::<64>(&node_id(&envelope).0));
-    WireNode {
-        envelope,
-        payload: Some(payload),
-    }
+        NodeKind::Message,
+        nonce,
+        body,
+        1_700_000_000_000 + i64::from(nonce),
+    )
 }
 
 /// A Hub that keeps one interleaved log — nodes and naming ops at their shared
@@ -184,6 +141,7 @@ impl HubTransport for StreamHub {
         let log = self.log.lock().expect("log").clone();
         let mut missing_from_client = Vec::new();
         let mut naming_ops = Vec::new();
+        let mut records = Vec::new();
         let mut stream = Vec::new();
         for (index, frame) in log.into_iter().enumerate() {
             let seq = index as u64 + 1;
@@ -194,7 +152,8 @@ impl HubTransport for StreamHub {
             match frame {
                 Frame::Node(wire) => missing_from_client.push(wire),
                 Frame::NamingOp(signed) => naming_ops.push(signed),
-                _ => unreachable!("a Hub stream carries only nodes and naming ops"),
+                Frame::Record(record) => records.push(record),
+                _ => unreachable!("unexpected control frame"),
             }
         }
         Ok(FrontierReply {
@@ -206,6 +165,8 @@ impl HubTransport for StreamHub {
             // The Hub's own `merge_homes`: the continuing side it recorded when
             // it admitted `q` (RFC 001 §3.4).
             merge_anchors: self.merge_anchors.lock().expect("anchors").clone(),
+            records,
+            governance: Vec::new(),
         })
     }
 
@@ -221,7 +182,7 @@ fn core() -> Core {
 /// A client whose clock reads `now`, for ops authored on a skewed device.
 fn core_at(now: i64) -> Core {
     let core = Core::open_in_memory(
-        Arc::new(TestSigner(ME)),
+        Arc::new(TestSigner(common::me())),
         Arc::new(TestEnv {
             now: AtomicI64::new(now),
         }),
@@ -232,6 +193,7 @@ fn core_at(now: i64) -> Core {
         visibility: SpaceVisibility::PublicSigned,
     })
     .expect("register");
+    common::install_fixture_identities(core.cache());
     core
 }
 
@@ -239,6 +201,59 @@ fn topics(core: &Core) -> Vec<(TopicId, String)> {
     let mut rows = core.topics(SPACE).expect("topics");
     rows.sort();
     rows
+}
+
+// r[verify req-syn-02]
+// r[verify req-dag-13]
+#[test]
+fn grant_reduction_does_not_stall_frontier_confirmation() {
+    let hub = StreamHub::new();
+    let author = common::other();
+    let root =
+        hub.post(common::default_author().node(SPACE, vec![], NodeKind::Message, 1, "root", 100));
+    hub.name(author.naming_op(
+        SPACE,
+        None,
+        200,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(5),
+            root,
+            slug: "general".into(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    hub.log
+        .lock()
+        .unwrap()
+        .push(Frame::Record(common::reduce_grant(&author, 300)));
+    let mut client = core();
+    // The first response applies the op and the reduction in stream order.
+    // The confirmation response repeats the op under the reduced grant.
+    let result = client
+        .sync_space(&hub, SPACE)
+        .expect("frontier must converge");
+    assert_eq!(result.outcome.duplicates, 2);
+    assert_eq!(topics(&client), vec![(topic(5), "general".into())]);
+    let confirmed = hub.cursor();
+    assert_eq!(
+        client.cache().cursor(SPACE).unwrap(),
+        Some(confirmed.clone())
+    );
+    hub.name(author.naming_op(
+        SPACE,
+        None,
+        400,
+        NamingOpKind::Rename {
+            topic_id: topic(5),
+            slug: "forbidden".into(),
+        },
+    ));
+    assert!(matches!(
+        client.sync_space(&hub, SPACE),
+        Err(passband_core::CoreError::Unverified(_))
+    ));
+    assert_eq!(client.cache().cursor(SPACE).unwrap(), Some(confirmed));
+    assert_eq!(topics(&client), vec![(topic(5), "general".into())]);
 }
 
 /// Builds the owner's `q` counterexample on a Hub whose `seq` order is the live

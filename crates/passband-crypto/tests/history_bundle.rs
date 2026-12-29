@@ -1,6 +1,8 @@
 //! Verifiable history catch-up (RFC 002 §3.2, §3.2.1): tamper rejection
 //! (`REQ-CRY-04`) and the room rules that gate forwarding at all.
 
+#![cfg(feature = "mls")]
+
 mod mls_support;
 
 use mls_support::{Dev, Devices, NOW, Room, config, default_config, principal, space};

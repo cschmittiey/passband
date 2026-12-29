@@ -132,6 +132,26 @@ impl HubStore {
         Ok(KeyLogDevices(self.key_log_states().await?))
     }
 
+    /// Every stored key log as its own [`PrincipalKeyLog`], ordered by principal.
+    ///
+    /// The whole-log form a transport serves to a client that has never synced
+    /// this Space (#191): `key_log_at` needs a head, and a cold client does not
+    /// know one yet.
+    ///
+    /// # Errors
+    /// [`StoreError::InvalidRow`] for a stored atom that will not decode, or a
+    /// database failure. A chain that does not replay is *not* checked here —
+    /// the client replays it and refuses a fork itself.
+    pub async fn key_logs(&self) -> Result<Vec<(PrincipalId, PrincipalKeyLog)>, StoreError> {
+        let mut out = Vec::new();
+        for (principal, entries) in self.key_log_entries().await? {
+            let log = PrincipalKeyLog::new(entries)
+                .map_err(|_| StoreError::InvalidRow("key-log chain"))?;
+            out.push((principal, log));
+        }
+        Ok(out)
+    }
+
     /// Stored entries per principal, in chain order.
     async fn key_log_entries(&self) -> Result<Vec<(PrincipalId, Vec<KeyLogEntry>)>, StoreError> {
         let rows: Vec<(Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(

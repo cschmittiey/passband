@@ -89,6 +89,8 @@ pub struct FrontierExchange {
 /// Hub half of a frontier exchange. Both directions are answered at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontierReply {
+    /// Genesis first, with detached approvals; clients verify the chain locally.
+    pub governance: Vec<crate::store::GovernanceChainNode>,
     /// Hub nodes outside the ancestor closure of the client's leaves, in
     /// stream order (parents before children).
     pub missing_from_client: Vec<NodeId>,
@@ -122,6 +124,11 @@ pub struct FrontierReply {
 /// One position of the Hub's shared `seq` stream, as a frontier reply carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontierFrame {
+    /// Authority records keep their original position relative to content.
+    Record {
+        seq: i64,
+        record: Box<passband_proto::SignedRecord>,
+    },
     /// A node the client is missing, at its `seq`.
     Node {
         /// The Hub's per-Space sequence number.
@@ -145,7 +152,7 @@ impl FrontierFrame {
     #[must_use]
     pub fn seq(&self) -> i64 {
         match self {
-            Self::Node { seq, .. } | Self::Naming { seq, .. } => *seq,
+            Self::Node { seq, .. } | Self::Naming { seq, .. } | Self::Record { seq, .. } => *seq,
         }
     }
 }
@@ -184,8 +191,17 @@ pub async fn frontier_diff(
                 op: Box::new(op.clone()),
             }),
     );
+    stream.extend(
+        snap.records
+            .into_iter()
+            .map(|(record, seq)| FrontierFrame::Record {
+                seq,
+                record: Box::new(record),
+            }),
+    );
     stream.sort_by_key(FrontierFrame::seq);
     Ok(FrontierReply {
+        governance: snap.governance,
         missing_from_client: snap.outside_closure.into_iter().map(|(id, _)| id).collect(),
         missing_from_hub: leaves
             .into_iter()

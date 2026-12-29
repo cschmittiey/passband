@@ -464,12 +464,21 @@ pub struct FfiLeaf {
     pub node: Vec<u8>,
 }
 
+/// Canonical governance WireNode and detached GovernanceApproval objects.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGovernanceEntry {
+    pub wire: Vec<u8>,
+    pub approvals: Vec<Vec<u8>>,
+}
+
 /// The Hub's frontier reply.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiFrontierReply {
-    /// One frame batch holding the missing `Node` frames (parents first)
-    /// followed by the `NamingOp` log.
-    pub batch: Vec<u8>,
+    /// Preserve compression boundaries: grants travel in their own batches.
+    pub batches: Vec<Vec<u8>>,
+    /// One stream position per decoded frame, or None for a legacy snapshot.
+    pub seqs: Option<Vec<u64>>,
+    pub governance: Vec<FfiGovernanceEntry>,
     /// 32-byte ids of client leaves the Hub never stored.
     pub missing_from_hub: Vec<Vec<u8>>,
     /// Cursor the diff was taken at.
@@ -531,6 +540,8 @@ impl From<PostTarget> for FfiPostTarget {
 /// The Hub connection, implemented by the shell.
 #[uniffi::export(with_foreign)]
 pub trait FfiTransport: Send + Sync {
+    /// Full log, genesis first, one canonical KeyLogEntry per element.
+    fn author_key_log(&self, principal: Vec<u8>) -> Result<Option<Vec<Vec<u8>>>, FfiError>;
     /// Sends `(space, cursor)` and returns the Hub's plan.
     ///
     /// # Errors
@@ -622,6 +633,25 @@ fn malformed(error: impl std::fmt::Display) -> TransportError {
 }
 
 impl HubTransport for TransportAdapter<'_> {
+    fn author_key_log(
+        &self,
+        principal: passband_proto::PrincipalId,
+    ) -> Result<Option<passband_proto::PrincipalKeyLog>, TransportError> {
+        let Some(raw) = self
+            .0
+            .author_key_log(principal.0.to_vec())
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let entries = raw
+            .iter()
+            .map(|b| passband_proto::canonical_decode(b).map_err(malformed))
+            .collect::<Result<_, _>>()?;
+        passband_proto::PrincipalKeyLog::new(entries)
+            .map(Some)
+            .map_err(malformed)
+    }
     fn plan_sync(
         &self,
         space: SpaceId,
@@ -662,12 +692,49 @@ impl HubTransport for TransportAdapter<'_> {
             .map_err(unavailable)?;
         let mut missing_from_client = Vec::new();
         let mut naming_ops = Vec::new();
-        for frame in wire::decode_batch(&reply.batch).map_err(malformed)? {
-            match frame {
-                Frame::Node(node) => missing_from_client.push(node),
-                Frame::NamingOp(op) => naming_ops.push(op),
-                other => return Err(malformed(format!("unexpected frame {other:?}"))),
+        let mut records = Vec::new();
+        let mut frames = Vec::new();
+        for batch in &reply.batches {
+            frames.extend(wire::decode_batch(batch).map_err(malformed)?);
+        }
+        let mut stream = Vec::new();
+        if let Some(seqs) = reply.seqs {
+            if seqs.len() != frames.len() {
+                return Err(malformed("frontier positions do not match frames"));
             }
+            for (seq, frame) in seqs.into_iter().zip(frames) {
+                if !matches!(
+                    frame,
+                    Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)
+                ) {
+                    return Err(malformed("unexpected frontier control frame"));
+                }
+                stream.push(crate::transport::FrontierFrame { seq, frame });
+            }
+        } else {
+            for frame in frames {
+                match frame {
+                    Frame::Node(node) => missing_from_client.push(node),
+                    Frame::NamingOp(op) => naming_ops.push(op),
+                    Frame::Record(record)
+                        if missing_from_client.is_empty() && naming_ops.is_empty() =>
+                    {
+                        records.push(record)
+                    },
+                    _ => return Err(malformed("unexpected or out-of-order legacy frame")),
+                }
+            }
+        }
+        let mut governance = Vec::new();
+        for entry in reply.governance {
+            governance.push(crate::GovernanceChainEntry {
+                wire: passband_proto::canonical_decode(&entry.wire).map_err(malformed)?,
+                approvals: entry
+                    .approvals
+                    .iter()
+                    .map(|b| passband_proto::canonical_decode(b).map_err(malformed))
+                    .collect::<Result<_, _>>()?,
+            });
         }
         let missing_from_hub = reply
             .missing_from_hub
@@ -681,8 +748,10 @@ impl HubTransport for TransportAdapter<'_> {
             current: reply.current.into(),
             // This record carries neither individual positions nor admission
             // anchors (#69). Keep the cursor, but use seq-less recovery.
-            stream: Vec::new(),
+            stream,
             merge_anchors: Vec::new(),
+            records,
+            governance,
         })
     }
 
@@ -2154,6 +2223,11 @@ impl PassbandCore {
     /// [`FfiError`] on a transport failure or a reply outside the protocol.
     pub fn sync(&self, transport: Arc<dyn FfiTransport>) -> Result<FfiSyncReport, FfiError> {
         let result = self.core()?.sync(&TransportAdapter(transport.as_ref()))?;
+        if let Some((space, message)) = result.failures.first() {
+            return Err(FfiError::Core {
+                message: format!("sync of {space} failed: {message}"),
+            });
+        }
         Ok(FfiSyncReport {
             spaces: u32::try_from(result.spaces.len()).unwrap_or(u32::MAX),
             nodes: result.spaces.iter().map(|s| s.outcome.nodes as u64).sum(),

@@ -17,35 +17,38 @@ use std::sync::Arc;
 use common::{SPACE, create_topic_op, node, topic};
 use passband_core::{Core, NodeSigner, SpaceCache, SpaceConfig, SystemEnvironment};
 use passband_proto::{
-    Node, NodeId, NodeKind, PROTOCOL_VERSION, PrincipalId, ReactionPayload, Signature, SpaceId,
-    SpaceVisibility, TopicId, WireNode, canonical_cbor, node_id, payload_digest,
+    NodeId, NodeKind, PrincipalId, ReactionPayload, Signature, SpaceId, SpaceVisibility, TopicId,
+    node_id,
 };
 
-const ME: PrincipalId = PrincipalId([0x44; 32]);
-
-/// Signs with a fixed shape; the engine never verifies signatures, the Hub does.
-struct TestSigner;
+/// Signs with the fixture `me()` identity's certified device key, so the
+/// drafts core signs really verify against that identity's key log (#191).
+struct TestSigner(common::Identity);
 
 impl NodeSigner for TestSigner {
     fn author(&self) -> PrincipalId {
-        ME
+        self.0.principal
     }
     fn device_seq(&self) -> u32 {
-        1
+        self.0.device_seq
     }
-    fn sign(&self, _message: &[u8]) -> Result<Signature, String> {
-        Ok(Signature::Ed25519([0xAB; 64]))
+    fn sign(&self, message: &[u8]) -> Result<Signature, String> {
+        Ok(self.0.sign_message(message))
     }
 }
 
 fn core() -> Core {
-    let core = Core::open_in_memory(Arc::new(TestSigner), Arc::new(SystemEnvironment))
-        .expect("in-memory core");
+    let core = Core::open_in_memory(
+        Arc::new(TestSigner(common::me())),
+        Arc::new(SystemEnvironment),
+    )
+    .expect("in-memory core");
     core.register_space(SpaceConfig {
         space_id: SPACE,
         visibility: SpaceVisibility::PublicSigned,
     })
     .expect("register space");
+    common::install_fixture_identities(core.cache());
     core
 }
 
@@ -65,12 +68,14 @@ fn room(core: &mut Core, byte: u8, times: &[i64]) -> (TopicId, Vec<NodeId>) {
             "a message",
             *at_ms,
         );
-        core.cache_mut().ingest_node(&wire).expect("ingest");
+        common::ingest(core.cache_mut(), &wire).expect("ingest");
         ids.push(node_id(&wire.envelope));
     }
-    core.cache_mut()
-        .ingest_naming_op(&create_topic_op(topic_id, ids[0], times[0]))
-        .expect("create topic");
+    common::ingest_op(
+        core.cache_mut(),
+        &create_topic_op(topic_id, ids[0], times[0]),
+    )
+    .expect("create topic");
     (topic_id, ids)
 }
 
@@ -197,31 +202,21 @@ fn an_annotation_rides_its_target_and_adds_no_gap() {
 
     // A detached reaction is not topology (RFC 001 §2.3, `REQ-DAG-11`): it rides
     // its target's home but is not an authored step in the room's pace.
-    let payload = canonical_cbor(&passband_proto::NodePayload::Reaction(ReactionPayload {
-        emote_ref: passband_proto::EmoteRef::Unicode {
-            value: "wave".to_owned(),
-        },
-        placement: None,
-        remove: false,
-    }));
-    let reaction = WireNode {
-        envelope: Node {
-            version: PROTOCOL_VERSION,
-            space_id: SPACE,
-            parents: Vec::new(),
-            author: ME,
-            device_seq: 77,
-            authored_at_ms: 1_500_000,
-            kind: NodeKind::Reaction,
-            target: Some(ids[0]),
-            payload_digest: payload_digest(&payload),
-            payload_len: u32::try_from(payload.len()).expect("small payload"),
-            client_nonce: [0x77; 16],
-            signature: Signature::Ed25519([0x77; 64]),
-        },
-        payload: Some(payload),
-    };
-    core.cache_mut().ingest_node(&reaction).expect("ingest");
+    let reaction = common::other().annotation(
+        SPACE,
+        NodeKind::Reaction,
+        passband_proto::NodePayload::Reaction(ReactionPayload {
+            emote_ref: passband_proto::EmoteRef::Unicode {
+                value: "wave".to_owned(),
+            },
+            placement: None,
+            remove: false,
+        }),
+        0x77,
+        Some(ids[0]),
+        1_500_000,
+    );
+    common::ingest(core.cache_mut(), &reaction).expect("ingest");
 
     let after = core
         .topic_rhythm(SPACE, general, 9_999_999)

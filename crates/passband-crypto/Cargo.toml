@@ -10,11 +10,22 @@ authors.workspace = true
 publish.workspace = true
 
 [features]
-default = ["ml-dsa"]
+default = ["ml-dsa", "mls"]
 # The hybrid `Ed25519 + ML-DSA-65` slot (RFC 002 §2.4, §2.5.1). Off, the crate
 # refuses a hybrid signature with `CryptoError::MlDsaUnsupported` instead of
 # silently checking only the Ed25519 half.
 ml-dsa = ["dep:ml-dsa"]
+# The E2EE half of the crate: X-Wing (`0x004D`) MLS groups (RFC 002 §3.1) and
+# verifiable history catch-up (RFC 002 §3.2). Off, `passband-core` can build
+# its signature/key-log verification half for wasm without resolving OpenMLS's
+# optional sqlite storage (which links rusqlite 0.41 / libsqlite3-sys 0.39 and
+# collides with the browser workspace's rusqlite 0.42).
+mls = [
+    "dep:openmls",
+    "dep:openmls_basic_credential",
+    "dep:openmls_rust_crypto",
+    "dep:openmls_traits",
+]
 
 [dependencies]
 # The curve library `ed25519-consensus` itself decodes points with. Used directly
@@ -30,10 +41,10 @@ blake3 = "1.8.9"
 # behind the `draft-ietf-mls-pq-ciphersuites` feature. The primitives are
 # RustCrypto's (`x-wing`, `ml-kem`, `chacha20poly1305`, `ed25519-dalek`) via
 # `openmls_rust_crypto`; see `src/mls/provider.rs` for why it is wrapped.
-openmls = { version = "=0.10.0", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
-openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls = { version = "=0.10.0", default-features = false, features = ["draft-ietf-mls-pq-ciphersuites"], optional = true }
+openmls_basic_credential = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"], optional = true }
+openmls_rust_crypto = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"], optional = true }
+openmls_traits = { version = "=0.7.0", features = ["draft-ietf-mls-pq-ciphersuites"], optional = true }
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"], optional = true }
 passband-proto.workspace = true
 unicode-security = "0.1.3"

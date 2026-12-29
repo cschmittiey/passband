@@ -36,7 +36,7 @@ fn config(extra: &Value) -> Result<BridgeConfig, BridgeError> {
 
 fn core() -> (Core, Arc<TestEnv>) {
     let env = TestEnv::new();
-    let core = Core::open_in_memory(Arc::new(FixedSigner(AGENT)), env.clone()).expect("core");
+    let core = Core::open_in_memory(Arc::new(FixedSigner(agent_id())), env.clone()).expect("core");
     (core, env)
 }
 
@@ -72,9 +72,9 @@ fn a_bridge_cannot_request_a_privileged_capability() {
 #[test]
 fn the_bridge_identity_holds_no_admin_capability() {
     let cfg = config(&json!({ "capabilities": ["post", "react", "propose"] })).expect("config");
-    let meta = cfg.agent_metadata(MEMBER, "Helper").expect("metadata");
+    let meta = cfg.agent_metadata(member_id(), "Helper").expect("metadata");
     assert_eq!(meta.runtime_kind, RuntimeKind::QuickPrompt);
-    assert_eq!(meta.operator, MEMBER);
+    assert_eq!(meta.operator, member_id());
     for admin in [
         Capability::ManageCapabilities,
         Capability::DecideProposals,
@@ -148,7 +148,7 @@ fn a_mention_gets_one_reply_through_the_member_write_path() {
     let responder = Canned(RefCell::new(Vec::new()), Some("happy to help"));
     let mut bridge = Bridge::new(
         config(&json!({ "triggers": ["mention"] })).expect("cfg"),
-        AGENT,
+        agent_id(),
     );
 
     let primed = bridge
@@ -157,14 +157,14 @@ fn a_mention_gets_one_reply_through_the_member_write_path() {
     assert!(primed.is_empty(), "history is learned, not answered");
 
     let ask = message(
-        MEMBER,
+        member_id(),
         vec![seeded.c],
         9,
         "@helper what changed?",
         T0 + 5_000,
     );
     let ask_id = node_id(&ask.envelope);
-    core.cache_mut().ingest_node(&ask).expect("mirror");
+    ingest(&mut core, &ask).expect("mirror");
     let fired = bridge
         .poll(&mut core, &hub, &responder, env.now_ms())
         .expect("poll");
@@ -176,7 +176,7 @@ fn a_mention_gets_one_reply_through_the_member_write_path() {
     let posts = hub.posts();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].node.envelope.kind, NodeKind::Message);
-    assert_eq!(posts[0].node.envelope.author, AGENT);
+    assert_eq!(posts[0].node.envelope.author, agent_id());
     assert_eq!(posts[0].node.envelope.parents, vec![ask_id]);
     assert_eq!(posts[0].target, Some(PostTarget::Topic(seeded.topic)));
     assert!(hub.ops().is_empty(), "a bridge never sends a naming op");
@@ -197,13 +197,19 @@ fn the_bridge_does_not_answer_itself() {
     let responder = Canned(RefCell::new(Vec::new()), Some("x"));
     let mut bridge = Bridge::new(
         config(&json!({ "triggers": ["mention"] })).expect("cfg"),
-        AGENT,
+        agent_id(),
     );
     bridge
         .poll(&mut core, &hub, &responder, env.now_ms())
         .expect("prime");
-    let own = message(AGENT, vec![seeded.c], 9, "as @helper I say", T0 + 5_000);
-    core.cache_mut().ingest_node(&own).expect("mirror");
+    let own = message(
+        agent_id(),
+        vec![seeded.c],
+        9,
+        "as @helper I say",
+        T0 + 5_000,
+    );
+    ingest(&mut core, &own).expect("mirror");
     assert!(
         bridge
             .poll(&mut core, &hub, &responder, env.now_ms())
@@ -220,15 +226,21 @@ fn a_settled_thread_fires_once() {
     let responder = Canned(RefCell::new(Vec::new()), None);
     let mut bridge = Bridge::new(
         config(&json!({ "triggers": ["thread_settle"] })).expect("cfg"),
-        AGENT,
+        agent_id(),
     );
     env.set_now(T0 + 3_000);
     bridge
         .poll(&mut core, &hub, &responder, env.now_ms())
         .expect("prime");
 
-    let late = message(MEMBER, vec![seeded.c], 9, "one more thought", T0 + 10_000);
-    core.cache_mut().ingest_node(&late).expect("mirror");
+    let late = message(
+        member_id(),
+        vec![seeded.c],
+        9,
+        "one more thought",
+        T0 + 10_000,
+    );
+    ingest(&mut core, &late).expect("mirror");
     env.set_now(T0 + 20_000);
     assert!(
         bridge

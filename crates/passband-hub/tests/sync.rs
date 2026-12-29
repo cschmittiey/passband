@@ -28,12 +28,17 @@ use passband_hub::sync::{
     plan_sync,
 };
 use passband_proto::{
-    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SignedRecord,
-    SpaceId, SpaceVisibility, WireNode, canonical_cbor, node_id,
+    Capability, Frame, HealPush, ImportSeed, NamingOpKind, NodeId, RefusalCode, SignedNamingOp,
+    SignedRecord, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_cbor, node_id,
 };
 use sqlx::PgPool;
 
-const SPACE: SpaceId = SpaceId([0x51; 32]);
+const SPACE: SpaceId = common::SYNC_SPACE;
+
+/// The fixture steward whose governance genesis derives [`SPACE`].
+fn sync_steward() -> common::seed::Identity {
+    common::seed::Identity::new(0x99)
+}
 
 /// An authorship index with nothing in it, for admissions that do not need the
 /// `Edit`/`Redact` rule. A `const` rather than a temporary, because
@@ -1894,9 +1899,25 @@ struct FramesTransport {
     frames: Vec<(u64, Frame)>,
     epoch: u64,
     current: passband_proto::StreamCursor,
+    /// Each principal's key log as the Hub holds it (#191). Verified intake
+    /// needs the author's certified device before it will store a frame, so a
+    /// cold client asks the transport for the log of any author it has not
+    /// certified yet.
+    key_logs: BTreeMap<passband_proto::PrincipalId, passband_proto::PrincipalKeyLog>,
+    /// The Space's verified governance chain, genesis first (RFC 002 §4), so a
+    /// cold client can certify the stewards who root its grant book (#191).
+    governance: Vec<passband_core::GovernanceChainEntry>,
 }
 
 impl passband_core::HubTransport for FramesTransport {
+    fn author_key_log(
+        &self,
+        principal: passband_proto::PrincipalId,
+    ) -> Result<Option<passband_proto::PrincipalKeyLog>, passband_core::transport::TransportError>
+    {
+        Ok(self.key_logs.get(&principal).cloned())
+    }
+
     fn plan_sync(
         &self,
         _space: SpaceId,
@@ -1964,10 +1985,16 @@ impl passband_core::HubTransport for FramesTransport {
                         seq: *seq,
                         frame: Frame::NamingOp(op.clone()),
                     }),
+                    Frame::Record(record) => Some(passband_core::transport::FrontierFrame {
+                        seq: *seq,
+                        frame: Frame::Record(record.clone()),
+                    }),
                     _ => None,
                 })
                 .collect(),
             merge_anchors: Vec::new(),
+            records: Vec::new(),
+            governance: self.governance.clone(),
             current: self.current.clone(),
         })
     }
@@ -1987,6 +2014,18 @@ impl passband_core::HubTransport for FramesTransport {
 async fn frames_transport(store: &HubStore, space: SpaceId) -> FramesTransport {
     let cursor = store.space_cursor(space).await.unwrap();
     let frames = store.frames_between(space, 0, cursor.seq).await.unwrap();
+    let key_logs: BTreeMap<passband_proto::PrincipalId, passband_proto::PrincipalKeyLog> =
+        store.key_logs().await.unwrap().into_iter().collect();
+    let governance: Vec<passband_core::GovernanceChainEntry> = store
+        .governance_chain(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|node| passband_core::GovernanceChainEntry {
+            wire: node.wire,
+            approvals: node.approvals,
+        })
+        .collect();
     FramesTransport {
         frames,
         epoch: cursor.epoch,
@@ -1994,7 +2033,257 @@ async fn frames_transport(store: &HubStore, space: SpaceId) -> FramesTransport {
             epoch: cursor.epoch,
             seq: cursor.seq,
         },
+        key_logs,
+        governance,
     }
+}
+
+/// The fixture steward's governance genesis and its approval: a parentless
+/// `Governance` node in the zero sentinel Space whose `NodeId` is [`SPACE`]
+/// (`REQ-CRY-12`), signed by [`sync_steward`]'s device (RFC 002 §4).
+fn sync_governance_chain() -> Vec<passband_core::GovernanceChainEntry> {
+    let steward = sync_steward();
+    let payload = passband_proto::NodePayload::Governance(passband_proto::GovernancePayload {
+        visibility: SpaceVisibility::PublicSigned,
+        steward_threshold: 1,
+        stewards: vec![steward.id()],
+        active_hubs: vec!["https://hub.example".to_owned()],
+        mirror_hubs: vec![],
+        forked_from: None,
+    });
+    let bytes = canonical_cbor(&payload);
+    let mut node = passband_proto::Node {
+        version: passband_proto::PROTOCOL_VERSION,
+        space_id: SpaceId([0; 32]),
+        author: steward.id(),
+        parents: vec![],
+        device_seq: common::DEVICE_SEQ,
+        authored_at_ms: common::T0 + 100,
+        kind: passband_proto::NodeKind::Governance,
+        target: None,
+        payload_digest: passband_proto::payload_digest(&bytes),
+        payload_len: u32::try_from(bytes.len()).unwrap(),
+        client_nonce: [0x60; 16],
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    node.signature = common::sign(&steward.device, &node);
+    let id = node_id(&node);
+    assert_eq!(id.0, SPACE.0, "fixture genesis derives SPACE");
+    let wire = passband_proto::wire_node(node, &payload).expect("valid governance node");
+    let mut approval = passband_proto::GovernanceApproval {
+        governance_node: id,
+        steward: steward.id(),
+        device_seq: common::DEVICE_SEQ,
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    approval.signature = common::sign(&steward.device, &approval);
+    vec![passband_core::GovernanceChainEntry {
+        wire,
+        approvals: vec![approval],
+    }]
+}
+
+/// Grants every Space-scope capability to `subject` from the fixture steward,
+/// and appends the `CapabilityGrant` to the Space stream so a synced client
+/// replays it before the ops it authorizes (#191 review round 1).
+async fn seed_capability_grant(
+    store: &HubStore,
+    identity: &common::seed::Identity,
+) -> passband_proto::CapabilityGrant {
+    use passband_proto::{Capability, CapabilityGrant, CapabilityScope, GrantId};
+    let steward = sync_steward();
+    let capabilities = [
+        Capability::Post,
+        Capability::React,
+        Capability::NameTopic,
+        Capability::MoveRun,
+        Capability::RenameTopic,
+        Capability::UnnameTopic,
+        Capability::Crystallize,
+        Capability::ApplyLabel,
+        Capability::Moderate,
+        Capability::UpdatePrompt,
+        Capability::Propose,
+        Capability::DecideProposals,
+        Capability::Speak,
+        Capability::Video,
+        Capability::ScreenShare,
+        Capability::Invite,
+        Capability::ManageCapabilities,
+    ];
+    let mut grant = CapabilityGrant {
+        grant_id: GrantId::from_bytes([0; 32]),
+        subject: identity.id(),
+        scope: CapabilityScope::Space { id: SPACE },
+        capabilities: capabilities.into_iter().collect(),
+        issued_by: steward.id(),
+        issuer_device_seq: common::DEVICE_SEQ,
+        issued_at_ms: 1,
+        expires_at_ms: None,
+        signature: passband_proto::Signature::Ed25519([0; 64]),
+    };
+    grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+    grant.signature = common::sign(&steward.device, &grant);
+    store
+        .append_record(
+            SPACE,
+            &SignedRecord::CapabilityGrant {
+                grant: grant.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    grant
+}
+
+/// Posts `root` as a new topic `topic_id` from a certified identity, using the
+/// real device verifier for its key log (#191). Returns the CreateTopic op so a
+/// test can chain further ops from it.
+async fn post_certified_root(
+    store: &HubStore,
+    space: SpaceId,
+    identity: &common::seed::Identity,
+    root: &WireNode,
+    topic_id: TopicId,
+    slug: &str,
+) -> SignedNamingOp {
+    let verifier = common::seed::LogVerifier::new(vec![identity.state.clone()]);
+    let root_bytes = canonical_cbor(root);
+    let verified =
+        passband_hub::store::VerifiedNode::verify(&root_bytes, &verifier).expect("root verifies");
+    let a = verified.node_id();
+    let create = identity.naming(
+        space,
+        NamingOpKind::CreateTopic {
+            topic_id,
+            root: a,
+            slug: slug.into(),
+            default_lens: passband_proto::LensKind::Stream,
+        },
+    );
+    let op_bytes = canonical_cbor(&create);
+    let signed = VerifiedNamingOp::verify(&op_bytes, &verifier).expect("create verifies");
+    let refs = passband_hub::store::RefChanges {
+        topics: [(
+            topic_id,
+            Some(passband_proto::Topic {
+                topic_id,
+                slug: slug.into(),
+                default_lens: passband_proto::LensKind::Stream,
+                original_origin: a,
+                origins: [a].into(),
+                leaves: [a].into(),
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let base = store.space_cursor(space).await.unwrap();
+    store
+        .append_post(
+            space,
+            &verified,
+            passband_hub::store::PostPlan {
+                base,
+                refs: &refs,
+                create_topic: Some(&signed),
+            },
+        )
+        .await
+        .unwrap();
+    create
+}
+
+/// Posts a reply from a certified identity through the live Post path.
+async fn submit_certified_post(
+    store: &HubStore,
+    space: SpaceId,
+    identity: &common::seed::Identity,
+    wire: &WireNode,
+) {
+    let verifier = common::seed::LogVerifier::new(vec![identity.state.clone()]);
+    let bytes = canonical_cbor(wire);
+    let verified =
+        passband_hub::store::VerifiedNode::verify(&bytes, &verifier).expect("reply verifies");
+    let state = store.space_state(space).await.unwrap();
+    let base = store.space_cursor(space).await.unwrap();
+    let envelope = &wire.envelope;
+    let admission = passband_hub::layer2::admit(
+        &state,
+        verified.node_id(),
+        envelope.parents.clone(),
+        envelope.kind,
+        envelope.target,
+        envelope.authored_at_ms,
+    )
+    .expect("placement admits");
+    store
+        .append_post(
+            space,
+            &verified,
+            passband_hub::store::PostPlan {
+                base,
+                refs: &admission.refs,
+                create_topic: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Seeds naming ops signed by a certified identity, verified against its key
+/// log.
+async fn seed_certified_naming(
+    store: &HubStore,
+    space: SpaceId,
+    identity: &common::seed::Identity,
+    ops: &[SignedNamingOp],
+) -> passband_hub::store::SeededNaming {
+    let verifier = common::seed::LogVerifier::new(vec![identity.state.clone()]);
+    let verified: Vec<VerifiedNamingOp> = ops
+        .iter()
+        .map(|op| VerifiedNamingOp::verify(&canonical_cbor(op), &verifier).expect("op verifies"))
+        .collect();
+    store.seed_naming(space, &verified).await.unwrap()
+}
+
+/// A store whose Space has a certified identity's key log, so a cold
+/// `passband_core::Core` client can verify that identity's frames (#191).
+async fn store_with_key_log(
+    pool: &PgPool,
+    space: SpaceId,
+    identity: &common::seed::Identity,
+) -> HubStore {
+    let store = store(pool).await;
+    store
+        .create_space(space, SpaceVisibility::PublicSigned, 1)
+        .await
+        .unwrap();
+    store
+        .store_key_log(&identity.state, identity.log())
+        .await
+        .unwrap();
+    // The steward's key log and its verified governance chain (RFC 002 §4), so
+    // the cold client's grant book has governors to root in (#191).
+    let steward = sync_steward();
+    store
+        .store_key_log(&steward.state, steward.log())
+        .await
+        .unwrap();
+    let chain: Vec<passband_hub::store::GovernanceChainNode> = sync_governance_chain()
+        .into_iter()
+        .map(|entry| passband_hub::store::GovernanceChainNode {
+            wire: entry.wire,
+            approvals: entry.approvals,
+        })
+        .collect();
+    let head = node_id(&chain[0].wire.envelope);
+    store
+        .commit_governance_chain(space, &chain, Some(head))
+        .await
+        .unwrap();
+    seed_capability_grant(&store, identity).await;
+    store
 }
 
 struct ClientSigner(passband_proto::PrincipalId);
@@ -2033,21 +2322,53 @@ impl passband_core::Environment for FixedEnv {
 /// that stream must reach the Hub's state (G = `g2`) with nothing waiting, so a
 /// later local rename is accepted instead of refused `Stale` by the barrier.
 #[sqlx::test(migrations = false)]
+async fn cold_frontier_carries_stewards_and_grants_before_content(pool: PgPool) {
+    use passband_hub::sync::FrontierFrame;
+    let member = common::seed::Identity::new(11);
+    let store = store_with_key_log(&pool, SPACE, &member).await;
+    let root = member.message(SPACE, 0, vec![], "cold root");
+    post_certified_root(&store, SPACE, &member, &root, topic(1), "general").await;
+    let reply = frontier_diff(
+        &store,
+        SPACE,
+        &FrontierExchange {
+            client_leaves: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reply.governance,
+        store.governance_chain(SPACE).await.unwrap()
+    );
+    assert!(!reply.governance.is_empty());
+    assert!(
+        matches!(reply.stream.as_slice(),[FrontierFrame::Record{record,..},FrontierFrame::Node{..},FrontierFrame::Naming{..}] if matches!(record.as_ref(),SignedRecord::CapabilityGrant{grant} if grant.subject==member.id()))
+    );
+    assert!(
+        reply
+            .stream
+            .windows(2)
+            .all(|pair| pair[0].seq() < pair[1].seq())
+    );
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: PgPool) {
-    let store = store(&pool).await;
-    store
-        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
-        .await
-        .unwrap();
+    // Verified intake (#191): the client checks every frame's author device, so
+    // the history is authored by a certified identity whose key log the Hub
+    // holds and its transport serves.
+    let identity = common::seed::Identity::new(11);
+    let store = store_with_key_log(&pool, SPACE, &identity).await;
 
     // Top-level G with one reply, and carved C from that reply.
-    let root = message(SPACE, 0, vec![], "g root");
-    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
+    let root = identity.message(SPACE, 0, vec![], "g root");
+    let create_g = post_certified_root(&store, SPACE, &identity, &root, topic(1), "g").await;
     let g_root = node_id(&root.envelope);
-    let r2 = message(SPACE, 1, vec![g_root], "r2");
-    submit_post(&store, SPACE, &r2).await.unwrap();
+    let r2 = identity.message(SPACE, 1, vec![g_root], "r2");
+    submit_certified_post(&store, SPACE, &identity, &r2).await;
     let r2_id = node_id(&r2.envelope);
-    let name_c = sign_op_after(
+    let name_c = identity.naming_after(
         SPACE,
         NamingOpKind::Name {
             topic_id: topic(2),
@@ -2055,16 +2376,10 @@ async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: Pg
             slug: "c".into(),
             default_lens: passband_proto::LensKind::Stream,
         },
-        &key(),
         Some(*create_g.op_id),
     );
-    let seeded_setup = store
-        .seed_naming(
-            SPACE,
-            &[VerifiedNamingOp::verified(&name_c, &FixtureVerifier).unwrap()],
-        )
-        .await
-        .unwrap();
+    let seeded_setup =
+        seed_certified_naming(&store, SPACE, &identity, std::slice::from_ref(&name_c)).await;
     assert_eq!(seeded_setup.appended.len(), 1);
 
     // A real client syncs the setup (nodes + Create G + Name C) through the
@@ -2097,41 +2412,29 @@ async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: Pg
 
     // Failover history: Unname C, then Rename C -> c2 (skipped by recovery
     // replay), then Rename G -> g2 (applied).
-    let unname_c = sign_op_after(
+    let unname_c = identity.naming_after(
         SPACE,
         NamingOpKind::Unname { topic_id: topic(2) },
-        &key(),
         Some(*name_c.op_id),
     );
-    let rename_c = sign_op_after(
+    let rename_c = identity.naming_after(
         SPACE,
         NamingOpKind::Rename {
             topic_id: topic(2),
             slug: "c2".into(),
         },
-        &key(),
         Some(*unname_c.op_id),
     );
-    let rename_g = sign_op_after(
+    let rename_g = identity.naming_after(
         SPACE,
         NamingOpKind::Rename {
             topic_id: topic(1),
             slug: "g2".into(),
         },
-        &key(),
         Some(*rename_c.op_id),
     );
-    let seeded_tail = store
-        .seed_naming(
-            SPACE,
-            &[
-                VerifiedNamingOp::verified(&unname_c, &FixtureVerifier).unwrap(),
-                VerifiedNamingOp::verified(&rename_c, &FixtureVerifier).unwrap(),
-                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
-            ],
-        )
-        .await
-        .unwrap();
+    let seeded_tail =
+        seed_certified_naming(&store, SPACE, &identity, &[unname_c, rename_c, rename_g]).await;
     assert_eq!(
         seeded_tail.appended.len(),
         3,
@@ -2192,18 +2495,17 @@ async fn a_seeded_skipped_unknown_topic_op_does_not_wedge_a_real_client(pool: Pg
 /// state with nothing waiting and accept a later local Rename.
 #[sqlx::test(migrations = false)]
 async fn a_seeded_skipped_unknown_node_op_does_not_wedge_a_real_client(pool: PgPool) {
-    let store = store(&pool).await;
-    store
-        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
-        .await
-        .unwrap();
+    // Verified intake (#191): certified identity and its key log, so the cold
+    // client can verify every frame it syncs.
+    let identity = common::seed::Identity::new(12);
+    let store = store_with_key_log(&pool, SPACE, &identity).await;
 
-    let root = message(SPACE, 0, vec![], "g root");
-    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
+    let root = identity.message(SPACE, 0, vec![], "g root");
+    let create_g = post_certified_root(&store, SPACE, &identity, &root, topic(1), "g").await;
 
-    // A signed node id that exists in no DAG: the tests' `message` helper signs
-    // with the same AUTHOR key, so take a real node's id and never submit it.
-    let phantom = message(SPACE, 99, vec![], "never submitted");
+    // A signed node id that exists in no DAG: take a real node's id and never
+    // submit it.
+    let phantom = identity.message(SPACE, 99, vec![], "never submitted");
     let phantom_id = node_id(&phantom.envelope);
 
     let transport = frames_transport(&store, SPACE).await;
@@ -2234,7 +2536,7 @@ async fn a_seeded_skipped_unknown_node_op_does_not_wedge_a_real_client(pool: PgP
     // Failover history: CreateTopic X rooted at the absent node r, then
     // Rename G -> g2. The Hub's recovery replay skips Create X as UnknownNode
     // and applies Rename G, and sequences both.
-    let create_x = sign_op_after(
+    let create_x = identity.naming_after(
         SPACE,
         NamingOpKind::CreateTopic {
             topic_id: topic(2),
@@ -2242,28 +2544,17 @@ async fn a_seeded_skipped_unknown_node_op_does_not_wedge_a_real_client(pool: PgP
             slug: "x".into(),
             default_lens: passband_proto::LensKind::Stream,
         },
-        &key(),
         Some(*create_g.op_id),
     );
-    let rename_g = sign_op_after(
+    let rename_g = identity.naming_after(
         SPACE,
         NamingOpKind::Rename {
             topic_id: topic(1),
             slug: "g2".into(),
         },
-        &key(),
         Some(*create_x.op_id),
     );
-    let seeded = store
-        .seed_naming(
-            SPACE,
-            &[
-                VerifiedNamingOp::verified(&create_x, &FixtureVerifier).unwrap(),
-                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
-            ],
-        )
-        .await
-        .unwrap();
+    let seeded = seed_certified_naming(&store, SPACE, &identity, &[create_x, rename_g]).await;
     assert_eq!(
         seeded.appended.len(),
         2,
@@ -2321,17 +2612,16 @@ async fn a_seeded_skipped_unknown_node_op_does_not_wedge_a_real_client(pool: PgP
 /// behind it. The converged frontier exchange must settle it too.
 #[sqlx::test(migrations = false)]
 async fn a_frontier_sync_settles_a_skipped_unknown_node_op(pool: PgPool) {
-    let store = store(&pool).await;
-    store
-        .create_space(SPACE, SpaceVisibility::PublicSigned, 1)
-        .await
-        .unwrap();
+    // Verified intake (#191): certified identity + key log, so a cold client
+    // can verify every frame of the frontier exchange.
+    let identity = common::seed::Identity::new(13);
+    let store = store_with_key_log(&pool, SPACE, &identity).await;
 
-    let root = message(SPACE, 0, vec![], "g root");
-    let create_g = post_root(&store, SPACE, &root, topic(1), "g").await;
-    let phantom = message(SPACE, 99, vec![], "never submitted");
+    let root = identity.message(SPACE, 0, vec![], "g root");
+    let create_g = post_certified_root(&store, SPACE, &identity, &root, topic(1), "g").await;
+    let phantom = identity.message(SPACE, 99, vec![], "never submitted");
     let phantom_id = node_id(&phantom.envelope);
-    let create_x = sign_op_after(
+    let create_x = identity.naming_after(
         SPACE,
         NamingOpKind::CreateTopic {
             topic_id: topic(2),
@@ -2339,28 +2629,17 @@ async fn a_frontier_sync_settles_a_skipped_unknown_node_op(pool: PgPool) {
             slug: "x".into(),
             default_lens: passband_proto::LensKind::Stream,
         },
-        &key(),
         Some(*create_g.op_id),
     );
-    let rename_g = sign_op_after(
+    let rename_g = identity.naming_after(
         SPACE,
         NamingOpKind::Rename {
             topic_id: topic(1),
             slug: "g2".into(),
         },
-        &key(),
         Some(*create_x.op_id),
     );
-    store
-        .seed_naming(
-            SPACE,
-            &[
-                VerifiedNamingOp::verified(&create_x, &FixtureVerifier).unwrap(),
-                VerifiedNamingOp::verified(&rename_g, &FixtureVerifier).unwrap(),
-            ],
-        )
-        .await
-        .unwrap();
+    seed_certified_naming(&store, SPACE, &identity, &[create_x, rename_g]).await;
     let hub = store.space_state(SPACE).await.unwrap();
 
     let transport = frames_transport(&store, SPACE).await;

@@ -22,5 +22,12 @@ thiserror = "2"
 # `serve_stdio` reads stdin asynchronously; nothing else here needs a runtime.
 tokio = { version = "1", features = ["io-std", "io-util", "rt", "macros"] }
 
+[dev-dependencies]
+# Fixture key generation for integration tests: real hybrid-signed key logs and
+# real author signatures, so verified intake (#191) accepts the seeded mirror.
+ed25519-consensus = "2.1"
+minicbor = "2"
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
+
 [lints]
 workspace = true

@@ -42,6 +42,9 @@ struct AcceptHub {
 }
 
 impl FfiTransport for AcceptHub {
+    fn author_key_log(&self, _: Vec<u8>) -> Result<Option<Vec<Vec<u8>>>, FfiError> {
+        Ok(None)
+    }
     fn plan_sync(
         &self,
         _space: Vec<u8>,
@@ -55,7 +58,9 @@ impl FfiTransport for AcceptHub {
         _leaves: Vec<FfiLeaf>,
     ) -> Result<FfiFrontierReply, FfiError> {
         Ok(FfiFrontierReply {
-            batch: Vec::new(),
+            batches: Vec::new(),
+            seqs: None,
+            governance: Vec::new(),
             missing_from_hub: Vec::new(),
             current: FfiCursor { epoch: 0, seq: 0 },
         })
@@ -90,7 +95,7 @@ fn open(name: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = dir.path().join(format!("{name}.sqlite"));
     let signer = Arc::new(StubSigner {
-        author: common::AUTHOR.0.to_vec(),
+        author: common::author().0.to_vec(),
     });
     let core = PassbandCore::open(db.to_str().expect("utf8").to_owned(), signer).expect("open");
     let space = common::SPACE.0.to_vec();
@@ -319,7 +324,7 @@ fn restore_topic_restores_a_consumed_carved_topic_into_an_empty_top_level_destin
     let reopened = PassbandCore::open(
         f.db.to_str().expect("utf8").to_owned(),
         Arc::new(StubSigner {
-            author: common::AUTHOR.0.to_vec(),
+            author: common::author().0.to_vec(),
         }),
     )
     .expect("reopen");

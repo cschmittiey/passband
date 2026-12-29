@@ -11,7 +11,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{SPACE as RHYTHM_SPACE, topic as rhythm_topic};
+use common::topic as rhythm_topic;
+// Match the independent Swift demo below, not the Rust steward fixture.
+const RHYTHM_SPACE: passband_proto::SpaceId = passband_proto::SpaceId([0x11; 32]);
 use passband_core::SpaceCache;
 use passband_proto::TopicRhythm;
 
@@ -355,6 +357,7 @@ final class Signer: FfiSigner {
 /// A Hub that accepts whatever it is handed, acknowledging the id the test
 /// expects, and has nothing to send back.
 final class Hub: FfiTransport {
+    func authorKeyLog(principal _: Data) throws -> [Data]? { nil }
     var accept = Data()
     var submitted = 0
     var lastTarget: FfiPostTarget?

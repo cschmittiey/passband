@@ -112,7 +112,7 @@ fn stdio_smoke_list_read_post() {
         ]
     );
     assert_eq!(read["records"][2]["node_id"], seeded.c.to_hex());
-    assert_eq!(read["records"][2]["author"], MEMBER.to_hex());
+    assert_eq!(read["records"][2]["author"], member_id().to_hex());
 
     let (posted, err) = well_formed_tool_result(&replies[4], 5);
     assert!(!err, "{posted}");
@@ -122,7 +122,7 @@ fn stdio_smoke_list_read_post() {
     let posts = server.transport().posts();
     assert_eq!(posts.len(), 1);
     assert_eq!(posted["node_id"], node_id(&posts[0].node.envelope).to_hex());
-    assert_eq!(posts[0].node.envelope.author, AGENT);
+    assert_eq!(posts[0].node.envelope.author, agent_id());
     assert_eq!(posts[0].node.envelope.parents, vec![seeded.c]);
     assert_eq!(posts[0].target, Some(PostTarget::Topic(seeded.topic)));
     assert!(
@@ -359,7 +359,7 @@ fn approve_sends_the_execution_op_before_the_decision() {
     let proposal_id = passband_proto::NodeId::from_hex(&proposal).expect("hex");
     // The approver's own op, naming the proposal, equal to the action field
     // for field (RFC 005 §8.5), with the landing id the approver chose.
-    assert_eq!(op.actor, AGENT);
+    assert_eq!(op.actor, agent_id());
     assert_eq!(op.proposal_ref, Some(proposal_id));
     assert_eq!(
         op.op,
@@ -375,7 +375,7 @@ fn approve_sends_the_execution_op_before_the_decision() {
     let NodePayload::ProposalDecision(d) = payload_of(decision) else {
         panic!("a decision node");
     };
-    assert_eq!(decision.node.envelope.author, AGENT);
+    assert_eq!(decision.node.envelope.author, agent_id());
     assert_eq!(d.proposal, proposal_id);
     assert_eq!(d.decision, Decision::Approve);
     assert_eq!(*d.plan_digest, [0xab; 32]);

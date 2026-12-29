@@ -2,6 +2,8 @@
 //! `group_id == SpaceId` clause of `REQ-CRY-12`, and what the Hub gets to see
 //! (`REQ-CRY-06`).
 
+#![cfg(feature = "mls")]
+
 mod mls_support;
 
 use mls_support::{Dev, Devices, NOW, Room, default_config, principal, space};

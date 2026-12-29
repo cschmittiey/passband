@@ -28,6 +28,10 @@ getrandom = "0.4"
 minicbor = { version = "2", features = ["std"] }
 passband-dag.workspace = true
 passband-proto.workspace = true
+# Verification only (`mls` off): the author-signature, key-log and naming-op
+# verifier stage every ingested Hub frame passes before it is stored (#191).
+# Keeping MLS out means this dependency resolves in the browser workspace too.
+passband-crypto = { workspace = true, default-features = false, features = ["ml-dsa"] }
 passband-sdk-handler.workspace = true
 rusqlite = { version = "0.41", features = ["bundled"] }
 thiserror = "2"
@@ -41,7 +45,10 @@ zstd = "0.14"
 workspace = true
 
 [dev-dependencies]
+# Fixture key generation for integration tests (#191): `tests/common` signs real
+# key logs (hybrid, so it needs ML-DSA-65) and real author signatures.
 ed25519-consensus = "2.1"
+ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 minicbor = "2"
 passband-conformance.workspace = true
 passband-dag.workspace = true

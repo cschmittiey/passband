@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use passband_proto::{Frame, NodeId, SpaceId, StreamCursor, WireNode};
 
 use crate::error::CoreError;
+use crate::intake::IntakeVerifier;
 use crate::{Ingest, SpaceCache};
 
 /// What one apply pass did, so a caller can report sync progress instead of
@@ -49,6 +50,19 @@ pub struct FrameLog {
     pub frames: Vec<Frame>,
     /// Sender's cursor for the end of the log.
     pub cursor: Option<StreamCursor>,
+    /// Hub stream position of each frame, aligned with `frames`, when the
+    /// transport knows them (a delta batch and a stream-ordered frontier reply
+    /// both do). Those positions become RFC 002 §2.5.4 admission evidence, so
+    /// a record that predates a revocation can still be admitted when it sits
+    /// before it. `None` means the log carries no positions (a legacy frontier
+    /// reply, or an archive that was re-ordered), so no evidence is recorded.
+    pub seqs: Option<Vec<u64>>,
+    /// The Space's verified governance chain (genesis anchor first, head last),
+    /// when the transport delivered it alongside the frames (a frontier reply
+    /// carries it so a truly empty cache can certify the stewards who root the
+    /// grant book, RFC 002 §4). A delta batch leaves this empty because the
+    /// client already has the chain from its earlier sync.
+    pub governance: Vec<crate::authority::GovernanceChainEntry>,
 }
 
 impl FrameLog {
@@ -59,6 +73,8 @@ impl FrameLog {
             space: Some(space),
             frames: Vec::new(),
             cursor: None,
+            seqs: None,
+            governance: Vec::new(),
         }
     }
 
@@ -66,36 +82,110 @@ impl FrameLog {
     pub fn push(&mut self, frame: Frame) {
         self.frames.push(frame);
     }
+
+    /// The Hub stream position of the frame at `index`, if this log carries
+    /// positions that line up with its frames.
+    #[must_use]
+    pub fn seq_of(&self, index: usize) -> Option<u64> {
+        self.seqs
+            .as_ref()
+            .filter(|seqs| seqs.len() == self.frames.len())
+            .and_then(|seqs| seqs.get(index).copied())
+    }
 }
 
 /// Applies a whole log in order.
+///
+/// Every frame passes [`crate::IntakeVerifier`] before the cache stores it or
+/// the cursor moves (#191): a node's payload commitment, device authorization
+/// and author signature; a naming op's `op_id`, device and signature; an
+/// authority record's own signature, with a `KeyLogEntry` applied to its
+/// principal's chain in order. The verifier is loaded from the cache's stored
+/// key logs and stream evidence, which is what makes a client that synced a
+/// principal once able to verify that principal's later frames.
 ///
 /// Frames for another Space are an error, not a skippable surprise: a
 /// cross-space frame means the transport mis-routed, and silently dropping it
 /// would hide a real bug behind a green test.
 ///
 /// # Errors
-/// Returns [`CoreError::UnknownSpace`], [`CoreError::ParentMissing`], or
+/// Returns [`CoreError::UnknownSpace`], [`CoreError::ParentMissing`],
+/// [`CoreError::Unverified`] when a frame fails a check, or
 /// [`CoreError::Corrupt`] when the log cannot be applied as given.
 pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, CoreError> {
+    cache.atomically(|cache| apply_prefetched(cache, log, None, &[]))
+}
+
+/// Called inside the same savepoint as cursor installation.
+pub(crate) fn apply_prefetched(
+    cache: &mut SpaceCache,
+    log: &FrameLog,
+    frontier: Option<&StreamCursor>,
+    logs: &[passband_crypto::PrincipalKeyLog],
+) -> Result<SyncOutcome, CoreError> {
+    let stream = frontier.or(log.cursor.as_ref());
+    if let Some(seqs) = &log.seqs
+        && (seqs.len() != log.frames.len()
+            || seqs.first() == Some(&0)
+            || seqs.windows(2).any(|w| w[0] >= w[1])
+            || seqs
+                .last()
+                .is_some_and(|n| stream.is_some_and(|c| *n > c.seq)))
+    {
+        return Err(CoreError::Unverified("invalid stream positions".into()));
+    }
     let mut outcome = SyncOutcome {
         cursor: log.cursor.clone(),
         ..SyncOutcome::default()
     };
-    for frame in &log.frames {
+    if let Some(space) = log.space
+        && cache.visibility(space)?.is_none()
+    {
+        return Err(CoreError::UnknownSpace(space));
+    }
+    let mut verifier = match log.space {
+        Some(space) => {
+            let mut verifier = IntakeVerifier::load(cache, space)?;
+            for key_log in logs {
+                verifier.install_key_log(key_log)?;
+            }
+            if !log.governance.is_empty() {
+                verifier.install_governance_chain(&log.governance)?;
+            }
+            if log.seqs.is_some() {
+                verifier.set_epoch(
+                    stream.map_or_else(|| verifier.epoch().unwrap_or_default(), |c| c.epoch),
+                );
+            }
+            verifier.set_stream_evidence(log.seqs.is_some());
+            if let Some(seqs) = &log.seqs {
+                verifier.index_revocations(&log.frames, seqs);
+            }
+            verifier
+        },
+        None => IntakeVerifier::empty(SpaceId([0; 32])),
+    };
+    for (index, frame) in log.frames.iter().enumerate() {
+        let seq = log.seq_of(index);
+        verifier.set_candidate(seq);
         match frame {
             Frame::Node(wire) => {
-                // Same rule as for naming ops below: `ingest_node` writes into
-                // whichever Space the envelope names, so a mis-routed node
-                // would otherwise land silently in another registered Space.
-                if let Some(space) = log.space
-                    && wire.envelope.space_id != space
+                if wire.envelope.target.is_some()
+                    || wire.envelope.kind == passband_proto::NodeKind::SystemEvent
                 {
-                    return Err(CoreError::Corrupt(
-                        "node belongs to another Space".to_owned(),
-                    ));
+                    verifier.refresh_homes(cache)?;
                 }
-                count(cache.ingest_node(wire)?, &mut outcome);
+                let verified = verifier.verify_node(wire, seq)?;
+                if wire.envelope.kind == passband_proto::NodeKind::Governance {
+                    continue;
+                }
+                count(cache.ingest_node(&verified)?, &mut outcome);
+                if wire.envelope.target.is_none() {
+                    verifier.remember_author(
+                        passband_proto::node_id(&wire.envelope),
+                        wire.envelope.author,
+                    );
+                }
             },
             Frame::NamingOp(op) => {
                 if let Some(space) = log.space
@@ -105,29 +195,30 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                         "naming op belongs to another Space".to_owned(),
                     ));
                 }
-                match cache.ingest_naming_op(op)? {
+                let verified = verifier.verify_naming_op(op, seq)?;
+                match cache.ingest_naming_op(&verified)? {
                     Ingest::Inserted => outcome.naming_ops += 1,
                     Ingest::AlreadyPresent => outcome.duplicates += 1,
                     Ingest::Skipped => outcome.skipped_ops += 1,
                 }
             },
+            // An ordered authority record (RFC 002 §2.5.4, §2.5.8). Verified
+            // before anything else happens; a `KeyLogEntry` extends the
+            // principal's log, a `CapabilityGrant` enters the Space's grant
+            // book (which the next naming op is checked against), a
+            // `DelegationCert`/`DelegationRevoke` is retained and applied, and a
+            // `GovernanceApproval` is retained so a split chain can complete.
+            Frame::Record(record) => {
+                verifier.verify_record(record, seq)?;
+            },
             // Stream-control frames carry no state the cache stores. They are
             // valid input; they just do not change a mirror.
-            //
-            // A `Record` is part of a Hub-sequenced download stream (RFC 002
-            // §2.5.4 puts revocations and grants on the ordered stream so every
-            // verifier agrees what was admitted before them). This cache has no
-            // record store yet, so a record is accepted and *not* ingested:
-            // nothing is written, so there is no second, unaudited write path.
-            // Refusing it as corrupt made a single grant in a Space fail every
-            // client's sync of that Space.
             Frame::Hello(_)
             | Frame::HelloAck(_)
             | Frame::ResyncRequired(_)
             | Frame::SyncStatus(_)
             | Frame::GuestStreamShed(_)
-            | Frame::Refusal(_)
-            | Frame::Record(_) => {},
+            | Frame::Refusal(_) => {},
             // HealPush/ImportSeed are client-to-Hub uploads; ingesting them from
             // a *server* stream would be a second, unaudited write path.
             Frame::HealPush(_) | Frame::ImportSeed(_) => {
@@ -136,6 +227,14 @@ pub fn apply_log(cache: &mut SpaceCache, log: &FrameLog) -> Result<SyncOutcome, 
                 )));
             },
         }
+    }
+    if let Some(space) = log.space {
+        // A governance successor whose approvals were split from its node
+        // across batches can only be verified once both halves are retained.
+        // `advance_governance_chain` re-walks the retained chain plus any
+        // pending link whose approvals now reach the prior keyset's threshold.
+        verifier.advance_governance_chain(space)?;
+        verifier.commit(cache)?;
     }
     // An op that arrived ahead of the node it names was stored but not
     // applied. The batch is fully in now, so give those ops their second
@@ -192,7 +291,9 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
     for (index, frame) in frames.iter().enumerate() {
         match frame {
             Frame::Node(WireNode { envelope, .. }) => {
-                headers.push((passband_proto::node_id(envelope), envelope.parents.clone()))
+                let mut dependencies = envelope.parents.clone();
+                dependencies.extend(envelope.target);
+                headers.push((passband_proto::node_id(envelope), dependencies))
             },
             Frame::NamingOp(_) => ops.push(index),
             _ => rest.push(frame.clone()),
@@ -266,7 +367,16 @@ pub fn causal_order(cache: &SpaceCache, frames: &[Frame]) -> Result<Vec<Frame>, 
             // that still carries its body. The body must win, or the batch's
             // stored bytes would depend on frame order (REQ-SYN-02).
             let keep_new = match by_id.get(&id) {
-                Some(Frame::Node(held)) => wire.payload.is_some() && held.payload.is_none(),
+                Some(Frame::Node(held)) => {
+                    if held.envelope != wire.envelope
+                        || (held.payload.is_some()
+                            && wire.payload.is_some()
+                            && held.payload != wire.payload)
+                    {
+                        return Err(CoreError::Unverified("conflicting duplicate node".into()));
+                    }
+                    wire.payload.is_some() && held.payload.is_none()
+                },
                 _ => true,
             };
             if keep_new {

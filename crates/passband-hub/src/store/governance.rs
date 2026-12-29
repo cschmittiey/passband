@@ -282,12 +282,19 @@ impl HubStore {
         &self,
         space: SpaceId,
     ) -> Result<Vec<GovernanceChainNode>, StoreError> {
+        Self::read_governance(&mut *self.pool.acquire().await?, space).await
+    }
+
+    pub(super) async fn read_governance(
+        conn: &mut sqlx::PgConnection,
+        space: SpaceId,
+    ) -> Result<Vec<GovernanceChainNode>, StoreError> {
         let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
             "SELECT wire_cbor, approvals_cbor FROM governance_nodes
              WHERE space_id = $1 ORDER BY seq",
         )
         .bind(space.0.as_slice())
-        .fetch_all(&self.pool)
+        .fetch_all(conn)
         .await?;
         rows.into_iter()
             .map(|(wire, approvals)| {

@@ -8,6 +8,10 @@ publish = false
 [features]
 default = ["ml-dsa"]
 ml-dsa = ["dep:ml-dsa"]
+# Mirrors `passband-crypto`'s `mls` feature name so the `#[cfg(feature = "mls")]`
+# gates in the reused `error.rs` are known here; never enabled, because no MLS
+# implementation ships in this build (see src/lib.rs).
+mls = []
 
 [dependencies]
 curve25519-dalek-ng = { version = "4.1", default-features = false }

@@ -10,6 +10,8 @@
 //! - Welcome: encapsulated by RustCrypto `x-wing`, decapsulated by libcrux.
 //! - Update path: encapsulated by libcrux, decapsulated by RustCrypto.
 
+#![cfg(feature = "mls")]
+
 mod mls_support;
 
 use mls_support::{Dev, Devices, NOW, Room, default_config, space};

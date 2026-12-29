@@ -14,11 +14,14 @@
 
 use std::fmt;
 
+#[cfg(feature = "mls")]
+use passband_proto::NodeId;
 use passband_proto::{
-    DelegatedAction, DelegationId, NodeId, NodeKind, PrincipalId, SignatureContext, SpaceId,
+    DelegatedAction, DelegationId, NodeKind, PrincipalId, SignatureContext, SpaceId,
 };
 
 use crate::KeysetError;
+#[cfg(feature = "mls")]
 pub use crate::error_mls::{HistoryNodeFault, HistoryRefusal, MlsFault};
 
 /// A scope the RFCs reserve to human principals.
@@ -77,16 +80,21 @@ impl fmt::Display for KeyIneligibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
     /// An MLS group operation was refused (RFC 002 §3.1).
+    #[cfg(feature = "mls")]
     Mls(MlsFault),
     /// A `HistoryRequest` was refused (RFC 002 §3.2).
+    #[cfg(feature = "mls")]
     HistoryRefused(HistoryRefusal),
     /// A sealed `HistoryBundle` does not open for this request and key, or its
     /// plaintext is not a bundle (RFC 002 §3.2.1).
+    #[cfg(feature = "mls")]
     HistoryBundleUnreadable,
     /// The `recipient_pub_key` of a history request is not an X-Wing key.
+    #[cfg(feature = "mls")]
     MalformedXWingKey,
     /// One node in a `HistoryBundle` failed verification; nothing from the
     /// bundle is merged (`REQ-CRY-04`).
+    #[cfg(feature = "mls")]
     HistoryNodeRejected {
         /// Position of the entry in the bundle.
         index: u32,
@@ -582,10 +590,15 @@ pub enum CryptoError {
 impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "mls")]
             Self::Mls(fault) => write!(f, "MLS: {fault}"),
+            #[cfg(feature = "mls")]
             Self::HistoryRefused(reason) => write!(f, "history request refused: {reason}"),
+            #[cfg(feature = "mls")]
             Self::HistoryBundleUnreadable => f.write_str("history bundle does not open"),
+            #[cfg(feature = "mls")]
             Self::MalformedXWingKey => f.write_str("not a 1216-byte X-Wing public key"),
+            #[cfg(feature = "mls")]
             Self::HistoryNodeRejected {
                 index,
                 node_id,
