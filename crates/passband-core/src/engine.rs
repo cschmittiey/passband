@@ -235,6 +235,21 @@ pub trait NodeSigner: Send + Sync {
     fn sign(&self, message: &[u8]) -> Result<Signature, String>;
 }
 
+#[cfg(feature = "keyfile")]
+impl NodeSigner for passband_crypto::keyfile::DeviceKey {
+    fn author(&self) -> PrincipalId {
+        self.cert().principal
+    }
+
+    fn device_seq(&self) -> u32 {
+        self.cert().device_seq
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, String> {
+        Ok(Self::sign(self, message))
+    }
+}
+
 /// Wall clock and randomness, injected so tests are deterministic.
 pub trait Environment: Send + Sync {
     /// Milliseconds since the Unix epoch.

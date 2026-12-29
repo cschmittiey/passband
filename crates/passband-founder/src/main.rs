@@ -15,9 +15,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use passband_core::keyfile::{DeviceKey, SecretString, read_passphrase};
 use passband_core::net::{HubConfig, HubSession};
 use passband_core::{HubTransport, PostTarget, SignedPost, SubmitOutcome};
+use passband_crypto::keyfile::{DeviceKey, SecretString, read_passphrase};
 use passband_proto::{
     Frame, ImportSeed, LensKind, NodeId, RefusalCode, SignedRecord, SpaceId, canonical_cbor,
     canonical_decode, node_id,

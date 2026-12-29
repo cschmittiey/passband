@@ -6,7 +6,7 @@
 use ed25519_consensus::SigningKey;
 use ml_dsa::{Keypair, MlDsa65};
 use passband_core::NodeSigner;
-use passband_core::keyfile::DeviceKey;
+use passband_crypto::keyfile::DeviceKey;
 use passband_crypto::{GENESIS_SENTINEL, genesis_space_id, root_commitment};
 use passband_proto::{
     Capability, CapabilityGrant, CapabilityScope, GovernanceApproval, GovernancePayload, GrantId,
@@ -69,10 +69,6 @@ impl Root {
     }
 }
 
-fn sign(device: &DeviceKey, message: &[u8]) -> Result<Signature> {
-    Ok(device.sign(message)?)
-}
-
 fn node(
     device: &DeviceKey,
     space_id: SpaceId,
@@ -97,7 +93,7 @@ fn node(
         },
         payload,
     )?;
-    wire.envelope.signature = sign(device, &wire.envelope.signing_message())?;
+    wire.envelope.signature = device.sign(&wire.envelope.signing_message());
     Ok(wire)
 }
 
@@ -197,7 +193,7 @@ pub fn found_space(
         device_seq: DEVICE_SEQ,
         signature: UNSIGNED,
     };
-    approval.signature = sign(&device, &approval.signing_message())?;
+    approval.signature = device.sign(&approval.signing_message());
 
     let mut grant = CapabilityGrant {
         grant_id: GrantId::from_bytes([0; 32]),
@@ -211,7 +207,7 @@ pub fn found_space(
         signature: UNSIGNED,
     };
     grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
-    grant.signature = sign(&device, &grant.signing_message())?;
+    grant.signature = device.sign(&grant.signing_message());
 
     Ok((
         ImportSeed {

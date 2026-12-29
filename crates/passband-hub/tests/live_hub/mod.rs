@@ -20,7 +20,7 @@ use passband_hub::tls::{HubTls, KeyExchangePolicy};
 use passband_hub::version::BuildInfo;
 use passband_proto::{
     Capability, CapabilityGrant, CapabilityScope, DeviceCert, GrantId, ImportSeed, PrincipalId,
-    Signature, SignedObject, SignedRecord, SpaceId, TopicId,
+    Signature, SignedRecord, SpaceId, TopicId,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sqlx::PgPool;

@@ -14,9 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use passband_core::keyfile::{DeviceKey, read_passphrase};
 use passband_core::net::{HubConfig, HubSession};
 use passband_core::{Core, SpaceConfig};
+use passband_crypto::keyfile::{DeviceKey, read_passphrase};
 use passband_proto::{PrincipalKeyLog, SpaceId, SpaceVisibility, canonical_decode};
 use serde_json::Value;
 

@@ -7,24 +7,31 @@ use std::path::Path;
 
 pub use age::secrecy::SecretString;
 use ed25519_consensus::SigningKey;
-use passband_proto::{DeviceCert, PrincipalId, PrincipalKeyLog, Signature};
+use passband_proto::{DeviceCert, PrincipalKeyLog, Signature};
 use zeroize::Zeroizing;
 
-use crate::engine::NodeSigner;
-
 /// Why a key file could not be used.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum KeyFileError {
-    /// The file could not be read or decrypted.
-    #[error("{0}")]
+    /// The file could not be read or decrypted. Names the file.
     Unreadable(String),
     /// The key log does not verify.
-    #[error("the identity does not verify: {0}")]
-    Identity(#[from] passband_crypto::CryptoError),
+    Identity(crate::CryptoError),
     /// The key log holds no working certificate for this key.
-    #[error("this identity has no active device with that key")]
     NotCertified,
 }
+
+impl std::fmt::Display for KeyFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(why) => f.write_str(why),
+            Self::Identity(error) => write!(f, "the identity does not verify: {error}"),
+            Self::NotCertified => f.write_str("this identity has no active device with that key"),
+        }
+    }
+}
+
+impl std::error::Error for KeyFileError {}
 
 /// A device's signing key and the certificate its principal gave it.
 pub struct DeviceKey {
@@ -61,7 +68,7 @@ impl DeviceKey {
     pub fn from_seed(seed: &[u8; 32], log: &PrincipalKeyLog) -> Result<Self, KeyFileError> {
         let key = SigningKey::from(*seed);
         let public = key.verification_key().to_bytes();
-        let identity = passband_crypto::replay_key_log(log)?;
+        let identity = crate::replay_key_log(log).map_err(KeyFileError::Identity)?;
         let cert = identity
             .devices()
             .values()
@@ -78,19 +85,11 @@ impl DeviceKey {
     pub const fn cert(&self) -> &DeviceCert {
         &self.cert
     }
-}
 
-impl NodeSigner for DeviceKey {
-    fn author(&self) -> PrincipalId {
-        self.cert.principal
-    }
-
-    fn device_seq(&self) -> u32 {
-        self.cert.device_seq
-    }
-
-    fn sign(&self, message: &[u8]) -> Result<Signature, String> {
-        Ok(Signature::Ed25519(self.key.sign(message).to_bytes()))
+    /// Signs `message`, which already carries its domain prefix.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> Signature {
+        Signature::Ed25519(self.key.sign(message).to_bytes())
     }
 }
 

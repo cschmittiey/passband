@@ -30,8 +30,8 @@ net = [
     "dep:tokio-tungstenite",
     "dep:url",
 ]
-# Device keys in age files (`keyfile`), for programs with no platform keystore.
-keyfile = ["dep:age", "dep:ed25519-consensus", "dep:zeroize"]
+# Signing with a device key from a file, for programs with no platform keystore.
+keyfile = ["passband-crypto/keyfile"]
 
 [dependencies]
 getrandom = "0.4"
@@ -46,10 +46,6 @@ passband-proto.workspace = true
 # Keeping MLS out means this dependency resolves in the browser workspace too.
 passband-crypto = { workspace = true, default-features = false, features = ["ml-dsa"] }
 passband-sdk-handler.workspace = true
-# The `keyfile` feature.
-age = { version = "0.13", default-features = false, optional = true }
-ed25519-consensus = { version = "2.1", default-features = false, optional = true }
-zeroize = { version = "1.9", optional = true }
 # The `net` feature. aws-lc-rs is the rustls provider with X25519MLKEM768 (RFC 002 §2.4).
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"], optional = true }

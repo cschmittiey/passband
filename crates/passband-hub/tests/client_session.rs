@@ -424,3 +424,84 @@ async fn a_long_history_arrives_whole(pool: PgPool) {
     })
     .await;
 }
+
+/// Being signed in is not being admitted: a session asks about a Space it did not
+/// subscribe to and learns nothing, not even whether the Space is there.
+// r[verify req-syn-11]
+#[sqlx::test(migrations = false)]
+async fn a_session_cannot_catch_up_on_a_space_it_was_not_admitted_to(pool: PgPool) {
+    use passband_hub::hub::{LiveConfig, LiveHub};
+    use passband_hub::pump::FrameService;
+    use passband_hub::session::Reaction;
+    use passband_proto::{Frame, FrontierRequest, Hello, StreamCursor, SyncPlan, SyncRequest};
+
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit(&ana, &[]).await;
+    let hidden = register(&hub.store, &Identity::new(9)).await;
+
+    let live = LiveHub::from_store(
+        hub.store.clone(),
+        passband_hub::fanout::Fanout::default(),
+        LiveConfig {
+            now_ms: Some(NOW),
+            ..LiveConfig::default()
+        },
+    );
+    let exporter = [5; 32];
+    let nonce = live.issue_nonce(&exporter);
+    let message = passband_proto::signing_message(
+        passband_proto::SignatureContext::HelloPossession,
+        &passband_crypto::possession_digest(&nonce, &exporter),
+    );
+    let hello = Hello::Authenticated {
+        space_cursors: vec![(hub.space, StreamCursor { epoch: 0, seq: 0 })],
+        device_cert: Box::new(cert(&ana)),
+        hub_nonce: nonce,
+        possession_signature: passband_core::NodeSigner::sign(&Signer::of(&ana), &message).unwrap(),
+        tls_exporter: Some(exporter.to_vec()),
+    };
+    let peer = std::net::IpAddr::from([127, 0, 0, 1]);
+    let (mut session, _) = live.hello(peer, &hello, Some(&exporter)).await.unwrap();
+
+    let refused = Reaction::refuse(RefusalCode::PermissionDenied {
+        capability: Capability::Invite,
+    });
+    for space_id in [hidden, SpaceId([0xee; 32])] {
+        let sync = Frame::SyncRequest(SyncRequest {
+            space_id,
+            cursor: None,
+        });
+        assert_eq!(live.dispatch(&mut session, sync).await, refused);
+        let frontier = Frame::FrontierRequest(FrontierRequest {
+            space_id,
+            leaves: vec![],
+        });
+        assert_eq!(live.dispatch(&mut session, frontier).await, refused);
+    }
+
+    // The Space it was admitted to: a cursor from another epoch gets a frontier plan,
+    // and live frames wait until the exchange is done.
+    let sync = Frame::SyncRequest(SyncRequest {
+        space_id: hub.space,
+        cursor: Some(StreamCursor { epoch: 99, seq: 0 }),
+    });
+    let reaction = live.dispatch(&mut session, sync).await;
+    let [reply] = reaction.frames.as_slice() else {
+        panic!("one frame: {reaction:?}");
+    };
+    assert!(
+        matches!(&*reply.frame, Frame::SyncReply(reply) if reply.plan == SyncPlan::FrontierDiff)
+    );
+    assert!(session.awaiting_frontier(hub.space));
+    let frontier = Frame::FrontierRequest(FrontierRequest {
+        space_id: hub.space,
+        leaves: vec![],
+    });
+    let reaction = live.dispatch(&mut session, frontier).await;
+    assert!(matches!(
+        &*reaction.frames[0].frame,
+        Frame::FrontierReply(_)
+    ));
+    assert!(!session.awaiting_frontier(hub.space));
+}

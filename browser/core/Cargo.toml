@@ -29,6 +29,9 @@ crate-type = ["rlib"]
 # lib.rs is a known feature; the UniFFI bridge is native-only and never built
 # here (there is no `uniffi` dependency).
 uniffi = []
+# The Hub session (sockets, threads) and key files are native-only the same way.
+keyfile = []
+net = []
 
 [dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }

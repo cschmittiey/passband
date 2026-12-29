@@ -53,7 +53,7 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 
 #### 2.3.1 Catching Up on a Live Session
 
-`Hello` offers a cursor once, and cannot carry leaves. A client that has just started, fell behind, or watches a new Space needs to ask again. These frames work at any time after `HelloAck`, on a member or guest session, for a Space that session was admitted to:
+`Hello` offers a cursor once, and cannot carry leaves. A client that has just started, fell behind, or watches a new Space needs to ask again. These frames work at any time after `HelloAck` on a member session, for a Space that session was admitted to. A guest session is read-only and is refused; guests catch up over HTTP (RFC 008 §4.1.1):
 
 | Tag | Frame | Fields |
 | --- | --- | --- |

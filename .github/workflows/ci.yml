@@ -169,6 +169,8 @@ jobs:
         run: cargo test --release -p passband-core --test engine -- --nocapture cell_link_budget fifty_milliseconds
       - name: UniFFI bindings generate (Swift smoke runs on macOS hosts only)
         run: cargo test -p passband-core --features uniffi --test uniffi_bindings -- --nocapture
+      - name: Native Hub session over the UniFFI surface (#137)
+        run: cargo test -p passband-hub --features passband-core/uniffi --test native_session
 
   conformance:
     name: conformance sweep

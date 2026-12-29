@@ -20,7 +20,6 @@
 //! * [`wire`] — the client half of the Hub's zstd frame-batch codec.
 //! * `net` (feature `net`) — a [`transport::HubTransport`] over a real Hub's
 //!   WebSocket listener. WebTransport is not implemented on the client yet.
-//! * `keyfile` (feature `keyfile`) — a device key in a passphrase-protected file.
 //! * `ffi` (feature `uniffi`) — the generated Swift/Kotlin surface.
 //!
 //! The browser build compiles this same source with its own SQLite (`browser/`).
@@ -43,8 +42,6 @@ pub mod error;
 #[cfg(feature = "uniffi")]
 pub mod ffi;
 pub mod intake;
-#[cfg(feature = "keyfile")]
-pub mod keyfile;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod outbox;

@@ -473,7 +473,7 @@ impl Assistant {
 #[sqlx::test(migrations = false)]
 async fn an_assistant_and_a_bridge_ride_out_a_hub_crash(pool: PgPool) {
     use passband_core::NodeSigner;
-    use passband_core::keyfile::{DeviceKey, read_passphrase};
+    use passband_crypto::keyfile::{DeviceKey, read_passphrase};
     use passband_proto::{
         Capability, CapabilityGrant, CapabilityScope, GrantId, PrincipalKeyLog, Signature,
         SignedObject, SignedRecord,
@@ -514,7 +514,7 @@ async fn an_assistant_and_a_bridge_ride_out_a_hub_crash(pool: PgPool) {
         signature: Signature::Ed25519([0; 64]),
     };
     grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
-    grant.signature = steward.sign(&grant.signing_message()).unwrap();
+    grant.signature = steward.sign(&grant.signing_message());
     let store = HubStore::new(pool.clone());
     let state = passband_crypto::replay_key_log(&helper_log).unwrap();
     store.store_key_log(&state, &helper_log).await.unwrap();

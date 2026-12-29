@@ -18,7 +18,7 @@ getrandom = "0.4"
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
 # The live Hub session and key files, shared with every other headless client.
 passband-core = { workspace = true, features = ["keyfile", "net"] }
-passband-crypto = { workspace = true, default-features = false, features = ["ml-dsa"] }
+passband-crypto = { workspace = true, default-features = false, features = ["keyfile", "ml-dsa"] }
 passband-proto.workspace = true
 rpassword = "7"
 url = "2.5"

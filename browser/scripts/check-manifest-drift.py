@@ -151,7 +151,17 @@ ALLOWED_DIFFS = set(SUBSTITUTION_DELTAS)
 ALLOWED_EXTRA = {"sqlite-wasm-rs"}
 # Optional native-only dependencies: the browser workspace mirrors the feature
 # name (`uniffi = []`) so `#[cfg(feature = "uniffi")]` stays a known feature.
-OPTIONAL_NATIVE = {"uniffi"}
+OPTIONAL_NATIVE = {
+    "uniffi",
+    # The `net` feature: the live Hub session (#137).
+    "futures-util",
+    "rustls",
+    "rustls-platform-verifier",
+    "tokio",
+    "tokio-rustls",
+    "tokio-tungstenite",
+    "url",
+}
 
 # Substitutions that must hold, not merely be tolerated.
 REQUIRED = {

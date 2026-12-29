@@ -3202,7 +3202,6 @@ dependencies = [
 name = "passband-core"
 version = "0.1.0"
 dependencies = [
- "age",
  "ed25519-consensus",
  "futures-util",
  "getrandom 0.4.3",
@@ -3223,7 +3222,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "uniffi",
  "url",
- "zeroize",
  "zstd",
 ]
 
@@ -3231,6 +3229,7 @@ dependencies = [
 name = "passband-crypto"
 version = "0.1.0"
 dependencies = [
+ "age",
  "blake3",
  "curve25519-dalek-ng",
  "ed25519-consensus",
@@ -3245,6 +3244,7 @@ dependencies = [
  "passband-proto",
  "proptest",
  "unicode-security",
+ "zeroize",
 ]
 
 [[package]]
@@ -3323,6 +3323,7 @@ dependencies = [
  "minicbor",
  "ml-dsa",
  "passband-core",
+ "passband-crypto",
  "passband-dag",
  "passband-proto",
  "serde_json",
