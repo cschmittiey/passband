@@ -13,7 +13,7 @@ cargo build --release -p passband-mcp
 
 ## Which identity it uses
 
-An agent signs as whoever owns the key you give it. With the directory `passband-founder init` made ([Start a public Space](first-space.md)), it posts **as you**, under your name. That can be what you want from your own assistant. It is wrong for a bot.
+An agent signs as whoever owns the key you give it. With the directory `passband-founder init` made ([Host a public Space](first-space.md)), it posts **as you**, under your name. That can be what you want from your own assistant. It is wrong for a bot.
 
 A bot needs its own identity and a `Post` grant. Nothing can enroll one on a running Hub yet ([#230](https://github.com/cschmittiey/passband/issues/230)), so `agent-bridge` is ready but there is no supported way to give it a name of its own.
 
