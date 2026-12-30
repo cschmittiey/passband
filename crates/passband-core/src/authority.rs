@@ -137,20 +137,27 @@ impl GovernanceState {
             .unwrap_or_default()
     }
 
-    /// Whether a write acknowledgement naming `ack_head` may be accepted
-    /// (RFC 003 §1.3, `REQ-SYN-09`).
+    /// Whether a write acknowledgement naming `ack_head` and answered by the
+    /// Hub at `responder` may be accepted (RFC 003 §1.3, `REQ-SYN-09`).
     ///
-    /// The requirement is about the head the client has *verified*: after a
-    /// failover the client holds the successor head, a deposed Hub reports the
-    /// stale head that named it, and the two cannot match. So an ack is accepted
-    /// only when it names the newest head this client holds. With no verified
-    /// head there is nothing to fence against.
+    /// The requirement is about the head the client has *verified* and the Hub
+    /// it is talking to: a verdict is accepted only when it names the newest
+    /// head this client holds **and** the origin the transport dialed is one
+    /// of the Active Hubs that head names. Both halves are needed: a deposed
+    /// Hub can report the newest head without being named by it, so the head
+    /// id alone would let it clear the outbox. A head that names no Active Hub
+    /// names no responder, and `None` (a transport that cannot say which Hub
+    /// it spoke to) never matches. With no verified head there is nothing to
+    /// fence against.
+    // r[impl req-syn-09]
     #[must_use]
-    pub fn accepts_ack(&self, ack_head: Option<NodeId>) -> bool {
-        match self.head_id() {
-            Some(head) => ack_head == Some(head),
-            None => true,
-        }
+    pub fn accepts_ack(&self, ack_head: Option<NodeId>, responder: Option<&str>) -> bool {
+        let Some(head) = self.head_id() else {
+            return true;
+        };
+        ack_head == Some(head)
+            && responder
+                .is_some_and(|origin| passband_proto::names_active_hub(&self.active_hubs(), origin))
     }
 
     /// The head's stewards, empty when no verified chain is held.

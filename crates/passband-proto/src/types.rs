@@ -763,6 +763,25 @@ array_struct!(GovernancePayload {
     forked_from: Option<(SpaceId, NodeId)>
 });
 
+/// Whether a governance head's `active_hubs` names `hub_url` as an Active Hub
+/// for the Space (RFC 003 §1.3, `REQ-SYN-09`).
+///
+/// Both the Hub's own fence (`passband_hub::governance::GovernanceHead::names`)
+/// and the client's write-acknowledgement fence
+/// (`passband_core::GovernanceState::accepts_ack`) decide this the same way, so
+/// the rule lives here once. Compared after trimming a single trailing `/`,
+/// because operators write both `https://hub.example` and
+/// `https://hub.example/` and a failover is not an excuse to match on string
+/// luck. The comparison stays exact otherwise: no scheme, case, port, or path
+/// normalization.
+#[must_use]
+pub fn names_active_hub(active_hubs: &[String], hub_url: &str) -> bool {
+    let want = hub_url.strip_suffix('/').unwrap_or(hub_url);
+    active_hubs
+        .iter()
+        .any(|candidate| candidate.strip_suffix('/').unwrap_or(candidate) == want)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodePayload {
     Message(MessagePayload),

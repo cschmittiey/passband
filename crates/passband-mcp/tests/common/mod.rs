@@ -316,6 +316,10 @@ impl StubHub {
 }
 
 impl HubTransport for StubHub {
+    fn origin(&self) -> Option<String> {
+        Some("https://hub.example".to_owned())
+    }
+
     fn plan_sync(
         &self,
         _space: SpaceId,

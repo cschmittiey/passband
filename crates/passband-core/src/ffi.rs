@@ -543,6 +543,11 @@ impl From<PostTarget> for FfiPostTarget {
 }
 
 /// A Hub connection implemented by the shell. For a real Hub use [`HubConnection`].
+///
+/// A shell transport names no origin, so once a Space holds a verified
+/// governance head its write acknowledgements fail the `REQ-SYN-09` fence
+/// (`GovernanceState::accepts_ack`): use [`HubConnection`], which names the
+/// Hub it dialed, for any Space whose chain the app has verified.
 #[uniffi::export(with_foreign)]
 pub trait FfiTransport: Send + Sync {
     /// Full log, genesis first, one canonical KeyLogEntry per element.
@@ -638,6 +643,12 @@ fn malformed(error: impl std::fmt::Display) -> TransportError {
 }
 
 impl HubTransport for TransportAdapter<'_> {
+    fn origin(&self) -> Option<String> {
+        // A shell transport says nothing about which Hub it spoke to; the fence
+        // treats that as no named origin.
+        None
+    }
+
     fn author_key_log(
         &self,
         principal: passband_proto::PrincipalId,

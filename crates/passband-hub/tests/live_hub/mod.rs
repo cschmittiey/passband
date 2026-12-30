@@ -7,7 +7,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::common::seed::{GovernanceSeed, Identity, governance_seed};
+use crate::common::seed::{GovernanceSeed, Identity, governance_seed_at};
 use ed25519_consensus::SigningKey;
 use passband_core::NodeSigner;
 use passband_core::net::HubConfig;
@@ -45,13 +45,15 @@ pub struct Hub {
     pub store: HubStore,
     pub space: SpaceId,
     steward: Identity,
+    genesis: GovernanceSeed,
     addr: SocketAddr,
     pub ca: String,
     pub link: watch::Sender<Link>,
 }
 
 impl Hub {
-    /// A Hub whose clock stands still at [`NOW`].
+    /// A Hub whose clock stands still at [`NOW`], hosting a Space whose genesis
+    /// names this Hub's own origin (`https://localhost:<relay port>`).
     pub async fn start(pool: &PgPool) -> Self {
         Self::start_at(pool, Some(NOW)).await
     }
@@ -61,37 +63,54 @@ impl Hub {
         let store = HubStore::new(pool.clone());
         store.migrate().await.unwrap();
         let steward = Identity::new(1);
-        let space = register(&store, &steward).await;
+        Self::host(store, steward, now_ms).await
+    }
 
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let der = CertificateDer::from(made.cert.der().to_vec());
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-        let live = LiveHub::from_store(
-            store.clone(),
-            Fanout::default(),
-            LiveConfig {
-                now_ms,
-                ..LiveConfig::default()
-            },
-        );
-        let tls = HubTls::new(vec![der], key, KeyExchangePolicy::RequireHybrid).unwrap();
-        let config = ServerConfig::new(BuildInfo::current(), None);
-        let bound = HubServer::new(store.clone(), tls, config)
-            .with_live(live)
-            .bind("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let hub = bound.local_addr().unwrap();
-        tokio::spawn(bound.run());
-
-        let (link, state) = watch::channel(Link::Up);
-        let addr = relay(hub, state).await;
+    /// A second Hub in its own database, hosting the same Space (`genesis`)
+    /// from its signed bytes. Its origin is a different address, so a
+    /// successor governance head can name it without naming the founding Hub.
+    ///
+    /// This is the Hub a failover promotes: separate database, separate
+    /// listener, its own origin. `genesis` is the same signed anchor, so the
+    /// Space id matches the founder's Hub.
+    pub async fn second(pool: &PgPool, genesis: &GovernanceSeed, now_ms: Option<i64>) -> Self {
+        let store = HubStore::new(pool.clone());
+        store.migrate().await.unwrap();
+        let steward = Identity::new(1);
+        let (addr, ca, link) = bind(store.clone(), now_ms).await;
+        let space = register_bundle(&store, &steward, genesis).await;
         Self {
             store,
             space,
             steward,
+            genesis: genesis.clone(),
             addr,
-            ca: made.cert.pem(),
+            ca,
+            link,
+        }
+    }
+
+    /// The signed genesis this Hub registered, exactly as `space register`
+    /// received it.
+    #[must_use]
+    pub fn genesis(&self) -> &GovernanceSeed {
+        &self.genesis
+    }
+
+    /// Binds a listener, registers the steward's fresh Space naming it as the
+    /// Active Hub, and returns the Hub over both.
+    async fn host(store: HubStore, steward: Identity, now_ms: Option<i64>) -> Self {
+        let (addr, ca, link) = bind(store.clone(), now_ms).await;
+        let origin = format!("https://localhost:{}", addr.port());
+        let genesis = governance_seed_at(&steward, &origin);
+        let space = register_bundle(&store, &steward, &genesis).await;
+        Self {
+            store,
+            space,
+            steward,
+            genesis,
+            addr,
+            ca,
             link,
         }
     }
@@ -130,23 +149,107 @@ impl Hub {
     }
 }
 
-/// Registers the Space `steward` founds, exactly as `passband-hub space register` does.
-pub async fn register(store: &HubStore, steward: &Identity) -> SpaceId {
-    let GovernanceSeed {
-        nodes, approvals, ..
-    } = governance_seed(steward);
+/// A second, empty PostgreSQL database in the same cluster as `base`, for a
+/// Hub that must not share the first one's tables. Returns the pool over it
+/// and its name (for the caller to drop).
+///
+/// `#[sqlx::test]` gives one database per test; a failover test needs two Hub
+/// databases, so the second is created here and dropped by the test.
+pub async fn scratch_pool(base: &PgPool, label: &str) -> (PgPool, String) {
+    use sqlx::Connection as _;
+    use sqlx::postgres::PgPoolOptions;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("pb_{label}_{}_{stamp}", std::process::id());
+    let options = base.connect_options();
+    let mut conn = sqlx::PgConnection::connect_with(options.as_ref())
+        .await
+        .expect("connect to the test database");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        .execute(&mut conn)
+        .await
+        .expect("create the second Hub database");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options.as_ref().clone().database(&name))
+        .await
+        .expect("connect to the second Hub database");
+    (pool, name)
+}
+
+/// Drops a database [`scratch_pool`] created. Best effort: the test is already
+/// over, and a leftover empty database is harmless.
+pub async fn drop_scratch_pool(base: &PgPool, name: &str) {
+    use sqlx::Connection as _;
+
+    let options = base.connect_options();
+    let Ok(mut conn) = sqlx::PgConnection::connect_with(options.as_ref()).await else {
+        return;
+    };
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+    )))
+    .execute(&mut conn)
+    .await;
+}
+
+/// Binds a Hub over `store`, starts its relay, and returns the address clients
+/// reach, its PEM certificate, and the relay's link state.
+async fn bind(store: HubStore, now_ms: Option<i64>) -> (SocketAddr, String, watch::Sender<Link>) {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = CertificateDer::from(made.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    let live = LiveHub::from_store(
+        store.clone(),
+        Fanout::default(),
+        LiveConfig {
+            now_ms,
+            ..LiveConfig::default()
+        },
+    );
+    let tls = HubTls::new(vec![der], key, KeyExchangePolicy::RequireHybrid).unwrap();
+    let config = ServerConfig::new(BuildInfo::current(), None);
+    let bound = HubServer::new(store, tls, config)
+        .with_live(live)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let hub = bound.local_addr().unwrap();
+    tokio::spawn(bound.run());
+
+    let (link, state) = watch::channel(Link::Up);
+    let addr = relay(hub, state).await;
+    (addr, made.cert.pem(), link)
+}
+
+/// Registers the Space `steward` founds with `genesis`'s signed bytes, exactly as
+/// `passband-hub space register` does.
+async fn register_bundle(
+    store: &HubStore,
+    steward: &Identity,
+    genesis: &GovernanceSeed,
+) -> SpaceId {
     let bundle = ImportSeed {
         key_logs: vec![steward.log().clone()],
-        governance_nodes: nodes,
+        governance_nodes: genesis.nodes.clone(),
         nodes: vec![],
         naming_ops: vec![],
-        records: approvals,
+        records: genesis.approvals.clone(),
         blobs: vec![],
     };
     register_space(store, &bundle, || EPOCH)
         .await
         .unwrap()
         .space
+}
+
+/// Registers the Space `steward` founds, with the fixture's default Active Hub.
+pub async fn register(store: &HubStore, steward: &Identity) -> SpaceId {
+    let genesis = crate::common::seed::governance_seed(steward);
+    register_bundle(store, steward, &genesis).await
 }
 
 fn grant(

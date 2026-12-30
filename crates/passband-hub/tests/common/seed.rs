@@ -213,6 +213,7 @@ fn hybrid_sign(entry: &mut KeyLogEntry, ed: &SigningKey, ml: &ml_dsa::SigningKey
 }
 
 /// A seed's governance chain: the genesis anchor plus the approvals it needs.
+#[derive(Clone)]
 pub struct GovernanceSeed {
     /// The Space the genesis node defines (`SpaceId := NodeId(genesis)`).
     pub space: SpaceId,
@@ -235,18 +236,33 @@ pub struct GovernanceSeed {
 /// A one-of-one keyset is the smallest real quorum, so the counting rule is
 /// exercised without pretending a single approval satisfies two seats.
 pub fn governance_seed(steward: &Identity) -> GovernanceSeed {
-    governance_seed_with_visibility(steward, SpaceVisibility::PublicSigned)
+    governance_seed_at(steward, "https://hub.example")
+}
+
+/// A one-of-one governance genesis whose payload names `active_hub` as its
+/// Active Hub (RFC 001 §4). The Space id is derived from the signed bytes, so
+/// two different `active_hub` URLs are two different Spaces, as they must be.
+pub fn governance_seed_at(steward: &Identity, active_hub: &str) -> GovernanceSeed {
+    governance_seed_with_visibility_at(steward, SpaceVisibility::PublicSigned, active_hub)
 }
 
 pub fn governance_seed_with_visibility(
     steward: &Identity,
     visibility: SpaceVisibility,
 ) -> GovernanceSeed {
+    governance_seed_with_visibility_at(steward, visibility, "https://hub.example")
+}
+
+pub fn governance_seed_with_visibility_at(
+    steward: &Identity,
+    visibility: SpaceVisibility,
+    active_hub: &str,
+) -> GovernanceSeed {
     let payload = NodePayload::Governance(GovernancePayload {
         visibility,
         steward_threshold: 1,
         stewards: vec![steward.id()],
-        active_hubs: vec!["https://hub.example".to_owned()],
+        active_hubs: vec![active_hub.to_owned()],
         mirror_hubs: vec![],
         forked_from: None,
     });
@@ -427,6 +443,19 @@ pub fn governance_successor(
     steward: &Identity,
     genesis: &GovernanceSeed,
 ) -> (WireNode, SignedRecord) {
+    governance_successor_at(steward, genesis, "https://hub2.example")
+}
+
+/// A successor governance node in `genesis.space` that names `active_hub` as
+/// the Active Hub, parented on the genesis and approved by the same steward.
+///
+/// The Active Hub URL is the field that changes on a failover, so a test picks
+/// which Hub the successor names: its own address, or a promoted Hub's.
+pub fn governance_successor_at(
+    steward: &Identity,
+    genesis: &GovernanceSeed,
+    active_hub: &str,
+) -> (WireNode, SignedRecord) {
     let (node, mut approvals) = governance_link(GovernanceLink {
         author: steward,
         space: genesis.space,
@@ -434,7 +463,7 @@ pub fn governance_successor(
         stewards: &[steward],
         threshold: 1,
         nonce: 0x78,
-        active_hub: "https://hub2.example",
+        active_hub,
         approvers: &[steward],
     });
     (node, approvals.remove(0))

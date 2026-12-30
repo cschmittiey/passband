@@ -514,15 +514,26 @@ async fn a_session_cannot_catch_up_on_a_space_it_was_not_admitted_to(pool: PgPoo
     assert!(session.awaiting_frontier(hub.space));
 }
 
-/// A deposed Hub's write acknowledgement must not clear a pending write (RFC 003
-/// §1.3, `REQ-SYN-09`, issue #244).
+/// A deposed Hub's write acknowledgement must not clear a pending write, even
+/// when it reports the newest governance head (RFC 003 §1.3, §2.3.2,
+/// `REQ-SYN-09`, issue #244).
 ///
-/// The client has verified a successor governance head (the stored chain names
-/// `https://hub2.example`). The Hub it is still connected to believes the
-/// genesis head — it has not seen the rotation, so it is deposed. Its
-/// `WriteVerdict` names that stale head, and Core must refuse it: the pending
-/// row stays queued and the node is not mirrored. A retry once the Hub reports
-/// the verified head then lands the same bytes exactly once.
+/// The client has verified a successor governance head naming a second Hub
+/// (`hub2`) as the Space's Active Hub. The Hub it is still connected to is the
+/// deposed one. Two cases are refused before mirroring or clearing the outbox:
+///
+/// 1. The deposed Hub still believes the genesis head. Its verdict fails the
+///    head half of the fence.
+/// 2. The deposed Hub has observed the rotation and reports the successor head
+///    it knows, while the client's origin is still that deposed Hub. Its
+///    verdict now names the verified head, and the origin half of the fence is
+///    what refuses it: the successor head does not name this origin as an
+///    Active Hub.
+///
+/// The retry then connects to `hub2`, the Hub the verified head names. The
+/// identical pending bytes land exactly once, the outbox clears, and the node
+/// is mirrored from that Hub's verdict.
+//
 // r[verify req-syn-09]
 #[sqlx::test(migrations = false)]
 async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
@@ -530,23 +541,48 @@ async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
     let ana = Identity::new(2);
     hub.admit(&ana, &[Capability::Post]).await;
 
-    // A successor chain exists, but the Hub's head is still genesis: it has not
-    // observed the rotation, so it is deposed. The client syncs the chain and
-    // verifies the successor as the newest head.
+    // The successor head names a genuinely separate Hub (`hub2`, its own
+    // database) as the Active Hub.
+    let (promoted_pool, promoted_db) = live_hub::scratch_pool(&pool, "promoted").await;
+    let successor = Hub::second(&promoted_pool, hub.genesis(), Some(NOW)).await;
+    successor.admit(&ana, &[Capability::Post]).await;
     let steward = Identity::new(1);
-    let genesis = common::seed::governance_seed(&steward);
-    let (successor, approval) = common::seed::governance_successor(&steward, &genesis);
+    let (wire, approval) =
+        common::seed::governance_successor_at(&steward, hub.genesis(), &successor.origin());
     let passband_proto::SignedRecord::GovernanceApproval { approval } = approval else {
         panic!("expected a signed successor approval");
     };
-    let successor_id = passband_proto::node_id(&successor.envelope);
+    let successor_id = passband_proto::node_id(&wire.envelope);
+    // Both Hubs hold the successor node in their chain; only the promoted Hub
+    // names itself as the successor head's Active Hub. The deposed Hub also
+    // reports the head later (case 2), simulating an operator who saw the
+    // rotation on the old box without the origin changing.
     let mut chain = hub.store.governance_chain(hub.space).await.unwrap();
     chain.push(passband_hub::store::GovernanceChainNode {
-        wire: successor,
-        approvals: vec![approval],
+        wire: wire.clone(),
+        approvals: vec![approval.clone()],
     });
     hub.store
         .store_governance_chain(hub.space, &chain)
+        .await
+        .unwrap();
+    let mut promoted_chain = successor
+        .store
+        .governance_chain(successor.space)
+        .await
+        .unwrap();
+    promoted_chain.push(passband_hub::store::GovernanceChainNode {
+        wire,
+        approvals: vec![approval],
+    });
+    successor
+        .store
+        .store_governance_chain(successor.space, &promoted_chain)
+        .await
+        .unwrap();
+    successor
+        .store
+        .set_governance_head(successor.space, successor_id)
         .await
         .unwrap();
 
@@ -567,13 +603,24 @@ async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
         Some(successor_id),
         "the client verified the successor as the newest governance head"
     );
+    assert_eq!(
+        a.core
+            .cache()
+            .stored_governance(hub.space)
+            .unwrap()
+            .active_hubs(),
+        [successor.origin()],
+        "the verified head names hub2, not the deposed Hub"
+    );
 
     let before = hub.seq().await;
+
+    // Case 1: the deposed Hub still believes the genesis head.
     let (mut a, error) = blocking(move || {
         let error = a
             .core
             .flush_outbox(&a.session)
-            .expect_err("a deposed Hub's verdict is not an acknowledgement");
+            .expect_err("a deposed Hub's stale verdict is not an acknowledgement");
         assert_eq!(
             a.core.pending(a.space).unwrap().len(),
             1,
@@ -613,34 +660,93 @@ async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
     assert_eq!(
         hub.seq().await,
         before + 2,
-        "the Hub that had not seen the rotation still stored the root pair"
+        "the deposed Hub still stored the root pair"
     );
 
-    // Now this Hub observes the rotation and reports the verified head. The
-    // client retries the identical pending bytes: the Hub dedupes them by
-    // `(space, author, client_nonce)` and acks the same position, the fence
-    // passes, and the outbox clears once.
+    // Case 2: the deposed Hub observes the rotation and reports the successor
+    // head it now knows. The head half matches; the origin half must refuse it.
     hub.store
         .set_governance_head(hub.space, successor_id)
         .await
         .unwrap();
-    let a = blocking(move || {
-        let report = a
+    let (a, error) = blocking(move || {
+        let error = a
             .core
             .flush_outbox(&a.session)
-            .expect("the verified head accepts");
-        assert_eq!(report.refused, vec![]);
-        assert_eq!(report.acked.len(), 1);
-        assert_eq!(a.core.pending(a.space).unwrap().len(), 0, "outbox cleared");
-        a
+            .expect_err("a deposed origin cannot acknowledge its own write");
+        assert_eq!(
+            a.core.pending(a.space).unwrap().len(),
+            1,
+            "the pending row stays queued"
+        );
+        assert!(
+            a.core
+                .cache()
+                .space_state(a.space)
+                .unwrap()
+                .nodes
+                .is_empty(),
+            "nothing was mirrored from the deposed origin's verdict"
+        );
+        assert_eq!(
+            a.core.cache().stored_governance(a.space).unwrap().head_id(),
+            Some(successor_id),
+            "the verified head is unchanged"
+        );
+        (a, error)
     })
     .await;
-    assert_eq!(a.bodies(), ["hello"]);
+    let text = error.to_string();
+    assert!(
+        text.contains("from https://localhost:")
+            && text.contains(&format!("from {}", hub.origin()))
+            && text.contains("not the verified head")
+            && text.contains(&successor_id.to_hex()),
+        "the refusal names the deposed origin and the verified head: {text}"
+    );
     assert_eq!(
         hub.seq().await,
         before + 2,
-        "the retry landed exactly once: the Hub deduped the same bytes"
+        "the dedupe returned the same position, nothing new was written"
     );
+
+    // Retry through the Hub the verified head names: the promoted `hub2`, a
+    // separate Hub in its own database. Keep the client's already-verified
+    // cache and pending row; only the session is new, dialing `hub2`.
+    let promoted_before = successor.seq().await;
+    let mut retry = Client {
+        core: a.core,
+        session: successor.client(&ana).session,
+        space: hub.space,
+    };
+    let retry = blocking(move || {
+        let report = retry
+            .core
+            .flush_outbox(&retry.session)
+            .expect("the Hub the verified head names accepts");
+        assert_eq!(report.refused, vec![]);
+        assert_eq!(report.acked.len(), 1);
+        assert_eq!(
+            retry.core.pending(retry.space).unwrap().len(),
+            0,
+            "outbox cleared"
+        );
+        retry
+    })
+    .await;
+    assert_eq!(retry.bodies(), ["hello"]);
+    assert_eq!(
+        successor.seq().await,
+        promoted_before + 2,
+        "the retry landed exactly once on the Hub the verified head names"
+    );
+    assert_eq!(
+        hub.seq().await,
+        before + 2,
+        "the deposed Hub wrote nothing new"
+    );
+    drop(successor);
+    live_hub::drop_scratch_pool(&pool, &promoted_db).await;
 }
 
 /// A batch whose first write is refused still gets one answer per write frame,

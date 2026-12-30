@@ -221,6 +221,16 @@ pub enum TransportError {
 
 /// A connection to one Hub, as the sync engine needs it.
 pub trait HubTransport {
+    /// The origin (`https://host[:port]`) of the Hub this transport speaks
+    /// for, or `None` when it stands in for no Hub at all (a test double, or a
+    /// shell transport with no URL).
+    ///
+    /// The write fence checks the responder against the Active Hubs the newest
+    /// verified governance head names (`REQ-SYN-09`, RFC 003 §2.3.2): once a
+    /// client has verified a head, a verdict from an origin that head does
+    /// not name is refused, and `None` names no origin, so it never matches.
+    fn origin(&self) -> Option<String>;
+
     /// A principal's signed key log as the Hub serves it (RFC 008 §4.1.1
     /// `/v1/keylogs/{principal}/{head}`, or `Frame::KeyLogRequest` on a session).
     ///

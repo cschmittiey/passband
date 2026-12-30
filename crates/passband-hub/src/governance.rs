@@ -45,13 +45,12 @@ impl GovernanceHead {
     /// Compared after trimming a single trailing `/`, because operators write
     /// both `https://hub.example` and `https://hub.example/` and a failover is
     /// not an excuse to match on string luck. The comparison stays exact
-    /// otherwise: no scheme, case, port, or path normalization.
+    /// otherwise: no scheme, case, port, or path normalization. The client's
+    /// write-acknowledgement fence applies the same rule through
+    /// [`passband_proto::names_active_hub`].
     #[must_use]
     pub fn names(&self, hub_url: &str) -> bool {
-        let want = hub_url.strip_suffix('/').unwrap_or(hub_url);
-        self.active_hubs
-            .iter()
-            .any(|candidate| candidate.strip_suffix('/').unwrap_or(candidate) == want)
+        passband_proto::names_active_hub(&self.active_hubs, hub_url)
     }
 }
 

@@ -1197,12 +1197,12 @@ impl Core {
     /// An acknowledged draft is mirrored into the DAG cache and then dropped
     /// from the outbox, but only after the acknowledgement passes the governance
     /// fence: a verdict naming a different head than the newest one this client
-    /// verified, or from a Hub that head does not name as Active, is refused and
-    /// the draft stays queued (`REQ-SYN-09`, RFC 003 §1.3). A refused draft is
-    /// marked refused and kept. The first transport failure stops the pass with
-    /// [`CoreError::Transport`]; the failed row's attempt count goes up, and
-    /// everything acknowledged before it is already durable, so calling
-    /// `flush_outbox` again is always safe.
+    /// verified, or answered by an origin that head does not name as an Active
+    /// Hub, is refused and the draft stays queued (`REQ-SYN-09`, RFC 003
+    /// §1.3). A refused draft is marked refused and kept. The first transport
+    /// failure stops the pass with [`CoreError::Transport`]; the failed row's
+    /// attempt count goes up, and everything acknowledged before it is already
+    /// durable, so calling `flush_outbox` again is always safe.
     ///
     /// # Errors
     /// [`CoreError::Transport`] on a transport failure or an acknowledgement
@@ -1237,17 +1237,23 @@ impl Core {
                 }) if node_id == expected => {
                     // The fence runs before the mirror and the outbox row: a
                     // verdict that fails it must leave the draft queued for a
-                    // retry against the Hub the client has verified.
+                    // retry against the Hub the client has verified. Both
+                    // halves are checked: the head the verdict names must be
+                    // the newest one verified, and the origin this transport
+                    // dialed must be an Active Hub that head names.
                     let governance = self.cache.stored_governance(space)?;
-                    if !governance.accepts_ack(governance_head) {
+                    let responder = transport.origin();
+                    if !governance.accepts_ack(governance_head, responder.as_deref()) {
                         self.cache.record_attempt(space, author, nonce)?;
                         return Err(TransportError::Protocol(format!(
-                            "hub acknowledged {expected} with governance head {governance_head:?}, \
-                             not the verified head {}",
+                            "hub acknowledged {expected} with governance head {governance_head:?} \
+                             from {}, not the verified head {} naming {:?}",
+                            responder.as_deref().unwrap_or("an unnamed origin"),
                             governance
                                 .head_id()
                                 .map(|id| id.to_hex())
-                                .unwrap_or_else(|| "none".to_owned())
+                                .unwrap_or_else(|| "none".to_owned()),
+                            governance.active_hubs()
                         ))
                         .into());
                     }

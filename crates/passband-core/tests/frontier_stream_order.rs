@@ -121,6 +121,10 @@ impl StreamHub {
 }
 
 impl HubTransport for StreamHub {
+    fn origin(&self) -> Option<String> {
+        Some("https://hub.example".to_owned())
+    }
+
     fn plan_sync(
         &self,
         _space: SpaceId,

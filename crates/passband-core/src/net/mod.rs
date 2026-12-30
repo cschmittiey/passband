@@ -66,6 +66,7 @@ pub struct HubSession {
     requests: mpsc::UnboundedSender<Request>,
     changes: Arc<Changes>,
     signer: Arc<dyn NodeSigner>,
+    origin: String,
 }
 
 impl std::fmt::Debug for HubSession {
@@ -116,6 +117,7 @@ impl HubSession {
             requests,
             changes,
             signer,
+            origin: config.origin.clone(),
         })
     }
 
@@ -232,6 +234,10 @@ impl HubSession {
 }
 
 impl HubTransport for HubSession {
+    fn origin(&self) -> Option<String> {
+        Some(self.origin.clone())
+    }
+
     fn author_key_log(&self, principal: PrincipalId) -> Result<Option<PrincipalKeyLog>> {
         self.ask(|reply| Request::KeyLog { principal, reply })
     }

@@ -296,6 +296,11 @@ impl FakeHub {
 }
 
 impl HubTransport for FakeHub {
+    fn origin(&self) -> Option<String> {
+        // The fixture genesis every cache here verifies names this Active Hub.
+        Some("https://hub.example".to_owned())
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,
@@ -463,6 +468,10 @@ fn reply_without_bodies(missing_from_hub: Vec<NodeId>, current: StreamCursor) ->
 const CURSOR_BYTES: usize = 32 + 9 + 9 + 4;
 
 impl HubTransport for Throttled<'_> {
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,
@@ -832,6 +841,10 @@ struct FailOnFrontier<'a> {
 }
 
 impl HubTransport for FailOnFrontier<'_> {
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,
