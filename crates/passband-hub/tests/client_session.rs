@@ -642,3 +642,48 @@ async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
         "the retry landed exactly once: the Hub deduped the same bytes"
     );
 }
+
+/// A batch whose first write is refused still gets one answer per write frame,
+/// and the client reads all of them so the session stays in step.
+///
+/// The Hub pump dispatches every frame in a batch even when an earlier one was
+/// refused. A client that stopped reading at the first `Refusal` would leave
+/// the second answer queued and hand it to the next request.
+#[sqlx::test(migrations = false)]
+async fn a_refused_batch_reads_one_answer_per_write_frame(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit(&ana, &[Capability::Post]).await;
+    let mut a = hub.client(&ana);
+    let a = blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "hello");
+        // Two forged nodes in one batch: each fails signature verification and
+        // is refused, and the batch still owes the client two answers.
+        let post = a.core.cache().outbox().unwrap().remove(0);
+        let wire = post.wire.unwrap();
+        let mut forged = wire.clone();
+        forged.envelope.signature = passband_proto::Signature::Ed25519([0; 64]);
+        let answers = a
+            .session
+            .submit_frames(
+                a.space,
+                vec![
+                    passband_proto::Frame::Node(forged.clone()),
+                    passband_proto::Frame::Node(forged),
+                ],
+            )
+            .unwrap();
+        assert_eq!(answers.len(), 2, "one answer per write frame");
+        assert!(
+            answers.iter().all(|answer| answer.refusal.is_some()),
+            "both frames were refused"
+        );
+        // The next request sees its own answer, not a leftover refusal: sync
+        // asks SyncRequest and reads SyncReply.
+        assert_eq!(a.sync(), SyncPath::UpToDate);
+        a
+    })
+    .await;
+    let _ = a;
+}
