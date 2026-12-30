@@ -83,6 +83,9 @@ pub struct DecisionAck {
     pub modlog_seq: u64,
     /// The Space cursor after the write.
     pub cursor: crate::StreamCursor,
+    /// The governance head this Hub believed current when it wrote, so the
+    /// client can refuse an ack from a deposed Hub (RFC 003 §1.3, `REQ-SYN-09`).
+    pub governance_head: Option<NodeId>,
 }
 
 impl HubStore {
@@ -189,12 +192,14 @@ impl HubStore {
 
         let modlog_seq = write.modlog_row(commit.modlog).await?;
         let cursor = crate::StreamCursor::new(write.cursor.epoch, modlog_seq);
+        let governance_head = write.head();
         write.tx.commit().await?;
         Ok(DecisionAck {
             decision_seq: read_seq(decision_seq)?,
             naming_seq,
             modlog_seq,
             cursor,
+            governance_head,
         })
     }
 }

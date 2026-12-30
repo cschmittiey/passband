@@ -394,7 +394,7 @@ final class Hub: FfiTransport {
         // The Layer 2 request field must reach the transport (#92 item 1); the
         // smoke program asserts the topic it was handed is the one core named.
         lastTarget = targetTopic
-        return .accepted(nodeId: accept, seq: 1)
+        return .accepted(nodeId: accept, seq: 1, governanceHead: nil)
     }
 }
 

@@ -10,10 +10,12 @@
 //!
 //! # What counts as an acknowledgement
 //!
-//! v1 has no ack frame (#69). The Hub judges a session's frames in order and writes any
-//! refusal before it reads the next message, so every write is followed by a WebSocket
-//! Ping: a Pong with no refusal before it means the write is durable. If the connection
-//! fails first, the outcome is unknown and the call returns an error. The outbox then
+//! The Hub answers an accepted write with a `WriteVerdict` naming the governance
+//! head it believed current when it wrote (RFC 003 §2.3.2). The verdict is the
+//! acknowledgement, and the client checks it against the newest head it has
+//! verified before mirroring the node or clearing the outbox row (`REQ-SYN-09`).
+//! A refused write is answered by `Refusal` instead. If the connection fails
+//! first, the outcome is unknown and the call returns an error. The outbox then
 //! resubmits the same bytes, which the Hub stores once (`REQ-SYN-01`).
 //!
 //! # Live frames
@@ -118,14 +120,17 @@ impl HubSession {
     }
 
     /// Submits frames as one batch and waits until the Hub has judged all of them.
-    /// Returns the first refusal, or `None` when the Hub accepted everything.
+    /// Returns the Hub's answer: a refusal, or the verdict for the write in the
+    /// batch that it acknowledged (a batch of one write, as `submit` and
+    /// `submit_naming_op` send it). `None` when the Hub accepted the batch without
+    /// sending a verdict — only `HealPush`/`ImportSeed` uploads do that today.
     ///
     /// RFC 003 §2.2 keeps a `Record` out of a batch that holds other content, so submit
     /// one alone.
     ///
     /// # Errors
     /// [`TransportError`] when the verdict never arrived.
-    pub fn submit_frames(&self, space: SpaceId, frames: Vec<Frame>) -> Result<Option<RefusalCode>> {
+    pub fn submit_frames(&self, space: SpaceId, frames: Vec<Frame>) -> Result<Vec<WriteAnswer>> {
         self.ask(|reply| Request::Submit {
             space,
             frames,
@@ -136,13 +141,19 @@ impl HubSession {
     /// Submits one signed naming op (RFC 001 §3.6). An op that executes a proposal is
     /// held by the Hub until the decision that names it arrives.
     ///
-    /// The outcome's `node_id` is the proposal the op names, or zeros.
+    /// The outcome's `node_id` is the op's `op_id` (RFC 001 §3.6) and its
+    /// `governance_head` is the head the Hub named in its verdict.
     ///
     /// # Errors
     /// [`TransportError`] when the verdict never arrived.
     pub fn submit_naming_op(&self, op: &SignedNamingOp) -> Result<SubmitOutcome> {
-        let refusal = self.submit_frames(op.space_id, vec![Frame::NamingOp(op.clone())])?;
-        Ok(outcome(refusal, op.proposal_ref.unwrap_or(NodeId([0; 32]))))
+        let answers = self.submit_frames(op.space_id, vec![Frame::NamingOp(op.clone())])?;
+        outcome_for(
+            answers,
+            op.space_id,
+            passband_proto::WriteTag::NamingOp,
+            NodeId(*op.op_id),
+        )
     }
 
     /// Blocks until something may have changed on the Hub, or `timeout` passes. Returns
@@ -243,15 +254,14 @@ impl HubTransport for HubSession {
     }
 
     fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome> {
-        let refusal = self.submit_frames(post.node.envelope.space_id, self.frames_for(post)?)?;
-        Ok(outcome(refusal, node_id(&post.node.envelope)))
-    }
-}
-
-fn outcome(refusal: Option<RefusalCode>, node_id: NodeId) -> SubmitOutcome {
-    match refusal {
-        Some(code) => SubmitOutcome::Refused(code),
-        None => SubmitOutcome::Accepted { node_id, seq: None },
+        let space = post.node.envelope.space_id;
+        let answers = self.submit_frames(space, self.frames_for(post)?)?;
+        outcome_for(
+            answers,
+            space,
+            passband_proto::WriteTag::Node,
+            node_id(&post.node.envelope),
+        )
     }
 }
 
@@ -293,6 +303,103 @@ impl Changes {
     }
 }
 
+/// The answer to one write: the Hub's verdict, or the first refusal it sent
+/// before the verdict.
+pub struct WriteAnswer {
+    /// The refusal, when the Hub judged the write and refused it.
+    pub refusal: Option<RefusalCode>,
+    /// The verdict on an accepted write, when the Hub sent one.
+    pub verdict: Option<passband_proto::WriteVerdict>,
+}
+
+impl WriteAnswer {
+    /// The outcome this answer states for a write whose expected id is `expected`.
+    ///
+    /// A refusal is `Refused`. A verdict must name the write the caller sent and
+    /// carry a place for the Space it belongs to; anything else is a protocol
+    /// error, because an acknowledgement of some other write says nothing about
+    /// this one.
+    ///
+    /// # Errors
+    /// [`TransportError::Protocol`] when the Hub answered for a different write
+    /// or left the verdict out.
+    pub fn outcome(
+        self,
+        space: SpaceId,
+        tag: passband_proto::WriteTag,
+        expected: NodeId,
+    ) -> Result<SubmitOutcome> {
+        if let Some(code) = self.refusal {
+            return Ok(SubmitOutcome::Refused(code));
+        }
+        let Some(verdict) = self.verdict else {
+            return Err(protocol("the Hub did not judge a write"));
+        };
+        if verdict.tag != tag || verdict.target_id != expected {
+            return Err(protocol("the Hub acknowledged a different write"));
+        }
+        let Some(place) = verdict.at(space) else {
+            return Err(protocol("the Hub's verdict names another Space"));
+        };
+        Ok(SubmitOutcome::Accepted {
+            node_id: expected,
+            seq: place.seq,
+            governance_head: place.governance_head,
+        })
+    }
+}
+
+/// Picks the answer for one write out of a batch's answers.
+///
+/// Any refusal in the batch is the batch's answer (the Hub refuses a frame and
+/// stops). Otherwise the verdict must name the write the caller sent: a root
+/// Post also gets a verdict for its `CreateTopic`, and this picks the node's.
+///
+/// # Errors
+/// [`TransportError::Protocol`] when no verdict names that write.
+pub(super) fn outcome_for(
+    answers: Vec<WriteAnswer>,
+    space: SpaceId,
+    tag: passband_proto::WriteTag,
+    expected: NodeId,
+) -> Result<SubmitOutcome> {
+    for answer in &answers {
+        if let Some(code) = &answer.refusal {
+            return Ok(SubmitOutcome::Refused(code.clone()));
+        }
+    }
+    let Some(answer) = answers.into_iter().find(|answer| {
+        answer
+            .verdict
+            .as_ref()
+            .is_some_and(|verdict| verdict.tag == tag && verdict.target_id == expected)
+    }) else {
+        return Err(protocol("the Hub did not judge the write"));
+    };
+    answer.outcome(space, tag, expected)
+}
+
+/// Every write frame in one batch with the id its verdict will name.
+///
+/// A root Post travels as a `CreateTopic` naming op followed by the root node
+/// (RFC 001 §2.4), and the Hub answers each write frame it accepts with its own
+/// `WriteVerdict`, so a batch of two writes gets two answers. Uploads
+/// (`HealPush`, `ImportSeed`) get none.
+pub(super) fn write_targets(frames: &[Frame]) -> Vec<(passband_proto::WriteTag, NodeId)> {
+    frames
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Node(wire) => Some((passband_proto::WriteTag::Node, node_id(&wire.envelope))),
+            Frame::NamingOp(op) => Some((passband_proto::WriteTag::NamingOp, NodeId(*op.op_id))),
+            Frame::Record(record) => Some((
+                passband_proto::WriteTag::Record,
+                passband_proto::record_id(record),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// One call, on its way to the I/O thread.
 enum Request {
     Sync {
@@ -312,7 +419,7 @@ enum Request {
     Submit {
         space: SpaceId,
         frames: Vec<Frame>,
-        reply: SyncSender<Result<Option<RefusalCode>>>,
+        reply: SyncSender<Result<Vec<WriteAnswer>>>,
     },
     PublicNode {
         id: NodeId,

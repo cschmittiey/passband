@@ -77,6 +77,7 @@ impl FfiTransport for AcceptHub {
         Ok(FfiSubmitOutcome::Accepted {
             node_id: id,
             seq: Some(1),
+            governance_head: None,
         })
     }
 }

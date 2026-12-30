@@ -513,3 +513,132 @@ async fn a_session_cannot_catch_up_on_a_space_it_was_not_admitted_to(pool: PgPoo
     live.dispatch(&mut session, stale).await;
     assert!(session.awaiting_frontier(hub.space));
 }
+
+/// A deposed Hub's write acknowledgement must not clear a pending write (RFC 003
+/// §1.3, `REQ-SYN-09`, issue #244).
+///
+/// The client has verified a successor governance head (the stored chain names
+/// `https://hub2.example`). The Hub it is still connected to believes the
+/// genesis head — it has not seen the rotation, so it is deposed. Its
+/// `WriteVerdict` names that stale head, and Core must refuse it: the pending
+/// row stays queued and the node is not mirrored. A retry once the Hub reports
+/// the verified head then lands the same bytes exactly once.
+// r[verify req-syn-09]
+#[sqlx::test(migrations = false)]
+async fn a_deposed_hub_cannot_clear_a_pending_write(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit(&ana, &[Capability::Post]).await;
+
+    // A successor chain exists, but the Hub's head is still genesis: it has not
+    // observed the rotation, so it is deposed. The client syncs the chain and
+    // verifies the successor as the newest head.
+    let steward = Identity::new(1);
+    let genesis = common::seed::governance_seed(&steward);
+    let (successor, approval) = common::seed::governance_successor(&steward, &genesis);
+    let passband_proto::SignedRecord::GovernanceApproval { approval } = approval else {
+        panic!("expected a signed successor approval");
+    };
+    let successor_id = passband_proto::node_id(&successor.envelope);
+    let mut chain = hub.store.governance_chain(hub.space).await.unwrap();
+    chain.push(passband_hub::store::GovernanceChainNode {
+        wire: successor,
+        approvals: vec![approval],
+    });
+    hub.store
+        .store_governance_chain(hub.space, &chain)
+        .await
+        .unwrap();
+
+    let mut a = hub.client(&ana);
+    let mut a = blocking(move || {
+        a.sync();
+        a.sync();
+        a.open_topic(topic(1), "general", "hello");
+        a
+    })
+    .await;
+    assert_eq!(
+        a.core
+            .cache()
+            .stored_governance(hub.space)
+            .unwrap()
+            .head_id(),
+        Some(successor_id),
+        "the client verified the successor as the newest governance head"
+    );
+
+    let before = hub.seq().await;
+    let (mut a, error) = blocking(move || {
+        let error = a
+            .core
+            .flush_outbox(&a.session)
+            .expect_err("a deposed Hub's verdict is not an acknowledgement");
+        assert_eq!(
+            a.core.pending(a.space).unwrap().len(),
+            1,
+            "the pending row stays queued"
+        );
+        let timeline = a.core.timeline(a.space).unwrap();
+        assert_eq!(timeline.len(), 1, "still just the pending draft");
+        assert!(
+            matches!(
+                timeline[0].status,
+                passband_core::EntryStatus::Pending { .. }
+            ),
+            "not confirmed: {:?}",
+            timeline[0].status
+        );
+        assert!(
+            a.core
+                .cache()
+                .space_state(a.space)
+                .unwrap()
+                .nodes
+                .is_empty(),
+            "no confirmed node was mirrored from the refused acknowledgement"
+        );
+        assert_eq!(
+            a.core.cache().stored_governance(a.space).unwrap().head_id(),
+            Some(successor_id),
+            "the verified head is unchanged"
+        );
+        (a, error)
+    })
+    .await;
+    assert!(
+        error.to_string().contains("governance head"),
+        "the refusal names the fence: {error}"
+    );
+    assert_eq!(
+        hub.seq().await,
+        before + 2,
+        "the Hub that had not seen the rotation still stored the root pair"
+    );
+
+    // Now this Hub observes the rotation and reports the verified head. The
+    // client retries the identical pending bytes: the Hub dedupes them by
+    // `(space, author, client_nonce)` and acks the same position, the fence
+    // passes, and the outbox clears once.
+    hub.store
+        .set_governance_head(hub.space, successor_id)
+        .await
+        .unwrap();
+    let a = blocking(move || {
+        let report = a
+            .core
+            .flush_outbox(&a.session)
+            .expect("the verified head accepts");
+        assert_eq!(report.refused, vec![]);
+        assert_eq!(report.acked.len(), 1);
+        assert_eq!(a.core.pending(a.space).unwrap().len(), 0, "outbox cleared");
+        a
+    })
+    .await;
+    assert_eq!(a.bodies(), ["hello"]);
+    assert_eq!(
+        hub.seq().await,
+        before + 2,
+        "the retry landed exactly once: the Hub deduped the same bytes"
+    );
+}

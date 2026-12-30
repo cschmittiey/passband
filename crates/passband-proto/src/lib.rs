@@ -17,7 +17,8 @@ pub use codec::{
 pub use frames::{
     DeviceCert, Frame, FrontierReply, FrontierRequest, GovernanceLink, HealPush, Hello, HelloAck,
     ImportSeed, KeyLogReply, KeyLogRequest, RefusalCode, ResyncRequired, SyncPlan, SyncReply,
-    SyncRequest, debug_frame, frame_decode, frame_encode,
+    SyncRequest, WriteTag, WriteVerdict, WrittenSpace, debug_frame, frame_decode, frame_encode,
+    record_id,
 };
 pub use identity::{
     AGENT_METADATA_DOMAIN, AgentBadge, AgentMetadata, GovernanceApproval, HandleClaim, KeyLogEntry,

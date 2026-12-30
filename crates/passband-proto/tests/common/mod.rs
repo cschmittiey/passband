@@ -553,5 +553,44 @@ pub fn frames() -> Vec<(&'static str, Frame)> {
                 log: None,
             }),
         ),
+        (
+            "frame-write-verdict",
+            Frame::WriteVerdict(WriteVerdict::one(
+                WriteTag::Node,
+                node_id(4),
+                space(),
+                Some(7),
+                Some(node_id(5)),
+            )),
+        ),
+        (
+            "frame-write-verdict-hold",
+            Frame::WriteVerdict(WriteVerdict::one(
+                WriteTag::NamingOp,
+                node_id(6),
+                space(),
+                None,
+                None,
+            )),
+        ),
+        (
+            "frame-write-verdict-record",
+            Frame::WriteVerdict(WriteVerdict {
+                tag: WriteTag::Record,
+                target_id: node_id(7),
+                spaces: vec![
+                    WrittenSpace {
+                        space_id: space(),
+                        seq: Some(9),
+                        governance_head: Some(node_id(5)),
+                    },
+                    WrittenSpace {
+                        space_id: SpaceId([0x22; 32]),
+                        seq: Some(11),
+                        governance_head: None,
+                    },
+                ],
+            }),
+        ),
     ]
 }

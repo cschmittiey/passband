@@ -495,6 +495,10 @@ pub enum FfiSubmitOutcome {
         node_id: Vec<u8>,
         /// Stream sequence, when known.
         seq: Option<u64>,
+        /// 32-byte `NodeId` of the governance head the Hub believed current when
+        /// it wrote, when known (RFC 003 §2.3.2, `REQ-SYN-09`). `None` when the
+        /// Hub holds no head for the Space, so the client cannot fence on it.
+        governance_head: Option<Vec<u8>>,
     },
     /// Refused; `refusal` is the canonical CBOR `RefusalCode`.
     Refused {
@@ -760,9 +764,18 @@ impl HubTransport for TransportAdapter<'_> {
         let batch = wire::encode_batch(&[Frame::Node(post.node.clone())]);
         let target = post.target.clone().map(FfiPostTarget::from);
         match self.0.submit(batch, target).map_err(unavailable)? {
-            FfiSubmitOutcome::Accepted { node_id, seq } => Ok(SubmitOutcome::Accepted {
+            FfiSubmitOutcome::Accepted {
+                node_id,
+                seq,
+                governance_head,
+            } => Ok(SubmitOutcome::Accepted {
                 node_id: node_of(&node_id).map_err(malformed)?,
                 seq,
+                governance_head: governance_head
+                    .as_deref()
+                    .map(node_of)
+                    .transpose()
+                    .map_err(malformed)?,
             }),
             FfiSubmitOutcome::Refused { refusal } => Ok(SubmitOutcome::Refused(
                 canonical_decode::<RefusalCode>(&refusal).map_err(malformed)?,

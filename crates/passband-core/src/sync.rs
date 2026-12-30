@@ -226,7 +226,8 @@ pub(crate) fn apply_prefetched(
             | Frame::FrontierRequest(_)
             | Frame::FrontierReply(_)
             | Frame::KeyLogRequest(_)
-            | Frame::KeyLogReply(_) => {
+            | Frame::KeyLogReply(_)
+            | Frame::WriteVerdict(_) => {
                 return Err(CoreError::Corrupt(format!(
                     "frame {frame:?} is not part of a client download stream"
                 )));

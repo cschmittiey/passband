@@ -49,7 +49,7 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 4. **Optimistic client writes:** Client commits outbound messages immediately into local SQLite (`pending_outbox`) with a 16-byte `client_nonce`, renders them immediately in the UI, and retries idempotently on reconnect. Hub deduplicates by `(space_id, author, client_nonce)`.
    - A retry with the same key but a different `NodeId` is refused with `NonceReuse { existing: NodeId }`. It is never acknowledged with the old `NodeId`, which would silently drop the new message (`REQ-SYN-07`).
    - In E2EE spaces the Hub cannot see `author` or `client_nonce`, so the envelope carries its own idempotency nonce, scoped to the submitting device.
-   - **v1 has no write-acknowledgement frame** (#69). Until it does, a WebSocket client learns the verdict by order: it sends its write, then a WebSocket Ping. A Hub MUST finish judging every message, and write any `Refusal` for it, before it reads the next one. So the Pong, with no `Refusal` before it, means the write is durable. If the connection ends first, the outcome is unknown and the client resubmits the same bytes. This acknowledgement carries no `seq` and no governance head, so a client that relies on it cannot apply the fencing check of §1 (`REQ-SYN-09`) to an individual write.
+   - **Every accepted write is answered with a `WriteVerdict`** (§2.3.2). The Hub judges frames in arrival order and, for each write frame it accepts, writes one `WriteVerdict` naming the governance head it believed current when it wrote. A refused write is answered by `Refusal` instead. The verdict is the acknowledgement: a client MUST NOT treat a write as durable, mirror it, or clear its outbox row until it has read the verdict and checked it against the newest governance head it has verified (`REQ-SYN-09`). Since v1 answers with an explicit frame, a client needs no WebSocket Ping and no ordering inference; an upload (`HealPush`, `ImportSeed`) receives no verdict. `WriteVerdict` carries the stream position the write holds where one exists (§2.3.2).
 
 #### 2.3.1 Catching Up on a Live Session
 
@@ -63,6 +63,7 @@ Inspired by Telegram's `pts` and `mux`'s `epoch`/`seq`:
 | 31 | `FrontierReply` | `space_id`, `current`, `seqs: Vec<u64>`, `missing_from_hub: Vec<NodeId>`, `governance: Vec<GovernanceLink>`, `merge_anchors: Vec<(NodeId, NodeId)>` |
 | 32 | `KeyLogRequest` | `principal` |
 | 33 | `KeyLogReply` | `principal`, `log: Option<PrincipalKeyLog>` |
+| 34 | `WriteVerdict` | `tag`, `target_id`, `spaces: Vec<WrittenSpace>` |
 
 Tags 11–27 stay reserved for RFC 002 §3.4.3. `plan` is `UpToDate = 0`, `Deltas = 1` or `FrontierDiff = 2`. A `GovernanceLink` is one governance node and the detached approvals for it; the chain runs from the genesis to the head.
 
@@ -73,6 +74,13 @@ Tags 11–27 stay reserved for RFC 002 §3.4.3. `plan` is `UpToDate = 0`, `Delta
 - **Live frames carry no position.** A client MUST NOT apply a live frame at a position it guessed. It can treat one as a signal and send a `SyncRequest`.
 - **Refusals.** A request for a Space the session was not admitted to is refused with `PermissionDenied { Invite }`, whether or not the Space exists. An E2EE Space never uses these frames (RFC 002 §3.4).
 - **Trust.** Nothing here is trusted because the Hub sent it. A client replays each key log to its `PrincipalId`, verifies the governance chain from the genesis, and checks every frame as it would a live one.
+
+#### 2.3.2 Write Verdicts and Fencing
+
+A Hub answers each accepted write frame with one `WriteVerdict`, written whole before it reads the next message. `tag` is `Node = 0`, `NamingOp = 1` or `Record = 2`. `target_id` is the `NodeId` the Hub stored, the `op_id` of the naming op it applied, or the `record_id` of the record it stored (BLAKE3 over its canonical CBOR). Each `WrittenSpace` names the Space the write landed in, the stream position it holds there (absent when the Hub took a naming op into hold for a decision), and the governance head the Hub believed current when it wrote. A `Record` is one write across every Space it touches, so it has one `WrittenSpace` per Space, in ascending `SpaceId` order. `governance_head` is `None` before any head is recorded.
+
+- **Fencing (`REQ-SYN-09`).** A client that has verified a governance head MUST refuse a verdict whose `governance_head` is not that head, and MUST leave the draft queued rather than mirror it or clear the outbox row. After a failover the client holds the successor head; a deposed Hub reports the stale head that named it, so the two cannot match. A retry against the Hub the verified head names then lands the same bytes, which the Hub dedupes by `(space, author, client_nonce)`.
+- **A verdict always names the write it acknowledges.** A client that submitted a node and receives a verdict for a different `tag`/`target_id`, or with no `WrittenSpace` for the Space it wrote to, treats the answer as a protocol error, never as an acknowledgement.
 
 ## 3. PostgreSQL Storage Schema (CNPG-Ready)
 

@@ -454,8 +454,8 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     let wire = signed_message(SPACE, 1, vec![root], "hello from a live session");
     let reaction = hub.dispatch(&mut member, Frame::Node(wire.clone())).await;
     assert!(
-        reaction.frames.is_empty(),
-        "a write is acknowledged by the stream, not by an extra frame"
+        reaction.accepted_verdict().is_some() && reaction.close.is_none(),
+        "a write is answered by its verdict, which names the governance head: {reaction:?}"
     );
 
     let (member_cursor, member_frame) = next_durable(&mut member_stream).await;
@@ -478,7 +478,7 @@ async fn a_guest_and_a_member_both_receive_the_posted_frame_with_its_cursor(pool
     // The next write is published at the next cursor, not re-sent at the first.
     let second = signed_message(SPACE, 2, vec![node_id(&wire.envelope)], "second");
     let reaction = hub.dispatch(&mut member, Frame::Node(second.clone())).await;
-    assert!(reaction.frames.is_empty());
+    assert!(reaction.accepted_verdict().is_some(), "{reaction:?}");
     let (cursor, frame) = next_durable(&mut guest).await;
     assert_eq!(cursor.seq, 5, "the reply after this one");
     match frame {
@@ -527,8 +527,8 @@ async fn frames_are_published_in_commit_order_not_call_order(pool: PgPool) {
     let third = signed_message(SPACE, 13, vec![root], "third");
     let reaction = hub.dispatch(&mut writer, Frame::Node(third.clone())).await;
     assert!(
-        reaction.frames.is_empty(),
-        "a live reply is acked by the stream: {reaction:?}"
+        reaction.accepted_verdict().is_some(),
+        "a live reply is answered by its verdict: {reaction:?}"
     );
 
     // The reader was created when the member's session subscribed (before the
@@ -797,8 +797,8 @@ async fn a_live_post_lands_in_its_topic_and_a_reply_extends_it(pool: PgPool) {
     let reply_id = node_id(&reply.envelope);
     let reaction = hub.dispatch(&mut session, Frame::Node(reply.clone())).await;
     assert!(
-        reaction.frames.is_empty(),
-        "a write is acked by the stream, not by an extra frame: {reaction:?}"
+        reaction.accepted_verdict().is_some(),
+        "a write is answered by its verdict: {reaction:?}"
     );
 
     // The topic's leaves now contain the reply, which only happens if Layer 2

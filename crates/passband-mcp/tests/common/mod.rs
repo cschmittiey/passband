@@ -355,6 +355,7 @@ impl HubTransport for StubHub {
         Ok(SubmitOutcome::Accepted {
             node_id: node_id(&post.node.envelope),
             seq: None,
+            governance_head: Some(NodeId(SPACE.0)),
         })
     }
 }
@@ -371,6 +372,7 @@ impl GovernanceTransport for StubHub {
         Ok(SubmitOutcome::Accepted {
             node_id: NodeId(*op.op_id),
             seq: None,
+            governance_head: Some(NodeId(SPACE.0)),
         })
     }
 }

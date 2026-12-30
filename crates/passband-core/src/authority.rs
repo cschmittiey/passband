@@ -124,6 +124,35 @@ impl GovernanceState {
         self.chain.last().map(|entry| node_id(&entry.wire.envelope))
     }
 
+    /// The Active Hub URLs the verified head names (RFC 001 §4, `active_hubs`).
+    ///
+    /// Empty when no verified chain is held, or when the head's payload no
+    /// longer decodes (a header-only node names nobody).
+    #[must_use]
+    pub fn active_hubs(&self) -> Vec<String> {
+        self.chain
+            .last()
+            .and_then(|entry| governance_payload(&entry.wire).ok())
+            .map(|payload| payload.active_hubs)
+            .unwrap_or_default()
+    }
+
+    /// Whether a write acknowledgement naming `ack_head` may be accepted
+    /// (RFC 003 §1.3, `REQ-SYN-09`).
+    ///
+    /// The requirement is about the head the client has *verified*: after a
+    /// failover the client holds the successor head, a deposed Hub reports the
+    /// stale head that named it, and the two cannot match. So an ack is accepted
+    /// only when it names the newest head this client holds. With no verified
+    /// head there is nothing to fence against.
+    #[must_use]
+    pub fn accepts_ack(&self, ack_head: Option<NodeId>) -> bool {
+        match self.head_id() {
+            Some(head) => ack_head == Some(head),
+            None => true,
+        }
+    }
+
     /// The head's stewards, empty when no verified chain is held.
     #[must_use]
     pub fn governors(&self) -> BTreeSet<PrincipalId> {

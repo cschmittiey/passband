@@ -162,10 +162,23 @@ impl Founder {
             roots: ca.map(|path| read(Path::new(path))).transpose()?,
         })?;
         let refused = |code: RefusalCode| format!("the Hub refused this: {}", code.code());
-        if let Some(grant) = grant
-            && let Some(code) = hub.submit_frames(self.space, vec![Frame::Record(grant)])?
-        {
-            return Err(refused(code).into());
+        if let Some(grant) = grant {
+            let id = passband_proto::record_id(&grant);
+            let answers = hub.submit_frames(self.space, vec![Frame::Record(grant)])?;
+            for answer in &answers {
+                if let Some(code) = &answer.refusal {
+                    return Err(refused(code.clone()).into());
+                }
+            }
+            let id_hex = id.to_hex();
+            if !answers.iter().any(|answer| {
+                answer
+                    .verdict
+                    .as_ref()
+                    .is_some_and(|v| v.tag == passband_proto::WriteTag::Record && v.target_id == id)
+            }) {
+                return Err(format!("the Hub did not judge the grant {id_hex}").into());
+            }
         }
         if let SubmitOutcome::Refused(code) = hub.submit(post)? {
             return Err(refused(code).into());

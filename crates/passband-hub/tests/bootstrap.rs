@@ -132,7 +132,11 @@ async fn registration_and_revocation_take_effect_on_a_running_hub(pool: PgPool) 
         Frame::NamingOp(open),
         Frame::Node(root),
     ] {
-        assert_eq!(hub.dispatch(&mut session, frame).await, Reaction::default());
+        let reaction = hub.dispatch(&mut session, frame).await;
+        assert!(
+            reaction.accepted_verdict().is_some(),
+            "each accepted write answers with its verdict: {reaction:?}"
+        );
     }
     assert_eq!(store.space_cursor(space).await.unwrap().seq, 3);
 

@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
-use super::{Result, protocol, unavailable};
+use super::{Result, WriteAnswer, protocol, unavailable};
 use crate::authority::GovernanceChainEntry;
 use crate::engine::NodeSigner;
 use crate::transport::{FrontierFrame, FrontierReply, SyncReply};
@@ -161,7 +161,6 @@ impl Dialer {
             socket,
             spaces: spaces.clone(),
             unread: VecDeque::new(),
-            pings: 0,
             pushed: false,
             stale: false,
         };
@@ -183,8 +182,8 @@ impl Dialer {
         })])
         .await?;
         match hub.next().await? {
-            Some(Frame::HelloAck(_)) => Ok(Ok(hub)),
-            Some(Frame::Refusal(code)) => Ok(Err(code)),
+            Frame::HelloAck(_) => Ok(Ok(hub)),
+            Frame::Refusal(code) => Ok(Err(code)),
             _ => Err(protocol("the Hub did not answer Hello")),
         }
     }
@@ -255,9 +254,8 @@ async fn read_nonce(tls: &mut Tls) -> Result<[u8; 32]> {
 pub(super) struct Connection {
     socket: WebSocketStream<Tls>,
     spaces: BTreeSet<SpaceId>,
-    /// Frames not handled yet, in order. `None` marks the Pong for our last Ping.
-    unread: VecDeque<Option<Frame>>,
-    pings: u64,
+    /// Frames not handled yet, in order.
+    unread: VecDeque<Frame>,
     /// Live frames arrived while an answer was awaited.
     pushed: bool,
     /// The Hub has stopped pushing to this session (RFC 003 §2.3 step 3).
@@ -288,20 +286,17 @@ impl Connection {
             .map_err(unavailable)
     }
 
-    /// The next frame, or `None` for the Pong. Safe to cancel: a message is either still in the socket or
+    /// The next frame. Safe to cancel: a message is either still in the socket or
     /// already in `unread`.
-    async fn next(&mut self) -> Result<Option<Frame>> {
+    async fn next(&mut self) -> Result<Frame> {
         loop {
-            if let Some(event) = self.unread.pop_front() {
-                return Ok(event);
+            if let Some(frame) = self.unread.pop_front() {
+                return Ok(frame);
             }
             match self.socket.next().await {
                 Some(Ok(Message::Binary(batch))) => {
                     let frames = decode_batch(&batch).map_err(protocol)?;
-                    self.unread.extend(frames.into_iter().map(Some));
-                },
-                Some(Ok(Message::Pong(payload))) if payload[..] == self.pings.to_be_bytes() => {
-                    self.unread.push_back(None);
+                    self.unread.extend(frames);
                 },
                 Some(Ok(Message::Close(_))) | None => {
                     return Err(unavailable("the Hub closed the session"));
@@ -315,9 +310,9 @@ impl Connection {
     /// Waits for a live frame with no request outstanding.
     pub(super) async fn pushed(&mut self) -> Result<()> {
         match self.next().await? {
-            Some(Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)) => Ok(()),
+            Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_) => Ok(()),
             // The Hub has dropped this subscription. Reconnecting makes a new one.
-            Some(Frame::ResyncRequired(_)) => Err(unavailable("the Hub asked for a resync")),
+            Frame::ResyncRequired(_) => Err(unavailable("the Hub asked for a resync")),
             _ => Err(protocol("the Hub sent an answer nobody asked for")),
         }
     }
@@ -328,15 +323,14 @@ impl Connection {
             self.send(&[request]).await?;
             loop {
                 match self.next().await? {
-                    Some(Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)) => {
+                    Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_) => {
                         self.pushed = true;
                     },
-                    Some(Frame::ResyncRequired(_)) => self.stale = true,
-                    Some(Frame::Refusal(code)) => {
+                    Frame::ResyncRequired(_) => self.stale = true,
+                    Frame::Refusal(code) => {
                         return Err(unavailable(format!("the Hub refused: {}", code.code())));
                     },
-                    Some(frame) => return Ok(frame),
-                    None => return Err(protocol("the Hub answered a ping twice")),
+                    frame => return Ok(frame),
                 }
             }
         })
@@ -347,7 +341,7 @@ impl Connection {
     /// anything else in it is a protocol error.
     async fn streamed(&mut self) -> Result<Frame> {
         match in_time(self.next()).await? {
-            Some(frame @ (Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_))) => Ok(frame),
+            frame @ (Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)) => Ok(frame),
             _ => Err(protocol("the Hub cut an answer short")),
         }
     }
@@ -437,30 +431,47 @@ impl Connection {
         }
     }
 
-    /// Submits `frames` and waits for the verdict on all of them.
-    pub(super) async fn submit(&mut self, frames: &[Frame]) -> Result<Option<RefusalCode>> {
+    /// Submits `frames` and reads the Hub's answer for each write frame in them.
+    ///
+    /// The Hub judges a session's frames in order and answers each accepted
+    /// write with a `WriteVerdict` (RFC 003 §2.3.2), so a batch with N write
+    /// frames gets N answers back in the same order. A refusal stops the batch:
+    /// the Hub refuses the whole frame and the caller has nothing more to hear.
+    /// The Hub finishes judging every message before it reads the next one, so
+    /// the answers arrive in order and nothing else can come before them but a
+    /// live push.
+    pub(super) async fn submit(&mut self, frames: &[Frame]) -> Result<Vec<WriteAnswer>> {
+        let targets = super::write_targets(frames);
         in_time(async {
             self.send(frames).await?;
-            self.pings += 1;
-            let ping = self.pings.to_be_bytes().to_vec();
-            self.socket
-                .send(Message::Ping(ping.into()))
-                .await
-                .map_err(unavailable)?;
-            let mut refusal = None;
-            loop {
-                match self.next().await? {
-                    None => return Ok(refusal),
-                    Some(Frame::Refusal(code)) => {
-                        refusal.get_or_insert(code);
-                    },
-                    Some(Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)) => {
-                        self.pushed = true;
-                    },
-                    Some(Frame::ResyncRequired(_)) => self.stale = true,
-                    _ => return Err(protocol("the Hub did not judge a write")),
+            let mut answers = Vec::with_capacity(targets.len());
+            for _ in 0..targets.len() {
+                let mut refusal = None;
+                let mut verdict = None;
+                'wait: loop {
+                    match self.next().await? {
+                        Frame::Refusal(code) => {
+                            refusal.get_or_insert(code);
+                            break 'wait;
+                        },
+                        Frame::WriteVerdict(answer) => {
+                            verdict = Some(answer);
+                            break 'wait;
+                        },
+                        Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_) => {
+                            self.pushed = true;
+                        },
+                        Frame::ResyncRequired(_) => self.stale = true,
+                        _ => {},
+                    }
+                }
+                let refused = refusal.is_some();
+                answers.push(WriteAnswer { refusal, verdict });
+                if refused {
+                    break;
                 }
             }
+            Ok(answers)
         })
         .await
     }

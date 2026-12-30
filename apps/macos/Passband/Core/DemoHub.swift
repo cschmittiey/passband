@@ -68,7 +68,9 @@ final class DemoHub: FfiTransport, @unchecked Sendable {
             let id = expected.removeFirst()
             sequence += 1
             acceptedCount += 1
-            return .accepted(nodeId: id, seq: sequence)
+            // No governance head: this demo hub holds no verified chain, so the
+            // client has nothing to fence the acknowledgement against.
+            return .accepted(nodeId: id, seq: sequence, governanceHead: nil)
         }
     }
 }

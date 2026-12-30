@@ -174,6 +174,10 @@ pub enum SubmitOutcome {
         node_id: NodeId,
         /// Stream sequence, when the transport learned it.
         seq: Option<u64>,
+        /// The governance head the Hub believed current when it wrote, from its
+        /// `WriteVerdict` (RFC 003 §2.3.2, `REQ-SYN-09`). `None` when the Hub
+        /// holds no head for the Space, or when a transport cannot report one.
+        governance_head: Option<NodeId>,
     },
     /// The Hub refused the node. Retrying the same bytes cannot succeed.
     Refused(RefusalCode),
