@@ -433,10 +433,14 @@ impl Connection {
 
     /// Submits `frames` and reads the Hub's answer for each write frame in them.
     ///
-    /// The Hub judges a session's frames in order and answers each accepted
-    /// write with a `WriteVerdict` (RFC 003 §2.3.2), so a batch with N write
-    /// frames gets N answers back in the same order. A refusal stops the batch:
-    /// the Hub refuses the whole frame and the caller has nothing more to hear.
+    /// The Hub judges a session's frames in order and answers each of them: an
+    /// accepted write with a `WriteVerdict` (RFC 003 §2.3.2), a refused one
+    /// with a `Refusal`. A batch that holds several write frames — a root Post
+    /// as its `CreateTopic` plus the node — therefore gets one answer per write
+    /// frame, in the same order, even when an earlier one was refused. Reading
+    /// all of them is what keeps the session in step: a short read would leave
+    /// the next answer queued for some later request.
+    ///
     /// The Hub finishes judging every message before it reads the next one, so
     /// the answers arrive in order and nothing else can come before them but a
     /// live push.
@@ -465,11 +469,7 @@ impl Connection {
                         _ => {},
                     }
                 }
-                let refused = refusal.is_some();
                 answers.push(WriteAnswer { refusal, verdict });
-                if refused {
-                    break;
-                }
             }
             Ok(answers)
         })
