@@ -167,16 +167,42 @@ pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Ve
     )
 }
 
+/// Content identity of one streamed frame (`#227` finding 4: frame identity
+/// uniqueness at distinct positions). A node is its `node_id`, an op its
+/// `op_id`, a record its `record_id`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum StreamKey {
+    Node(passband_proto::NodeId),
+    Op(Vec<u8>),
+    Record(passband_proto::NodeId),
+}
+
+fn stream_key(entry: &FrontierFrame) -> Result<StreamKey, TransportError> {
+    match &entry.frame {
+        Frame::Node(wire) => Ok(StreamKey::Node(passband_proto::node_id(&wire.envelope))),
+        Frame::NamingOp(op) => Ok(StreamKey::Op(op.op_id.as_slice().to_vec())),
+        Frame::Record(record) => Ok(StreamKey::Record(passband_proto::record_id(record))),
+        _ => Err(TransportError::Protocol(
+            "frontier stream carries a control frame".to_owned(),
+        )),
+    }
+}
+
+fn sorted_keys(mut keys: Vec<StreamKey>) -> Vec<StreamKey> {
+    keys.sort_unstable();
+    keys
+}
+
 /// Rejects a frontier reply whose positional stream disagrees with its own
 /// lists (#227 finding 4).
 ///
 /// A reply that carries positions must agree with `missing_from_client`,
 /// `naming_ops` and `records`, or the client cannot tell a complete stream
-/// from a truncated one. A stream that omits a frame one of those lists
-/// carries, repeats a position, or carries a control frame is a protocol
-/// violation, not a short batch: accepting it would let the frontier loop
-/// insert a prefix and then end on `progress == 0`, persisting the Hub cursor
-/// over missing history.
+/// from a truncated one. A stream whose positions are not strictly increasing,
+/// that omits a frame one of those lists carries, repeats a position or frame
+/// identity, or carries a control frame is a protocol violation, not a short
+/// batch: accepting it would let the frontier loop insert a prefix and then end
+/// on `progress == 0`, persisting the Hub cursor over missing history.
 ///
 /// # Errors
 /// [`TransportError::Protocol`] naming the mismatch.
@@ -184,55 +210,80 @@ pub fn validate_frontier_stream(reply: &FrontierReply) -> Result<(), TransportEr
     if reply.stream.is_empty() {
         return Ok(());
     }
-    let mut seqs: Vec<u64> = reply.stream.iter().map(|entry| entry.seq).collect();
-    let before = seqs.len();
-    seqs.sort_unstable();
-    seqs.dedup();
-    if seqs.len() != before {
+    // Positions must arrive strictly increasing, in stream order. Sorting a
+    // reversed or shuffled reply into shape would hide a non-monotonic peer:
+    // the interleaving is the whole point of a positional stream, so an
+    // out-of-order position list is a protocol violation, not a short batch.
+    if reply
+        .stream
+        .windows(2)
+        .any(|pair| pair[0].seq >= pair[1].seq)
+    {
         return Err(TransportError::Protocol(
-            "frontier stream repeats a position".to_owned(),
+            "frontier stream positions are not strictly increasing".to_owned(),
+        ));
+    }
+    // Every frame must be a distinct signed object: repeating a frame identity
+    // at a fresh position is a duplicate delivery, not new history.
+    let stream_keys: Vec<StreamKey> = reply
+        .stream
+        .iter()
+        .map(stream_key)
+        .collect::<Result<_, _>>()?;
+    let deduped = sorted_keys(stream_keys.clone());
+    let mut unique = deduped.clone();
+    unique.dedup();
+    if unique.len() != deduped.len() {
+        return Err(TransportError::Protocol(
+            "frontier stream repeats a frame".to_owned(),
         ));
     }
     // The lists are the reply's own claim about what it is sending; each must
-    // be exactly the stream's projection, not a superset or subset of it.
-    let mut stream_nodes: Vec<&WireNode> = Vec::new();
-    let mut stream_ops: Vec<&SignedNamingOp> = Vec::new();
-    let mut stream_records: Vec<&SignedRecord> = Vec::new();
-    for entry in &reply.stream {
-        match &entry.frame {
-            Frame::Node(wire) => stream_nodes.push(wire),
-            Frame::NamingOp(op) => stream_ops.push(op),
-            Frame::Record(record) => stream_records.push(record),
-            _ => {
-                return Err(TransportError::Protocol(
-                    "frontier stream carries a control frame".to_owned(),
-                ));
-            },
-        }
-    }
-    let same_nodes = stream_nodes.len() == reply.missing_from_client.len()
-        && reply
-            .missing_from_client
-            .iter()
-            .all(|wire| stream_nodes.contains(&wire));
-    let same_ops = stream_ops.len() == reply.naming_ops.len()
-        && reply.naming_ops.iter().all(|op| stream_ops.contains(&op));
-    let same_records = stream_records.len() == reply.records.len()
-        && reply
-            .records
-            .iter()
-            .all(|rec| stream_records.contains(&rec));
-    if !same_nodes {
+    // be exactly the stream's multiset of frames for that list, not a
+    // superset, subset or duplicate-bearing variant of it.
+    let mut want_nodes: Vec<StreamKey> = reply
+        .missing_from_client
+        .iter()
+        .map(|wire| StreamKey::Node(passband_proto::node_id(&wire.envelope)))
+        .collect();
+    want_nodes.sort_unstable();
+    let got_nodes: Vec<StreamKey> = deduped
+        .iter()
+        .filter(|key| matches!(key, StreamKey::Node(_)))
+        .cloned()
+        .collect();
+    if got_nodes != want_nodes {
         return Err(TransportError::Protocol(
             "frontier stream does not match missing_from_client".to_owned(),
         ));
     }
-    if !same_ops {
+    let mut want_ops: Vec<StreamKey> = reply
+        .naming_ops
+        .iter()
+        .map(|op| StreamKey::Op(op.op_id.as_slice().to_vec()))
+        .collect();
+    want_ops.sort_unstable();
+    let got_ops: Vec<StreamKey> = deduped
+        .iter()
+        .filter(|key| matches!(key, StreamKey::Op(_)))
+        .cloned()
+        .collect();
+    if got_ops != want_ops {
         return Err(TransportError::Protocol(
             "frontier stream does not match naming_ops".to_owned(),
         ));
     }
-    if !same_records {
+    let mut want_records: Vec<StreamKey> = reply
+        .records
+        .iter()
+        .map(|record| StreamKey::Record(passband_proto::record_id(record)))
+        .collect();
+    want_records.sort_unstable();
+    let got_records: Vec<StreamKey> = deduped
+        .into_iter()
+        .filter(|key| matches!(key, StreamKey::Record(_)))
+        .collect();
+    if got_records != want_records {
         return Err(TransportError::Protocol(
             "frontier stream does not match records".to_owned(),
         ));

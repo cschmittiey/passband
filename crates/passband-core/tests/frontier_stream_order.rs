@@ -857,3 +857,170 @@ fn a_frontier_stream_missing_a_listed_naming_op_is_a_protocol_error() {
     );
     assert_eq!(client.cache().cursor(SPACE).expect("cursor read"), None);
 }
+
+// r[verify req-dag-13]
+#[test]
+fn a_frontier_stream_with_non_monotonic_positions_is_a_protocol_error() {
+    // #227 finding 4, review round 1: sorting a copy of the stream before
+    // validating accepted a reversed reply as a successful `SpaceSync` and
+    // persisted the Hub cursor. Positions must arrive strictly increasing, in
+    // stream order; a non-monotonic reply is a protocol error before any sort.
+    struct ReversingHub(StreamHub);
+    impl HubTransport for ReversingHub {
+        fn origin(&self) -> Option<String> {
+            self.0.origin()
+        }
+        fn plan_sync(
+            &self,
+            space: SpaceId,
+            cursor: Option<StreamCursor>,
+        ) -> Result<SyncReply, TransportError> {
+            self.0.plan_sync(space, cursor)
+        }
+        fn frontier(
+            &self,
+            space: SpaceId,
+            request: &FrontierRequest,
+        ) -> Result<FrontierReply, TransportError> {
+            let mut reply = self.0.frontier(space, request)?;
+            reply.stream.reverse();
+            assert!(reply.stream.len() >= 2, "need at least two positions");
+            Ok(reply)
+        }
+        fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+            self.0.submit(post)
+        }
+    }
+
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let _b = hub.post(wire(vec![a], 2, "b"));
+
+    let mut client = core();
+    let error = client
+        .sync_space(&ReversingHub(hub), SPACE)
+        .expect_err("a reversed positional stream must be refused");
+    assert!(
+        matches!(
+            error,
+            passband_core::CoreError::Transport(TransportError::Protocol(_))
+        ),
+        "expected a protocol error, got {error:?}"
+    );
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor read"),
+        None,
+        "a non-monotonic reply must not persist the Hub cursor"
+    );
+    assert!(
+        client
+            .cache()
+            .space_state(SPACE)
+            .expect("state")
+            .topics
+            .is_empty(),
+        "a non-monotonic reply must not apply any of its frames"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_frontier_stream_duplicating_a_frame_at_a_fresh_position_is_a_protocol_error() {
+    // #227 finding 4, review round 1: a second copy of the root at a fresh
+    // increasing `seq`, with a duplicate `missing_from_client` entry, passed
+    // length-plus-contains validation and persisted `(epoch 7, seq 4)`.
+    // Frame identity must be unique across the stream and the lists must be an
+    // exact multiset of the stream.
+    struct DupFrameHub(StreamHub);
+    impl HubTransport for DupFrameHub {
+        fn origin(&self) -> Option<String> {
+            self.0.origin()
+        }
+        fn plan_sync(
+            &self,
+            space: SpaceId,
+            cursor: Option<StreamCursor>,
+        ) -> Result<SyncReply, TransportError> {
+            self.0.plan_sync(space, cursor)
+        }
+        fn frontier(
+            &self,
+            space: SpaceId,
+            request: &FrontierRequest,
+        ) -> Result<FrontierReply, TransportError> {
+            let mut reply = self.0.frontier(space, request)?;
+            let next_seq = reply
+                .stream
+                .iter()
+                .map(|entry| entry.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let first = reply.stream[0].clone();
+            assert!(matches!(first.frame, Frame::Node(_)));
+            if let Frame::Node(ref duplicate) = first.frame {
+                reply.missing_from_client.push(duplicate.clone());
+            }
+            reply.stream.push(FrontierFrame {
+                seq: next_seq,
+                frame: first.frame,
+            });
+            Ok(reply)
+        }
+        fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+            self.0.submit(post)
+        }
+    }
+
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let _b = hub.post(wire(vec![a], 2, "b"));
+
+    let mut client = core();
+    let error = client
+        .sync_space(&DupFrameHub(hub), SPACE)
+        .expect_err("a duplicated frame at a fresh position must be refused");
+    assert!(
+        matches!(
+            error,
+            passband_core::CoreError::Transport(TransportError::Protocol(_))
+        ),
+        "expected a protocol error, got {error:?}"
+    );
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor read"),
+        None,
+        "a duplicate-frame reply must not persist the Hub cursor"
+    );
+    assert!(
+        client
+            .cache()
+            .space_state(SPACE)
+            .expect("state")
+            .topics
+            .is_empty(),
+        "a duplicate-frame reply must not apply any of its frames"
+    );
+}
