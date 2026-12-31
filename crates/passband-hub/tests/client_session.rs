@@ -872,8 +872,8 @@ async fn a_message_dated_before_a_renewal_syncs(pool: PgPool) {
 
 /// #241 "Done when" 2, just before expiry. A grant that lapses at `E` still
 /// covers a write the Hub admits at `E - 1` (its own clock), even when the
-/// message's own date is earlier than the grant's issue; the fresh client
-/// judges it at its stream position (in force there, and within
+/// message is dated before the grant's issue; the fresh client judges it at
+/// its stream position (in force there, and within the positioned expiry bound
 /// `expires + MAX_FUTURE_SKEW_MS`) and accepts it.
 // r[verify req-agt-10]
 #[sqlx::test(migrations = false)]
@@ -881,14 +881,21 @@ async fn a_message_just_before_grant_expiry_syncs(pool: PgPool) {
     let expires = common::T0 + 60_050;
     let hub = Hub::start_at(&pool, Some(expires - 1)).await;
     let ana = Identity::new(2);
+    // Issued at T0 + 50_000, after the message's date (T0 + 40_000), and
+    // lapses at `expires`. The Hub admits at `expires - 1`, where it is live.
     hub.admit_windowed(
         &ana,
         &[Capability::Post],
-        common::T0 + 10_000,
+        common::T0 + 50_000,
         Some(expires),
     )
     .await;
-    let mut a = hub.client_at(&ana, common::T0 + 40_000);
+    let message_at = common::T0 + 40_000;
+    assert!(
+        message_at < common::T0 + 50_000,
+        "the message date must predate the grant issue for this regression"
+    );
+    let mut a = hub.client_at(&ana, message_at);
     let mut b = hub.client(&ana);
     blocking(move || {
         a.sync();

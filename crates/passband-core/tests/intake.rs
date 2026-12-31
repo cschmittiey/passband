@@ -1406,10 +1406,12 @@ fn a_positioned_naming_op_is_judged_by_the_grant_in_force_at_its_position() {
 
 /// #241 "Done when" 4: a revoked or expired grant cannot be revived by
 /// backdating. Revocation is a newer grant at a later stream position, so a
-/// post after it is judged by the newer (empty) grant; an expired grant binds
-/// a frame dated beyond its expiry plus the allowed skew, because RFC 001 §2.5
-/// rule 5 caps any admitted frame at `hub_now_ms + MAX_FUTURE_SKEW_MS` and the
-/// grant's expiry is the latest clock at which it could still be live.
+/// post after it is judged by the newer (empty) grant. An expired grant binds a
+/// frame dated at or after `expires + MAX_FUTURE_SKEW_MS`: a grant is live on
+/// `at_ms < expires_at_ms`, so the latest Hub clock that could admit under it
+/// is `expires - 1`, and RFC 001 §2.5 rule 5 caps any admitted frame at
+/// `hub_now_ms + MAX_FUTURE_SKEW_MS`, so the latest authored time such an
+/// admission can explain is `expires - 1 + MAX_FUTURE_SKEW_MS`.
 // r[verify req-agt-10]
 #[test]
 fn a_revoked_or_expired_grant_cannot_be_revived_by_backdating() {
@@ -1457,26 +1459,32 @@ fn a_revoked_or_expired_grant_cannot_be_revived_by_backdating() {
     expired.cursor = Some(StreamCursor { epoch: 11, seq: 3 });
     apply_log(&mut expired_cache, &expired).expect("expired setup");
 
-    let too_far = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS + 1;
-    let stale = writer.node(SPACE, vec![], NodeKind::Message, 2, "too late", too_far);
+    // Expiry is exclusive: `at_ms < expires` is live, so the latest Hub clock
+    // that could admit under this grant is `expires - 1`. With the rule-5
+    // bound `authored_at_ms <= hub_now + skew`, the latest authored time such
+    // an admission can explain is `expires - 1 + skew`. Equality with
+    // `expires + skew` is therefore impossible and must be refused.
+    let impossible = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS;
+    let stale = writer.node(SPACE, vec![], NodeKind::Message, 2, "too late", impossible);
     let mut late_expired = FrameLog::new(SPACE);
     late_expired.frames = vec![Frame::Node(stale)];
     late_expired.seqs = Some(vec![4]);
     let error = apply_log(&mut expired_cache, &late_expired)
-        .expect_err("a frame beyond expiry plus skew cannot be live under the grant");
+        .expect_err("a frame dated at expires + skew cannot be live under the grant");
     assert!(
         matches!(&error, CoreError::Unverified(reason) if reason.contains("holds no Post")),
         "{error:?}"
     );
 
-    // Just inside the skew bound is admitted at the position: the client cannot
-    // see the Hub's clock, so this is the honest edge of what it can prove.
-    let within = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS;
+    // One millisecond earlier is the latest provably-live authored time
+    // (`E - 1 + skew`): admitted at the position. The client cannot see the
+    // Hub's clock, so this is the honest edge of what it can prove.
+    let within = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS - 1;
     let admitted = writer.node(SPACE, vec![], NodeKind::Message, 3, "within skew", within);
     let mut ok = FrameLog::new(SPACE);
     ok.frames = vec![Frame::Node(admitted)];
     ok.seqs = Some(vec![4]);
-    apply_log(&mut expired_cache, &ok).expect("inside the skew bound the position admits it");
+    apply_log(&mut expired_cache, &ok).expect("E - 1 + skew is inside the live bound");
 }
 
 /// A cache holding the fixture authority plus one extra identity's key log.

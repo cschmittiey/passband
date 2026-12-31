@@ -543,9 +543,12 @@ impl Grants {
     /// only: a grant's `expires_at_ms` cannot be re-evaluated against an
     /// admission clock the client never sees, but RFC 001 §2.5 rule 5 bounds
     /// every accepted frame by `authored_at_ms <= hub_now_ms +
-    /// MAX_FUTURE_SKEW_MS`. A frame dated more than that skew past the grant's
-    /// expiry therefore cannot have been admitted while the grant was live and
-    /// is refused; anything closer is admitted at its position. A superseded or
+    /// `MAX_FUTURE_SKEW_MS`. A grant is live for `at_ms < expires_at_ms`, so the
+    /// latest admission it can cover is `expires - 1`; the latest authored time
+    /// consistent with that is `expires - 1 + MAX_FUTURE_SKEW_MS`. A frame
+    /// dated at or after `expires + MAX_FUTURE_SKEW_MS` therefore cannot have
+    /// been admitted while the grant was live and is refused; anything earlier
+    /// is admitted at its position. A superseded or
     /// revoked grant is a newer record at a later position, so a frame after it
     /// is judged by the newer grant and backdating cannot revive the old one.
     // r[impl req-agt-10]
@@ -602,11 +605,13 @@ fn live(grant: &CapabilityGrant, at_ms: i64) -> bool {
 
 /// The expiry bound a positioned check can still prove without the Hub's
 /// admission clock (RFC 001 §2.5 rule 5: an accepted frame has
-/// `authored_at_ms <= hub_now_ms + MAX_FUTURE_SKEW_MS`). See
-/// [`Grants::effective_in_force`].
+/// `authored_at_ms <= hub_now_ms + MAX_FUTURE_SKEW_MS`). A live admission needs
+/// `hub_now_ms < expires_at_ms`, so its latest value is `expires - 1` and the
+/// latest authored time it can explain is `expires - 1 + skew`; the bound is
+/// therefore strict. See [`Grants::effective_in_force`].
 fn live_at_position(grant: &CapabilityGrant, written_at_ms: i64) -> bool {
     grant.expires_at_ms.is_none_or(|expires| {
-        written_at_ms <= expires.saturating_add(passband_proto::MAX_FUTURE_SKEW_MS)
+        written_at_ms < expires.saturating_add(passband_proto::MAX_FUTURE_SKEW_MS)
     })
 }
 
