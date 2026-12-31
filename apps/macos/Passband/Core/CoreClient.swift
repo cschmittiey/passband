@@ -17,6 +17,21 @@ actor CoreClient {
         core = try PassbandCore.open(path: databaseURL.path, signer: signer)
     }
 
+    /// Opens a real-Hub profile's cache signed by the device key in its identity
+    /// directory: Rust decrypts the age file and keeps the key, so the shell
+    /// passes file paths and never key material.
+    init(databaseURL: URL, profile: LiveProfile, directory: URL) throws {
+        let identity = profile.resolved(profile.identity, in: directory)
+        let deviceKey = profile.resolved(profile.deviceKey, in: directory)
+        let passphrase = profile.resolved(profile.passphraseFile, in: directory)
+        core = try PassbandCore.openWithKeyFile(
+            path: databaseURL.path,
+            identityPath: identity.path,
+            deviceKeyPath: deviceKey.path,
+            passphraseFile: passphrase.path
+        )
+    }
+
     func register(space: Data, visibility: FfiVisibility) throws {
         try core.registerSpace(space: space, visibility: visibility)
     }
@@ -122,6 +137,15 @@ actor CoreClient {
         try core.applyNamingOpExpecting(space: space, op: op, expected: expected)
     }
 
+    /// Applies one naming op through a live Hub: the Hub judges it and the
+    /// identical signed op is applied locally only when accepted, so a refusal
+    /// leaves this device's partition untouched.
+    func applyNamingOpOnHub(
+        space: Data, op: FfiNamingOp, expecting expected: FfiApplyExpectation?, hub: HubConnection
+    ) throws -> FfiNamingOutcome {
+        try core.applyNamingOpOnHub(space: space, op: op, expected: expected, hub: hub)
+    }
+
     /// Restores a consumed or dissolved topic as an exact, verified inverse
     /// (#134-7, #134-10): exact `TopicId`, slug, `original_origin`, and every
     /// run's nodes, applied in one atomic savepoint inside core.
@@ -171,5 +195,18 @@ actor CoreClient {
 
     func sync(via hub: DemoHub) throws -> FfiSyncReport {
         try core.sync(transport: hub)
+    }
+
+    /// Submits every queued draft to a real Hub through the shared Rust
+    /// session. A Hub that refuses a draft records the typed refusal on the
+    /// row; a failed request leaves it pending for the next attempt.
+    func flush(via hub: HubConnection) throws -> FfiFlushReport {
+        try core.flushOutboxToHub(hub: hub)
+    }
+
+    /// Synchronises every registered Space from a real Hub (frontier or exact
+    /// deltas, verified intake, `REQ-SYN-02`).
+    func sync(via hub: HubConnection) throws -> FfiSyncReport {
+        try core.syncWithHub(hub: hub)
     }
 }

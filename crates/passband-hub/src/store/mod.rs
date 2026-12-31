@@ -415,6 +415,21 @@ impl LockedSpace {
         HubStore::commit_record(&mut self.write, record, base).await
     }
 
+    /// Stores an already-replayed key log inside this Space's lock, so the
+    /// identity and the grant that authorizes it commit or roll back together
+    /// (`crate::enroll`).
+    ///
+    /// # Errors
+    /// [`StoreError::KeyLogFork`] when a stored entry at the same position
+    /// differs, or a database failure.
+    pub(crate) async fn store_key_log(
+        &mut self,
+        state: &passband_crypto::IdentityState,
+        log: &passband_proto::PrincipalKeyLog,
+    ) -> Result<usize, StoreError> {
+        HubStore::store_key_log_in(&mut self.write.tx, state, log).await
+    }
+
     /// Appends one verified Layer 1 node, if `base` is still the cursor.
     ///
     /// # Errors

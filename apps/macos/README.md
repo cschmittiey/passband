@@ -16,6 +16,15 @@ After you [run the app](#build-and-run), open `general`. Imagine a reply has gro
 
 Before you carve, right-click a reply and choose **Copy Node ID**. After you approve the carve, rename the topic and switch rooms. Press Command-K, paste the ID, and check the current topic in the result. Press Return to select the original reply. This searches only messages already loaded on this Mac. It does not fetch missing history or give anyone access to a room.
 
+## Live Hub profile
+
+A directory with `profile.json` opens a **real Hub profile** instead of the demo
+— two fresh profiles on one self-hosted Hub actually talk (issue #230). The
+window is labelled `Live Hub · <origin>` in the Context inspector, posts and
+replies through the shared Rust `HubConnection`, and never falls back to
+`DemoHub`. Read [Two profiles on a self-hosted Hub](../../docs/two-profiles.md)
+for the file shape, the invite/enroll steps and the two-profile checks.
+
 ## Build and run
 
 Needs Xcode 27.2+, macOS 26+, Apple silicon, and a Rust toolchain with the
@@ -29,6 +38,10 @@ xcodebuild -project apps/macos/Passband.xcodeproj -scheme Passband \
   -destination 'platform=macOS' build
 xcodebuild -project apps/macos/Passband.xcodeproj -scheme Passband \
   -destination 'platform=macOS' test
+
+# Opt-in live two-profile check (needs DATABASE_URL for a disposable database;
+# starts its own loopback Hub and skips nothing):
+bash apps/macos/scripts/live-two-profiles.sh
 ```
 
 The first build phase runs `scripts/build-core.sh`, which compiles

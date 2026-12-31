@@ -55,9 +55,9 @@ struct PeopleDirectory {
     private var grants: [Data: Set<GovernanceCapability>] = [:]
     let me: Data
 
-    init(me: DemoSigner, others: [DemoSigner], agents: [AgentIdentity] = []) {
-        self.me = me.principal
-        names[me.principal] = me.name
+    init(me: Data, name: String, others: [(principal: Data, name: String)] = [], agents: [AgentIdentity] = []) {
+        self.me = me
+        names[me] = name
         for person in others {
             names[person.principal] = person.name
         }
@@ -65,6 +65,13 @@ struct PeopleDirectory {
             self.agents[agent.principal] = agent
             names[agent.principal] = agent.badge.label
         }
+    }
+
+    init(me: DemoSigner, others: [DemoSigner], agents: [AgentIdentity] = []) {
+        self.init(
+            me: me.principal, name: me.name,
+            others: others.map { ($0.principal, $0.name) }, agents: agents
+        )
     }
 
     func name(of principal: Data) -> String {

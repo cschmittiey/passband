@@ -20,6 +20,7 @@ use passband_hub::{DEFAULT_DELTA_WINDOW, StreamCursor, choose_plan};
 const USAGE: &str = "usage: passband-hub [--delta-window <events>] [--client-cursor <epoch>:<seq>]
        passband-hub migrate
        passband-hub space register <genesis.cbor>
+       passband-hub space enroll <identity.cbor> <grant.cbor> [--hub-url <https://hub.example>]
        passband-hub serve --listen <addr:port> --tls-cert <chain.pem> --tls-key <key.pem>
                           [--require-pqc] [--source-mirror <bare-repo-dir>]
                           [--webtransport-listen <udp-addr:port>]
@@ -113,41 +114,108 @@ fn migrate(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 /// `passband-hub space register <genesis.cbor>`: hosts the Space a signed genesis
 /// defines. There is no flag for the Space ID or the visibility tier, because both
 /// come from the signed bytes.
+///
+/// `passband-hub space enroll <identity.cbor> <grant.cbor>`: admits a second
+/// identity with a founder-signed, scoped invitation while the Hub is serving. The
+/// Space, principal and capability set all come from the signed bytes.
 fn space(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let (Some("register"), Some(path), None) = (args.next().as_deref(), args.next(), args.next())
-    else {
-        return Err("expected: space register <genesis.cbor>".into());
-    };
-    let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
-    let bundle: passband_proto::ImportSeed = passband_proto::canonical_decode(&bytes)
-        .map_err(|e| format!("{path} is not a Space registration: {e}"))?;
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
-    let registered = runtime.block_on(async {
-        let store = open_store(None).await?;
-        passband_hub::bootstrap::register_space(
-            &store,
-            &bundle,
-            passband_hub::bootstrap::random_epoch,
-        )
-        .await
-        .map_err(|e| e.to_string())
-    })?;
-    let readers = match registered.visibility {
-        passband_proto::SpaceVisibility::PublicSigned => {
-            "Anyone can read it. This Hub stores posts as plain text"
+    match args.next().as_deref() {
+        Some("register") => {
+            let (Some(path), None) = (args.next(), args.next()) else {
+                return Err("expected: space register <genesis.cbor>".into());
+            };
+            let bytes = std::fs::read(&path).map_err(|e| format!("reading {path}: {e}"))?;
+            let bundle: passband_proto::ImportSeed = passband_proto::canonical_decode(&bytes)
+                .map_err(|e| format!("{path} is not a Space registration: {e}"))?;
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            let registered = runtime.block_on(async {
+                let store = open_store(None).await?;
+                passband_hub::bootstrap::register_space(
+                    &store,
+                    &bundle,
+                    passband_hub::bootstrap::random_epoch,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })?;
+            let readers = match registered.visibility {
+                passband_proto::SpaceVisibility::PublicSigned => {
+                    "Anyone can read it. This Hub stores posts as plain text"
+                },
+                _ => "This Hub cannot admit members to a gated Space yet, so nobody can read it",
+            };
+            println!(
+                "{} Space {}\n{readers}.",
+                if registered.created {
+                    "Registered"
+                } else {
+                    "Already registered:"
+                },
+                passband_proto::encode_hex(&registered.space.0),
+            );
+            Ok(())
         },
-        _ => "This Hub cannot admit members to a gated Space yet, so nobody can read it",
-    };
-    println!(
-        "{} Space {}\n{readers}.",
-        if registered.created {
-            "Registered"
-        } else {
-            "Already registered:"
+        Some("enroll") => {
+            let (mut words, mut hub_url) = (Vec::new(), None);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--hub-url" => {
+                        hub_url = Some(args.next().ok_or("--hub-url needs a value")?);
+                    },
+                    option if option.starts_with("--") => {
+                        return Err(format!("unrecognized space enroll argument: {option}"));
+                    },
+                    _ => words.push(arg),
+                }
+            }
+            let [identity_path, grant_path] = words.as_slice() else {
+                return Err(
+                    "expected: space enroll <identity.cbor> <grant.cbor> [--hub-url <https://hub.example>]"
+                        .into(),
+                );
+            };
+            let identity_bytes = std::fs::read(identity_path)
+                .map_err(|e| format!("reading {identity_path}: {e}"))?;
+            let log: passband_proto::PrincipalKeyLog =
+                passband_proto::canonical_decode(&identity_bytes)
+                    .map_err(|e| format!("{identity_path} is not an identity: {e}"))?;
+            let grant_bytes =
+                std::fs::read(grant_path).map_err(|e| format!("reading {grant_path}: {e}"))?;
+            let grant: passband_proto::SignedRecord =
+                passband_proto::canonical_decode(&grant_bytes)
+                    .map_err(|e| format!("{grant_path} is not an invitation: {e}"))?;
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+            let enrolled = runtime.block_on(async {
+                let store = open_store(hub_url.as_deref()).await?;
+                passband_hub::enroll::enroll_member(
+                    &store,
+                    &log,
+                    &grant,
+                    passband_hub::hub::clock_ms(),
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })?;
+            println!(
+                "Enrolled {} in Space {}\nGrant {} at stream position {}\nCapabilities: {}",
+                passband_proto::encode_hex(&enrolled.principal.0),
+                passband_proto::encode_hex(&enrolled.space.0),
+                passband_proto::encode_hex(&enrolled.grant_id.0),
+                enrolled.seq,
+                enrolled
+                    .capabilities
+                    .iter()
+                    .map(|c| format!("{c:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            Ok(())
         },
-        passband_proto::encode_hex(&registered.space.0),
-    );
-    Ok(())
+        _ => Err(
+            "expected: space register <genesis.cbor> or space enroll <identity.cbor> <grant.cbor>"
+                .into(),
+        ),
+    }
 }
 
 fn serve(args: ServeArgs) -> Result<(), String> {

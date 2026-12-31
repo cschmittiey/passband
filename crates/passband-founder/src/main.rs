@@ -17,12 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use passband_core::authority::{GovernanceChainEntry, GovernanceState, verify_governance_chain};
 use passband_core::net::{HubConfig, HubSession, WriteAnswer};
-use passband_core::{HubTransport, PostTarget, SignedPost, SubmitOutcome};
+use passband_core::{HubTransport, NodeSigner, PostTarget, SignedPost, SubmitOutcome};
 use passband_crypto::keyfile::{DeviceKey, SecretString, read_passphrase};
 use passband_crypto::{NoAdmissionEvidence, PrincipalKeyLog, replay_key_log};
 use passband_proto::{
-    Frame, ImportSeed, LensKind, NodeId, RefusalCode, SignedRecord, SpaceId, WireNode, WriteTag,
-    canonical_cbor, canonical_decode, node_id,
+    Capability, CapabilityScope, Frame, ImportSeed, LensKind, NodeId, RefusalCode, SignedRecord,
+    SpaceId, TopicId, WireNode, WriteTag, canonical_cbor, canonical_decode, node_id,
 };
 use zeroize::Zeroizing;
 
@@ -30,6 +30,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "\
 usage: passband-founder init <new-directory> <https://hub.example>
+       passband-founder identity <new-directory>
+       passband-founder invite <directory> <invitee-identity.cbor> <grant.cbor>
+           [--capability <name>]... [--expires-in-days <n>] [--topic <hex>]
        passband-founder start <directory> <topic> <message>
        passband-founder reply <directory> <message-id> <message>
 options: --passphrase-file <path>  read the passphrase from a file, not the terminal
@@ -54,11 +57,24 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> Result<()> {
     let (mut words, mut passphrase_file, mut ca) = (Vec::new(), None, None);
+    let (mut capabilities, mut expires_days, mut topic) = (Vec::new(), None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--passphrase-file" => passphrase_file = Some(args.next().ok_or(USAGE)?),
             "--ca" => ca = Some(args.next().ok_or(USAGE)?),
+            "--capability" => capabilities.push(args.next().ok_or(USAGE)?),
+            "--expires-in-days" => {
+                let value = args.next().ok_or(USAGE)?;
+                let days: i64 = value
+                    .parse()
+                    .map_err(|_| format!("--expires-in-days needs a whole number, not {value}"))?;
+                if days <= 0 {
+                    return Err("--expires-in-days must be at least 1".into());
+                }
+                expires_days = Some(days);
+            },
+            "--topic" => topic = Some(args.next().ok_or(USAGE)?),
             option if option.starts_with("--") => return Err(USAGE.into()),
             _ => words.push(arg),
         }
@@ -67,6 +83,16 @@ fn run(args: Vec<String>) -> Result<()> {
     let passphrase = |new| passphrase(passphrase_file.as_deref(), new);
     match words.as_slice() {
         ["init", dir, hub] => init(Path::new(dir), hub, || passphrase(true)),
+        ["identity", dir] => identity(Path::new(dir), || passphrase(true)),
+        ["invite", dir, invitee, out] => invite(
+            Path::new(dir),
+            Path::new(invitee),
+            Path::new(out),
+            &capabilities,
+            expires_days,
+            topic.as_deref(),
+            &passphrase(false)?,
+        ),
         ["start", dir, topic, message] => {
             if topic.trim().is_empty() {
                 return Err("the topic needs a name".into());
@@ -101,6 +127,132 @@ fn run(args: Vec<String>) -> Result<()> {
     }
 }
 
+/// Makes a bare identity (key log and device key, no Space). A second person
+/// hands `identity.cbor` to a founder, who signs the scoped invitation for it.
+fn identity(dir: &Path, passphrase: impl FnOnce() -> Result<SecretString>) -> Result<()> {
+    let passphrase = passphrase()?;
+    private_dir(dir)?;
+    let keys = dir.join("keys");
+    private_dir(&keys)?;
+    let root = new_key::<64>(&keys.join("root.age"), &passphrase)?;
+    let standby = new_key::<64>(&keys.join("standby.age"), &passphrase)?;
+    let device = new_key::<32>(&keys.join("device.age"), &passphrase)?;
+    let log = records::new_identity(&root, &standby, &device, now_ms()?)?;
+    let principal = replay_key_log(&log)?.principal_id();
+    write_new(&dir.join("identity.cbor"), &canonical_cbor(&log))?;
+    println!(
+        "{}\n\nGive {} to the founder to invite you. It holds no secrets.\n\
+         Keep keys/root.age and keys/standby.age offline; joining and posting need only\n\
+         keys/device.age and identity.cbor.",
+        principal.to_hex(),
+        dir.join("identity.cbor").display(),
+    );
+    Ok(())
+}
+
+/// Signs a scoped capability grant for an invitee's identity: bound to that
+/// principal, one Space (or one topic), the named capabilities and an optional
+/// expiry. `passband-hub space enroll` installs it with the identity's key log.
+fn invite(
+    dir: &Path,
+    invitee_identity: &Path,
+    out: &Path,
+    capability_names: &[String],
+    expires_days: Option<i64>,
+    topic: Option<&str>,
+    passphrase: &SecretString,
+) -> Result<()> {
+    let founder = Founder::open(dir, passphrase)?;
+    let log: PrincipalKeyLog = canonical_decode(&read(invitee_identity)?)?;
+    let subject = replay_key_log(&log)?.principal_id();
+    if subject == founder.device.author() {
+        return Err(
+            "that file is your own identity; invite the other person's identity.cbor".into(),
+        );
+    }
+    let names: Vec<&str> = if capability_names.is_empty() {
+        vec!["post"]
+    } else {
+        capability_names.iter().map(String::as_str).collect()
+    };
+    let capabilities = names
+        .iter()
+        .map(|name| capability(name))
+        .collect::<Result<Vec<Capability>>>()?;
+    let scope = match topic {
+        Some(hex) => CapabilityScope::Topic {
+            space_id: founder.space,
+            topic_id: TopicId::from_hex(hex).map_err(|_| "that is not a topic ID")?,
+        },
+        None => CapabilityScope::Space { id: founder.space },
+    };
+    let now = now_ms()?;
+    let expires_at_ms = expires_days.map(|days| now + days * 24 * 60 * 60 * 1000);
+    let record = records::invitation(
+        &founder.device,
+        subject,
+        scope.clone(),
+        capabilities,
+        now,
+        expires_at_ms,
+    )?;
+    write_new(out, &canonical_cbor(&record))?;
+    let SignedRecord::CapabilityGrant { grant } = &record else {
+        unreachable!("invitation always returns a grant");
+    };
+    println!(
+        "{}\n\nInvitation for {subject} in Space {space}\n\
+         Capabilities: {caps}{expiry}\n\
+         Scope: {scope}\n\
+         Operator: passband-hub space enroll {identity} {grant}\n\
+         The invited person keeps their own keys; nothing here holds a secret.",
+        grant
+            .grant_id
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        space = founder.space.to_hex(),
+        caps = names.join(", "),
+        expiry = expires_at_ms
+            .map(|ms| format!(" (expires at {ms} ms)"))
+            .unwrap_or_default(),
+        scope = match &scope {
+            CapabilityScope::Space { id } => format!("Space {}", id.to_hex()),
+            CapabilityScope::Topic { topic_id, .. } => format!("topic {}", topic_id.to_hex()),
+        },
+        identity = invitee_identity.display(),
+        grant = out.display(),
+    );
+    Ok(())
+}
+
+/// Maps a capability name on the command line to the wire enum.
+fn capability(name: &str) -> Result<Capability> {
+    Ok(match name {
+        "post" => Capability::Post,
+        "react" => Capability::React,
+        "name-topic" => Capability::NameTopic,
+        "move-run" => Capability::MoveRun,
+        "rename-topic" => Capability::RenameTopic,
+        "unname-topic" => Capability::UnnameTopic,
+        "crystallize" => Capability::Crystallize,
+        "apply-label" => Capability::ApplyLabel,
+        "moderate" => Capability::Moderate,
+        "update-prompt" => Capability::UpdatePrompt,
+        "propose" => Capability::Propose,
+        "decide-proposals" => Capability::DecideProposals,
+        "speak" => Capability::Speak,
+        "video" => Capability::Video,
+        "screen-share" => Capability::ScreenShare,
+        "invite" => Capability::Invite,
+        "manage-capabilities" => Capability::ManageCapabilities,
+        other => {
+            return Err(format!("unknown capability {other:?}; known: post, react, name-topic, move-run, rename-topic, unname-topic, crystallize, apply-label, moderate, update-prompt, propose, decide-proposals, speak, video, screen-share, invite, manage-capabilities").into());
+        },
+    })
+}
+
 /// Makes the identity and the Space. Nothing leaves this machine.
 fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>) -> Result<()> {
     check_origin(hub)?;
@@ -113,6 +265,7 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
     let device = new_key::<32>(&keys.join("device.age"), &passphrase)?;
     let (genesis, grant) = records::found_space(&root, &standby, &device, hub, now_ms()?)?;
     let (space, _, log) = records::read_genesis(&genesis)?;
+    let principal = replay_key_log(log)?.principal_id();
     // For `passband-mcp` and `agent-bridge`, which need no other part of the Space.
     write_new(&dir.join("identity.cbor"), &canonical_cbor(log))?;
     write_new(&dir.join("grant.cbor"), &canonical_cbor(&grant))?;
@@ -122,9 +275,11 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
         "Space {space}\n\n\
          Give {genesis} to the Hub operator. It holds no secrets.\n\
          Move keys/root.age and keys/standby.age to separate offline storage now. Posting\n\
-         needs only keys/device.age.",
+         needs only keys/device.age.\n\
+         Principal {principal}",
         space = space.to_hex(),
         genesis = dir.join("genesis.cbor").display(),
+        principal = principal.to_hex(),
     );
     Ok(())
 }

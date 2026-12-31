@@ -388,6 +388,19 @@ pub trait HubTransport {
         Ok(None)
     }
 
+    /// Submits one signed naming op to a live Hub and returns its verdict
+    /// (RFC 005 §2.1, `REQ-AGT-01`). A transport with no live naming path (a
+    /// demo shell transport) leaves the default and refuses.
+    ///
+    /// # Errors
+    /// [`TransportError::Unavailable`] when the transport cannot submit one, or
+    /// [`TransportError`] when the verdict did not arrive.
+    fn submit_naming_op(&self, _op: &SignedNamingOp) -> Result<SubmitOutcome, TransportError> {
+        Err(TransportError::Unavailable(
+            "this transport cannot submit naming operations".to_owned(),
+        ))
+    }
+
     /// Sends one `(space, cursor)` pair and returns the Hub's recovery plan.
     /// `None` means the client has never synced this Space.
     ///

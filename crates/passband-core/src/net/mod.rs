@@ -269,6 +269,10 @@ impl HubTransport for HubSession {
             node_id(&post.node.envelope),
         )
     }
+
+    fn submit_naming_op(&self, op: &SignedNamingOp) -> Result<SubmitOutcome> {
+        HubSession::submit_naming_op(self, op)
+    }
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> TransportError {

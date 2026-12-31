@@ -157,6 +157,14 @@ final class AppBootstrap {
             let directory = try Self.dataDirectory(environment: environment)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let database = directory.appendingPathComponent("core.sqlite")
+            // A profile directory with `profile.json` is a real Hub window. It
+            // never falls back to the demo: a broken profile fails visibly.
+            if let profile = try LiveProfile.load(in: directory) {
+                try await startLive(
+                    profile: profile, directory: directory, database: database
+                )
+                return
+            }
             let world = try DemoWorld()
             let hub = DemoHub(online: true)
             if !FileManager.default.fileExists(atPath: database.path) {
@@ -172,6 +180,47 @@ final class AppBootstrap {
         } catch {
             phase = .failed(String(describing: error))
         }
+    }
+
+    /// Opens a real-Hub profile: its identity, its device key, its own cache and
+    /// a `HubConnection` over the shared Rust session. Nothing here touches
+    /// `DemoWorld` or `DemoHub`.
+    private func startLive(
+        profile: LiveProfile, directory: URL, database: URL
+    ) async throws {
+        guard let space = profile.spaceID else {
+            throw FfiError.InvalidInput(message: "profile.json: space must be 32 bytes of hex")
+        }
+        let caPath = profile.ca.map { profile.resolved($0, in: directory).path }
+        let hub = try HubConnection.fromKeyFile(
+            origin: profile.hub,
+            identityPath: profile.resolved(profile.identity, in: directory).path,
+            deviceKeyPath: profile.resolved(profile.deviceKey, in: directory).path,
+            passphraseFile: profile.resolved(profile.passphraseFile, in: directory).path,
+            spaces: [space],
+            rootsPath: caPath
+        )
+        let me = hub.author()
+        let client = try CoreClient(databaseURL: database, profile: profile, directory: directory)
+        try await client.register(space: space, visibility: .publicSigned)
+        let people = PeopleDirectory(
+            me: me,
+            name: profile.me ?? "You",
+            others: (profile.peers ?? []).compactMap { peer in
+                Data(hex: peer.principal).map { ($0, peer.name) }
+            }
+        )
+        let room = Room(
+            id: space, name: profile.room ?? "hub", section: .pinned,
+            visibility: .publicSigned, symbol: "number"
+        )
+        let readStore = ReadStateStore(url: directory.appendingPathComponent("read-state.json"))
+        let model = AppModel(
+            client: client, liveHub: hub, origin: profile.hub,
+            people: people, rooms: [room], readStore: readStore
+        )
+        await model.load()
+        phase = .ready(model)
     }
 
     /// Seeds a fresh database beside the real one and moves it into place
