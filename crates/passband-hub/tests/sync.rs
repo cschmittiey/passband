@@ -2007,6 +2007,10 @@ struct FramesTransport {
 }
 
 impl passband_core::HubTransport for FramesTransport {
+    fn origin(&self) -> Option<String> {
+        None
+    }
+
     fn author_key_log(
         &self,
         principal: passband_proto::PrincipalId,

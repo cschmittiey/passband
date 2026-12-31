@@ -20,6 +20,7 @@ pub mod agents;
 pub mod authority;
 pub mod blobs;
 pub mod bootstrap;
+mod catch_up;
 pub mod conn;
 pub mod fanout;
 pub mod governance;

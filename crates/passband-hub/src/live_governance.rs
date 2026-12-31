@@ -374,14 +374,21 @@ impl LiveHub {
         // The append re-checks the cursor the verdict was taken at, inside the same
         // transaction and under the same lock, so a grant that would refuse this node
         // cannot commit between the two.
-        if let Err(error) = locked.append_node(verified).await {
-            return refusal(error);
-        }
+        let ack = match locked.append_node(verified).await {
+            Ok(ack) => ack,
+            Err(error) => return refusal(error),
+        };
         if let Err(error) = locked.commit().await {
             return refusal(error);
         }
         self.announce(space).await;
-        Reaction::default()
+        Reaction::one_verdict(
+            space,
+            passband_proto::WriteTag::Node,
+            verified.node_id(),
+            Some(ack.seq),
+            ack.governance_head,
+        )
     }
 
     /// Admits a `ProposalDecision` and commits its execution atomically
@@ -503,7 +510,7 @@ impl LiveHub {
             base: authority.cursor,
         };
         match self.store.commit_decision_in(locked, &commit).await {
-            Ok(_) => {
+            Ok(ack) => {
                 // The decision that consumed the held op has committed: drop it
                 // now, not before. A refused decision above leaves the approver's
                 // op in place for the real approval.
@@ -516,7 +523,13 @@ impl LiveHub {
                         .remove(&(space, decision.proposal));
                 }
                 self.announce(space).await;
-                Reaction::default()
+                Reaction::one_verdict(
+                    space,
+                    passband_proto::WriteTag::Node,
+                    verified.node_id(),
+                    Some(ack.decision_seq),
+                    ack.governance_head,
+                )
             },
             Err(error) => refusal(error),
         }
@@ -607,40 +620,58 @@ impl LiveHub {
         if matches!(op.record().op, NamingOpKind::CreateTopic { .. }) {
             return Reaction::refuse(RefusalCode::DisconnectedRun);
         }
-        let Some(record) = loaded.authority.engine().proposal(&proposal) else {
-            return Reaction::refuse(RefusalCode::UnknownNode { node_id: proposal });
-        };
-        // The approval authority, by the engine's own rule so the two cannot drift.
-        let verifier = NodeVerifier::with_admission(&devices, loaded.authority.evidence());
-        let evidence =
-            loaded
-                .authority
-                .evidence_for(&devices, &verifier, loaded.authority.evidence(), now_ms);
-        if let Err(error) = loaded.authority.engine().check_approval_authority(
-            record,
-            op.record().actor,
-            now_ms,
-            loaded.authority.grants(),
-            &graph,
-        ) {
-            return proposal_refusal(error);
-        }
-        // ...and that the op is the action, signed by that approver, naming this
-        // proposal.
-        if let Err(error) = loaded.authority.engine().check_execution_record(
-            op.record(),
-            proposal,
-            op.record().actor,
-            &record.payload.action,
-            &evidence,
-        ) {
-            return proposal_refusal(error);
+        // Scoped so the borrow-checker-visible lifetime of `verifier` and
+        // `evidence` ends before the `await` below: `NodeVerifier` holds `&dyn`
+        // references with no `Sync` bound, so a value held across an `await`
+        // would make this future non-`Send`.
+        {
+            let Some(record) = loaded.authority.engine().proposal(&proposal) else {
+                return Reaction::refuse(RefusalCode::UnknownNode { node_id: proposal });
+            };
+            // The approval authority, by the engine's own rule so the two cannot drift.
+            let verifier = NodeVerifier::with_admission(&devices, loaded.authority.evidence());
+            let evidence = loaded.authority.evidence_for(
+                &devices,
+                &verifier,
+                loaded.authority.evidence(),
+                now_ms,
+            );
+            if let Err(error) = loaded.authority.engine().check_approval_authority(
+                record,
+                op.record().actor,
+                now_ms,
+                loaded.authority.grants(),
+                &graph,
+            ) {
+                return proposal_refusal(error);
+            }
+            // ...and that the op is the action, signed by that approver, naming this
+            // proposal.
+            if let Err(error) = loaded.authority.engine().check_execution_record(
+                op.record(),
+                proposal,
+                op.record().actor,
+                &record.payload.action,
+                &evidence,
+            ) {
+                return proposal_refusal(error);
+            }
         }
         self.pending_naming
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert((space, proposal), op.record().clone());
-        Reaction::default()
+        let head = match self.head_of(space).await {
+            Ok(head) => head,
+            Err(error) => return refusal(error),
+        };
+        Reaction::one_verdict(
+            space,
+            passband_proto::WriteTag::NamingOp,
+            passband_proto::NodeId(*op.record().op_id),
+            None,
+            head,
+        )
     }
 
     /// Admits a `Record`: a grant, a delegation certificate, or a delegation
@@ -739,24 +770,30 @@ impl LiveHub {
         // record's digest. Dropping the locks instead of committing rolls back
         // whatever had already been appended, so even that failure leaves no partial
         // frame behind.
+        let mut places = Vec::with_capacity(locked.len());
         for (space, base) in locked.iter_mut().zip(bases) {
-            if let Err(error) = space.append_record(record, base).await {
-                return refusal(error);
+            match space.append_record(record, base).await {
+                Ok(seq) => places.push(passband_proto::WrittenSpace {
+                    space_id: space.space(),
+                    seq: Some(seq),
+                    governance_head: space.head(),
+                }),
+                Err(error) => return refusal(error),
             }
         }
-        let written: Vec<SpaceId> = locked
-            .iter()
-            .map(crate::store::LockedSpace::space)
-            .collect();
         for space in locked {
             if let Err(error) = space.commit().await {
                 return refusal(error);
             }
         }
-        for space in written {
-            self.announce(space).await;
+        for place in &places {
+            self.announce(place.space_id).await;
         }
-        Reaction::default()
+        Reaction::verdict(passband_proto::WriteVerdict {
+            tag: passband_proto::WriteTag::Record,
+            target_id: passband_proto::record_id(record),
+            spaces: places,
+        })
     }
 
     /// The Spaces one record frame is addressed to.
@@ -947,9 +984,15 @@ impl LiveHub {
             .apply_naming_in(space, &plan, &verified, Some(locked))
             .await
         {
-            Ok(_) => {
+            Ok(ack) => {
                 self.announce(space).await;
-                Reaction::default()
+                Reaction::one_verdict(
+                    space,
+                    passband_proto::WriteTag::NamingOp,
+                    passband_proto::NodeId(*op.op_id),
+                    Some(ack.seq),
+                    ack.governance_head,
+                )
             },
             Err(error) => refusal(error),
         }

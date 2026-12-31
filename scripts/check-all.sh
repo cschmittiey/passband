@@ -9,7 +9,7 @@
 #   3. cargo clippy --workspace --all-targets -- -D warnings
 #      (+ passband-core with --features uniffi)
 #   4. cargo test --workspace
-#      (+ the UniFFI bindgen / Swift smoke test)
+#      (+ the UniFFI bindgen / Swift smoke test and the native Hub session)
 #   5. tracey query validate        (skipped with a hint when tracey is absent)
 #
 # Optional conformance sweep: PASSBAND_CHECK_ALL_SWEEP=1 runs
@@ -70,6 +70,9 @@ cargo test --workspace
 
 step "cargo test -p passband-core --features uniffi --test uniffi_bindings"
 cargo test -p passband-core --features uniffi --test uniffi_bindings
+
+step "cargo test -p passband-hub --features passband-core/uniffi --test native_session"
+cargo test -p passband-hub --features passband-core/uniffi --test native_session
 
 # Spec traceability is a merge gate in CI (`spec-coverage` job). Locally it is
 # advisory: a contributor without tracey installed still gets a clean run, but

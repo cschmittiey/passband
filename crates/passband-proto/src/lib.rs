@@ -15,8 +15,10 @@ pub use codec::{
     node_id_from_signed_bytes,
 };
 pub use frames::{
-    DeviceCert, Frame, HealPush, Hello, HelloAck, ImportSeed, RefusalCode, ResyncRequired,
-    debug_frame, frame_decode, frame_encode,
+    DeviceCert, Frame, FrontierReply, FrontierRequest, GovernanceLink, HealPush, Hello, HelloAck,
+    ImportSeed, KeyLogReply, KeyLogRequest, RefusalCode, ResyncRequired, SyncPlan, SyncReply,
+    SyncRequest, WriteTag, WriteVerdict, WrittenSpace, debug_frame, frame_decode, frame_encode,
+    record_id,
 };
 pub use identity::{
     AGENT_METADATA_DOMAIN, AgentBadge, AgentMetadata, GovernanceApproval, HandleClaim, KeyLogEntry,

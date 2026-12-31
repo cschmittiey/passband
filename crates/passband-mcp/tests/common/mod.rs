@@ -283,12 +283,28 @@ pub enum Sent {
 }
 
 /// A Hub that accepts (or refuses on request) and records.
-#[derive(Default)]
 pub struct StubHub {
     pub sent: RefCell<Vec<Sent>>,
     pub refuse_posts: RefCell<Option<RefusalCode>>,
     pub refuse_ops: RefCell<Option<RefusalCode>>,
     pub offline: Cell<bool>,
+    /// The origin this stub says it dialed (the fixture head's Active Hub).
+    pub origin: RefCell<Option<String>>,
+    /// The governance head its verdicts report: the fixture genesis by default.
+    pub head: RefCell<Option<NodeId>>,
+}
+
+impl Default for StubHub {
+    fn default() -> Self {
+        Self {
+            sent: RefCell::new(Vec::new()),
+            refuse_posts: RefCell::new(None),
+            refuse_ops: RefCell::new(None),
+            offline: Cell::new(false),
+            origin: RefCell::new(Some("https://hub.example".to_owned())),
+            head: RefCell::new(Some(NodeId(SPACE.0))),
+        }
+    }
 }
 
 impl StubHub {
@@ -316,6 +332,10 @@ impl StubHub {
 }
 
 impl HubTransport for StubHub {
+    fn origin(&self) -> Option<String> {
+        self.origin.borrow().clone()
+    }
+
     fn plan_sync(
         &self,
         _space: SpaceId,
@@ -355,6 +375,7 @@ impl HubTransport for StubHub {
         Ok(SubmitOutcome::Accepted {
             node_id: node_id(&post.node.envelope),
             seq: None,
+            governance_head: *self.head.borrow(),
         })
     }
 }
@@ -371,6 +392,7 @@ impl GovernanceTransport for StubHub {
         Ok(SubmitOutcome::Accepted {
             node_id: NodeId(*op.op_id),
             seq: None,
+            governance_head: *self.head.borrow(),
         })
     }
 }

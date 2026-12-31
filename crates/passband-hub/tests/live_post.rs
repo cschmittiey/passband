@@ -142,6 +142,18 @@ impl Live {
     }
 }
 
+/// Asserts the reaction is the verdict for one accepted write and nothing else
+/// (RFC 003 §2.3.2, `REQ-SYN-09`), and returns the empty reaction so the
+/// existing equality shape keeps working.
+#[track_caller]
+fn accepted(reaction: Reaction) -> Reaction {
+    assert!(
+        reaction.accepted_verdict().is_some() && reaction.close.is_none(),
+        "expected a write verdict, got {reaction:?}"
+    );
+    Reaction::default()
+}
+
 fn topic(n: u8) -> TopicId {
     TopicId::from_bytes([0, 0, 0, 0, 0, 0, 0x71, 0, 0x90, 0, 0, 0, 0, 0, 0, n])
 }
@@ -186,12 +198,12 @@ async fn a_root_and_its_create_topic_land_together(pool: PgPool) {
     let start = live.seq().await;
 
     assert_eq!(
-        live.send(Frame::NamingOp(create.clone())).await,
+        accepted(live.send(Frame::NamingOp(create.clone())).await),
         Reaction::default()
     );
     assert_eq!(live.seq().await, start, "the op waits for its root");
     assert_eq!(
-        live.send(Frame::Node(root.clone())).await,
+        accepted(live.send(Frame::Node(root.clone())).await),
         Reaction::default()
     );
 
@@ -219,10 +231,13 @@ async fn a_root_and_its_create_topic_land_together(pool: PgPool) {
     // both again.
     let landed = live.seq().await;
     assert_eq!(
-        live.send(Frame::NamingOp(create)).await,
+        accepted(live.send(Frame::NamingOp(create)).await),
         Reaction::default()
     );
-    assert_eq!(live.send(Frame::Node(root)).await, Reaction::default());
+    assert_eq!(
+        accepted(live.send(Frame::Node(root)).await),
+        Reaction::default()
+    );
     assert_eq!(live.seq().await, landed, "a retry appends nothing");
 }
 
@@ -266,7 +281,10 @@ async fn a_reaction_needs_react_and_not_post(pool: PgPool) {
     // `React` in the target's own topic is enough.
     let general = live.world.graph.topic;
     live.grant_in_topic(general, &[Capability::React]).await;
-    assert_eq!(live.send(Frame::Node(node)).await, Reaction::default());
+    assert_eq!(
+        accepted(live.send(Frame::Node(node)).await),
+        Reaction::default()
+    );
 }
 
 /// A reply names no topic, so its scope comes from its parents' home. `Post` in one
@@ -285,7 +303,7 @@ async fn post_in_one_topic_allows_replies_in_that_topic_only(pool: PgPool) {
     live.grant_in_topic(general, &[Capability::Post]).await;
     let start = live.seq().await;
     assert_eq!(
-        live.send(Frame::Node(reply.clone())).await,
+        accepted(live.send(Frame::Node(reply.clone())).await),
         Reaction::default()
     );
     assert_eq!(live.seq().await, start + 1);
@@ -324,7 +342,7 @@ async fn crystallize_in_one_topic_covers_that_topic_only(pool: PgPool) {
         Frame::Node(node)
     };
     let (here, elsewhere) = (link(c, 2), link(sibling, 3));
-    assert_eq!(live.send(here).await, Reaction::default());
+    assert_eq!(accepted(live.send(here).await), Reaction::default());
     let capability = Capability::Crystallize;
     live.refused(
         vec![elsewhere],
@@ -398,5 +416,8 @@ async fn a_post_from_the_future_is_refused(pool: PgPool) {
     let root = root_at(&live.writer, 2, edge);
     let create = opening(&live.writer, topic(1), &root, "welcome");
     live.send(Frame::NamingOp(create)).await;
-    assert_eq!(live.send(Frame::Node(root)).await, Reaction::default());
+    assert_eq!(
+        accepted(live.send(Frame::Node(root)).await),
+        Reaction::default()
+    );
 }

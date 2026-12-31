@@ -133,6 +133,53 @@ impl Reaction {
             close: Some(CloseReason::Shed { retry_after_s }),
         }
     }
+
+    /// The answer to an accepted write: its [`WriteVerdict`], naming the
+    /// governance head the Hub believed current when it wrote (RFC 003 §2.3.2,
+    /// `REQ-SYN-09`).
+    ///
+    /// A refused write is still a [`Self::refuse`]; this frame exists only for
+    /// the accepted case.
+    // r[impl req-syn-09]
+    #[must_use]
+    pub fn verdict(verdict: passband_proto::WriteVerdict) -> Self {
+        Self {
+            frames: vec![Outgoing::session(Frame::WriteVerdict(verdict))],
+            close: None,
+        }
+    }
+
+    /// [`Self::verdict`] for a write that landed in one Space.
+    // r[impl req-syn-09]
+    #[must_use]
+    pub fn one_verdict(
+        space: SpaceId,
+        tag: passband_proto::WriteTag,
+        target_id: passband_proto::NodeId,
+        seq: Option<u64>,
+        governance_head: Option<passband_proto::NodeId>,
+    ) -> Self {
+        Self::verdict(passband_proto::WriteVerdict::one(
+            tag,
+            target_id,
+            space,
+            seq,
+            governance_head,
+        ))
+    }
+
+    /// The [`WriteVerdict`] this reaction carries, when it is the answer to one
+    /// accepted write and nothing else.
+    #[must_use]
+    pub fn accepted_verdict(&self) -> Option<&passband_proto::WriteVerdict> {
+        if self.close.is_some() || self.frames.len() != 1 {
+            return None;
+        }
+        match &*self.frames[0].frame {
+            Frame::WriteVerdict(verdict) => Some(verdict),
+            _ => None,
+        }
+    }
 }
 
 /// Why a guest stream was not admitted.
@@ -480,6 +527,18 @@ impl Session {
     #[must_use]
     pub fn cursor(&self, space: SpaceId) -> Option<StreamCursor> {
         self.spaces.get(&space).copied()
+    }
+
+    /// Records that an on-session answer brought the client to `cursor`, so live
+    /// frames after it may flow (RFC 003 §2.3.1).
+    pub(crate) fn caught_up(&mut self, space: SpaceId, cursor: StreamCursor) {
+        self.pending.remove(&space);
+        self.spaces.insert(space, cursor);
+    }
+
+    /// Withholds live frames for `space` until the client runs a frontier exchange.
+    pub(crate) fn owes_frontier(&mut self, space: SpaceId) {
+        self.pending.insert(space);
     }
 
     /// Whether this session reads `space` at all.

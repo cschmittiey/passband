@@ -150,6 +150,11 @@ fn swift_bindings_generate_and_drive_the_engine() {
         // the live graph inside the same locked step as the apply.
         "func applyNamingOpExpecting(",
         "enum FfiApplyExpectation",
+        // #137: the shared Rust Hub session.
+        "class HubConnection",
+        "func syncWithHub(",
+        "func flushOutboxToHub(",
+        "func waitForChange(",
     ] {
         assert!(swift.contains(symbol), "generated Swift lacks `{symbol}`");
     }
@@ -195,8 +200,20 @@ fn swift_bindings_generate_and_drive_the_engine() {
     );
     let db = out.join("smoke.sqlite");
     let _ = std::fs::remove_file(&db);
+    let identity = common::Identity::new(0x21);
+    let key_log = out.join("key-log");
+    std::fs::create_dir_all(&key_log).expect("key log dir");
+    std::fs::write(key_log.join("author"), identity.principal.0).expect("author");
+    for (n, entry) in identity.log.entries().iter().enumerate() {
+        std::fs::write(
+            key_log.join(n.to_string()),
+            passband_proto::canonical_cbor(entry),
+        )
+        .expect("entry");
+    }
     let run = Command::new(&binary)
         .arg(&db)
+        .arg(&key_log)
         .env("DYLD_LIBRARY_PATH", lib_dir)
         .output()
         .expect("run smoke");
@@ -211,6 +228,13 @@ fn swift_bindings_generate_and_drive_the_engine() {
     assert!(stdout.contains("acked=1 outbox=0"), "{stdout}");
     assert!(stdout.contains("status=confirmed"), "{stdout}");
     assert!(stdout.contains("hits=1"), "{stdout}");
+    // The Rust session runs inside a Swift process: a key log that does not verify is
+    // an input error, and a Hub that is not there is a transport error.
+    assert!(stdout.contains("hub_empty_log=invalid"), "{stdout}");
+    assert!(
+        stdout.contains("hub_unreachable=transport outbox=1 changed=false"),
+        "{stdout}"
+    );
     // The M1-13c surface, driven from Swift: the store starts with no topics and
     // a preview that cannot plan, `createTopic` is what changes that, the closure
     // and the plan agree on the same selection, and every refusal crosses as a
@@ -370,7 +394,7 @@ final class Hub: FfiTransport {
         // The Layer 2 request field must reach the transport (#92 item 1); the
         // smoke program asserts the topic it was handed is the one core named.
         lastTarget = targetTopic
-        return .accepted(nodeId: accept, seq: 1)
+        return .accepted(nodeId: accept, seq: 1, governanceHead: nil)
     }
 }
 
@@ -397,6 +421,30 @@ let timeline = try core.timeline(space: space)
 if case .confirmed = timeline.last!.status { print("status=confirmed") }
 print("hits=\(try core.search(space: space, query: "swift", limit: 10).count)")
 _ = try core.sync(transport: hub)
+
+// The shared Rust session (#137). `passband-hub`'s tests connect it to a real Hub.
+final class HubSigner: FfiSigner {
+    let principal: Data
+    init(principal: Data) { self.principal = principal }
+    func author() -> Data { principal }
+    func deviceSeq() -> UInt32 { 1 }
+    func sign(message: Data) throws -> Data { Data(repeating: 0xAB, count: 64) }
+}
+let identity = URL(fileURLWithPath: CommandLine.arguments[2])
+let hubSigner = HubSigner(principal: try Data(contentsOf: identity.appendingPathComponent("author")))
+let keyLog = try ["0", "1"].map { try Data(contentsOf: identity.appendingPathComponent($0)) }
+do {
+    _ = try HubConnection(
+        origin: "https://127.0.0.1:1", signer: hubSigner, keyLog: [], spaces: [], roots: nil)
+} catch FfiError.InvalidInput { print("hub_empty_log=invalid") }
+let live = try HubConnection(
+    origin: "https://127.0.0.1:1", signer: hubSigner, keyLog: keyLog, spaces: [space], roots: nil)
+let away = try PassbandCore.open(path: path + ".away", signer: hubSigner)
+try away.registerSpace(space: space, visibility: .publicSigned)
+_ = try away.enqueueText(space: space, parents: [], body: "later", targetTopic: nil, quotes: [])
+do { _ = try away.flushOutboxToHub(hub: live) } catch FfiError.Transport {
+    print("hub_unreachable=transport outbox=\(try away.outboxLen()) changed=\(live.waitForChange(timeoutMs: 0))")
+}
 
 // The M1-13c flow, which is why this surface exists: a client store has no
 // topics until one is created, and a carve preview cannot plan without one.

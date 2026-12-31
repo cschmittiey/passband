@@ -18,12 +18,11 @@
 //!
 //! # Where a write ack comes from
 //!
-//! `Frame` is pinned by `passband-proto` and has no write-ack variant; adding one
-//! is issue #69's job, not a Hub-local invention. So a successful write is
-//! acknowledged by the `Node` frame arriving on the stream with its cursor —
-//! exactly what a client needs to reconcile an optimistic outbox (RFC 003 §2.3
-//! step 4) — and a failed write is a `Refusal`. The cursor is the ack, which also
-//! means an ack can never claim a `seq` the fan-out has not published.
+//! Every accepted write is answered by a `WriteVerdict` (RFC 003 §2.3.2) carrying
+//! the governance head the Hub believed current when it wrote, and a refused one
+//! by a `Refusal`. Both are written before the session reads its next message, so
+//! a client matches them to its writes in order. The verdict is what makes
+//! `REQ-SYN-09` fencing checkable per write.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -303,6 +302,19 @@ impl LiveHub {
                 now_ms: self.now_ms(),
             },
         })
+    }
+
+    /// The governance head this Hub currently believes for `space` (RFC 003
+    /// §1.3, `REQ-SYN-09`). `None` before any head is recorded.
+    pub(crate) async fn head_of(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<passband_proto::NodeId>, StoreError> {
+        Ok(self
+            .store
+            .governance_head(space)
+            .await?
+            .map(|head| head.node_id))
     }
 
     /// The ordered reader for `space`, started on first use.
@@ -650,8 +662,18 @@ impl FrameService for LiveHub {
                 {
                     // Only a root Post opens a topic, so its `CreateTopic` waits on
                     // this session for that root (RFC 001 §2.4).
-                    session.hold_create_topic(op);
-                    return Reaction::default();
+                    let head = match self.head_of(space).await {
+                        Ok(head) => head,
+                        Err(error) => return refusal(error),
+                    };
+                    session.hold_create_topic(op.clone());
+                    return Reaction::one_verdict(
+                        space,
+                        passband_proto::WriteTag::NamingOp,
+                        passband_proto::NodeId(*op.op_id),
+                        None,
+                        head,
+                    );
                 }
                 self.dispatch_naming(space, &op).await
             },
@@ -713,6 +735,9 @@ impl FrameService for LiveHub {
                     Err(error) => refusal(error),
                 }
             },
+            Frame::SyncRequest(request) => self.dispatch_sync(session, request).await,
+            Frame::FrontierRequest(request) => self.dispatch_frontier(session, request).await,
+            Frame::KeyLogRequest(request) => self.dispatch_key_log(request).await,
             _ => Reaction::default(),
         }
     }

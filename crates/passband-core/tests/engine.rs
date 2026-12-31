@@ -32,6 +32,11 @@ use passband_proto::{
     node_id, payload_digest,
 };
 
+/// The governance head every fixture cache holds: the fixture genesis node,
+/// whose `NodeId` is [`SPACE`] (`REQ-CRY-12`). The fake Hub reports it on every
+/// acknowledgement so the fence check (`REQ-SYN-09`) accepts the write.
+const SPACE_GOVERNANCE_HEAD: NodeId = NodeId(SPACE.0);
+
 /// Fixture principals are derived from key-log seeds, never hand-picked bytes:
 /// #191 verifies every node against its author's certified device, so a
 /// hard-coded id would have no key log to check it against.
@@ -242,6 +247,7 @@ impl FakeHub {
                 SubmitOutcome::Accepted {
                     node_id: id,
                     seq: None,
+                    governance_head: Some(SPACE_GOVERNANCE_HEAD),
                 }
             } else {
                 SubmitOutcome::Refused(RefusalCode::NonceReuse {
@@ -265,6 +271,7 @@ impl FakeHub {
         SubmitOutcome::Accepted {
             node_id: id,
             seq: Some(state.log.len() as u64),
+            governance_head: Some(SPACE_GOVERNANCE_HEAD),
         }
     }
 
@@ -289,6 +296,11 @@ impl FakeHub {
 }
 
 impl HubTransport for FakeHub {
+    fn origin(&self) -> Option<String> {
+        // The fixture genesis every cache here verifies names this Active Hub.
+        Some("https://hub.example".to_owned())
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,
@@ -387,6 +399,7 @@ impl HubTransport for FakeHub {
             return Ok(SubmitOutcome::Accepted {
                 node_id: lie,
                 seq: None,
+                governance_head: Some(SPACE_GOVERNANCE_HEAD),
             });
         }
         if state.fail_after_commit == Some(state.submissions.len()) {
@@ -455,6 +468,10 @@ fn reply_without_bodies(missing_from_hub: Vec<NodeId>, current: StreamCursor) ->
 const CURSOR_BYTES: usize = 32 + 9 + 9 + 4;
 
 impl HubTransport for Throttled<'_> {
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,
@@ -824,6 +841,10 @@ struct FailOnFrontier<'a> {
 }
 
 impl HubTransport for FailOnFrontier<'_> {
+    fn origin(&self) -> Option<String> {
+        self.inner.origin()
+    }
+
     fn plan_sync(
         &self,
         space: SpaceId,

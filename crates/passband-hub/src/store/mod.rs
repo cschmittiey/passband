@@ -52,7 +52,7 @@ pub use governance::GovernanceChainNode;
 pub use keylog::KeyLogDevices;
 pub use labels::{EntryBytes, StoredLabel, distinct_authors, labels_for, wire_node_cbor};
 pub use naming::{
-    Layer2Allowance, NamingPlan, PostPlan, RefChanges, SeededNaming, VerifiedNamingOp,
+    Layer2Allowance, NamingAck, NamingPlan, PostPlan, RefChanges, SeededNaming, VerifiedNamingOp,
 };
 pub use private::{EncryptedBlob, MlsAppendAck, MlsCommit, MlsEnvelope};
 pub use public::{AppendAck, PurgeReason, StoredNode, VerifiedNode};
@@ -340,6 +340,16 @@ impl LockedSpace {
     /// The Space this lock covers.
     pub fn space(&self) -> SpaceId {
         self.write.id
+    }
+
+    /// The governance head read under this lock (RFC 003 §1.3, `REQ-SYN-09`).
+    ///
+    /// `None` before any head is recorded. A write answered with this value
+    /// tells the client which head the Hub believed current when it wrote, so
+    /// the client can refuse an ack from a Hub it has seen deposed.
+    #[must_use]
+    pub const fn head(&self) -> Option<passband_proto::NodeId> {
+        self.write.head()
     }
 
     /// The cursor this Space stood at when the lock was taken.

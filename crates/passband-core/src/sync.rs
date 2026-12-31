@@ -217,7 +217,17 @@ pub(crate) fn apply_prefetched(
             | Frame::Refusal(_) => {},
             // HealPush/ImportSeed are client-to-Hub uploads; ingesting them from
             // a *server* stream would be a second, unaudited write path.
-            Frame::HealPush(_) | Frame::ImportSeed(_) => {
+            // The session requests and replies are read by the transport and carry
+            // positions this loop would lose.
+            Frame::HealPush(_)
+            | Frame::ImportSeed(_)
+            | Frame::SyncRequest(_)
+            | Frame::SyncReply(_)
+            | Frame::FrontierRequest(_)
+            | Frame::FrontierReply(_)
+            | Frame::KeyLogRequest(_)
+            | Frame::KeyLogReply(_)
+            | Frame::WriteVerdict(_) => {
                 return Err(CoreError::Corrupt(format!(
                     "frame {frame:?} is not part of a client download stream"
                 )));

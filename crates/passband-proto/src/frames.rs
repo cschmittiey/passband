@@ -2,7 +2,7 @@ use std::fmt;
 
 use minicbor::{Decode, Decoder, Encode, Encoder};
 
-use crate::wire_macros::{array_struct, expect_array, type_error};
+use crate::wire_macros::{array_struct, expect_array, numeric_enum, type_error};
 use crate::{
     Capability, NodeId, ProposalRefusal, SignedNamingOp, SpaceId, StreamCursor, SyncStatus,
     TopicId, WireNode,
@@ -148,6 +148,118 @@ array_struct!(ImportSeed {
     blobs: Vec<(minicbor::bytes::ByteArray<32>, Vec<u8>)>
 });
 
+// Catching up on a live member session (RFC 003 §2.3.1). Tags 28-33; RFC 002
+// §3.4.3 reserves 11-27 for MLS.
+
+// `cursor` is `None` when the client has never synced the Space.
+array_struct!(SyncRequest {
+    space_id: SpaceId,
+    cursor: Option<StreamCursor>
+});
+numeric_enum!(SyncPlan: u8 {
+    UpToDate = 0,
+    Deltas = 1,
+    FrontierDiff = 2
+});
+// `Deltas` is followed by exactly `current.seq - cursor.seq` stream frames.
+array_struct!(SyncReply {
+    space_id: SpaceId,
+    plan: SyncPlan,
+    current: StreamCursor
+});
+array_struct!(FrontierRequest {
+    space_id: SpaceId,
+    leaves: Vec<(TopicId, NodeId)>
+});
+// One node of a Space's governance chain and the detached approvals for it.
+array_struct!(GovernanceLink {
+    node: WireNode,
+    approvals: Vec<crate::GovernanceApproval>
+});
+// Followed by exactly one stream frame per entry of `seqs`, in that order.
+array_struct!(FrontierReply {
+    space_id: SpaceId,
+    current: StreamCursor,
+    seqs: Vec<u64>,
+    missing_from_hub: Vec<NodeId>,
+    governance: Vec<GovernanceLink>,
+    merge_anchors: Vec<(NodeId, NodeId)>
+});
+array_struct!(KeyLogRequest {
+    principal: crate::PrincipalId
+});
+// `log` is `None` when the Hub holds none for that principal.
+array_struct!(KeyLogReply {
+    principal: crate::PrincipalId,
+    log: Option<crate::PrincipalKeyLog>
+});
+
+// The Hub's verdict on one accepted write (RFC 003 §2.3.2, REQ-SYN-09).
+//
+// One answer per write frame: a refused `Node`, `NamingOp` or `Record` is still
+// answered by `Refusal`, an accepted one by this frame. `tag` says what was
+// written. `target_id` is the `NodeId` of the node the Hub stored, the `op_id`
+// (as a `NodeId`) of the naming op it applied, or `record_id` of the record it
+// stored. `spaces` names every Space the write landed in, in ascending
+// `SpaceId` order: the stream position it holds there (absent when the Hub took
+// a naming op into hold for a decision, RFC 005 §8.4), and the governance head
+// the Hub believed current when it wrote. `governance_head` is `None` before
+// any head is recorded, which is the honest report for a Space whose genesis
+// has not been stored.
+numeric_enum!(WriteTag: u8 {
+    Node = 0,
+    NamingOp = 1,
+    Record = 2
+});
+array_struct!(WrittenSpace {
+    space_id: SpaceId,
+    seq: Option<u64>,
+    governance_head: Option<NodeId>
+});
+array_struct!(WriteVerdict {
+    tag: WriteTag,
+    target_id: NodeId,
+    spaces: Vec<WrittenSpace>
+});
+
+impl WriteVerdict {
+    /// A verdict on a write that landed in one Space.
+    #[must_use]
+    pub fn one(
+        tag: WriteTag,
+        target_id: NodeId,
+        space_id: SpaceId,
+        seq: Option<u64>,
+        governance_head: Option<NodeId>,
+    ) -> Self {
+        Self {
+            tag,
+            target_id,
+            spaces: vec![WrittenSpace {
+                space_id,
+                seq,
+                governance_head,
+            }],
+        }
+    }
+
+    /// The place this write holds in `space`, when it landed there.
+    #[must_use]
+    pub fn at(&self, space: SpaceId) -> Option<&WrittenSpace> {
+        self.spaces.iter().find(|place| place.space_id == space)
+    }
+}
+
+/// Content address of a [`crate::SignedRecord`]: BLAKE3 over its canonical CBOR
+/// bytes, signature included.
+///
+/// This is the digest a Hub's record index dedupes on, and the `target_id` a
+/// [`WriteVerdict`] carries for `WriteTag::Record`.
+#[must_use]
+pub fn record_id(record: &crate::SignedRecord) -> NodeId {
+    NodeId(crate::blake3_hash(&crate::canonical_cbor(record)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hello {
     Authenticated {
@@ -228,6 +340,15 @@ pub enum Frame {
     /// Identity, delegation, capability, and governance-approval records
     /// sequenced into a Space stream (RFC 002 §2.5.4, §2.5.8).
     Record(crate::SignedRecord),
+    SyncRequest(SyncRequest),
+    SyncReply(SyncReply),
+    FrontierRequest(FrontierRequest),
+    FrontierReply(FrontierReply),
+    KeyLogRequest(KeyLogRequest),
+    KeyLogReply(KeyLogReply),
+    /// The Hub's verdict on one write, naming its governance head (RFC 003
+    /// §2.3.2, `REQ-SYN-09`).
+    WriteVerdict(WriteVerdict),
 }
 
 macro_rules! frame {
@@ -262,7 +383,14 @@ frame!(
     GuestStreamShed = 7,
     NamingOp = 8,
     Refusal = 9,
-    Record = 10
+    Record = 10,
+    SyncRequest = 28,
+    SyncReply = 29,
+    FrontierRequest = 30,
+    FrontierReply = 31,
+    KeyLogRequest = 32,
+    KeyLogReply = 33,
+    WriteVerdict = 34
 );
 
 // r[impl req-wire-01]

@@ -40,9 +40,15 @@ impl LiveHub {
             None
         };
         match self.commit_post(space, verified, create, devices).await {
-            Ok(()) => {
+            Ok(ack) => {
                 self.announce(space).await;
-                Reaction::default()
+                Reaction::one_verdict(
+                    space,
+                    passband_proto::WriteTag::Node,
+                    verified.node_id(),
+                    Some(ack.seq),
+                    ack.governance_head,
+                )
             },
             Err(PostError::Refused(code)) => Reaction::refuse(code),
             Err(PostError::Store(error)) => refusal(error),
@@ -55,15 +61,15 @@ impl LiveHub {
         verified: &VerifiedNode<'_>,
         create: Option<SignedNamingOp>,
         devices: &Verified,
-    ) -> Result<(), PostError> {
+    ) -> Result<crate::store::AppendAck, PostError> {
         let envelope = &verified.wire().envelope;
         let now_ms = self.now_ms();
         let mut locked = self.store.lock_one(space, now_ms).await?;
         // A retry of a Post the Hub already holds is answered before any other
         // rule: the client is asking "did it land", and it did.
-        if locked.stored_node(verified).await?.is_some() {
+        if let Some(ack) = locked.stored_node(verified).await? {
             locked.commit().await?;
-            return Ok(());
+            return Ok(ack);
         }
         let latest = now_ms.saturating_add(MAX_FUTURE_SKEW_MS);
         let in_window = |at_ms: i64| (0..=latest).contains(&at_ms);
@@ -135,7 +141,7 @@ impl LiveHub {
             },
         })?;
         let base = locked.base();
-        locked
+        let ack = locked
             .append_post(
                 verified,
                 PostPlan {
@@ -146,7 +152,7 @@ impl LiveHub {
             )
             .await?;
         locked.commit().await?;
-        Ok(())
+        Ok(ack)
     }
 }
 

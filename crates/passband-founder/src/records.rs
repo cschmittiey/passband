@@ -5,15 +5,15 @@
 
 use ed25519_consensus::SigningKey;
 use ml_dsa::{Keypair, MlDsa65};
-use passband_crypto::{
-    GENESIS_SENTINEL, IdentityState, genesis_space_id, replay_key_log, root_commitment,
-};
+use passband_core::NodeSigner;
+use passband_crypto::keyfile::DeviceKey;
+use passband_crypto::{GENESIS_SENTINEL, genesis_space_id, root_commitment};
 use passband_proto::{
-    Capability, CapabilityGrant, CapabilityScope, DeviceCert, GovernanceApproval,
-    GovernancePayload, GrantId, ImportSeed, KeyLogEntry, KeyLogOp, LensKind, MAX_NODE_BYTES,
-    MessagePayload, MlDsa65PublicKey, NamingOpKind, Node, NodeId, NodePayload, PROTOCOL_VERSION,
-    PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature, SignedNamingOp, SignedObject,
-    SignedRecord, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_cbor, node_id, wire_node,
+    Capability, CapabilityGrant, CapabilityScope, GovernanceApproval, GovernancePayload, GrantId,
+    ImportSeed, KeyLogEntry, KeyLogOp, MAX_NODE_BYTES, MessagePayload, MlDsa65PublicKey, Node,
+    NodeId, NodePayload, PROTOCOL_VERSION, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature,
+    SignedObject, SignedRecord, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_cbor,
+    node_id, wire_node,
 };
 
 use crate::Result;
@@ -69,103 +69,53 @@ impl Root {
     }
 }
 
-/// The founder's device, able to sign.
-pub struct Device {
-    key: SigningKey,
-    cert: DeviceCert,
+fn node(
+    device: &DeviceKey,
+    space_id: SpaceId,
+    parents: Vec<NodeId>,
+    payload: &NodePayload,
+    now_ms: i64,
+) -> Result<WireNode> {
+    let mut wire = wire_node(
+        Node {
+            version: PROTOCOL_VERSION,
+            space_id,
+            author: device.author(),
+            parents,
+            device_seq: device.device_seq(),
+            authored_at_ms: now_ms,
+            kind: payload.kind(),
+            target: None,
+            payload_digest: [0; 32],
+            payload_len: 0,
+            client_nonce: random()?,
+            signature: UNSIGNED,
+        },
+        payload,
+    )?;
+    wire.envelope.signature = device.sign(&wire.envelope.signing_message());
+    Ok(wire)
 }
 
-impl Device {
-    /// Pairs a device seed with the certificate `identity` holds for it.
-    pub fn new(seed: &[u8; 32], identity: &IdentityState) -> Result<Self> {
-        let key = SigningKey::from(*seed);
-        let cert = identity
-            .device(DEVICE_SEQ)
-            .map(|device| device.cert().clone())
-            .filter(|cert| *cert.device_ed25519 == key.verification_key().to_bytes())
-            .ok_or("device.age does not match genesis.cbor")?;
-        Ok(Self { key, cert })
+pub fn message(
+    device: &DeviceKey,
+    space: SpaceId,
+    parents: Vec<NodeId>,
+    body: &str,
+    now_ms: i64,
+) -> Result<WireNode> {
+    let payload = NodePayload::Message(MessagePayload {
+        body: body.to_owned(),
+        quotes: vec![],
+        cross_posts: vec![],
+        attachments: vec![],
+        emote_refs: vec![],
+    });
+    let wire = node(device, space, parents, &payload, now_ms)?;
+    if canonical_cbor(&wire).len() > MAX_NODE_BYTES {
+        return Err("the message is too long (64 KiB at most)".into());
     }
-
-    pub fn cert(&self) -> &DeviceCert {
-        &self.cert
-    }
-
-    pub fn sign(&self, message: &[u8]) -> Signature {
-        Signature::Ed25519(self.key.sign(message).to_bytes())
-    }
-
-    fn node(
-        &self,
-        space_id: SpaceId,
-        parents: Vec<NodeId>,
-        payload: &NodePayload,
-        now_ms: i64,
-    ) -> Result<WireNode> {
-        let mut wire = wire_node(
-            Node {
-                version: PROTOCOL_VERSION,
-                space_id,
-                author: self.cert.principal,
-                parents,
-                device_seq: DEVICE_SEQ,
-                authored_at_ms: now_ms,
-                kind: payload.kind(),
-                target: None,
-                payload_digest: [0; 32],
-                payload_len: 0,
-                client_nonce: random()?,
-                signature: UNSIGNED,
-            },
-            payload,
-        )?;
-        wire.envelope.signature = self.sign(&wire.envelope.signing_message());
-        Ok(wire)
-    }
-
-    pub fn message(
-        &self,
-        space: SpaceId,
-        parents: Vec<NodeId>,
-        body: &str,
-        now_ms: i64,
-    ) -> Result<WireNode> {
-        let payload = NodePayload::Message(MessagePayload {
-            body: body.to_owned(),
-            quotes: vec![],
-            cross_posts: vec![],
-            attachments: vec![],
-            emote_refs: vec![],
-        });
-        let wire = self.node(space, parents, &payload, now_ms)?;
-        if canonical_cbor(&wire).len() > MAX_NODE_BYTES {
-            return Err("the message is too long (64 KiB at most)".into());
-        }
-        Ok(wire)
-    }
-
-    /// The op that opens a topic called `slug` with `root` as its first message.
-    pub fn create_topic(&self, root: &WireNode, slug: &str) -> Result<SignedNamingOp> {
-        let mut op = SignedNamingOp {
-            op_id: [0; 32].into(),
-            space_id: root.envelope.space_id,
-            actor: self.cert.principal,
-            device_seq: DEVICE_SEQ,
-            prev_op_id: None,
-            authored_at_ms: root.envelope.authored_at_ms,
-            op: NamingOpKind::CreateTopic {
-                topic_id: new_topic_id(root.envelope.authored_at_ms)?,
-                root: node_id(&root.envelope),
-                slug: slug.to_owned(),
-                default_lens: LensKind::Stream,
-            },
-            proposal_ref: None,
-            signature: UNSIGNED,
-        };
-        op.op_id = op.compute_op_id().into();
-        op.signature = self.sign(&op.signing_message());
-        Ok(op)
-    }
+    Ok(wire)
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -175,7 +125,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
 }
 
 /// A UUIDv7 (RFC 9562 §5.7): 48 bits of milliseconds, then random bits.
-fn new_topic_id(now_ms: i64) -> Result<TopicId> {
+pub fn new_topic_id(now_ms: i64) -> Result<TopicId> {
     let mut id: [u8; 16] = random()?;
     id[..6].copy_from_slice(&now_ms.to_be_bytes()[2..]);
     id[6] = 0x70 | (id[6] & 0x0f);
@@ -218,11 +168,11 @@ pub fn found_space(
         Some(&genesis),
     )?;
     let log = PrincipalKeyLog::new(vec![genesis, enrollment])?;
-    let identity = replay_key_log(&log)?;
-    let founder = identity.principal_id();
-    let device = Device::new(device, &identity)?;
+    let device = DeviceKey::from_seed(device, &log)?;
+    let founder = device.author();
 
-    let governance = device.node(
+    let governance = node(
+        &device,
         GENESIS_SENTINEL,
         vec![],
         &NodePayload::Governance(GovernancePayload {
@@ -273,7 +223,7 @@ pub fn found_space(
 }
 
 /// What a founder's own `genesis.cbor` says: the Space, its Hub, and the identity.
-pub fn read_genesis(seed: &ImportSeed) -> Result<(SpaceId, String, IdentityState)> {
+pub fn read_genesis(seed: &ImportSeed) -> Result<(SpaceId, String, &PrincipalKeyLog)> {
     let ([log], [genesis]) = (seed.key_logs.as_slice(), seed.governance_nodes.as_slice()) else {
         return Err("genesis.cbor was not written by this program".into());
     };
@@ -286,11 +236,7 @@ pub fn read_genesis(seed: &ImportSeed) -> Result<(SpaceId, String, IdentityState
         .active_hubs
         .first()
         .ok_or("genesis.cbor names no Hub")?;
-    Ok((
-        genesis_space_id(&genesis.envelope)?,
-        hub.clone(),
-        replay_key_log(log)?,
-    ))
+    Ok((genesis_space_id(&genesis.envelope)?, hub.clone(), log))
 }
 
 #[cfg(test)]
@@ -301,13 +247,14 @@ mod tests {
     fn the_grant_is_post_alone_for_the_founder_in_their_own_space() {
         let (seed, record) =
             found_space(&[1; 64], &[2; 64], &[3; 32], "https://hub.example", 1000).unwrap();
-        let (space, hub, identity) = read_genesis(&seed).unwrap();
+        let (space, hub, log) = read_genesis(&seed).unwrap();
+        let founder = log.entries()[0].principal_id().unwrap();
         assert_eq!(hub, "https://hub.example");
         let SignedRecord::CapabilityGrant { grant } = record else {
             panic!("not a grant");
         };
-        assert_eq!(grant.subject, identity.principal_id());
-        assert_eq!(grant.issued_by, identity.principal_id());
+        assert_eq!(grant.subject, founder);
+        assert_eq!(grant.issued_by, founder);
         assert_eq!(grant.scope, CapabilityScope::Space { id: space });
         assert_eq!(
             grant.capabilities.iter().copied().collect::<Vec<_>>(),
@@ -318,7 +265,8 @@ mod tests {
     #[test]
     fn the_standby_root_is_the_one_the_key_log_commits_to() {
         let (seed, _) = found_space(&[1; 64], &[2; 64], &[3; 32], "https://h.example", 1).unwrap();
-        let (_, _, identity) = read_genesis(&seed).unwrap();
+        let (_, _, log) = read_genesis(&seed).unwrap();
+        let identity = passband_crypto::replay_key_log(log).unwrap();
         let standby = Root::from_seeds(&[2; 64]).public().unwrap();
         assert_eq!(identity.next_rotation_digest(), root_commitment(&standby));
     }
@@ -326,9 +274,9 @@ mod tests {
     #[test]
     fn a_device_key_from_another_identity_is_refused() {
         let (seed, _) = found_space(&[1; 64], &[2; 64], &[3; 32], "https://h.example", 1).unwrap();
-        let (_, _, identity) = read_genesis(&seed).unwrap();
-        assert!(Device::new(&[3; 32], &identity).is_ok());
-        assert!(Device::new(&[4; 32], &identity).is_err());
+        let (_, _, log) = read_genesis(&seed).unwrap();
+        assert!(DeviceKey::from_seed(&[3; 32], log).is_ok());
+        assert!(DeviceKey::from_seed(&[4; 32], log).is_err());
     }
 
     #[test]

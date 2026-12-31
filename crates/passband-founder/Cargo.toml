@@ -14,19 +14,13 @@ publish.workspace = true
 # them without this program.
 age = { version = "0.13", default-features = false }
 ed25519-consensus = { version = "2.1", default-features = false }
-futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 getrandom = "0.4"
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }
-# The frame-batch codec, shared with the native clients.
-passband-core.workspace = true
-passband-crypto = { workspace = true, default-features = false, features = ["ml-dsa"] }
+# The live Hub session and key files, shared with every other headless client.
+passband-core = { workspace = true, features = ["keyfile", "net"] }
+passband-crypto = { workspace = true, default-features = false, features = ["keyfile", "ml-dsa"] }
 passband-proto.workspace = true
 rpassword = "7"
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
-rustls-platform-verifier = "0.7"
-tokio = { version = "1", features = ["rt", "net", "time", "io-util"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 url = "2.5"
 zeroize = "1.9"
 

@@ -87,6 +87,8 @@ mod handle;
 #[cfg(feature = "mls")]
 mod history;
 mod identities;
+#[cfg(feature = "keyfile")]
+pub mod keyfile;
 mod keylog;
 #[cfg(feature = "mls")]
 mod mls;

@@ -235,6 +235,21 @@ pub trait NodeSigner: Send + Sync {
     fn sign(&self, message: &[u8]) -> Result<Signature, String>;
 }
 
+#[cfg(feature = "keyfile")]
+impl NodeSigner for passband_crypto::keyfile::DeviceKey {
+    fn author(&self) -> PrincipalId {
+        self.cert().principal
+    }
+
+    fn device_seq(&self) -> u32 {
+        self.cert().device_seq
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, String> {
+        Ok(Self::sign(self, message))
+    }
+}
+
 /// Wall clock and randomness, injected so tests are deterministic.
 pub trait Environment: Send + Sync {
     /// Milliseconds since the Unix epoch.
@@ -1180,10 +1195,14 @@ impl Core {
     /// Submits every queued, unrefused draft in authoring order.
     ///
     /// An acknowledged draft is mirrored into the DAG cache and then dropped
-    /// from the outbox. A refused draft is marked refused and kept. The first
-    /// transport failure stops the pass with [`CoreError::Transport`]; the
-    /// failed row's attempt count goes up, and everything acknowledged before
-    /// it is already durable, so calling `flush_outbox` again is always safe.
+    /// from the outbox, but only after the acknowledgement passes the governance
+    /// fence: a verdict naming a different head than the newest one this client
+    /// verified, or answered by an origin that head does not name as an Active
+    /// Hub, is refused and the draft stays queued (`REQ-SYN-09`, RFC 003
+    /// §1.3). A refused draft is marked refused and kept. The first transport
+    /// failure stops the pass with [`CoreError::Transport`]; the failed row's
+    /// attempt count goes up, and everything acknowledged before it is already
+    /// durable, so calling `flush_outbox` again is always safe.
     ///
     /// # Errors
     /// [`CoreError::Transport`] on a transport failure or an acknowledgement
@@ -1211,7 +1230,33 @@ impl Core {
                 target: write.target_topic.clone(),
             };
             match transport.submit(&post) {
-                Ok(SubmitOutcome::Accepted { node_id, seq }) if node_id == expected => {
+                Ok(SubmitOutcome::Accepted {
+                    node_id,
+                    seq,
+                    governance_head,
+                }) if node_id == expected => {
+                    // The fence runs before the mirror and the outbox row: a
+                    // verdict that fails it must leave the draft queued for a
+                    // retry against the Hub the client has verified. Both
+                    // halves are checked: the head the verdict names must be
+                    // the newest one verified, and the origin this transport
+                    // dialed must be an Active Hub that head names.
+                    let governance = self.cache.stored_governance(space)?;
+                    let responder = transport.origin();
+                    if !governance.accepts_ack(governance_head, responder.as_deref()) {
+                        self.cache.record_attempt(space, author, nonce)?;
+                        return Err(TransportError::Protocol(format!(
+                            "hub acknowledged {expected} with governance head {governance_head:?} \
+                             from {}, not the verified head {} naming {:?}",
+                            responder.as_deref().unwrap_or("an unnamed origin"),
+                            governance
+                                .head_id()
+                                .map(|id| id.to_hex())
+                                .unwrap_or_else(|| "none".to_owned()),
+                            governance.active_hubs()
+                        ))
+                        .into());
+                    }
                     // Mirror first, then drop the row. A crash in between
                     // leaves a row whose node is already mirrored: the
                     // timeline hides it, and the next flush resubmits the same

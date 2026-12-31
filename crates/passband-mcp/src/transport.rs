@@ -7,6 +7,7 @@
 //! carries nodes only, so this crate extends it by exactly one method instead
 //! of changing the trait every native shell implements.
 
+use passband_core::net::HubSession;
 use passband_core::{HubTransport, SubmitOutcome, TransportError};
 use passband_proto::SignedNamingOp;
 
@@ -22,4 +23,10 @@ pub trait GovernanceTransport: HubTransport {
     /// # Errors
     /// [`TransportError`] when the verdict never arrived.
     fn submit_naming_op(&self, op: &SignedNamingOp) -> Result<SubmitOutcome, TransportError>;
+}
+
+impl GovernanceTransport for HubSession {
+    fn submit_naming_op(&self, op: &SignedNamingOp) -> Result<SubmitOutcome, TransportError> {
+        Self::submit_naming_op(self, op)
+    }
 }

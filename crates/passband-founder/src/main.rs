@@ -6,19 +6,23 @@
 //! goes to the Hub operator, and it holds public signed records. See
 //! `docs/first-space.md`.
 
-mod client;
 mod records;
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use age::secrecy::SecretString;
+use passband_core::authority::{GovernanceChainEntry, GovernanceState, verify_governance_chain};
+use passband_core::net::{HubConfig, HubSession, WriteAnswer};
+use passband_core::{HubTransport, PostTarget, SignedPost, SubmitOutcome};
+use passband_crypto::keyfile::{DeviceKey, SecretString, read_passphrase};
+use passband_crypto::{NoAdmissionEvidence, PrincipalKeyLog, replay_key_log};
 use passband_proto::{
-    Frame, ImportSeed, NodeId, SignedRecord, SpaceId, WireNode, canonical_cbor, canonical_decode,
-    node_id,
+    Frame, ImportSeed, LensKind, NodeId, RefusalCode, SignedRecord, SpaceId, WireNode, WriteTag,
+    canonical_cbor, canonical_decode, node_id,
 };
 use zeroize::Zeroizing;
 
@@ -69,21 +73,29 @@ fn run(args: Vec<String>) -> Result<()> {
             }
             let founder = Founder::open(Path::new(dir), &passphrase(false)?)?;
             let grant: SignedRecord = canonical_decode(&read(&Path::new(dir).join("grant.cbor"))?)?;
-            let root = founder.message(vec![], message)?;
-            let open = founder.device.create_topic(&root, topic)?;
-            // The grant goes alone: RFC 003 §2.2 keeps authority records out of a
-            // batch with other content. Sending it again is harmless.
-            let batches = [
-                vec![Frame::Record(grant)],
-                vec![Frame::NamingOp(open), Frame::Node(root.clone())],
-            ];
-            founder.publish(ca.as_deref(), &batches, &root)
+            let now = now_ms()?;
+            let root = SignedPost {
+                node: records::message(&founder.device, founder.space, vec![], message, now)?,
+                target: Some(PostTarget::NewTopic {
+                    topic_id: records::new_topic_id(now)?,
+                    slug: (*topic).to_owned(),
+                    default_lens: LensKind::Stream,
+                }),
+            };
+            // Sending the grant again is harmless.
+            founder.publish(ca.as_deref(), Some(grant), &root)
         },
         ["reply", dir, parent, message] => {
             let parent = NodeId::from_hex(parent).map_err(|_| "that is not a message ID")?;
             let founder = Founder::open(Path::new(dir), &passphrase(false)?)?;
-            let reply = founder.message(vec![parent], message)?;
-            founder.publish(ca.as_deref(), &[vec![Frame::Node(reply.clone())]], &reply)
+            let reply = records::message(
+                &founder.device,
+                founder.space,
+                vec![parent],
+                message,
+                now_ms()?,
+            )?;
+            founder.publish(ca.as_deref(), None, &SignedPost::without_target(reply))
         },
         _ => Err(USAGE.into()),
     }
@@ -100,7 +112,9 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
     let standby = new_key::<64>(&keys.join("standby.age"), &passphrase)?;
     let device = new_key::<32>(&keys.join("device.age"), &passphrase)?;
     let (genesis, grant) = records::found_space(&root, &standby, &device, hub, now_ms()?)?;
-    let (space, ..) = records::read_genesis(&genesis)?;
+    let (space, _, log) = records::read_genesis(&genesis)?;
+    // For `passband-mcp` and `agent-bridge`, which need no other part of the Space.
+    write_new(&dir.join("identity.cbor"), &canonical_cbor(log))?;
     write_new(&dir.join("grant.cbor"), &canonical_cbor(&grant))?;
     // Last, so a directory with a genesis in it is a complete one.
     write_new(&dir.join("genesis.cbor"), &canonical_cbor(&genesis))?;
@@ -119,56 +133,195 @@ fn init(dir: &Path, hub: &str, passphrase: impl FnOnce() -> Result<SecretString>
 struct Founder {
     space: SpaceId,
     hub: String,
-    device: records::Device,
+    device: Arc<DeviceKey>,
+    /// The newest governance head this founder has verified: the chain its own
+    /// signed `genesis.cbor` defines (RFC 002 §4). Every write acknowledgement the
+    /// Hub sends is checked against it before this program reports success
+    /// (RFC 003 §1.3, §2.3.2, `REQ-SYN-09`).
+    governance: GovernanceState,
+}
+
+/// Verifies the governance chain in a founder's `genesis.cbor` against the
+/// identity's own key log. Only a chain that verifies from its genesis anchor is
+/// a head a write acknowledgement may be fenced on.
+fn verified_governance(
+    seed: &ImportSeed,
+    space: SpaceId,
+    log: &PrincipalKeyLog,
+) -> Result<GovernanceState> {
+    let entries: Vec<GovernanceChainEntry> = seed
+        .governance_nodes
+        .iter()
+        .map(|wire| {
+            let id = node_id(&wire.envelope);
+            let approvals = seed
+                .records
+                .iter()
+                .filter_map(|record| match record {
+                    SignedRecord::GovernanceApproval { approval }
+                        if approval.governance_node == id =>
+                    {
+                        Some(approval.clone())
+                    },
+                    _ => None,
+                })
+                .collect();
+            GovernanceChainEntry {
+                wire: wire.clone(),
+                approvals,
+            }
+        })
+        .collect();
+    let states: &[passband_crypto::IdentityState] = &[replay_key_log(log)?];
+    Ok(verify_governance_chain(
+        space,
+        &entries,
+        &states,
+        &NoAdmissionEvidence,
+    )?)
 }
 
 impl Founder {
     fn open(dir: &Path, passphrase: &SecretString) -> Result<Self> {
         let genesis: ImportSeed = canonical_decode(&read(&dir.join("genesis.cbor"))?)?;
-        let (space, hub, identity) = records::read_genesis(&genesis)?;
-        let path = dir.join("keys/device.age");
-        let seed = Zeroizing::new(
-            age::decrypt(
-                &age::scrypt::Identity::new(passphrase.clone()),
-                &read(&path)?,
-            )
-            .map_err(|e| format!("{}: {e}", path.display()))?,
-        );
-        let seed = Zeroizing::new(<[u8; 32]>::try_from(seed.as_slice())?);
+        let (space, hub, log) = records::read_genesis(&genesis)?;
+        let governance = verified_governance(&genesis, space, log)?;
+        let device = DeviceKey::open(&dir.join("keys/device.age"), passphrase, log)?;
         Ok(Self {
             space,
             hub,
-            device: records::Device::new(&seed, &identity)?,
+            device: Arc::new(device),
+            governance,
         })
     }
 
-    fn message(&self, parents: Vec<NodeId>, body: &str) -> Result<WireNode> {
-        self.device.message(self.space, parents, body, now_ms()?)
+    /// Submits the grant if there is one, then `post`, then reads it back as a stranger
+    /// would.
+    fn publish(
+        &self,
+        ca: Option<&str>,
+        grant: Option<SignedRecord>,
+        post: &SignedPost,
+    ) -> Result<()> {
+        let hub = HubSession::new(HubConfig {
+            origin: self.hub.clone(),
+            device_cert: self.device.cert().clone(),
+            signer: self.device.clone(),
+            spaces: vec![self.space],
+            roots: ca.map(|path| read(Path::new(path))).transpose()?,
+        })?;
+        self.publish_with(&hub, grant, post)
     }
 
-    /// Submits each batch, then reads `posted` back as a stranger would.
-    fn publish(&self, ca: Option<&str>, batches: &[Vec<Frame>], posted: &WireNode) -> Result<()> {
-        let id = node_id(&posted.envelope);
-        let hub = client::Hub::new(&self.hub, ca)?;
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let mut session = hub.session(&self.device, self.space).await?;
-                for batch in batches {
-                    session.submit(batch).await?;
+    /// The write half of [`Self::publish`], over any connection that can answer
+    /// a record, a post and a public read. The fence lives here so every caller
+    /// of a direct verdict is checked the same way (`REQ-SYN-09`).
+    fn publish_with(
+        &self,
+        hub: &dyn FounderHub,
+        grant: Option<SignedRecord>,
+        post: &SignedPost,
+    ) -> Result<()> {
+        let refused = |code: RefusalCode| format!("the Hub refused this: {}", code.code());
+        let origin = hub.origin();
+        if let Some(grant) = grant {
+            let id = passband_proto::record_id(&grant);
+            let answers = hub.submit_record(self.space, grant)?;
+            for answer in &answers {
+                if let Some(code) = &answer.refusal {
+                    return Err(refused(code.clone()).into());
                 }
-                if hub.public_node(id).await? != *posted {
-                    return Err("the Hub serves a different message under this ID".into());
-                }
-                println!(
-                    "{}\n\nPosted. Anyone can read it at {}/v1/nodes/{}",
-                    id.to_hex(),
-                    self.hub,
-                    id.to_hex(),
+            }
+            let id_hex = id.to_hex();
+            let Some(verdict) = answers.iter().find_map(|answer| {
+                answer
+                    .verdict
+                    .as_ref()
+                    .filter(|v| v.tag == WriteTag::Record && v.target_id == id)
+            }) else {
+                return Err(format!("the Hub did not judge the grant {id_hex}").into());
+            };
+            // The grant is one write across every Space it touches; the founder
+            // submitted it for its own Space, so the verdict must name that Space
+            // and its head must pass the fence.
+            let Some(place) = verdict.at(self.space) else {
+                return Err(
+                    format!("the Hub's verdict on the grant {id_hex} names another Space").into(),
                 );
-                Ok(())
-            })
+            };
+            self.check_verdict(place.governance_head, origin.as_deref(), "the grant")?;
+        }
+        let governance_head = match hub.submit_post(post)? {
+            SubmitOutcome::Refused(code) => return Err(refused(code).into()),
+            SubmitOutcome::Accepted {
+                governance_head, ..
+            } => governance_head,
+        };
+        self.check_verdict(governance_head, origin.as_deref(), "the post")?;
+        let id = node_id(&post.node.envelope);
+        if hub.public_node(id)? != post.node {
+            return Err("the Hub serves a different message under this ID".into());
+        }
+        println!(
+            "{id}\n\nPosted. Anyone can read it at {hub}/v1/nodes/{id}",
+            id = id.to_hex(),
+            hub = self.hub,
+        );
+        Ok(())
+    }
+
+    /// Refuses a write acknowledgement that fails the `REQ-SYN-09` fence: the
+    /// head it names must be the newest one this founder verified, and the
+    /// origin that answered must be an Active Hub that head names (RFC 003
+    /// §1.3, §2.3.2). A deposed Hub can report the newest head without being
+    /// named by it, so both halves are checked before anything is reported as
+    /// posted.
+    fn check_verdict(
+        &self,
+        ack_head: Option<NodeId>,
+        origin: Option<&str>,
+        what: &str,
+    ) -> Result<()> {
+        if self.governance.accepts_ack(ack_head, origin) {
+            return Ok(());
+        }
+        Err(format!(
+            "the Hub acknowledged {what} with governance head {ack_head:?} from {}, not the verified head {} naming {:?}",
+            origin.unwrap_or("an unnamed origin"),
+            self.governance
+                .head_id()
+                .map(|id| id.to_hex())
+                .unwrap_or_else(|| "none".to_owned()),
+            self.governance.active_hubs()
+        )
+        .into())
+    }
+}
+
+/// The connection surface [`Founder::publish_with`] needs, so the fence is
+/// testable without TLS and so the real session and a stub share one path.
+trait FounderHub {
+    fn origin(&self) -> Option<String>;
+    fn submit_record(&self, space: SpaceId, record: SignedRecord) -> Result<Vec<WriteAnswer>>;
+    fn submit_post(&self, post: &SignedPost) -> Result<SubmitOutcome>;
+    fn public_node(&self, id: NodeId) -> Result<WireNode>;
+}
+
+impl FounderHub for HubSession {
+    fn origin(&self) -> Option<String> {
+        HubTransport::origin(self)
+    }
+
+    fn submit_record(&self, space: SpaceId, record: SignedRecord) -> Result<Vec<WriteAnswer>> {
+        Ok(self.submit_frames(space, vec![Frame::Record(record)])?)
+    }
+
+    fn submit_post(&self, post: &SignedPost) -> Result<SubmitOutcome> {
+        Ok(HubTransport::submit(self, post)?)
+    }
+
+    fn public_node(&self, id: NodeId) -> Result<WireNode> {
+        Ok(HubSession::public_node(self, id)?)
     }
 }
 
@@ -183,21 +336,13 @@ fn check_origin(text: &str) -> Result<()> {
 }
 
 fn passphrase(file: Option<&str>, new: bool) -> Result<SecretString> {
-    let text = match file {
-        Some(path) => Zeroizing::new(
-            fs::read_to_string(path)
-                .map_err(|e| format!("{path}: {e}"))?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
-        ),
-        None => {
-            let text = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
-            if new && *text != *Zeroizing::new(rpassword::prompt_password("Again: ")?) {
-                return Err("the passphrases do not match".into());
-            }
-            text
-        },
-    };
+    if let Some(path) = file {
+        return Ok(read_passphrase(Path::new(path))?);
+    }
+    let text = Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
+    if new && *text != *Zeroizing::new(rpassword::prompt_password("Again: ")?) {
+        return Err("the passphrases do not match".into());
+    }
     if text.is_empty() {
         return Err("the passphrase is empty".into());
     }
@@ -242,7 +387,85 @@ fn now_ms() -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
+    use passband_proto::WriteVerdict;
+
+    const HUB: &str = "https://hub.example";
+    const OTHER_HUB: &str = "https://hub2.example";
+
+    /// A founder whose `genesis.cbor` names [`HUB`], plus the grant and the post
+    /// it is about to publish.
+    fn founder() -> (Founder, SignedRecord, SignedPost) {
+        let (seed, grant) = records::found_space(&[1; 64], &[2; 64], &[3; 32], HUB, 1000).unwrap();
+        let (space, hub, log) = records::read_genesis(&seed).unwrap();
+        let governance = verified_governance(&seed, space, log).unwrap();
+        let device = Arc::new(DeviceKey::from_seed(&[3; 32], log).unwrap());
+        let node = records::message(&device, space, vec![], "hello", 2000).unwrap();
+        let founder = Founder {
+            space,
+            hub,
+            device,
+            governance,
+        };
+        (founder, grant, SignedPost::without_target(node))
+    }
+
+    /// A Hub that reports whatever head and origin the test sets, and serves
+    /// back the post it was given.
+    struct StubHub {
+        origin: Option<String>,
+        head: Option<NodeId>,
+        served: WireNode,
+        records: RefCell<usize>,
+        posts: RefCell<usize>,
+    }
+
+    impl StubHub {
+        fn answering(post: &SignedPost, origin: Option<&str>, head: Option<NodeId>) -> Self {
+            Self {
+                origin: origin.map(str::to_owned),
+                head,
+                served: post.node.clone(),
+                records: RefCell::new(0),
+                posts: RefCell::new(0),
+            }
+        }
+    }
+
+    impl FounderHub for StubHub {
+        fn origin(&self) -> Option<String> {
+            self.origin.clone()
+        }
+
+        fn submit_record(&self, space: SpaceId, record: SignedRecord) -> Result<Vec<WriteAnswer>> {
+            *self.records.borrow_mut() += 1;
+            Ok(vec![WriteAnswer {
+                refusal: None,
+                verdict: Some(WriteVerdict::one(
+                    WriteTag::Record,
+                    passband_proto::record_id(&record),
+                    space,
+                    Some(1),
+                    self.head,
+                )),
+            }])
+        }
+
+        fn submit_post(&self, post: &SignedPost) -> Result<SubmitOutcome> {
+            *self.posts.borrow_mut() += 1;
+            Ok(SubmitOutcome::Accepted {
+                node_id: node_id(&post.node.envelope),
+                seq: Some(2),
+                governance_head: self.head,
+            })
+        }
+
+        fn public_node(&self, _id: NodeId) -> Result<WireNode> {
+            Ok(self.served.clone())
+        }
+    }
 
     #[test]
     fn only_a_canonical_https_origin_is_signed() {
@@ -259,5 +482,152 @@ mod tests {
         ] {
             assert!(check_origin(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A verdict naming a stale governance head is not an acknowledgement: the
+    /// grant path and the post path both report it instead of success
+    /// (RFC 003 §1.3, §2.3.2, `REQ-SYN-09`).
+    // r[verify req-syn-09]
+    #[test]
+    fn a_stale_head_verdict_does_not_report_the_grant_or_post_posted() {
+        let (founder, grant, post) = founder();
+        let verified = founder.governance.head_id().unwrap();
+        let stale = NodeId([0xAB; 32]);
+        assert_ne!(stale, verified, "the stale head is not the verified head");
+
+        let hub = StubHub::answering(&post, Some(HUB), Some(stale));
+        let error = founder
+            .publish_with(&hub, Some(grant.clone()), &post)
+            .expect_err("a stale-head verdict is refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("the grant")
+                && text.contains("governance head")
+                && text.contains(&verified.to_hex()),
+            "the grant refusal names the fence and the verified head: {text}"
+        );
+        assert_eq!(*hub.posts.borrow(), 0, "no post after a refused grant");
+
+        // The post path alone: the grant is absent, the verdict is stale.
+        let hub = StubHub::answering(&post, Some(HUB), Some(stale));
+        let error = founder
+            .publish_with(&hub, None, &post)
+            .expect_err("a stale-head post verdict is refused");
+        let text = error.to_string();
+        assert!(
+            text.contains("the post")
+                && text.contains("governance head")
+                && text.contains(&verified.to_hex()),
+            "the post refusal names the fence and the verified head: {text}"
+        );
+        assert_eq!(*hub.posts.borrow(), 1, "the post was sent once");
+        assert_eq!(*hub.records.borrow(), 0, "no grant was sent");
+    }
+
+    /// A verdict that names the newest verified head is still refused when the
+    /// origin that answered is not an Active Hub that head names — the deposed
+    /// Hub that saw the rotation (review round 3, `REQ-SYN-09`).
+    // r[verify req-syn-09]
+    #[test]
+    fn a_newest_head_from_a_deposed_origin_does_not_report_success() {
+        let (founder, grant, post) = founder();
+        let verified = founder.governance.head_id().unwrap();
+
+        let hub = StubHub::answering(&post, Some(OTHER_HUB), Some(verified));
+        let error = founder
+            .publish_with(&hub, Some(grant.clone()), &post)
+            .expect_err("a deposed origin cannot acknowledge the grant");
+        let text = error.to_string();
+        assert!(
+            text.contains("from https://hub2.example")
+                && text.contains("not the verified head")
+                && text.contains(&verified.to_hex()),
+            "the grant refusal names the deposed origin and the verified head: {text}"
+        );
+        assert_eq!(*hub.posts.borrow(), 0, "no post after a refused grant");
+
+        let hub = StubHub::answering(&post, Some(OTHER_HUB), Some(verified));
+        let error = founder
+            .publish_with(&hub, None, &post)
+            .expect_err("a deposed origin cannot acknowledge the post");
+        let text = error.to_string();
+        assert!(
+            text.contains("the post")
+                && text.contains("from https://hub2.example")
+                && text.contains("not the verified head"),
+            "the post refusal names the deposed origin and the verified head: {text}"
+        );
+    }
+
+    /// A grant verdict that carries no place for the submitted Space is a
+    /// protocol error, never an acknowledgement (RFC 003 §2.3.2).
+    // r[verify req-syn-09]
+    #[test]
+    fn a_grant_verdict_for_another_space_is_refused() {
+        let (founder, grant, post) = founder();
+        let verified = founder.governance.head_id().unwrap();
+        let other_space = SpaceId([0x77; 32]);
+        struct WrongSpace {
+            head: Option<NodeId>,
+            other_space: SpaceId,
+        }
+        impl FounderHub for WrongSpace {
+            fn origin(&self) -> Option<String> {
+                Some(HUB.to_owned())
+            }
+            fn submit_record(
+                &self,
+                _space: SpaceId,
+                record: SignedRecord,
+            ) -> Result<Vec<WriteAnswer>> {
+                Ok(vec![WriteAnswer {
+                    refusal: None,
+                    verdict: Some(WriteVerdict::one(
+                        WriteTag::Record,
+                        passband_proto::record_id(&record),
+                        self.other_space,
+                        Some(1),
+                        self.head,
+                    )),
+                }])
+            }
+            fn submit_post(&self, _post: &SignedPost) -> Result<SubmitOutcome> {
+                panic!("no post after a misaddressed grant verdict")
+            }
+            fn public_node(&self, _id: NodeId) -> Result<WireNode> {
+                unreachable!()
+            }
+        }
+        let error = founder
+            .publish_with(
+                &WrongSpace {
+                    head: Some(verified),
+                    other_space,
+                },
+                Some(grant.clone()),
+                &post,
+            )
+            .expect_err("a verdict for another Space is refused");
+        assert!(error.to_string().contains("names another Space"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&passband_proto::record_id(&grant).to_hex())
+        );
+    }
+
+    /// The positive path: a verdict naming the verified head from the origin the
+    /// head names goes through.
+    // r[verify req-syn-09]
+    #[test]
+    fn a_verdict_naming_the_verified_head_and_origin_reports_posted() {
+        let (founder, grant, post) = founder();
+        let verified = founder.governance.head_id().unwrap();
+        let hub = StubHub::answering(&post, Some(HUB), Some(verified));
+        founder
+            .publish_with(&hub, Some(grant), &post)
+            .expect("the verified head names this origin");
+        assert_eq!(*hub.records.borrow(), 1);
+        assert_eq!(*hub.posts.borrow(), 1);
     }
 }

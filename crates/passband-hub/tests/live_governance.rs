@@ -139,6 +139,22 @@ fn empty() -> Reaction {
     Reaction::default()
 }
 
+/// Asserts the reaction is the verdict for one accepted write and nothing else
+/// (RFC 003 §2.3.2, `REQ-SYN-09`), and returns it.
+#[track_caller]
+fn assert_verdict(reaction: Reaction) -> passband_proto::WriteVerdict {
+    assert_verdict_why(reaction, "")
+}
+
+/// [`assert_verdict`] with a message for the failure output.
+#[track_caller]
+fn assert_verdict_why(reaction: Reaction, why: &str) -> passband_proto::WriteVerdict {
+    match reaction.accepted_verdict() {
+        Some(verdict) if reaction.close.is_none() => verdict.clone(),
+        _ => panic!("expected a write verdict ({why}), got {reaction:?}"),
+    }
+}
+
 fn refused(code: RefusalCode) -> Reaction {
     Reaction::refuse(code)
 }
@@ -172,10 +188,9 @@ async fn a_direct_name_with_a_grant_opens_the_topic(pool: PgPool) {
 
     let topic = topic_id(1);
     let op = world.name_op(&namer, &[world.graph.b], "tangent", topic);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a granted Name lands"
+        "a granted Name lands",
     );
     let board = store.board(SPACE, None).await.unwrap().1;
     assert!(
@@ -258,10 +273,9 @@ async fn a_proposal_is_admitted_over_the_session_and_lands_in_the_dag(pool: PgPo
     let action = name_b(&world);
     let (node, _) = world.proposal_node(&proposer, action, NOW - 1_000, 1);
     let id = passband_proto::node_id(&node.envelope);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::Node(node)).await,
-        empty(),
-        "Propose admits a Proposal"
+        "Propose admits a Proposal",
     );
     assert!(
         store
@@ -329,10 +343,9 @@ async fn a_direct_rename_with_a_topic_grant_changes_the_slug_and_nothing_else(po
 
     let before = store.space_state(SPACE).await.unwrap();
     let op = world.rename_op(&curator, world.graph.topic, "renamed");
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a held RenameTopic grant authorizes a direct Rename"
+        "a held RenameTopic grant authorizes a direct Rename",
     );
     let after = store.space_state(SPACE).await.unwrap();
     assert_eq!(
@@ -418,10 +431,7 @@ async fn a_direct_move_relocates_the_run_and_records_the_ledger_row(pool: PgPool
     // §3.3 says must be lossless, and the second one is also the consuming one.
     let carved = topic_id(0x30);
     let carve = world.name_op(&curator, &[world.graph.b], "tangent", carved);
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(carve)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(carve)).await);
     let after_carve = store.space_state(SPACE).await.unwrap();
     assert!(
         after_carve.topics.contains_key(&carved),
@@ -433,10 +443,9 @@ async fn a_direct_move_relocates_the_run_and_records_the_ledger_row(pool: PgPool
     );
 
     let op = world.move_op(&curator, &[world.graph.b], world.graph.topic);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a held MoveRun grant authorizes a direct Move"
+        "a held MoveRun grant authorizes a direct Move",
     );
     let after = store.space_state(SPACE).await.unwrap();
     assert_eq!(
@@ -477,10 +486,7 @@ async fn a_direct_move_without_move_run_is_refused_and_writes_nothing(pool: PgPo
 
     let carved = topic_id(0x31);
     let carve = world.name_op(&half, &[world.graph.b], "tangent", carved);
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(carve)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(carve)).await);
 
     let before = (counts(&pool).await, store.space_state(SPACE).await.unwrap());
     let op = world.move_op(&half, &[world.graph.b], world.graph.topic);
@@ -530,10 +536,9 @@ async fn a_direct_move_also_needs_authority_over_the_source_topic(pool: PgPool) 
     let hub = hub(store.clone(), &world);
     let mut carver_session = session_for(&hub, &world, &carver).await;
     let carve = world.name_op(&carver, &[world.graph.b], "tangent", carved);
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut carver_session, Frame::NamingOp(carve))
             .await,
-        empty()
     );
 
     let mut outsider_session = session_for(&hub, &world, &outsider).await;
@@ -571,16 +576,12 @@ async fn a_direct_unname_dissolves_the_carved_topic_back_into_its_source(pool: P
 
     let carved = topic_id(0x33);
     let carve = world.name_op(&curator, &[world.graph.b], "tangent", carved);
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(carve)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(carve)).await);
 
     let op = world.unname_op(&curator, carved);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a held UnnameTopic grant authorizes a direct Unname"
+        "a held UnnameTopic grant authorizes a direct Unname",
     );
     let after = store.space_state(SPACE).await.unwrap();
     assert!(
@@ -617,10 +618,7 @@ async fn a_direct_unname_without_unname_is_refused_and_writes_nothing(pool: PgPo
 
     let carved = topic_id(0x34);
     let carve = world.name_op(&carver, &[world.graph.b], "tangent", carved);
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(carve)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(carve)).await);
 
     let before = (counts(&pool).await, store.space_state(SPACE).await.unwrap());
     let op = world.unname_op(&carver, carved);
@@ -696,18 +694,14 @@ async fn an_approved_name_commits_decision_op_refs_and_modlog_together(pool: PgP
     let topic = topic_id(3);
     let (node, _) = world.proposal_node(&proposer, action.clone(), NOW - 2_000, 3);
     let proposal = passband_proto::node_id(&node.envelope);
-    assert_eq!(
-        hub.dispatch(&mut author_session, Frame::Node(node)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut author_session, Frame::Node(node)).await);
 
     // 2. The approver sends the naming op first, with `proposal_ref` set.
     let digest = world.digest(&action);
     let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut curator_session, Frame::NamingOp(op))
             .await,
-        empty()
     );
 
     // 3. Then the decision, which commits all four objects in one transaction.
@@ -720,11 +714,10 @@ async fn an_approved_name_commits_decision_op_refs_and_modlog_together(pool: PgP
         4,
     );
     let decision_id = passband_proto::node_id(&decision.envelope);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut curator_session, Frame::Node(decision))
             .await,
-        empty(),
-        "the approval lands"
+        "the approval lands",
     );
 
     // Decision node, executed naming op, Layer 2 rows and the modlog row are all there.
@@ -967,10 +960,9 @@ async fn a_ballot_is_admitted_and_moves_no_leaves(pool: PgPool) {
 
     let before = store.space_state(SPACE).await.unwrap();
     let (ballot, _) = world.vote_node(&voter, proposal, &[0], NOW - 1_000, 14);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut voter_session, Frame::Node(ballot)).await,
-        empty(),
-        "a ballot needs no capability of its own"
+        "a ballot needs no capability of its own",
     );
     let after = store.space_state(SPACE).await.unwrap();
     assert_eq!(after.topics, before.topics, "ballots never move a leaf");
@@ -1030,13 +1022,12 @@ async fn a_grant_that_arrives_on_the_stream_authorizes_the_next_write(pool: PgPo
         &[Capability::NameTopic],
     );
     let records_before = store.records(SPACE).await.unwrap().len();
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(
             &mut steward_session,
-            Frame::Record(SignedRecord::CapabilityGrant { grant })
+            Frame::Record(SignedRecord::CapabilityGrant { grant }),
         )
         .await,
-        empty()
     );
     assert_eq!(
         store.records(SPACE).await.unwrap().len(),
@@ -1045,10 +1036,9 @@ async fn a_grant_that_arrives_on_the_stream_authorizes_the_next_write(pool: PgPo
     );
 
     // After it: the same op is authorized, with no restart and no other change.
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "the stream's grant is what authorized this"
+        "the stream's grant is what authorized this",
     );
 }
 
@@ -1135,14 +1125,13 @@ async fn a_revoke_naming_an_unknown_certificate_is_verified_before_it_is_kept(po
         passband_proto::DelegationId::from_bytes([0x0B; 32]),
         T0 + 5_000,
     );
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(
             &mut steward_session,
-            Frame::Record(SignedRecord::DelegationRevoke { revoke: signed })
+            Frame::Record(SignedRecord::DelegationRevoke { revoke: signed }),
         )
         .await,
-        empty(),
-        "a signed revoke for an unknown certificate is admitted"
+        "a signed revoke for an unknown certificate is admitted",
     );
     assert_eq!(store.records(SPACE).await.unwrap().len(), before + 1);
 }
@@ -1184,13 +1173,12 @@ async fn a_record_must_be_submitted_by_its_own_signer(pool: PgPool) {
         CapabilityScope::Space { id: SPACE },
         &[Capability::NameTopic],
     );
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(
             &mut steward_session,
-            Frame::Record(SignedRecord::CapabilityGrant { grant: own })
+            Frame::Record(SignedRecord::CapabilityGrant { grant: own }),
         )
         .await,
-        empty()
     );
 }
 
@@ -1209,13 +1197,12 @@ async fn a_revoke_lands_in_every_space_the_session_reads(pool: PgPool) {
         passband_proto::DelegationId::from_bytes([0x0C; 32]),
         T0 + 6_000,
     );
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(
             &mut session,
-            Frame::Record(SignedRecord::DelegationRevoke { revoke })
+            Frame::Record(SignedRecord::DelegationRevoke { revoke }),
         )
         .await,
-        empty()
     );
     assert_eq!(
         store.records(SPACE).await.unwrap().len(),
@@ -1250,14 +1237,13 @@ async fn a_grant_scoped_to_the_higher_keyed_space_still_lands(pool: PgPool) {
         CapabilityScope::Space { id: OTHER_SPACE },
         &[Capability::NameTopic],
     );
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(
             &mut session,
-            Frame::Record(SignedRecord::CapabilityGrant { grant })
+            Frame::Record(SignedRecord::CapabilityGrant { grant }),
         )
         .await,
-        empty(),
-        "a grant for the Space that is not the lowest key still has a home"
+        "a grant for the Space that is not the lowest key still has a home",
     );
     assert_eq!(store.records(OTHER_SPACE).await.unwrap().len(), 1);
     assert_eq!(
@@ -1284,22 +1270,20 @@ async fn a_delegation_cert_arrives_and_admits_idempotently(pool: PgPool) {
         T0 + 1_000,
         T0 + 100_000,
     );
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(
             &mut session,
-            Frame::Record(SignedRecord::DelegationCert { cert: cert.clone() })
+            Frame::Record(SignedRecord::DelegationCert { cert: cert.clone() }),
         )
         .await,
-        empty()
     );
     // Re-uploading the same certificate is not a second certificate.
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(
             &mut session,
-            Frame::Record(SignedRecord::DelegationCert { cert })
+            Frame::Record(SignedRecord::DelegationCert { cert }),
         )
         .await,
-        empty()
     );
     let records = store.records(SPACE).await.unwrap();
     assert_eq!(records.len(), 1, "one certificate, one row");
@@ -1406,14 +1390,13 @@ async fn pending_revokes_for_unknown_certificates_are_bounded_per_delegator(pool
             passband_proto::DelegationId::from_bytes(digest),
             T0 + 5_000,
         );
-        assert_eq!(
+        assert_verdict_why(
             hub.dispatch(
                 &mut session,
-                Frame::Record(SignedRecord::DelegationRevoke { revoke })
+                Frame::Record(SignedRecord::DelegationRevoke { revoke }),
             )
             .await,
-            empty(),
-            "revoke {n} is inside the bound"
+            "revoke {n} is inside the bound",
         );
     }
     let before = store.records(SPACE).await.unwrap().len();
@@ -1730,10 +1713,9 @@ async fn a_refused_decision_does_not_evict_the_approvers_held_execution_op(pool:
 
     // The real approver holds the execution op.
     let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut curator_session, Frame::NamingOp(op))
             .await,
-        empty()
     );
 
     // An ungranted member sends a decision for the same proposal. It must be
@@ -1761,11 +1743,10 @@ async fn a_refused_decision_does_not_evict_the_approvers_held_execution_op(pool:
     // The real approval still lands, executing the op it held.
     let (decision, _) =
         world.decision_node(&curator, proposal, Decision::Approve, digest, NOW - 500, 32);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut curator_session, Frame::Node(decision))
             .await,
-        empty(),
-        "the genuine approval must still find its held execution op"
+        "the genuine approval must still find its held execution op",
     );
     let state = store.space_state(SPACE).await.unwrap();
     assert!(state.topics.contains_key(&topic), "the carve executed");
@@ -1795,21 +1776,19 @@ async fn a_dismissal_succeeds_while_an_execution_op_is_held(pool: PgPool) {
 
     // The approver holds an execution op for the same proposal.
     let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut curator_session, Frame::NamingOp(op))
             .await,
-        empty()
     );
 
     // A dismissal is not an execution: it must be accepted, not refused with
     // `only an approval executes`.
     let (dismiss, _) =
         world.decision_node(&curator, proposal, Decision::Dismiss, digest, NOW - 500, 41);
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut curator_session, Frame::Node(dismiss))
             .await,
-        empty(),
-        "a dismissal with a held op is accepted"
+        "a dismissal with a held op is accepted",
     );
     let state = store.space_state(SPACE).await.unwrap();
     assert!(
@@ -2062,10 +2041,7 @@ async fn a_bare_create_topic_op_opens_no_topic(pool: PgPool) {
     let topic = topic_id(16);
     let create = world.create_topic_op(&namer, topic, world.graph.a);
     let before = (counts(&pool).await, store.space_state(SPACE).await.unwrap());
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(create)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(create)).await);
     assert_eq!(
         (counts(&pool).await, store.space_state(SPACE).await.unwrap()),
         before,
@@ -2129,10 +2105,9 @@ async fn a_failure_inside_the_decision_transaction_rolls_every_object_back(pool:
         topic_id(17),
         proposal,
     );
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut curator_session, Frame::NamingOp(op))
             .await,
-        empty()
     );
 
     let before = (counts(&pool).await, store.space_state(SPACE).await.unwrap());
@@ -2213,10 +2188,9 @@ async fn a_restarted_hub_rebuilds_grants_and_refuses_a_second_approval(pool: PgP
             NOW - 1_000,
             17,
         );
-        assert_eq!(
+        assert_verdict(
             hub.dispatch(&mut curator_session, Frame::Node(decision))
                 .await,
-            empty()
         );
     }
     assert_eq!(store.modlog(SPACE).await.unwrap().len(), 1);
@@ -2229,12 +2203,11 @@ async fn a_restarted_hub_rebuilds_grants_and_refuses_a_second_approval(pool: PgP
 
     // The rebuilt grant book still authorizes what it authorized before...
     let second = world.name_op(&curator, &[world.graph.c], "second", topic_id(9));
-    assert_eq!(
+    assert_verdict_why(
         restarted
             .dispatch(&mut curator_session, Frame::NamingOp(second))
             .await,
-        empty(),
-        "the rebuilt grant book authorizes a Name the first Hub would have"
+        "the rebuilt grant book authorizes a Name the first Hub would have",
     );
 
     // ...and still refuses what it refused.
@@ -2316,10 +2289,7 @@ async fn a_grant_in_one_space_authorizes_nothing_in_another(pool: PgPool) {
     );
     // ...and the Space it was granted in still works.
     let op = world.name_op(&namer, &[world.graph.b], "tangent", topic_id(12));
-    assert_eq!(
-        hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut session, Frame::NamingOp(op)).await);
 }
 
 // ---------------------------------------------------------------------------
@@ -2364,10 +2334,7 @@ async fn a_decision_planned_on_an_older_graph_cannot_commit(pool: PgPool) {
     let topic = topic_id(0x68);
     let (node, _) = world.proposal_node(&proposer, action.clone(), NOW - 2_000, 0x68);
     let proposal = passband_proto::node_id(&node.envelope);
-    assert_eq!(
-        hub.dispatch(&mut author_session, Frame::Node(node)).await,
-        empty()
-    );
+    assert_verdict(hub.dispatch(&mut author_session, Frame::Node(node)).await);
     let digest = world.digest(&action);
     let op = world.execution_op(&curator, &[world.graph.b], "tangent", topic, proposal);
     let (decision, _) = world.decision_node(
@@ -2396,10 +2363,9 @@ async fn a_decision_planned_on_an_older_graph_cannot_commit(pool: PgPool) {
     // ordering allowed and the new one makes impossible.
     let mut mover_session = session_for(&hub, &world, &mover).await;
     let carve = world.name_op(&mover, &[world.graph.c], "moved", topic_id(0x69));
-    assert_eq!(
+    assert_verdict(
         hub.dispatch(&mut mover_session, Frame::NamingOp(carve))
             .await,
-        empty()
     );
     assert_ne!(
         store.space_cursor(SPACE).await.unwrap().seq,
@@ -2496,10 +2462,9 @@ async fn a_later_revoke_of_the_authors_grant_does_not_poison_the_rebuild(pool: P
     {
         let hub = hub(store.clone(), &world);
         let mut session = session_for(&hub, &world, &proposer).await;
-        assert_eq!(
+        assert_verdict_why(
             hub.dispatch(&mut session, Frame::Node(node)).await,
-            empty(),
-            "the proposal is admitted while Propose is live"
+            "the proposal is admitted while Propose is live",
         );
     }
 
@@ -2541,10 +2506,9 @@ async fn a_later_revoke_of_the_authors_grant_does_not_poison_the_rebuild(pool: P
     let hub = hub(store.clone(), &world);
     let mut session = session_for(&hub, &world, &curator).await;
     let op = world.name_op(&curator, &[world.graph.c], "after-revoke", topic_id(0x51));
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a governance write still succeeds after the rebuild"
+        "a governance write still succeeds after the rebuild",
     );
 }
 
@@ -2590,10 +2554,9 @@ async fn a_grant_expiring_at_the_verdict_ms_does_not_poison_the_rebuild(pool: Pg
     {
         let hub = hub_at(store.clone(), &world, verdict_ms);
         let mut session = session_for(&hub, &world, &proposer).await;
-        assert_eq!(
+        assert_verdict_why(
             hub.dispatch(&mut session, Frame::Node(node)).await,
-            empty(),
-            "the proposal is admitted at E - 1, before its author's grant expires"
+            "the proposal is admitted at E - 1, before its author's grant expires",
         );
     }
     // The row really carries the verdict clock, not the database's clock.
@@ -2634,10 +2597,9 @@ async fn a_grant_expiring_at_the_verdict_ms_does_not_poison_the_rebuild(pool: Pg
     let hub = hub(store.clone(), &world);
     let mut session = session_for(&hub, &world, &curator).await;
     let op = world.name_op(&curator, &[world.graph.c], "boundary", topic_id(0x55));
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a governance write still succeeds after the boundary rebuild"
+        "a governance write still succeeds after the boundary rebuild",
     );
 }
 
@@ -2669,10 +2631,9 @@ async fn a_later_grant_expiry_does_not_poison_the_rebuild(pool: PgPool) {
     {
         let hub = hub(store.clone(), &world);
         let mut session = session_for(&hub, &world, &proposer).await;
-        assert_eq!(
+        assert_verdict_why(
             hub.dispatch(&mut session, Frame::Node(node)).await,
-            empty(),
-            "the proposal is admitted while the window is open"
+            "the proposal is admitted while the window is open",
         );
     }
 
@@ -2715,10 +2676,9 @@ async fn a_later_grant_expiry_does_not_poison_the_rebuild(pool: PgPool) {
     let hub = hub(store.clone(), &world);
     let mut session = session_for(&hub, &world, &curator).await;
     let op = world.name_op(&curator, &[world.graph.c], "after-expiry", topic_id(0x53));
-    assert_eq!(
+    assert_verdict_why(
         hub.dispatch(&mut session, Frame::NamingOp(op)).await,
-        empty(),
-        "a governance write still succeeds after the rebuild"
+        "a governance write still succeeds after the rebuild",
     );
 }
 
@@ -2973,7 +2933,7 @@ async fn a_two_space_record_frame_holds_both_locks_before_it_writes_either(pool:
     assert_eq!(store.records(higher).await.unwrap().len(), 0);
 
     drop(held);
-    assert_eq!(dispatch.await.expect("the task joins"), empty());
+    assert_verdict(dispatch.await.expect("the task joins"));
     assert_eq!(
         store.records(SPACE).await.unwrap().len(),
         1,

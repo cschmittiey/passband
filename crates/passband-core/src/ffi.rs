@@ -4,10 +4,10 @@
 //!
 //! * Ids, cursors, and refusals cross as bytes or small records; a shell never
 //!   needs to understand CBOR to use the engine.
-//! * The Hub connection is a **foreign trait** ([`FfiTransport`]): the shell
-//!   owns the socket (URLSession / OkHttp WebSocket or WebTransport) and only
-//!   ferries the Hub's frame batches, byte for byte. Every byte it hands in is
-//!   decoded and checked by the same Rust code the tests drive.
+//! * The Hub connection is [`HubConnection`]: Rust owns the socket, TLS, sign-in and
+//!   framing, and the shell only supplies its key.
+//! * [`FfiTransport`] is the same seam as a foreign trait, for a demo or a test double.
+//!   Every byte it hands in is decoded and checked by the same Rust code.
 //! * The device key is a foreign trait too ([`FfiSigner`]), so it can stay in
 //!   the platform keystore.
 //!
@@ -23,6 +23,7 @@ use passband_proto::{
 
 use crate::PendingWrite;
 use crate::engine::{Core, Draft, EntryStatus, NodeSigner, SystemEnvironment, TimelineEntry};
+use crate::net::{HubConfig, HubSession};
 use crate::search::payload_text;
 use crate::transport::{
     FrontierReply, FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
@@ -494,6 +495,10 @@ pub enum FfiSubmitOutcome {
         node_id: Vec<u8>,
         /// Stream sequence, when known.
         seq: Option<u64>,
+        /// 32-byte `NodeId` of the governance head the Hub believed current when
+        /// it wrote, when known (RFC 003 §2.3.2, `REQ-SYN-09`). `None` when the
+        /// Hub holds no head for the Space, so the client cannot fence on it.
+        governance_head: Option<Vec<u8>>,
     },
     /// Refused; `refusal` is the canonical CBOR `RefusalCode`.
     Refused {
@@ -537,7 +542,12 @@ impl From<PostTarget> for FfiPostTarget {
     }
 }
 
-/// The Hub connection, implemented by the shell.
+/// A Hub connection implemented by the shell. For a real Hub use [`HubConnection`].
+///
+/// A shell transport names no origin, so once a Space holds a verified
+/// governance head its write acknowledgements fail the `REQ-SYN-09` fence
+/// (`GovernanceState::accepts_ack`): use [`HubConnection`], which names the
+/// Hub it dialed, for any Space whose chain the app has verified.
 #[uniffi::export(with_foreign)]
 pub trait FfiTransport: Send + Sync {
     /// Full log, genesis first, one canonical KeyLogEntry per element.
@@ -633,6 +643,12 @@ fn malformed(error: impl std::fmt::Display) -> TransportError {
 }
 
 impl HubTransport for TransportAdapter<'_> {
+    fn origin(&self) -> Option<String> {
+        // A shell transport says nothing about which Hub it spoke to; the fence
+        // treats that as no named origin.
+        None
+    }
+
     fn author_key_log(
         &self,
         principal: passband_proto::PrincipalId,
@@ -759,9 +775,18 @@ impl HubTransport for TransportAdapter<'_> {
         let batch = wire::encode_batch(&[Frame::Node(post.node.clone())]);
         let target = post.target.clone().map(FfiPostTarget::from);
         match self.0.submit(batch, target).map_err(unavailable)? {
-            FfiSubmitOutcome::Accepted { node_id, seq } => Ok(SubmitOutcome::Accepted {
+            FfiSubmitOutcome::Accepted {
+                node_id,
+                seq,
+                governance_head,
+            } => Ok(SubmitOutcome::Accepted {
                 node_id: node_of(&node_id).map_err(malformed)?,
                 seq,
+                governance_head: governance_head
+                    .as_deref()
+                    .map(node_of)
+                    .transpose()
+                    .map_err(malformed)?,
             }),
             FfiSubmitOutcome::Refused { refusal } => Ok(SubmitOutcome::Refused(
                 canonical_decode::<RefusalCode>(&refusal).map_err(malformed)?,
@@ -2204,9 +2229,37 @@ impl PassbandCore {
         &self,
         transport: Arc<dyn FfiTransport>,
     ) -> Result<FfiFlushReport, FfiError> {
-        let report = self
-            .core()?
-            .flush_outbox(&TransportAdapter(transport.as_ref()))?;
+        self.flush(&TransportAdapter(transport.as_ref()))
+    }
+
+    /// Syncs every registered public Space through `transport`.
+    ///
+    /// # Errors
+    /// [`FfiError`] on a transport failure or a reply outside the protocol.
+    pub fn sync(&self, transport: Arc<dyn FfiTransport>) -> Result<FfiSyncReport, FfiError> {
+        self.sync_through(&TransportAdapter(transport.as_ref()))
+    }
+
+    /// Submits queued drafts to a real Hub. See [`PassbandCore::flush_outbox`].
+    ///
+    /// # Errors
+    /// As [`PassbandCore::flush_outbox`].
+    pub fn flush_outbox_to_hub(&self, hub: Arc<HubConnection>) -> Result<FfiFlushReport, FfiError> {
+        self.flush(&hub.session)
+    }
+
+    /// Syncs every registered public Space with a real Hub. See [`PassbandCore::sync`].
+    ///
+    /// # Errors
+    /// As [`PassbandCore::sync`].
+    pub fn sync_with_hub(&self, hub: Arc<HubConnection>) -> Result<FfiSyncReport, FfiError> {
+        self.sync_through(&hub.session)
+    }
+}
+
+impl PassbandCore {
+    fn flush(&self, transport: &dyn HubTransport) -> Result<FfiFlushReport, FfiError> {
+        let report = self.core()?.flush_outbox(transport)?;
         Ok(FfiFlushReport {
             acked: report
                 .acked
@@ -2217,12 +2270,8 @@ impl PassbandCore {
         })
     }
 
-    /// Syncs every registered public Space through `transport`.
-    ///
-    /// # Errors
-    /// [`FfiError`] on a transport failure or a reply outside the protocol.
-    pub fn sync(&self, transport: Arc<dyn FfiTransport>) -> Result<FfiSyncReport, FfiError> {
-        let result = self.core()?.sync(&TransportAdapter(transport.as_ref()))?;
+    fn sync_through(&self, transport: &dyn HubTransport) -> Result<FfiSyncReport, FfiError> {
+        let result = self.core()?.sync(transport)?;
         if let Some((space, message)) = result.failures.first() {
             return Err(FfiError::Core {
                 message: format!("sync of {space} failed: {message}"),
@@ -2237,5 +2286,80 @@ impl PassbandCore {
                 .map(|s| s.outcome.naming_ops as u64)
                 .sum(),
         })
+    }
+}
+
+/// A live connection to a real Hub: the session every Rust client uses
+/// ([`crate::net::HubSession`]). TLS, sign-in, framing and reconnecting happen in Rust,
+/// so a shell supplies its device key and never sees a frame.
+///
+/// Pass it to [`PassbandCore::sync_with_hub`] and [`PassbandCore::flush_outbox_to_hub`].
+/// Both wait for the network with the engine locked, so another call on the same
+/// `PassbandCore` may report that the engine is busy. Make them, and
+/// [`HubConnection::wait_for_change`], from a background thread.
+#[derive(uniffi::Object)]
+pub struct HubConnection {
+    session: HubSession,
+}
+
+#[uniffi::export]
+impl HubConnection {
+    /// Prepares a connection to `origin` (`https://host` or `https://host:port`). Nothing
+    /// is sent until the first sync or flush.
+    ///
+    /// `key_log` is the signer's own key log, genesis first, one canonical `KeyLogEntry`
+    /// per element. `spaces` are the Spaces to watch. `roots` is a PEM file of
+    /// certificate roots to trust in place of the system's, for a Hub with a private
+    /// certificate authority.
+    ///
+    /// # Errors
+    /// [`FfiError::InvalidInput`] when the key log does not verify or holds no active
+    /// certificate for the signer's device, and [`FfiError::Transport`] when the origin or
+    /// the roots cannot be used.
+    #[uniffi::constructor]
+    pub fn new(
+        origin: String,
+        signer: Arc<dyn FfiSigner>,
+        key_log: Vec<Vec<u8>>,
+        spaces: Vec<Vec<u8>>,
+        roots: Option<Vec<u8>>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let invalid = |error: &dyn std::fmt::Display| FfiError::InvalidInput {
+            message: format!("key log: {error}"),
+        };
+        let author = PrincipalId(array::<32>(&signer.author(), "author")?);
+        let entries = key_log
+            .iter()
+            .map(|entry| passband_proto::canonical_decode(entry).map_err(|e| invalid(&e)))
+            .collect::<Result<_, _>>()?;
+        let log = passband_proto::PrincipalKeyLog::new(entries).map_err(|e| invalid(&e))?;
+        let device_cert = passband_crypto::replay_key_log(&log)
+            .map_err(|e| invalid(&e))?
+            .device(signer.device_seq())
+            .filter(|device| device.revoked_at_ms().is_none())
+            .map(|device| device.cert().clone())
+            .ok_or_else(|| invalid(&"no active certificate for this device"))?;
+        let session = HubSession::new(HubConfig {
+            origin,
+            device_cert,
+            signer: Arc::new(SignerAdapter {
+                inner: signer,
+                author,
+            }),
+            spaces: spaces
+                .iter()
+                .map(|space| space_of(space))
+                .collect::<Result<_, _>>()?,
+            roots,
+        })
+        .map_err(CoreError::from)?;
+        Ok(Arc::new(Self { session }))
+    }
+
+    /// Blocks until the Hub may have something new, the connection drops, or
+    /// `timeout_ms` passes. Returns whether to sync now.
+    pub fn wait_for_change(&self, timeout_ms: u64) -> bool {
+        self.session
+            .wait_for_change(std::time::Duration::from_millis(timeout_ms))
     }
 }

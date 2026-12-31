@@ -352,6 +352,16 @@ pub struct SeededNaming {
     pub cursor: StreamCursor,
 }
 
+/// What one applied naming op holds: its stream position and the governance
+/// head the Hub believed current when it wrote it (RFC 003 §1.3, `REQ-SYN-09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamingAck {
+    /// The naming event's stream position.
+    pub seq: u64,
+    /// The governance head at write time. `None` before any head is recorded.
+    pub governance_head: Option<NodeId>,
+}
+
 /// An admitted naming result paired with the exact signed command and the
 /// Space snapshot it was computed against. A `CarvePlan` alone lacks the
 /// changed refs and cannot describe a Rename, Unname or CreateTopic.
@@ -441,7 +451,9 @@ impl HubStore {
         plan: &NamingPlan,
         signed: &VerifiedNamingOp,
     ) -> Result<u64, StoreError> {
-        self.apply_naming_in(space, plan, signed, None).await
+        self.apply_naming_in(space, plan, signed, None)
+            .await
+            .map(|ack| ack.seq)
     }
 
     /// [`Self::apply_naming`], optionally on a write the caller already locked.
@@ -460,7 +472,7 @@ impl HubStore {
         plan: &NamingPlan,
         signed: &VerifiedNamingOp,
         locked: Option<crate::store::LockedSpace>,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<NamingAck, StoreError> {
         if space != signed.op.space_id {
             return Err(StoreError::WrongSpace);
         }
@@ -478,8 +490,12 @@ impl HubStore {
             },
         };
         let seq = Self::naming_body(&mut write, space, plan, signed).await?;
+        let governance_head = write.head();
         write.tx.commit().await?;
-        Ok(seq)
+        Ok(NamingAck {
+            seq,
+            governance_head,
+        })
     }
 
     /// The checks and writes of one naming op, inside the caller's locked write.

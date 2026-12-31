@@ -1,41 +1,45 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! From an empty database to a first conversation, using the two programs people
-//! run: `passband-hub` for the operator and `passband-founder` for the founder
-//! (issue #229, `docs/first-space.md`).
+//! From an empty database to a first conversation, using the programs people run:
+//! `passband-hub` for the operator, `passband-founder` for the founder (issue #229,
+//! `docs/first-space.md`), and `passband-mcp` and `agent-bridge` for agents (#137).
 //!
 //! Each side is its own process. They share one file, `genesis.cbor`, and a TLS
 //! connection. Nothing here writes to the database. The one use of Hub code is to
 //! read the finished stream back, for `passband-core` to verify as a new client.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use passband_hub::store::HubStore;
 use passband_proto::{NodePayload, SpaceId, SpaceVisibility, StreamCursor, canonical_decode};
 use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{Value, json};
 use sqlx::{ConnectOptions, PgPool};
 
-/// Builds `passband-founder` in this profile. Cargo only does that on its own for a
-/// test's own package.
-fn founder_binary() -> &'static Path {
-    static BINARY: OnceLock<PathBuf> = OnceLock::new();
-    BINARY.get_or_init(|| {
+/// Builds the client programs in this profile, and returns where one of them is. Cargo
+/// only does that on its own for a test's own package.
+fn client_program(name: &str) -> PathBuf {
+    static BUILT: OnceLock<()> = OnceLock::new();
+    BUILT.get_or_init(|| {
         let mut build = Command::new(env!("CARGO"));
         // The whole workspace, so features resolve as they did for this test and the
         // dependencies are not built twice.
         build.args(["build", "--quiet", "--locked", "--workspace"]);
-        build.args(["--bin", "passband-founder"]);
+        for program in ["passband-founder", "passband-mcp", "agent-bridge"] {
+            build.args(["--bin", program]);
+        }
         if !cfg!(debug_assertions) {
             build.arg("--release");
         }
-        assert!(build.status().unwrap().success(), "passband-founder builds");
-        Path::new(env!("CARGO_BIN_EXE_passband-hub")).with_file_name("passband-founder")
-    })
+        assert!(build.status().unwrap().success(), "the clients build");
+    });
+    Path::new(env!("CARGO_BIN_EXE_passband-hub")).with_file_name(name)
 }
 
 /// One operator's machine: a database, a certificate and an address.
@@ -195,7 +199,7 @@ impl Founder {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(founder_binary())
+        Command::new(client_program("passband-founder"))
             .current_dir(self.dir.path())
             .args(["--passphrase-file", "passphrase", "--ca", "ca.pem"])
             .args(args)
@@ -395,6 +399,207 @@ async fn the_wrong_passphrase_opens_nothing(pool: PgPool) {
     fails_with(
         founder.run(&["start", "club", "general", "hello"]),
         "device.age",
+    );
+}
+
+/// A child process that must not outlive its test.
+struct Program(Child);
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A running `passband-mcp`, driven as an MCP client drives it.
+struct Assistant {
+    program: Program,
+    replies: std::io::Lines<BufReader<ChildStdout>>,
+    calls: u64,
+}
+
+impl Assistant {
+    fn start(config: &Path) -> Self {
+        let mut child = Command::new(client_program("passband-mcp"))
+            .arg(config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let replies = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            program: Program(child),
+            replies,
+            calls: 0,
+        }
+    }
+
+    /// Calls one tool and returns its structured result.
+    fn tool(&mut self, name: &str, arguments: &Value) -> Value {
+        self.calls += 1;
+        let call = json!({ "jsonrpc": "2.0", "id": self.calls, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments } });
+        let stdin = self.program.0.stdin.as_mut().unwrap();
+        writeln!(stdin, "{call}").unwrap();
+        let reply = self.replies.next().expect("the server is running").unwrap();
+        let mut reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], self.calls);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        reply["result"]["structuredContent"].take()
+    }
+
+    /// Reads `topic` until it holds `count` messages.
+    fn read_until(&mut self, topic: &Value, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let read = self.tool("read_topic", topic);
+            let records = read["records"].as_array().unwrap();
+            if records.len() >= count {
+                let body = |record: &Value| record["body_markdown"].as_str().unwrap().to_owned();
+                return records.iter().map(body).collect();
+            }
+            assert!(Instant::now() < deadline, "still {read}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// The founder talks through their own assistant (`passband-mcp`), and a helper with its
+/// own identity (`agent-bridge`) answers. Every program is the shipped one. The Hub
+/// crashes halfway, and nothing is lost or said twice.
+// r[verify req-syn-01]
+// r[verify req-syn-11]
+#[sqlx::test(migrations = false)]
+async fn an_assistant_and_a_bridge_ride_out_a_hub_crash(pool: PgPool) {
+    use passband_core::NodeSigner;
+    use passband_crypto::keyfile::{DeviceKey, read_passphrase};
+    use passband_proto::{
+        Capability, CapabilityGrant, CapabilityScope, GrantId, PrincipalKeyLog, Signature,
+        SignedObject, SignedRecord,
+    };
+
+    let mut operator = Operator::new(&pool);
+    let founder = Founder::new(&operator);
+    let space = ok(founder.run(&["init", "club", &operator.url()]));
+    let space = space.strip_prefix("Space ").unwrap();
+    // The helper needs an identity and nothing else `init` makes.
+    ok(founder.run(&["init", "helper", &operator.url()]));
+    ok(operator.register(&founder.path("club/genesis.cbor")));
+
+    // Nothing people run can enroll a second identity yet (#230). Until then the operator
+    // side of that is done by hand here: the helper's key log, and a grant the founder's
+    // own device signs.
+    let open = |who: &str| {
+        let log: PrincipalKeyLog =
+            canonical_decode(&fs::read(founder.path(&format!("{who}/identity.cbor"))).unwrap())
+                .unwrap();
+        let passphrase = read_passphrase(&founder.path("passphrase")).unwrap();
+        let key = founder.path(&format!("{who}/keys/device.age"));
+        let device = DeviceKey::open(&key, &passphrase, &log).unwrap();
+        (device, log)
+    };
+    let (steward, _) = open("club");
+    let (helper, helper_log) = open("helper");
+    let space_id = SpaceId(passband_proto::decode_hex_into(space).unwrap());
+    let mut grant = CapabilityGrant {
+        grant_id: GrantId::from_bytes([0; 32]),
+        subject: helper.author(),
+        scope: CapabilityScope::Space { id: space_id },
+        capabilities: [Capability::Post].into_iter().collect(),
+        issued_by: steward.author(),
+        issuer_device_seq: steward.device_seq(),
+        issued_at_ms: passband_hub::hub::clock_ms(),
+        expires_at_ms: None,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+    grant.signature = steward.sign(&grant.signing_message());
+    let store = HubStore::new(pool.clone());
+    let state = passband_crypto::replay_key_log(&helper_log).unwrap();
+    store.store_key_log(&state, &helper_log).await.unwrap();
+    store
+        .append_record(space_id, &SignedRecord::CapabilityGrant { grant })
+        .await
+        .unwrap();
+
+    operator.serve();
+    ok(founder.run(&["start", "club", "general", "hello @helper, this is history"]));
+
+    let config = |who: &str, extra: Value| {
+        let mut config = json!({
+            "connection": {
+                "hub": operator.url(), "ca": "ca.pem", "passphrase_file": "passphrase",
+                "identity": format!("{who}/identity.cbor"),
+                "device_key": format!("{who}/keys/device.age"),
+                "mirror": format!("{who}.sqlite"),
+            },
+            "spaces": [space],
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let path = founder.path(&format!("{who}.json"));
+        fs::write(&path, config.to_string()).unwrap();
+        path
+    };
+    let bridge = config(
+        "helper",
+        json!({ "handle": "helper", "prompt": "be kind", "triggers": ["mention"],
+            "responder": ["sh", "-c", "cat > /dev/null; echo on it"] }),
+    );
+    let mut bridge = Program(
+        Command::new(client_program("agent-bridge"))
+            .arg("run")
+            .arg(&bridge)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut said = BufReader::new(bridge.0.stderr.take().unwrap()).lines();
+    let said_first = said.next().unwrap().unwrap();
+    assert!(said_first.contains("in sync"), "{said_first}");
+    // Keep reading, or the bridge blocks once the pipe is full.
+    std::thread::spawn(move || said.for_each(drop));
+
+    let mut assistant = Assistant::start(&config("club", json!({})));
+    let listed = assistant.tool("list_spaces", &json!({}));
+    let topic =
+        json!({ "space_id": space, "topic_id": listed["spaces"][0]["topics"][0]["topic_id"] });
+    let say = |body: &str| {
+        let mut post = topic.clone();
+        post["body"] = json!(body);
+        post
+    };
+    let sent = assistant.tool("post_message", &say("@helper what's new?"));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    assert_eq!(
+        assistant.read_until(&topic, 3),
+        [
+            "hello @helper, this is history",
+            "@helper what's new?",
+            "on it"
+        ]
+    );
+
+    operator.stop();
+    let sent = assistant.tool("post_message", &say("@helper still there?"));
+    assert_eq!(sent["status"], "pending", "{sent}");
+    assert_eq!(sent["not_synced"][0]["space_id"], *space);
+
+    operator.serve();
+    let sent = assistant.tool("post_message", &say("I'm back"));
+    assert_eq!(sent["status"], "accepted", "{sent}");
+    let read = assistant.read_until(&topic, 6);
+    for (body, times) in [("@helper still there?", 1), ("I'm back", 1), ("on it", 2)] {
+        let found = read.iter().filter(|read| *read == body).count();
+        assert_eq!(found, times, "{body:?} in {read:?}");
+    }
+    assert_eq!(
+        cold_client(&pool, space).await,
+        (vec!["general".to_owned()], 6),
+        "a new client accepts everything the agents wrote"
     );
 }
 
