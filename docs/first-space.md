@@ -92,6 +92,50 @@ passband-founder reply my-space MESSAGE_ID "I'll go first."
 
 If your Hub's certificate comes from a private authority, add `--ca roots.pem`.
 
+## 6. Invite a second person (founder + operator)
+
+A second person joins with their **own** identity: their keys are made on their
+own computer, and nothing secret passes between them and the founder or the
+operator.
+
+1. The invited person makes a bare identity and sends its public
+   `identity.cbor` to the founder (`identity.cbor` holds no secrets):
+
+   ```bash
+   passband-founder identity alice
+   # prints alice's principal id and where identity.cbor is
+   ```
+
+2. The founder signs a **scoped invitation** for that principal: one Space (or a
+   `--topic`), a named capability set, and an optional expiry. This is an
+   ordinary signed `CapabilityGrant` (RFC 005 §2.1); the default is `Post` only.
+
+   ```bash
+   passband-founder invite my-space alice/identity.cbor alice-invite.cbor \
+     --capability post --capability name-topic --expires-in-days 7
+   ```
+
+3. The operator enrolls the pair **while the Hub is running**:
+
+   ```bash
+   passband-hub space enroll alice/identity.cbor alice-invite.cbor \
+     --hub-url https://hub.example
+   ```
+
+   The Hub replays Alice's whole key log, checks the invitation's subject is
+   that identity, its window has not closed, its Space is `PublicSigned`, and
+   its issuer is a steward or `ManageCapabilities` holder using the same
+   authority check live `Frame::Record` writes use. Key log and grant commit
+   together under the Space lock; any refusal leaves the database unchanged.
+   Nothing restarts: the running Hub reads key logs and rebuilds authority from
+   PostgreSQL per request, so Alice can connect straight away.
+
+Alice now has a profile directory she can point the macOS app at (see
+[Two profiles on a self-hosted Hub](two-profiles.md)), or a
+`passband-mcp`/`agent-bridge` config. Her `--capability` list bounds what she can
+do: with `post` only she can post and reply but `rename-topic`/`move-run` are
+refused; `name-topic` lets her carve a tangent.
+
 ## If something is refused
 
 | Message | What to check |
@@ -106,10 +150,15 @@ A refused message leaves nothing behind on the Hub, so you can fix the cause and
 
 ## What this can't do yet
 
-- Invite anyone. The founder is the only person who can post.
-- Make a gated or private Space.
-- Add a second device, or renew a device certificate after its 365 days.
-- Show the conversation. `passband-founder` only posts. The [web reader](../apps/web) can display a public Space.
+- Make a gated or private Space. Enrollment only admits to `PublicSigned` Spaces.
+- Add a second device to one identity (each invite is for a fresh identity), or
+  renew a device certificate after its 365 days.
+- Show the conversation in the CLI. `passband-founder` only posts; the [macOS
+  app](../apps/macos) opens the same Space on a real Hub, and the [web
+  reader](../apps/web) can display a public Space read-only.
+- Revoke an enrolled identity's grant from a CLI yet (the Hub's live record path
+  accepts a newer grant that supersedes an earlier one for the same subject and
+  scope; there is no helper command yet).
 
 You can also read and post through an AI assistant, or run a helper bot. See [Agents on a real Hub](agents.md).
 

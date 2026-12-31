@@ -105,22 +105,26 @@ private struct HubToggle: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Toggle(isOn: Binding(
-                get: { model.hubOnline },
-                set: { online in Task { await model.setHubOnline(online) } }
-            )) {
-                Text("Demo hub · on this device")
+            if model.isLiveHub {
+                Text(model.hubTitle)
                     .themeFont(Theme.TypeScale.bodyMd)
+            } else {
+                Toggle(isOn: Binding(
+                    get: { model.hubOnline },
+                    set: { online in Task { await model.setHubOnline(online) } }
+                )) {
+                    Text(model.hubTitle)
+                        .themeFont(Theme.TypeScale.bodyMd)
+                }
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
-            Text(
-                model.hubOnline
-                    ? "Accepting writes. It runs inside the app and verifies nothing; a real hub connection comes later."
-                    : "Offline. New messages wait in the outbox, signed, and go out when the hub returns."
-            )
-            .themeFont(Theme.TypeScale.bodySm)
-            .foregroundStyle(model.hubOnline ? Roles.inkSecondary : Roles.warning)
-            .fixedSize(horizontal: false, vertical: true)
+            Text(model.hubDetail)
+                .themeFont(Theme.TypeScale.bodySm)
+                .foregroundStyle(model.hubOnline ? Roles.inkSecondary : Roles.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.isLiveHub {
+                Button("Sync now") { Task { await model.syncNow() } }
+            }
         }
     }
 }

@@ -16,6 +16,15 @@ After you [run the app](#build-and-run), open `general`. Imagine a reply has gro
 
 Before you carve, right-click a reply and choose **Copy Node ID**. After you approve the carve, rename the topic and switch rooms. Press Command-K, paste the ID, and check the current topic in the result. Press Return to select the original reply. This searches only messages already loaded on this Mac. It does not fetch missing history or give anyone access to a room.
 
+## Live Hub profile
+
+A directory with `profile.json` opens a **real Hub profile** instead of the demo
+— two fresh profiles on one self-hosted Hub actually talk (issue #230). The
+window is labelled `Live Hub · <origin>` in the Context inspector, posts and
+replies through the shared Rust `HubConnection`, and never falls back to
+`DemoHub`. Read [Two profiles on a self-hosted Hub](../../docs/two-profiles.md)
+for the file shape, the invite/enroll steps and the two-profile checks.
+
 ## Build and run
 
 Needs Xcode 27.2+, macOS 26+, Apple silicon, and a Rust toolchain with the
@@ -29,6 +38,10 @@ xcodebuild -project apps/macos/Passband.xcodeproj -scheme Passband \
   -destination 'platform=macOS' build
 xcodebuild -project apps/macos/Passband.xcodeproj -scheme Passband \
   -destination 'platform=macOS' test
+
+# Opt-in live two-profile check (needs DATABASE_URL for a disposable database;
+# starts its own loopback Hub and skips nothing):
+bash apps/macos/scripts/live-two-profiles.sh
 ```
 
 The first build phase runs `scripts/build-core.sh`, which compiles
@@ -248,7 +261,7 @@ Three separate facts, each shown in the UI and named here:
 | --- | --- |
 | Reading a proposal's contents; previewing its action | Core holds a proposal node and its payload, but `FfiEntry.text` decodes messages, posts and system events only — so a proposal reaches a shell as kind `5` with `payload_present = true` and no body. The card therefore shows the signer, time and identity, and says what cannot be read, including delegation and decision state. Typed proposal decoding is tracked in [#152](https://github.com/cschmittiey/passband/issues/152). Separately, a `Proposal` enqueue does not exist on the FFI. |
 | An approval that means anything | RFC 005 §4 has an approval carry the `plan_digest` the approver was shown, and how that digest is encoded is still being settled for every client. A fingerprint computed here could not be checked elsewhere, so the card says exactly that rather than signing one. |
-| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically. The Hub side now takes proposals, decisions and grants through its live write path (#78, merged), but this app has no live Hub session client yet, so nothing it signs here would reach one. A ballot is a `Vote` whose target is payload data, which cannot be read here either. Execution of approved proposals is #79; the digest encoding is #80. |
+| Recording a decision, and voting | A decision is a signed node the Hub stores and acts on atomically. A live Hub profile has a real session (`HubConnection`), but core's FFI has no proposal-decision or ballot endpoint yet, so the card has nothing honest to submit and `DecisionEndpoint` stays `.none`. A ballot is a `Vote` whose target is payload data, which cannot be read here either. Execution of approved proposals is #79; the digest encoding is #80. |
 
 `DeckVerb.propose` therefore stays listed-and-unavailable with a person's words,
 and `crystallize` is available because it really opens the split (what it cannot
@@ -261,9 +274,11 @@ an explanation.
 
 ### The demo hub
 
-There is no Hub connection yet. A `DemoHub` inside the app stands in for one
-so the app runs on its own: it accepts what core submits and verifies
-nothing. A "Demo hub" badge stays in the toolbar the whole time, and the
+In the demo profile (a data directory with no `profile.json`) there is no Hub
+connection: a `DemoHub` inside the app stands in for one so the app runs on its
+own. A directory with `profile.json` is a live Hub profile instead (see
+[Live Hub profile](#live-hub-profile) above) and never uses this. `DemoHub`
+accepts what core submits and verifies nothing. A "Demo hub" badge stays in the toolbar the whole time, and the
 Context inspector explains it; toggle it off there to watch messages wait in
 the outbox. The demo hub cannot read the frames it is handed (the app has no
 codec, by design), so the app tells it which node ids to acknowledge, in
@@ -295,10 +310,9 @@ for the visit only, so nothing is badged for a room you are looking at.
 
 | Feature | Waits on |
 | --- | --- |
-| A carve's signed op reaching the Hub | this app has no live Hub session client, so a signed op has no route out of the device. The Hub's admission side landed in #78; `apply_naming_op` is still a local apply, so a commit is this device's derived partition until a session client can sync it. The pane does not claim otherwise. |
 | Reactions, edits (`↑` to edit) | the app has no edit or reaction UI yet, M1-13d — core enqueues both since #97 |
 | E2EE DMs, Saved Vault | core refuses to enqueue in E2EE Spaces and MLS is not on the FFI yet (#92 item 11, M1-13e) |
-| Real Hub connection | a WebSocket/WebTransport session client (the Hub side landed in #67) |
+| Uninvited join, single-use bearer invite tokens | enrollment is a founder-signed, subject-bound `CapabilityGrant` + key log enrolled by the operator (`passband-hub space enroll`), see [Two profiles on a self-hosted Hub](../../docs/two-profiles.md) |
 | Rhythm sparkline | the numbers are on the FFI now (`topic_rhythm`, #113); the sparkline that draws them is M1-13b's remaining half, and the app will not compute liveness from timestamps |
 | Mention detection inside a room | nothing on the wire says which message mentions you (#92) |
 | DM mention numbers | every DM is E2EE and opens with the Saved Vault (M1-13e) |
@@ -416,9 +430,10 @@ see `../../docs/ui-review-checklist.md` rule 13.
 
 - **Stream, Board, and DAG rail.** Linear chat, asymmetric board feed, and the
   `mux`-style graph rail that makes after-the-fact carving legible.
-- **Carving over a real connection.** The four verbs and their Preview run
-  against this device's DAG today; what is missing is a live Hub session client
-  to carry the signed naming op out (the Hub's admission side landed in #78).
+- **Carving over a real connection, done for naming ops.** On a live profile the
+  four verbs and their Preview go to the Hub before this device applies them
+  (`applyNamingOpOnHub`), so a Hub refusal leaves the local partition untouched.
+  Restore undo over a live Hub is still local-only and says so.
 - **Saved Vault and DMs.** OpenMLS X-Wing groups hosted locally, keys in the
   Secure Enclave / Keychain rather than in app storage.
 - **Lens and handler host.** Renders `passband_sdk_lens` `LensNode` trees with

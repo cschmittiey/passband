@@ -18,7 +18,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 # callers do not compile the FFI scaffolding. `bindgen` is included so
 # `cargo test --features uniffi` can generate and smoke-test the Swift
 # bindings from the built library.
-uniffi = ["dep:uniffi", "uniffi/bindgen", "net"]
+uniffi = ["dep:uniffi", "uniffi/bindgen", "net", "keyfile"]
 # The live Hub session (`net`, #137): TLS, WebSocket and an I/O thread. Off by
 # default because the browser build has no sockets.
 net = [

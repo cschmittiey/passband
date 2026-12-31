@@ -22,6 +22,7 @@ pub mod blobs;
 pub mod bootstrap;
 mod catch_up;
 pub mod conn;
+pub mod enroll;
 pub mod fanout;
 pub mod governance;
 pub mod http;

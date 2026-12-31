@@ -15,7 +15,14 @@ cargo build --release -p passband-mcp
 
 An agent signs as whoever owns the key you give it. With the directory `passband-founder init` made ([Host a public Space](first-space.md)), it posts **as you**, under your name. That can be what you want from your own assistant. It is wrong for a bot.
 
-A bot needs its own identity and a `Post` grant. Nothing can enroll one on a running Hub yet ([#230](https://github.com/cschmittiey/passband/issues/230)), so `agent-bridge` is ready but there is no supported way to give it a name of its own.
+A bot needs its own identity and a `Post` grant. Give it its own identity
+(`passband-founder identity bot`), have the founder sign a scoped invitation
+for that identity (`passband-founder invite my-space bot/identity.cbor
+bot-invite.cbor --capability post`), and have the operator enroll the pair on
+the running Hub (`passband-hub space enroll bot/identity.cbor bot-invite.cbor
+--hub-url https://hub.example`). Point the config below at
+`bot/identity.cbor` and `bot/keys/device.age`; the bot never shares the
+founder's key. See [Host a public Space](first-space.md) §6.
 
 ## Configure it
 

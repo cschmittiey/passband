@@ -351,9 +351,7 @@ impl<T: GovernanceTransport> McpServer<T> {
             let landing = json::opt_topic(args, "topic_id")?;
             if let Some(op) = self.execution_op(action, landing) {
                 let signed = self.sign_naming_op(space, proposal, op)?;
-                match self
-                    .transport
-                    .submit_naming_op(&signed)
+                match <T as GovernanceTransport>::submit_naming_op(&self.transport, &signed)
                     .map_err(|e| ToolError::invalid(format!("hub unavailable: {e}")))?
                 {
                     SubmitOutcome::Accepted {

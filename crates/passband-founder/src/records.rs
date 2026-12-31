@@ -11,9 +11,9 @@ use passband_crypto::{GENESIS_SENTINEL, genesis_space_id, root_commitment};
 use passband_proto::{
     Capability, CapabilityGrant, CapabilityScope, GovernanceApproval, GovernancePayload, GrantId,
     ImportSeed, KeyLogEntry, KeyLogOp, MAX_NODE_BYTES, MessagePayload, MlDsa65PublicKey, Node,
-    NodeId, NodePayload, PROTOCOL_VERSION, PrincipalKeyLog, PrincipalKind, RootPubKeys, Signature,
-    SignedObject, SignedRecord, SpaceId, SpaceVisibility, TopicId, WireNode, canonical_cbor,
-    node_id, wire_node,
+    NodeId, NodePayload, PROTOCOL_VERSION, PrincipalId, PrincipalKeyLog, PrincipalKind,
+    RootPubKeys, Signature, SignedObject, SignedRecord, SpaceId, SpaceVisibility, TopicId,
+    WireNode, canonical_cbor, node_id, wire_node,
 };
 
 use crate::Result;
@@ -220,6 +220,70 @@ pub fn found_space(
         },
         SignedRecord::CapabilityGrant { grant },
     ))
+}
+
+/// The key log of a bare identity: a genesis entry and one device certificate,
+/// with no Space and no governance. A second person is this, and nothing else,
+/// before a founder invites them (`passband-hub space enroll`).
+pub fn new_identity(
+    root: &[u8; 64],
+    standby: &[u8; 64],
+    device: &[u8; 32],
+    now_ms: i64,
+) -> Result<PrincipalKeyLog> {
+    let root = Root::from_seeds(root);
+    let genesis = root.entry(
+        KeyLogOp::Genesis {
+            root_pubkeys: root.public()?,
+            next_rotation_digest: root_commitment(&Root::from_seeds(standby).public()?).into(),
+            kind: PrincipalKind::Human,
+            created_at_ms: now_ms,
+        },
+        None,
+    )?;
+    let enrollment = root.entry(
+        KeyLogOp::DeviceCertIssue {
+            device_seq: DEVICE_SEQ,
+            device_ed25519: SigningKey::from(*device)
+                .verification_key()
+                .to_bytes()
+                .into(),
+            device_ml_dsa_65: None,
+            expires_at_ms: now_ms + YEAR_MS,
+        },
+        Some(&genesis),
+    )?;
+    Ok(PrincipalKeyLog::new(vec![genesis, enrollment])?)
+}
+
+/// A scoped, founder-signed invitation for one principal (RFC 005 §2.1): the
+/// `CapabilityGrant` the invited identity's `identity.cbor` is enrolled with.
+pub fn invitation(
+    steward: &DeviceKey,
+    subject: PrincipalId,
+    scope: CapabilityScope,
+    capabilities: impl IntoIterator<Item = Capability>,
+    issued_at_ms: i64,
+    expires_at_ms: Option<i64>,
+) -> Result<SignedRecord> {
+    let capabilities = capabilities.into_iter().collect();
+    let mut grant = CapabilityGrant {
+        grant_id: GrantId::from_bytes([0; 32]),
+        subject,
+        issued_by: steward.author(),
+        issuer_device_seq: steward.device_seq(),
+        issued_at_ms,
+        expires_at_ms,
+        scope,
+        capabilities,
+        signature: UNSIGNED,
+    };
+    if grant.capabilities.is_empty() {
+        return Err("an invitation grants at least one capability".into());
+    }
+    grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+    grant.signature = steward.sign(&grant.signing_message());
+    Ok(SignedRecord::CapabilityGrant { grant })
 }
 
 /// What a founder's own `genesis.cbor` says: the Space, its Hub, and the identity.

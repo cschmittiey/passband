@@ -17,7 +17,14 @@ final class AppModel {
     let rooms: [Room]
     let people: PeopleDirectory
     private let client: CoreClient
-    private let hub: DemoHub
+    /// The in-process demo stand-in when this is a demo window; `nil` on a live
+    /// profile. Demo and live are deliberately exclusive: no window mixes them.
+    private let hub: DemoHub?
+    /// The real Hub session when this is a live profile, over the shared Rust
+    /// transport (`HubConnection`); `nil` for the demo.
+    private let liveHub: HubConnection?
+    private let liveOriginLabel: String?
+    private var liveWatcher: Task<Void, Never>?
     private let readStore: ReadStateStore
     private let pendingTopicStore: PendingTopicStore
 
@@ -71,9 +78,14 @@ final class AppModel {
     /// stops the first-launch cursor seeding from claiming the store is read.
     private var loadFailures = 0
 
-    init(client: CoreClient, hub: DemoHub, people: PeopleDirectory, rooms: [Room], readStore: ReadStateStore) {
+    init(
+        client: CoreClient, hub: DemoHub?, liveHub: HubConnection?, liveOrigin: String?,
+        people: PeopleDirectory, rooms: [Room], readStore: ReadStateStore
+    ) {
         self.client = client
         self.hub = hub
+        self.liveHub = liveHub
+        self.liveOriginLabel = liveOrigin
         self.people = people
         self.rooms = rooms
         self.readStore = readStore
@@ -81,17 +93,63 @@ final class AppModel {
             url: readStore.url.deletingLastPathComponent().appendingPathComponent("pending-topics.json")
         )
         readState = readStore.state
-        hubOnline = hub.isOnline
+        hubOnline = hub?.isOnline ?? true
         selectedRoomID = rooms.first(where: \.hasStream)?.id
         // Restore any offline first-root CreateTopic intents so a root queued
         // before a relaunch still creates its topic on flush (#134 finding 9).
-        for record in pendingTopicStore.load() {
-            if let space = record.space, let topic = record.topic, let root = record.root {
-                pendingTopics[topic] = PendingTopic(
-                    space: space, topic: topic, root: root, slug: record.slug
-                )
+        // A live Hub sequences `CreateTopic` itself, so live profiles never keep
+        // a local intent.
+        if hub != nil {
+            for record in pendingTopicStore.load() {
+                if let space = record.space, let topic = record.topic, let root = record.root {
+                    pendingTopics[topic] = PendingTopic(
+                        space: space, topic: topic, root: root, slug: record.slug
+                    )
+                }
             }
         }
+    }
+
+    /// A demo window: `DemoHub`, no real session.
+    convenience init(
+        client: CoreClient, hub: DemoHub, people: PeopleDirectory, rooms: [Room],
+        readStore: ReadStateStore
+    ) {
+        self.init(
+            client: client, hub: hub, liveHub: nil, liveOrigin: nil,
+            people: people, rooms: rooms, readStore: readStore
+        )
+    }
+
+    /// A live profile window: a real Hub session and no `DemoHub`.
+    convenience init(
+        client: CoreClient, liveHub: HubConnection, origin: String, people: PeopleDirectory,
+        rooms: [Room], readStore: ReadStateStore
+    ) {
+        self.init(
+            client: client, hub: nil, liveHub: liveHub, liveOrigin: origin,
+            people: people, rooms: rooms, readStore: readStore
+        )
+    }
+
+    /// Whether this window is on a real Hub (no DemoHub anywhere).
+    var isLiveHub: Bool { liveHub != nil }
+
+    /// What the Context inspector calls the session.
+    var hubTitle: String {
+        liveHub != nil ? "Live Hub · \(liveOriginLabel ?? "")" : "Demo hub · on this device"
+    }
+
+    /// What the inspector says the session is doing.
+    var hubDetail: String {
+        if liveHub != nil {
+            return hubOnline
+                ? "Connected through the shared session. Posts are signed by this profile's device key and verified against the Hub's stream."
+                : "Unreachable. New messages wait in the signed outbox and go out when the Hub returns."
+        }
+        return hubOnline
+            ? "Accepting writes. It runs inside the app and verifies nothing; a window with profile.json connects to a real Hub instead."
+            : "Offline. New messages wait in the outbox, signed, and go out when the hub returns."
     }
 
     private func persistPendingTopics() {
@@ -151,12 +209,25 @@ final class AppModel {
             report(error)
         }
         loadFailures = 0
+        if let liveHub {
+            do {
+                _ = try await client.sync(via: liveHub)
+                hubOnline = true
+                lastError = nil
+            } catch {
+                hubOnline = false
+                report(error)
+            }
+        }
         await reloadAll()
         adoptFirstCursors()
         // Opening the app lands in a room, so that is a visit too.
         roomSelectionDidChange()
-        if hubOnline {
+        if hubOnline || liveHub != nil {
             await flush()
+        }
+        if liveHub != nil {
+            startLiveWatcher()
         }
     }
 
@@ -479,7 +550,7 @@ final class AppModel {
             // A root that opens a topic only becomes a *topic* once core holds it
             // and the `CreateTopic` op names it as the origin. Remember the pair
             // now; `flushOnce` applies the op as soon as the hub mirrors the root.
-            if let opening = composed.opening {
+            if let opening = composed.opening, liveHub == nil {
                 let pending = PendingTopic(
                     space: room.id, topic: opening.topic, root: entry.nodeId, slug: opening.slug
                 )
@@ -496,7 +567,7 @@ final class AppModel {
             report(error)
             return
         }
-        if hubOnline {
+        if hubOnline || liveHub != nil {
             await flush()
         }
     }
@@ -1291,9 +1362,16 @@ final class AppModel {
         _ op: FfiNamingOp, expecting expected: FfiApplyExpectation, in room: Data
     ) async -> FfiNamingOutcome? {
         do {
-            let outcome = try await client.applyNamingOp(
-                space: room, op: op, expecting: expected
-            )
+            let outcome: FfiNamingOutcome
+            if let liveHub {
+                outcome = try await client.applyNamingOpOnHub(
+                    space: room, op: op, expecting: expected, hub: liveHub
+                )
+            } else {
+                outcome = try await client.applyNamingOp(
+                    space: room, op: op, expecting: expected
+                )
+            }
             if case let .refused(refusal) = outcome {
                 record(refusal)
                 // A refusal is a preview that failed at commit time: keep it on
@@ -1452,7 +1530,14 @@ final class AppModel {
 
     private func applySimpleUndo(_ stub: DepartureStub, op: FfiNamingOp) async -> Bool {
         do {
-            let outcome = try await client.applyNamingOp(space: stub.room, op: op)
+            let outcome: FfiNamingOutcome
+            if let liveHub {
+                outcome = try await client.applyNamingOpOnHub(
+                    space: stub.room, op: op, expecting: nil, hub: liveHub
+                )
+            } else {
+                outcome = try await client.applyNamingOp(space: stub.room, op: op)
+            }
             switch outcome {
             case let .refused(refusal):
                 undoRefusal[stubKey(stub)] = refusal.explanation
@@ -1480,6 +1565,17 @@ final class AppModel {
     private func undoRestore(
         _ stub: DepartureStub, removed: FfiRestoreRequest, slug: String
     ) async -> Bool {
+        if liveHub != nil {
+            undoRefusal[stubKey(stub)] = RefusalExplanation(
+                summary: "Restore undo is not wired to a live Hub in this build",
+                detail: "Restoring a dissolved or consumed topic is a planned sequence of ops, "
+                    + "and this build only runs that plan locally. Use Rename or Move to put "
+                    + "the messages back on the live Hub.",
+                recovery: nil,
+                offendingNode: nil
+            )
+            return false
+        }
         let driftNote = RefusalExplanation(
             summary: "Topic changed since it was removed",
             detail: "Messages or topics changed after #\(slug) was removed, so Undo "
@@ -2004,10 +2100,64 @@ final class AppModel {
     // MARK: Hub
 
     func setHubOnline(_ online: Bool) async {
+        guard let hub else { return }
         hub.setOnline(online)
         hubOnline = online
         if online {
             await flush()
+        }
+    }
+
+    /// Runs one live sync and refreshes the screens; the Context inspector's
+    /// "Sync now" and the watcher both land here. Returns whether the Hub
+    /// answered.
+    @discardableResult
+    func syncNow() async -> Bool {
+        guard let liveHub else { return false }
+        let wasOnline = hubOnline
+        do {
+            _ = try await client.sync(via: liveHub)
+            hubOnline = true
+            lastError = nil
+            await reloadAll()
+            if hasPendingOutbox {
+                await flush()
+            }
+            return true
+        } catch {
+            hubOnline = false
+            if wasOnline {
+                report(error)
+            }
+            return false
+        }
+    }
+
+    /// Whether core still holds a queued draft for any room.
+    private var hasPendingOutbox: Bool {
+        entriesByRoom.values.joined().contains { entry in
+            if case .pending = entry.status { return true }
+            return false
+        }
+    }
+
+    /// Waits for the Hub to push a change (or the connection to drop) off the
+    /// main actor, then syncs. While the Hub is unreachable the timeout is the
+    /// retry interval, so a restarted Hub is picked up without a relaunch.
+    private func startLiveWatcher() {
+        liveWatcher?.cancel()
+        guard let liveHub else { return }
+        liveWatcher = Task { [weak self] in
+            while !Task.isCancelled {
+                let changed = await Task.detached(priority: .utility) {
+                    liveHub.waitForChange(timeoutMs: 1500)
+                }.value
+                if Task.isCancelled { break }
+                guard let self, self.liveHub === liveHub else { break }
+                if changed || !self.hubOnline {
+                    await self.syncNow()
+                }
+            }
         }
     }
 
@@ -2034,11 +2184,31 @@ final class AppModel {
             return false
         }.map(\.nodeId))
         guard !pending.isEmpty || !pendingTopics.isEmpty else { return }
+        if let liveHub {
+            guard !pending.isEmpty else { return }
+            sendingIDs = pending
+            for space in spaces {
+                rebuildRows(space)
+            }
+            do {
+                _ = try await client.flush(via: liveHub)
+                _ = try await client.sync(via: liveHub)
+                hubOnline = true
+                lastError = nil
+            } catch {
+                hubOnline = false
+                report(error)
+            }
+            sendingIDs = []
+            await reloadAll()
+            return
+        }
         sendingIDs = pending
         for space in spaces {
             rebuildRows(space)
         }
         if !pending.isEmpty {
+            guard let hub else { return }
             do {
                 _ = try await client.flush(via: hub, spaces: spaces)
                 lastError = nil

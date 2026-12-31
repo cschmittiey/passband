@@ -1654,6 +1654,31 @@ impl PassbandCore {
         }))
     }
 
+    /// Opens (or creates) the database at `path` signed by the device key in
+    /// `device_key_path` (`keys/device.age`), unlocked with the passphrase in
+    /// `passphrase_file` and certified by `identity_path` (`identity.cbor`).
+    ///
+    /// This is [`PassbandCore::open`] for a fresh macOS profile whose identity
+    /// the founder CLI made: the key stays in Rust and the shell passes file
+    /// paths, never key material.
+    ///
+    /// # Errors
+    /// [`FfiError::InvalidInput`] when an identity file does not read, the log
+    /// does not replay, or the device key does not open.
+    #[uniffi::constructor]
+    pub fn open_with_key_file(
+        path: String,
+        identity_path: String,
+        device_key_path: String,
+        passphrase_file: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let (_log, key) = key_file_pair(&identity_path, &device_key_path, &passphrase_file)?;
+        let core = Core::open(Path::new(&path), Arc::new(key), Arc::new(SystemEnvironment))?;
+        Ok(Arc::new(Self {
+            core: Mutex::new(core),
+        }))
+    }
+
     /// Registers a Space. Idempotent.
     ///
     /// # Errors
@@ -2091,6 +2116,42 @@ impl PassbandCore {
         }
     }
 
+    /// Signs one naming op, submits it to `hub`, and applies the exact signed
+    /// record locally only if the Hub accepts it and the verdict passes the
+    /// governance fence (`REQ-SYN-09`).
+    ///
+    /// The live-Hub counterpart of [`Self::apply_naming_op_expecting`]: a Hub
+    /// refusal leaves the local partition untouched, and an accepted write is
+    /// ingested as the bytes the Hub sequenced.
+    ///
+    /// # Errors
+    /// [`FfiError::Core`] / [`FfiError::Transport`] for a failed request or a
+    /// verdict that fails the fence, [`FfiError::Stale`] when the graph changed
+    /// since the Preview.
+    pub fn apply_naming_op_on_hub(
+        &self,
+        space: Vec<u8>,
+        op: FfiNamingOp,
+        expected: Option<FfiApplyExpectation>,
+        hub: Arc<HubConnection>,
+    ) -> Result<FfiNamingOutcome, FfiError> {
+        let space_id = space_of(&space)?;
+        let op = op.checked()?;
+        let expected = expected.map(|e| expectation_of(&e)).transpose()?;
+        let mut core = self.core()?;
+        match core.apply_naming_op_via(&hub.session, space_id, op, expected.as_ref()) {
+            Ok(applied) => Ok(FfiNamingOutcome::Applied {
+                topic: applied.topic.map(|topic| topic.as_bytes().to_vec()),
+                removed_topic: applied.removed.as_ref().map(ffi_restore_request),
+            }),
+            Err(CoreError::Refused(code)) => Ok(FfiNamingOutcome::Refused {
+                refusal: code.into(),
+            }),
+            Err(CoreError::Stale(message)) => Err(FfiError::Stale { message }),
+            Err(other) => Err(other.into()),
+        }
+    }
+
     /// Nodes homed in `topic`, parents first (RFC 001 §4.2).
     ///
     /// # Errors
@@ -2314,6 +2375,7 @@ impl PassbandCore {
 #[derive(uniffi::Object)]
 pub struct HubConnection {
     session: HubSession,
+    author: PrincipalId,
 }
 
 #[uniffi::export]
@@ -2367,7 +2429,66 @@ impl HubConnection {
             roots,
         })
         .map_err(CoreError::from)?;
-        Ok(Arc::new(Self { session }))
+        Ok(Arc::new(Self { session, author }))
+    }
+
+    /// Opens a live connection from a founder-style identity directory: the
+    /// identity's `identity.cbor` (key log), its age-encrypted device key and
+    /// the file holding the device key's passphrase.
+    ///
+    /// The same three files open the local engine with
+    /// [`PassbandCore::open_with_key_file`], so a profile's cache and its
+    /// session sign with one device identity and no key ever crosses the FFI.
+    ///
+    /// # Errors
+    /// [`FfiError::InvalidInput`] when an identity file does not read, its log
+    /// does not replay, or the device key does not open; [`FfiError::Transport`]
+    /// when the origin, the roots or a Space id cannot be used.
+    #[uniffi::constructor]
+    pub fn from_key_file(
+        origin: String,
+        identity_path: String,
+        device_key_path: String,
+        passphrase_file: String,
+        spaces: Vec<Vec<u8>>,
+        roots_path: Option<String>,
+    ) -> Result<Arc<Self>, FfiError> {
+        let (log, key) = key_file_pair(&identity_path, &device_key_path, &passphrase_file)?;
+        let author = key.author();
+        let device_cert = passband_crypto::replay_key_log(&log)
+            .map_err(|e| FfiError::InvalidInput {
+                message: format!("identity key log: {e}"),
+            })?
+            .device(key.device_seq())
+            .filter(|device| device.revoked_at_ms().is_none())
+            .map(|device| device.cert().clone())
+            .ok_or_else(|| FfiError::InvalidInput {
+                message: "identity key log: no active certificate for this device".to_owned(),
+            })?;
+        let roots = roots_path
+            .map(|path| {
+                std::fs::read(&path).map_err(|e| FfiError::Transport {
+                    message: format!("{path}: {e}"),
+                })
+            })
+            .transpose()?;
+        let session = HubSession::new(HubConfig {
+            origin,
+            device_cert,
+            signer: Arc::new(key),
+            spaces: spaces
+                .iter()
+                .map(|space| space_of(space))
+                .collect::<Result<_, _>>()?,
+            roots,
+        })
+        .map_err(CoreError::from)?;
+        Ok(Arc::new(Self { session, author }))
+    }
+
+    /// The principal this connection signs as (32 bytes).
+    pub fn author(&self) -> Vec<u8> {
+        self.author.0.to_vec()
     }
 
     /// Blocks until the Hub may have something new, the connection drops, or
@@ -2376,4 +2497,52 @@ impl HubConnection {
         self.session
             .wait_for_change(std::time::Duration::from_millis(timeout_ms))
     }
+}
+
+/// Reads an identity's key log and decrypts its device key from the three files
+/// a profile keeps. The passphrase never crosses the FFI: callers pass a file.
+fn key_file_pair(
+    identity_path: &str,
+    device_key_path: &str,
+    passphrase_file: &str,
+) -> Result<
+    (
+        passband_proto::PrincipalKeyLog,
+        passband_crypto::keyfile::DeviceKey,
+    ),
+    FfiError,
+> {
+    let bytes = std::fs::read(identity_path).map_err(|e| FfiError::InvalidInput {
+        message: format!("{identity_path}: {e}"),
+    })?;
+    let log: passband_proto::PrincipalKeyLog =
+        canonical_decode(&bytes).map_err(|e| FfiError::InvalidInput {
+            message: format!("{identity_path} is not an identity: {e}"),
+        })?;
+    passband_crypto::replay_key_log(&log)
+        .map_err(|e| FfiError::InvalidInput {
+            message: format!("{identity_path}: {e}"),
+        })
+        .map_err(|e| {
+            // The already-wrapped message is the one a shell should show.
+            match e {
+                FfiError::InvalidInput { message } => FfiError::InvalidInput { message },
+                other => other,
+            }
+        })?;
+    let passphrase = passband_crypto::keyfile::read_passphrase(std::path::Path::new(
+        passphrase_file,
+    ))
+    .map_err(|e| FfiError::InvalidInput {
+        message: format!("{passphrase_file}: {e}"),
+    })?;
+    let key = passband_crypto::keyfile::DeviceKey::open(
+        std::path::Path::new(device_key_path),
+        &passphrase,
+        &log,
+    )
+    .map_err(|e| FfiError::InvalidInput {
+        message: format!("{device_key_path}: {e}"),
+    })?;
+    Ok((log, key))
 }

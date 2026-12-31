@@ -806,103 +806,100 @@ impl Core {
         let device_seq = signer.device_seq();
         let cache = &mut self.cache;
         cache.immediately(|cache| {
-            // The transaction holds the database write lock from here through
-            // commit: no other handle can commit a write while this check,
-            // the signer callback, the ingest and the postcondition run.
-            //
-            // A local op is sequenced after everything already in the Space's
-            // naming log, so if an earlier stored op is still `Waiting` for a
-            // prerequisite node the live Layer 2 is incomplete and a prediction
-            // made on it is not the Hub's state (the strict seq barrier in
-            // `ingest_naming_op` would hold this op too, and the postcondition
-            // would then report `Corrupt`). Refuse honestly, before signing.
-            if cache.has_waiting_ops(space)? {
-                return Err(CoreError::Stale(
-                    "an earlier naming op is still waiting for a node; sync before applying"
-                        .to_owned(),
-                ));
-            }
-            let before = cache.space_state(space)?;
-            // Check first, on a copy: a refusal must leave the cache untouched,
-            // and the same pure function decides what `Name` would do, so the
-            // preview a shell showed and the outcome here cannot disagree
-            // (`REQ-DAG-07`).
-            let (touched, predicted) = {
-                let mut probe = before.clone();
-                let touched = apply_naming(&mut probe, &op, ctx)?;
-                (touched, probe)
-            };
-            // #134-5: the commit boundary is here, against the live state. If
-            // the effect the Preview promised no longer matches what this op
-            // would do to the graph core actually holds, nothing is signed or
-            // stored.
-            if let Some(expected) = expected
-                && !expected.matches(&before, &predicted)
-            {
-                return Err(CoreError::Stale(
-                    "the live graph no longer matches the previewed effect".to_owned(),
-                ));
-            }
-
-            let prev_op_id = cache
-                .last_applied_naming_op_id(space)?
-                .map(minicbor::bytes::ByteArray::from);
-            let mut record = passband_proto::SignedNamingOp {
-                op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
-                space_id: space,
-                actor: ctx.actor,
+            let prepared = prepare_naming_op(
+                cache,
+                space,
+                &op,
+                expected,
+                ctx,
                 device_seq,
-                prev_op_id,
-                authored_at_ms: ctx.at_ms,
-                op,
-                proposal_ref: None,
-                signature: Signature::Ed25519([0; 64]),
-            };
-            record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
-            // The foreign callback runs inside this transaction, with the
-            // write lock held. Only a callback that re-enters this SAME handle
-            // is forbidden (it would deadlock or fail to lock); another handle
-            // on the same database simply blocks until this transaction ends.
-            record.signature = signer
-                .sign(&record.signing_message())
-                .map_err(CoreError::Signer)?;
-            // Stored, verified-by-construction, and applied through whole-log
-            // replay from the nodes baseline inside this transaction. A replay
-            // refusal or a postcondition mismatch returns an error, so the
-            // caller's `immediately` rolls every write here back.
-            // `ingest_naming_op` reads and replays inside this same
-            // transaction, so it sees exactly `before`.
-            let _ = cache.ingest_naming_op(&Verified::locally_signed(record))?;
-            // `ingest_naming_op` only says the op was stored: an op the replay
-            // skipped reports `Skipped`, and replying `Applied` to one would be
-            // the silent divergence this path exists to prevent. So the
-            // resulting partition is compared with the one the check predicted,
-            // exactly (REQ-DAG-13). A legitimately effect-free op — renaming a
-            // topic to the slug it already has — predicts no change and stays a
-            // success.
-            let after = cache.space_state(space)?;
-            if after.topics != predicted.topics
-                || after.move_ledger != predicted.move_ledger
-                || after.merge_homes != predicted.merge_homes
-            {
-                return Err(CoreError::Corrupt(
-                    "the signed naming op does not reproduce the partition it was checked against"
-                        .to_owned(),
-                ));
-            }
-            // A topic the op removed is captured from the state the op actually
-            // changed, so Undo hands core back the exact topic identity, lens,
-            // origins, merge homes and move provenance it had.
-            let removed = before
-                .topics
-                .keys()
-                .find(|topic_id| !after.topics.contains_key(topic_id))
-                .and_then(|topic_id| passband_dag::capture_removed(&before, &after, *topic_id));
-            Ok(AppliedNaming {
-                topic: touched,
-                removed,
-            })
+                signer.as_ref(),
+            )?;
+            commit_prepared_naming_op(cache, space, prepared)
         })
+    }
+
+    /// Signs one naming op, submits it to a live Hub, and applies the exact
+    /// signed record locally only after the Hub accepts it.
+    ///
+    /// The direct-write path for a connected shell: the Hub is the authority for
+    /// naming writes (RFC 005 §2.1, `REQ-AGT-01`), so a refusal leaves the local
+    /// partition untouched, a stale verdict fails the `REQ-SYN-09` fence before
+    /// anything is mirrored, and an accepted write is ingested as the same
+    /// signed bytes the Hub sequenced — not a second locally minted op.
+    ///
+    /// The checks and the signature are [`Self::apply_naming_op_expecting`]'s
+    /// own ([`prepare_naming_op`]); a transport with no live naming path returns
+    /// [`TransportError::Unavailable`].
+    ///
+    /// # Errors
+    /// [`CoreError::Refused`] when the local check or the Hub refuses,
+    /// [`CoreError::Transport`] when the Hub is unreachable or the verdict fails
+    /// the fence, [`CoreError::Stale`] when `expected` no longer matches.
+    pub fn apply_naming_op_via(
+        &mut self,
+        transport: &dyn HubTransport,
+        space: SpaceId,
+        op: NamingOpKind,
+        expected: Option<&ApplyExpectation>,
+    ) -> Result<AppliedNaming, CoreError> {
+        let ctx = passband_dag::OpContext::new(self.signer.author(), self.env.now_ms());
+        let signer = Arc::clone(&self.signer);
+        let device_seq = signer.device_seq();
+        // Phase one: check and sign against the state the cache holds now. The
+        // transaction commits nothing: only the signed bytes leave it.
+        let prepared = {
+            let cache = &mut self.cache;
+            cache.immediately(|cache| {
+                prepare_naming_op(
+                    cache,
+                    space,
+                    &op,
+                    expected,
+                    ctx,
+                    device_seq,
+                    signer.as_ref(),
+                )
+            })?
+        };
+        // Phase two: the Hub judges the op. Nothing local has changed yet, so a
+        // refusal or a failed connection leaves this device exactly as it was.
+        let responder = transport.origin();
+        let expected_id = NodeId(*prepared.record.op_id);
+        let governance_head = match transport.submit_naming_op(&prepared.record) {
+            Ok(SubmitOutcome::Accepted {
+                node_id,
+                governance_head,
+                ..
+            }) if node_id == expected_id => governance_head,
+            Ok(SubmitOutcome::Accepted { node_id, .. }) => {
+                return Err(TransportError::Protocol(format!(
+                    "hub acknowledged naming op {expected_id} as {node_id}"
+                ))
+                .into());
+            },
+            Ok(SubmitOutcome::Refused(code)) => return Err(CoreError::Refused(code)),
+            Err(error) => return Err(error.into()),
+        };
+        let governance = self.cache.stored_governance(space)?;
+        if !governance.accepts_ack(governance_head, responder.as_deref()) {
+            return Err(TransportError::Protocol(format!(
+                "hub acknowledged naming op {expected_id} with governance head \
+                 {governance_head:?} from {}, not the verified head {} naming {:?}",
+                responder.as_deref().unwrap_or("an unnamed origin"),
+                governance
+                    .head_id()
+                    .map(|id| id.to_hex())
+                    .unwrap_or_else(|| "none".to_owned()),
+                governance.active_hubs()
+            ))
+            .into());
+        }
+        // Phase three: ingest the identical signed record, inside one
+        // transaction, and require the partition to match what phase one
+        // predicted.
+        let cache = &mut self.cache;
+        cache.immediately(|cache| commit_prepared_naming_op(cache, space, prepared))
     }
 
     /// Restores a topic a whole-topic `Move` consumed or `Unname` dissolved:
@@ -1653,6 +1650,117 @@ fn protocol(message: &str) -> CoreError {
 /// same set of pure functions `passband_dag::replay` runs — so a live apply and
 /// a replayed one produce the same partition by construction (`REQ-DAG-13`),
 /// and a refusal is the common `RefusalCode` (`REQ-DAG-08`).
+/// Everything a local naming commit checked and signed before touching the
+/// cache: the signed record, the state it was judged against, the partition it
+/// predicts, and the topic it touches.
+struct PreparedNamingOp {
+    record: passband_proto::SignedNamingOp,
+    predicted: passband_dag::SpaceState,
+    touched: Option<TopicId>,
+}
+
+/// Runs the checks, expectation and signature of a naming commit without
+/// writing anything (RFC 001 §3.3, `REQ-DAG-07`, `REQ-DAG-13`). Shared by the
+/// local apply and the live-Hub path so their checks cannot drift apart.
+fn prepare_naming_op(
+    cache: &SpaceCache,
+    space: SpaceId,
+    op: &NamingOpKind,
+    expected: Option<&ApplyExpectation>,
+    ctx: passband_dag::OpContext,
+    device_seq: u32,
+    signer: &dyn NodeSigner,
+) -> Result<PreparedNamingOp, CoreError> {
+    // A local op is sequenced after everything already in the Space's naming
+    // log, so if an earlier stored op is still `Waiting` for a prerequisite
+    // node the live Layer 2 is incomplete and a prediction made on it is not
+    // the Hub's state.
+    if cache.has_waiting_ops(space)? {
+        return Err(CoreError::Stale(
+            "an earlier naming op is still waiting for a node; sync before applying".to_owned(),
+        ));
+    }
+    let before = cache.space_state(space)?;
+    // Check first, on a copy: a refusal must leave the cache untouched, and
+    // the same pure function decides what `Name` would do, so the preview a
+    // shell showed and the outcome here cannot disagree (`REQ-DAG-07`).
+    let (touched, predicted) = {
+        let mut probe = before.clone();
+        let touched = apply_naming(&mut probe, op, ctx)?;
+        (touched, probe)
+    };
+    // #134-5: if the effect the Preview promised no longer matches what this op
+    // would do to the graph core actually holds, nothing is signed or stored.
+    if let Some(expected) = expected
+        && !expected.matches(&before, &predicted)
+    {
+        return Err(CoreError::Stale(
+            "the live graph no longer matches the previewed effect".to_owned(),
+        ));
+    }
+    let prev_op_id = cache
+        .last_applied_naming_op_id(space)?
+        .map(minicbor::bytes::ByteArray::from);
+    let mut record = passband_proto::SignedNamingOp {
+        op_id: minicbor::bytes::ByteArray::from([0_u8; 32]),
+        space_id: space,
+        actor: ctx.actor,
+        device_seq,
+        prev_op_id,
+        authored_at_ms: ctx.at_ms,
+        op: op.clone(),
+        proposal_ref: None,
+        signature: Signature::Ed25519([0; 64]),
+    };
+    record.op_id = minicbor::bytes::ByteArray::from(record.compute_op_id());
+    record.signature = signer
+        .sign(&record.signing_message())
+        .map_err(CoreError::Signer)?;
+    Ok(PreparedNamingOp {
+        record,
+        predicted,
+        touched,
+    })
+}
+
+/// Stores and applies a prepared signed naming op inside the caller's
+/// transaction, requiring the resulting partition to be the one the check
+/// predicted, and captures any topic the op removed.
+fn commit_prepared_naming_op(
+    cache: &mut SpaceCache,
+    space: SpaceId,
+    prepared: PreparedNamingOp,
+) -> Result<AppliedNaming, CoreError> {
+    if cache.has_waiting_ops(space)? {
+        return Err(CoreError::Stale(
+            "an earlier naming op is still waiting for a node; sync before applying".to_owned(),
+        ));
+    }
+    let before = cache.space_state(space)?;
+    // Stored, verified-by-construction, and applied through whole-log replay
+    // from the nodes baseline inside this transaction.
+    let _ = cache.ingest_naming_op(&Verified::locally_signed(prepared.record))?;
+    let after = cache.space_state(space)?;
+    if after.topics != prepared.predicted.topics
+        || after.move_ledger != prepared.predicted.move_ledger
+        || after.merge_homes != prepared.predicted.merge_homes
+    {
+        return Err(CoreError::Corrupt(
+            "the signed naming op does not reproduce the partition it was checked against"
+                .to_owned(),
+        ));
+    }
+    let removed = before
+        .topics
+        .keys()
+        .find(|topic_id| !after.topics.contains_key(topic_id))
+        .and_then(|topic_id| passband_dag::capture_removed(&before, &after, *topic_id));
+    Ok(AppliedNaming {
+        topic: prepared.touched,
+        removed,
+    })
+}
+
 fn apply_naming(
     state: &mut passband_dag::SpaceState,
     op: &NamingOpKind,
