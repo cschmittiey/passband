@@ -12,7 +12,8 @@
 //! * two independent `passband-core` profiles — the same engine + `HubSession` the
 //!   macOS app links through UniFFI — posting and replying both ways, checking the
 //!   remote node ids, authors and parent links rather than acknowledgements,
-//! * a permission refusal (a `Post`+`NameTopic` invitee cannot `Rename`),
+//! * a permission refusal (a `Post`+`NameTopic` invitee cannot `Rename`:
+//!   `PermissionDenied{RenameTopic}`),
 //! * a disconnected reader, a carved tangent, a reconnect that follows the old
 //!   message id to its new topic exactly once,
 //! * a Hub restart after which a queued reply is sent once and stored once, and
@@ -445,8 +446,14 @@ struct Message {
 /// The two-profile conversation against a running, self-hosted Hub.
 // r[verify req-syn-11]
 // r[verify req-agt-01]
-// r[verify req-syn-09]
-// r[verify req-syn-07]
+// r[related req-syn-09] Only the happy path: live writes through the shared
+// session carry and check the governance head (`Core::apply_naming_op_via` /
+// `accepts_ack`). No failover happens in this test; the deposed-Hub refusals
+// are verified in `fencing.rs` and `client_session.rs`.
+// r[related req-syn-07] Same-bytes outbox retry after a Hub restart is
+// idempotent recovery, not the nonce-reuse refusal (`NonceReuse { existing }`
+// for different bytes under a used nonce is covered by `postgres.rs` and
+// `passband-core/tests/cache.rs`).
 #[sqlx::test(migrations = false)]
 async fn two_fresh_profiles_talk_on_a_running_hub(pool: PgPool) {
     let mut operator = Operator::new(&pool);

@@ -148,7 +148,7 @@ bash apps/macos/scripts/live-two-profiles.sh     # needs DATABASE_URL; starts it
 | --- | --- |
 | Scoped invites while `serve` stays up | `space enroll` after `serve`; capability set `Post, NameTopic`; another identity cannot redeem the subject-bound invitation |
 | Post and reply both ways, check ids/authors/parents | both profiles post and reply; assertions on remote `id`, `author`, `parents` |
-| Permission refusals | invitee with `Post` + `NameTopic` attempts `Rename` → `PermissionDenied{NameTopic}` and no local change; uninvited identity cannot sync |
+| Permission refusals | invitee with `Post` + `NameTopic` attempts `Rename` → `PermissionDenied{RenameTopic}` and no local change; uninvited identity cannot sync |
 | Disconnect a reader, carve a tangent, reconnect, follow the old ID once | Ana's connection is dropped; Bob carves through the Hub; Ana reconnects and the old ID appears once in `tangent` |
 | Restart the Hub and reply again; no duplicate outbox sends | Hub process killed and restarted; a queued reply flushes once and adds exactly one stream position |
 | #227 replay correctness | a fresh cold profile replays the finished stream to the same topics, messages and homes |
