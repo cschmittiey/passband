@@ -424,6 +424,22 @@ impl Grants {
         admission: &dyn AdmissionView,
         replay: bool,
     ) -> Result<GrantAdmission, CoreError> {
+        self.admit_or_replay_at(grant, states, admission, replay, false)
+    }
+
+    /// [`Self::admit_or_replay`] with the pass's authority rule: when
+    /// `positioned`, the issuer's authority is judged by the grants in force at
+    /// this record's stream position (RFC 005 §2.2), the same set the Hub
+    /// enforced when it admitted the grant; otherwise by the signer-timestamp
+    /// window, which is all an unpositioned archive has.
+    pub(crate) fn admit_or_replay_at(
+        &mut self,
+        grant: &CapabilityGrant,
+        states: &dyn IdentityLookup,
+        admission: &dyn AdmissionView,
+        replay: bool,
+        positioned: bool,
+    ) -> Result<GrantAdmission, CoreError> {
         grant.validate().map_err(|error| {
             CoreError::Unverified(format!("capability grant is malformed: {error}"))
         })?;
@@ -448,10 +464,13 @@ impl Grants {
         if replay {
             return Ok(GrantAdmission::Superseded);
         }
+        let issuer_holds = if positioned {
+            self.effective_in_force(grant.issued_by, &grant.scope, grant.issued_at_ms)
+        } else {
+            self.effective(grant.issued_by, &grant.scope, grant.issued_at_ms)
+        };
         if !self.governors.contains(&grant.issued_by)
-            && !self
-                .effective(grant.issued_by, &grant.scope, grant.issued_at_ms)
-                .contains(&Capability::ManageCapabilities)
+            && !issuer_holds.contains(&Capability::ManageCapabilities)
         {
             return Err(CoreError::Unverified(format!(
                 "capability grant refused: {} holds no ManageCapabilities or steward seat for {:?}",
@@ -471,6 +490,11 @@ impl Grants {
     /// Effective capabilities of `subject` in `scope` at `at_ms`: the union of
     /// its live space-level grant and, for a topic scope, its live grant for
     /// that topic (RFC 005 §2.1). A scope in another Space holds nothing.
+    ///
+    /// This is the **signer-timestamp** view, for a frame that carries no Hub
+    /// stream position (a cursorless archive, a legacy seq-less frontier reply)
+    /// where a timestamp is all there is. A positioned frame is judged with
+    /// [`Self::effective_in_force`] instead (RFC 005 §2.2, `REQ-AGT-10`).
     #[must_use]
     pub fn effective(
         &self,
@@ -505,6 +529,62 @@ impl Grants {
         self.effective(subject, scope, at_ms).contains(&capability)
     }
 
+    /// Effective capabilities of `subject` in `scope` **at the stream position
+    /// this book has been replayed to** (RFC 005 §2.2, `REQ-AGT-10`).
+    ///
+    /// The book already is the reduce of every `CapabilityGrant` sequenced at or
+    /// before that position — the newest per `(subject, scope)` — which is the
+    /// grant set in force there. A positioned frame is admitted or refused on
+    /// this set, not on the timestamp the signer wrote, because the Hub judges
+    /// every write at its own admission clock (RFC 005 §8.8) and a signer
+    /// chooses `authored_at_ms`.
+    ///
+    /// `written_at_ms` is the frame's own timestamp and is used for one thing
+    /// only: a grant's `expires_at_ms` cannot be re-evaluated against an
+    /// admission clock the client never sees, but RFC 001 §2.5 rule 5 bounds
+    /// every accepted frame by `authored_at_ms <= hub_now_ms +
+    /// MAX_FUTURE_SKEW_MS`. A frame dated more than that skew past the grant's
+    /// expiry therefore cannot have been admitted while the grant was live and
+    /// is refused; anything closer is admitted at its position. A superseded or
+    /// revoked grant is a newer record at a later position, so a frame after it
+    /// is judged by the newer grant and backdating cannot revive the old one.
+    // r[impl req-agt-10]
+    #[must_use]
+    pub fn effective_in_force(
+        &self,
+        subject: PrincipalId,
+        scope: &CapabilityScope,
+        written_at_ms: i64,
+    ) -> BTreeSet<Capability> {
+        let Some(key) = self.key(scope) else {
+            return BTreeSet::new();
+        };
+        let mut slots = vec![(subject, ScopeKey::Space)];
+        if key != ScopeKey::Space {
+            slots.push((subject, key));
+        }
+        slots
+            .iter()
+            .filter_map(|slot| self.active.get(slot))
+            .filter(|grant| live_at_position(grant, written_at_ms))
+            .flat_map(|grant| grant.capabilities.iter().copied())
+            .collect()
+    }
+
+    /// Whether `subject` holds `capability` in `scope` at the stream position
+    /// this book has been replayed to. See [`Self::effective_in_force`].
+    #[must_use]
+    pub fn holds_in_force(
+        &self,
+        subject: PrincipalId,
+        scope: &CapabilityScope,
+        capability: Capability,
+        written_at_ms: i64,
+    ) -> bool {
+        self.effective_in_force(subject, scope, written_at_ms)
+            .contains(&capability)
+    }
+
     fn key(&self, scope: &CapabilityScope) -> Option<ScopeKey> {
         match *scope {
             CapabilityScope::Space { id } if id == self.space => Some(ScopeKey::Space),
@@ -518,6 +598,16 @@ impl Grants {
 
 fn live(grant: &CapabilityGrant, at_ms: i64) -> bool {
     grant.issued_at_ms <= at_ms && grant.expires_at_ms.is_none_or(|expires| at_ms < expires)
+}
+
+/// The expiry bound a positioned check can still prove without the Hub's
+/// admission clock (RFC 001 §2.5 rule 5: an accepted frame has
+/// `authored_at_ms <= hub_now_ms + MAX_FUTURE_SKEW_MS`). See
+/// [`Grants::effective_in_force`].
+fn live_at_position(grant: &CapabilityGrant, written_at_ms: i64) -> bool {
+    grant.expires_at_ms.is_none_or(|expires| {
+        written_at_ms <= expires.saturating_add(passband_proto::MAX_FUTURE_SKEW_MS)
+    })
 }
 
 /// Delegation certificates and revocations the stream has carried
