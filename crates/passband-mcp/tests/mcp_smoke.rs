@@ -451,6 +451,70 @@ fn a_refused_execution_op_stops_the_decision() {
     );
 }
 
+/// A direct naming-op verdict that names a stale governance head is not an
+/// acknowledgement: `approve_proposal` stops before sending the decision
+/// (RFC 003 §1.3, §2.3.2, `REQ-SYN-09`).
+// r[verify req-syn-09]
+#[test]
+fn a_stale_head_execution_op_verdict_stops_the_decision() {
+    let (mut server, _env) = server();
+    let seeded = seed(server.core_mut(), "c");
+    let proposal = propose_carve(&mut server, &seeded);
+    server.transport().sent.borrow_mut().clear();
+    *server.transport().head.borrow_mut() = Some(passband_proto::NodeId([0xab; 32]));
+    let (out, err) = tool(
+        &mut server,
+        "approve_proposal",
+        &json!({"space_id": SPACE.to_hex(), "proposal_id": proposal, "decision": "approve",
+                "plan_digest": "00".repeat(32)}),
+    );
+    assert!(err, "{out}");
+    let text = out["error"].as_str().expect("msg");
+    assert!(
+        text.contains("the execution op")
+            && text.contains("governance head")
+            && text.contains(&SPACE.to_hex()),
+        "the refusal names the fence and the verified head: {text}"
+    );
+    assert!(
+        server.transport().posts().is_empty(),
+        "no decision after an unfenced op verdict"
+    );
+}
+
+/// A naming-op verdict naming the newest verified head from an origin the head
+/// does not name is refused: the deposed Hub that saw the rotation cannot make
+/// `approve_proposal` proceed (RFC 003 §1.3, §2.3.2, `REQ-SYN-09`).
+// r[verify req-syn-09]
+#[test]
+fn a_deposed_origin_execution_op_verdict_stops_the_decision() {
+    let (mut server, _env) = server();
+    let seeded = seed(server.core_mut(), "c");
+    let proposal = propose_carve(&mut server, &seeded);
+    server.transport().sent.borrow_mut().clear();
+    // The verdict names the fixture's verified genesis head, but the origin
+    // that answered is not the Active Hub that head names.
+    *server.transport().origin.borrow_mut() = Some("https://hub2.example".to_owned());
+    let (out, err) = tool(
+        &mut server,
+        "approve_proposal",
+        &json!({"space_id": SPACE.to_hex(), "proposal_id": proposal, "decision": "approve",
+                "plan_digest": "00".repeat(32)}),
+    );
+    assert!(err, "{out}");
+    let text = out["error"].as_str().expect("msg");
+    assert!(
+        text.contains("the execution op")
+            && text.contains("from https://hub2.example")
+            && text.contains("not the verified head"),
+        "the refusal names the deposed origin and the verified head: {text}"
+    );
+    assert!(
+        server.transport().posts().is_empty(),
+        "no decision after a deposed origin's op verdict"
+    );
+}
+
 #[test]
 fn the_hubs_proposal_refusal_is_reported_verbatim() {
     let (mut server, _env) = server();

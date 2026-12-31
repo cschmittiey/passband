@@ -356,7 +356,16 @@ impl<T: GovernanceTransport> McpServer<T> {
                     .submit_naming_op(&signed)
                     .map_err(|e| ToolError::invalid(format!("hub unavailable: {e}")))?
                 {
-                    SubmitOutcome::Accepted { .. } => {},
+                    SubmitOutcome::Accepted {
+                        governance_head, ..
+                    } => {
+                        // The direct verdict is fenced like every other write
+                        // acknowledgement (`REQ-SYN-09`, RFC 003 §2.3.2): both
+                        // the newest verified governance head and the origin
+                        // that answered must agree before this proceeds to
+                        // send the decision.
+                        self.check_verdict(space, governance_head, "the execution op")?;
+                    },
                     SubmitOutcome::Refused(code) => {
                         return Err(ToolError::refused(
                             "the hub refused the execution op; no decision was sent",
@@ -377,6 +386,34 @@ impl<T: GovernanceTransport> McpServer<T> {
             map.insert("execution_op_id".to_owned(), json!(execution));
         }
         Ok(out)
+    }
+
+    /// Refuses a direct write acknowledgement that fails the `REQ-SYN-09` fence
+    /// (RFC 003 §1.3, §2.3.2): the governance head the verdict names must be
+    /// the newest one this client has verified for `space`, and the origin the
+    /// transport dialed must be an Active Hub that head names. Both halves are
+    /// needed; a deposed Hub can report the newest head without being named by
+    /// it. Checked before the caller continues or reports success.
+    fn check_verdict(
+        &self,
+        space: SpaceId,
+        ack_head: Option<NodeId>,
+        what: &str,
+    ) -> Result<(), ToolError> {
+        let governance = self.core.cache().stored_governance(space)?;
+        let responder = self.transport.origin();
+        if governance.accepts_ack(ack_head, responder.as_deref()) {
+            return Ok(());
+        }
+        Err(ToolError::invalid(format!(
+            "the hub acknowledged {what} with governance head {ack_head:?} from {}, not the verified head {} naming {:?}",
+            responder.as_deref().unwrap_or("an unnamed origin"),
+            governance
+                .head_id()
+                .map(|id| id.to_hex())
+                .unwrap_or_else(|| "none".to_owned()),
+            governance.active_hubs()
+        )))
     }
 
     fn search_space(&self, args: &Map<String, Value>) -> Result<Value, ToolError> {
