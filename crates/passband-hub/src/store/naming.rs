@@ -656,7 +656,45 @@ impl HubStore {
                 "stored stream has a node it cannot place",
             ));
         }
+        // Nodes deferred at their stream position are legitimate for a heal
+        // push: `accept_heal_push` merges the nodes before the `CreateTopic`
+        // that opens their topic is appended, so a reply's parents genuinely
+        // have no home at its own `seq` (RFC 003 §1.4). They are inserted
+        // unseated and `rebalance` below is expected to place them — but only
+        // when the final partition can place them at all.
+        //
+        // What must never be committed is a merge whose admission anchor is
+        // missing from the replay input: it is deferred at its position and,
+        // with no dependent carve, leaves `skipped` empty while Layer 2 has
+        // lost that node's ownership (#227 finding 2). Migration 0010's
+        // conditional backfill reaches exactly that shape on upgrade.
+        let deferred = report.deferred.clone();
         passband_dag::ownership::rebalance(&mut after);
+        // A split that rebalance cannot place is a merge whose admission
+        // anchor is missing from the replay input. That is the incomplete
+        // rebuild of #227 finding 2: with no dependent carve `skipped` is
+        // empty, so the defect is the only signal. `Unreachable` is different:
+        // a heal push may legitimately hold a reply whose parent's `CreateTopic`
+        // was refused (there is no topic to give it a home), and the live Hub
+        // stores that shape too.
+        let resolution = passband_dag::ownership::resolve_with_defects(&after);
+        let split: Vec<_> = resolution
+            .defects
+            .iter()
+            .filter_map(|defect| match defect {
+                passband_dag::OwnershipDefect::SplitWithoutMergeHome { node_id }
+                    if deferred.contains(node_id) =>
+                {
+                    Some(*node_id)
+                },
+                _ => None,
+            })
+            .collect();
+        if !split.is_empty() {
+            return Err(StoreError::InvalidPlan(
+                "stored stream has a merge whose admission anchor is missing",
+            ));
+        }
         let refs = RefChanges::diff(&before, &after);
         // Use application order for the last successful Rename, and the
         // actual pre-Move partition for consumptions, not a signed-log prefix

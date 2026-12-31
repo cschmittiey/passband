@@ -719,6 +719,7 @@ fn every_recovery_path_reconstructs_the_continuous_clients_state() {
         cursor: Some(hub.cursor()),
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     let replayed = fresh.replay(&log).expect("replay");
     assert_eq!(replayed.nodes, hub.node_count());
@@ -1020,6 +1021,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     let outcome = core.replay(&first).expect("op first");
     assert_eq!(outcome.skipped_ops, 1, "the op cannot apply yet");
@@ -1029,6 +1031,7 @@ fn an_op_that_arrives_before_its_node_is_applied_when_the_node_lands() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     core.replay(&second).expect("node second");
 
@@ -1055,6 +1058,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     core.replay(&seeded).expect("seed");
     other.replay(&seeded).expect("seed");
@@ -1071,6 +1075,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     })
     .expect("header");
     core.replay(&FrameLog {
@@ -1079,6 +1084,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     })
     .expect("body");
 
@@ -1089,6 +1095,7 @@ fn a_purged_header_does_not_shadow_the_body_that_arrives_later() {
             cursor: None,
             seqs: None,
             governance: Vec::new(),
+            merge_anchors: Vec::new(),
         })
         .expect("body first");
 
@@ -2726,6 +2733,7 @@ fn a_hub_seq_stream_with_racing_skew_timestamped_moves_matches_the_active_hub() 
         cursor: Some(hub.cursor()),
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     replayer.replay(&log).expect("replay");
     assert_same_state(&client, &replayer, &[g, t1, t2], "replayed seq stream");
@@ -2808,6 +2816,7 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     let outcome = split.replay(&first).expect("first log");
     assert_eq!(
@@ -2832,6 +2841,7 @@ fn a_waiting_op_barriers_later_ops_so_a_two_log_replay_matches_the_hub_seq() {
         cursor: None,
         seqs: None,
         governance: Vec::new(),
+        merge_anchors: Vec::new(),
     };
     split.replay(&second).expect("second log");
     let state = split.cache().space_state(SPACE).expect("state");

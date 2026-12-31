@@ -1225,22 +1225,59 @@ impl SpaceCache {
         space: SpaceId,
         anchors: &[(NodeId, NodeId)],
     ) -> Result<usize, CoreError> {
+        self.atomically(|cache| {
+            let written = cache.stage_merge_anchors(space, anchors)?;
+            if written > 0 {
+                cache.reproject_merge_homes(space)?;
+            }
+            Ok(written)
+        })
+    }
+
+    /// Writes admission anchors onto the held node rows without touching the
+    /// live projection. Callers that apply a whole batch call
+    /// [`Self::reproject_merge_homes`] once afterwards.
+    pub(crate) fn stage_merge_anchors(
+        &mut self,
+        space: SpaceId,
+        anchors: &[(NodeId, NodeId)],
+    ) -> Result<usize, CoreError> {
         if self.visibility(space)?.is_none() {
             return Err(CoreError::UnknownSpace(space));
         }
-        let tx = self.conn.savepoint()?;
         let mut written = 0;
         for (node, parent) in anchors {
             // An anchor for a node this cache does not hold matches no row: a
             // Hub's row outside this client's closure is not yet meaningful.
-            written += tx.execute(
+            written += self.conn.execute(
                 "UPDATE nodes SET merge_anchor = ?3
                  WHERE space_id = ?1 AND node_id = ?2 AND merge_anchor IS NOT ?3",
                 params![space.0.as_slice(), node.0.as_slice(), parent.0.as_slice()],
             )?;
         }
-        tx.commit()?;
         Ok(written)
+    }
+
+    /// Persists the derived `merge_homes` rows that admission anchors just made
+    /// placeable.
+    ///
+    /// The live projection is derived: a multi-parent node whose parents share
+    /// a home keeps no row, and a later carve may legitimately move a row to a
+    /// different parent (RFC 001 §3.4, `REQ-DAG-04`). Recording an admission
+    /// anchor therefore only adds the row the projection is still missing; it
+    /// never overwrites a newer live split decision.
+    pub(crate) fn reproject_merge_homes(&mut self, space: SpaceId) -> Result<(), CoreError> {
+        let projection = self.space_state(space)?;
+        let tx = self.conn.savepoint()?;
+        for (node, home) in &projection.merge_homes {
+            tx.execute(
+                "INSERT OR IGNORE INTO merge_homes (space_id, node_id, home_node_id)
+                 VALUES (?1, ?2, ?3)",
+                params![space.0.as_slice(), node.0.as_slice(), home.0.as_slice()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Applies one already-verified naming op and persists the resulting Layer 2
@@ -1454,6 +1491,22 @@ impl SpaceCache {
         ))
     }
 
+    /// The Layer 2 rows exactly as stored, with no re-derivation.
+    ///
+    /// [`Self::space_state`] derives `leaves` and applies the admission-anchor
+    /// fallback; this is what the `merge_homes` table itself holds, for tests
+    /// that must tell the live projection apart from replay history (#227).
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Sqlite`] or [`CoreError::Decode`] on a bad row.
+    pub fn stored_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
+        let mut state = self.baseline_state(space)?;
+        state.topics = read_topics(&self.conn, space)?;
+        state.merge_homes = read_merge_homes(&self.conn, space)?;
+        state.move_ledger = read_move_ledger(&self.conn, space)?;
+        Ok(state)
+    }
+
     /// Rebuilds an in-memory [`SpaceState`] from the cache.
     ///
     /// This is the bridge that lets every derived read reuse `passband-dag`
@@ -1464,12 +1517,36 @@ impl SpaceCache {
     pub fn space_state(&self, space: SpaceId) -> Result<SpaceState, CoreError> {
         let mut state = self.baseline_state(space)?;
         state.topics = read_topics(&self.conn, space)?;
-        // The admission anchors are the history a rebuild reads; the live
-        // `merge_homes` projection is only the fallback for a cache written
-        // before anchors were kept (#131).
-        state.merge_homes = read_admission_anchors(&self.conn, space)?;
-        if state.merge_homes.is_empty() {
-            state.merge_homes = read_merge_homes(&self.conn, space)?;
+        // The live partition is the stored `merge_homes` projection: a later
+        // split moves an anchor to a different parent, and `prune_merge_homes`
+        // drops a row whose parents reunited (RFC 001 §3.4, `REQ-DAG-04`). The
+        // admission anchors (`nodes.merge_anchor`) are replay history, never
+        // this read — except as a *per-node* fallback for a node the
+        // projection cannot place at all (a cache written before its anchor
+        // was received). Reading anchors wholesale here would hand `Unname`
+        // and resolve a stale parent (#227).
+        state.merge_homes = read_merge_homes(&self.conn, space)?;
+        let anchors = read_admission_anchors(&self.conn, space)?;
+        if !anchors.is_empty() {
+            loop {
+                let defects = passband_dag::ownership::resolve_with_defects(&state).defects;
+                let mut filled = false;
+                for defect in defects {
+                    let passband_dag::OwnershipDefect::SplitWithoutMergeHome { node_id } = defect
+                    else {
+                        continue;
+                    };
+                    if let Some(parent) = anchors.get(&node_id)
+                        && !state.merge_homes.contains_key(&node_id)
+                    {
+                        state.merge_homes.insert(node_id, *parent);
+                        filled = true;
+                    }
+                }
+                if !filled {
+                    break;
+                }
+            }
         }
         state.move_ledger = read_move_ledger(&self.conn, space)?;
         // Stored topics carry no leaves (see `layer2`); derive them with the

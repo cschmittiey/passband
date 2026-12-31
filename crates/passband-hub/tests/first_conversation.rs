@@ -270,6 +270,7 @@ async fn cold_client(pool: &PgPool, space: &str) -> (Vec<String>, usize) {
                 approvals: node.approvals,
             })
             .collect(),
+        merge_anchors: Vec::new(),
     };
     apply_log(&mut cache, &log).expect("a client accepts what the Hub accepted");
     let state = cache.space_state(space).unwrap();
