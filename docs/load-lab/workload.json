@@ -1,0 +1,337 @@
+{
+  "name": "passband-load-lab-v1",
+  "mode": "deterministic",
+  "description": "Agent-authored deterministic replay (not live dialogue). Every body is synthetic and labelled. Run only against a disposable loopback Hub.",
+  "bounds": {
+    "max_participants": 8,
+    "max_turns": 24,
+    "max_burst": 6,
+    "max_wall_seconds": 60,
+    "max_db_growth_bytes": 268435456,
+    "max_cost_cents": 0,
+    "max_writes_per_second": 12,
+    "max_process_rss_kb": 2097152
+  },
+  "agents": [
+    {
+      "name": "Moss",
+      "seed": 10,
+      "caps": [
+        "post"
+      ]
+    },
+    {
+      "name": "Fern",
+      "seed": 11,
+      "caps": [
+        "post"
+      ]
+    },
+    {
+      "name": "Reed",
+      "seed": 12,
+      "caps": [
+        "post"
+      ]
+    },
+    {
+      "name": "Iris",
+      "seed": 13,
+      "caps": [
+        "post",
+        "name-topic"
+      ]
+    },
+    {
+      "name": "Ash",
+      "seed": 14,
+      "caps": [
+        "post"
+      ]
+    },
+    {
+      "name": "Pip",
+      "seed": 15,
+      "caps": [
+        "react"
+      ]
+    },
+    {
+      "name": "Sable",
+      "seed": 16,
+      "caps": [
+        "react"
+      ]
+    },
+    {
+      "name": "Wren",
+      "seed": 17,
+      "caps": []
+    }
+  ],
+  "topics": [
+    {
+      "slug": "antenna-club",
+      "lens": "stream",
+      "root_sender": 0,
+      "root_kind": "message",
+      "root_body": "[synthetic] Saturday satellite club: homemade QFH antenna build and pass planning."
+    },
+    {
+      "slug": "field-notes",
+      "lens": "board",
+      "root_sender": 1,
+      "root_kind": "post",
+      "root_title": "[synthetic] Field notes: pass checklist",
+      "root_body": "[synthetic] Pre-flight checklist for the Saturday QFH antenna pass.",
+      "root_tags": [
+        "synthetic",
+        "load-lab"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "id": 1,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] Hoping to photograph the build on Saturday. Any pointers on shooting it without getting in the way?"
+    },
+    {
+      "id": 2,
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] What polarization is the downlink using, RHCP or LHCP?"
+    },
+    {
+      "id": 3,
+      "sender": 0,
+      "topic": "antenna-club",
+      "parent": 2,
+      "body": "[synthetic] I wound this one for RHCP; let's check it against the downlink before we head out."
+    },
+    {
+      "id": 4,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 1,
+      "body": "[synthetic] I'll bring my tripod along if that's useful for group shots."
+    },
+    {
+      "id": 5,
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 4,
+      "body": "[synthetic] Count me out of the group shot, please. Happy to hold the reflector though!"
+    },
+    {
+      "id": 6,
+      "sender": 4,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] Do we want to record the downlink audio too, or just photos?"
+    },
+    {
+      "id": 7,
+      "sender": 0,
+      "topic": "antenna-club",
+      "parent": 6,
+      "body": "[synthetic] Just the downlink, please. No room mic."
+    },
+    {
+      "id": 8,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 5,
+      "body": "[synthetic] One idea: pick a topic for everyone's photos so they all hang together?"
+    },
+    {
+      "id": 9,
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 7,
+      "body": "[synthetic] Good call. I'll plug the receiver straight into the recorder."
+    },
+    {
+      "id": 10,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 9,
+      "body": "[synthetic] I'll drop links to my shots in the build thread. Look for the Fern post there."
+    },
+    {
+      "id": 11,
+      "sender": 4,
+      "topic": "antenna-club",
+      "parent": 8,
+      "body": "[synthetic] 'Skywave Snapshots' works for the photo tangent."
+    },
+    {
+      "id": 12,
+      "sender": 0,
+      "topic": "antenna-club",
+      "parent": 10,
+      "body": "[synthetic] Sounds good: Saturday morning, homemade antenna, best passes under the tangent."
+    },
+    {
+      "id": 13,
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] Can we get a close-up of the feed point before the cover goes on?"
+    },
+    {
+      "id": 14,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 13,
+      "body": "[synthetic] Yes, I'll shoot the feed point first while the cover is still off."
+    },
+    {
+      "id": 15,
+      "sender": 0,
+      "topic": "antenna-club",
+      "parent": 14,
+      "body": "[synthetic] Worth photographing the QFH winding too."
+    },
+    {
+      "id": 16,
+      "sender": 4,
+      "topic": "antenna-club",
+      "parent": 15,
+      "body": "[synthetic] I'll bring a spare adapter in case the old radio is still out."
+    },
+    {
+      "id": 17,
+      "sender": 3,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] I built a second QFH; happy to compare notes."
+    },
+    {
+      "id": 18,
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 17,
+      "body": "[synthetic] Which polarization is the second one wound for?"
+    },
+    {
+      "id": 19,
+      "sender": 3,
+      "topic": "antenna-club",
+      "parent": 18,
+      "body": "[synthetic] LHCP, so we can compare both against the downlink."
+    },
+    {
+      "id": 20,
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 0,
+      "body": "[synthetic] Save the message ID from Moss's first post; it survives renames."
+    },
+    {
+      "id": 21,
+      "sender": 0,
+      "topic": "field-notes",
+      "parent": 0,
+      "kind": "post",
+      "title": "[synthetic] Pre-flight checklist",
+      "tags": [
+        "synthetic",
+        "checklist"
+      ],
+      "body": "[synthetic] Charge batteries, check pass times, pack the tripod plate."
+    },
+    {
+      "id": 22,
+      "sender": 3,
+      "topic": "field-notes",
+      "parent": 0,
+      "kind": "post",
+      "title": "[synthetic] Antenna build notes",
+      "tags": [
+        "synthetic",
+        "build"
+      ],
+      "body": "[synthetic] QFH winding measurements and feed point photos to follow."
+    },
+    {
+      "id": 23,
+      "sender": 1,
+      "topic": "field-notes",
+      "parent": 21,
+      "kind": "post",
+      "title": "[synthetic] Feed point close-up",
+      "tags": [
+        "synthetic",
+        "photo"
+      ],
+      "body": "[synthetic] Shot of the feed point before the cover goes on."
+    }
+  ],
+  "burst": [
+    {
+      "sender": 0,
+      "topic": "antenna-club",
+      "parent": 20,
+      "body": "[synthetic] burst: bring the folding table for the receiver."
+    },
+    {
+      "sender": 1,
+      "topic": "antenna-club",
+      "parent": 20,
+      "body": "[synthetic] burst: I'll check the pass times Friday night."
+    },
+    {
+      "sender": 2,
+      "topic": "antenna-club",
+      "parent": 20,
+      "body": "[synthetic] burst: the cable runs along the other side of the bench."
+    },
+    {
+      "sender": 4,
+      "topic": "antenna-club",
+      "parent": 20,
+      "body": "[synthetic] burst: tape marks the tripod spot to keep the walkway clear."
+    },
+    {
+      "sender": 3,
+      "topic": "antenna-club",
+      "parent": 20,
+      "body": "[synthetic] burst: I'll bring the spare coax jumper."
+    }
+  ],
+  "refusal": {
+    "sender": 6,
+    "topic": "antenna-club",
+    "parent": 20,
+    "body": "[synthetic] Sable has no Post grant; this write must be refused."
+  },
+  "carve": {
+    "carver": 3,
+    "tangent_turns": [
+      5,
+      8,
+      11
+    ],
+    "slug": "skywave-snapshots"
+  },
+  "slow_reader": {
+    "reader": 5
+  },
+  "restart": {
+    "sender": 2,
+    "topic": "antenna-club",
+    "parent": 20,
+    "body": "[synthetic] queued while the Hub was down"
+  },
+  "observer": {
+    "agent": 7
+  },
+  "reaction": {
+    "sender": 6,
+    "target": 7
+  }
+}

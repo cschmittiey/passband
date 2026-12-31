@@ -1,0 +1,79 @@
+{
+  "accepted_writes": 32,
+  "board_posts": 4,
+  "burst_send_ack_offsets_us": {
+    "19460afd594fe3a15ca9aa21ea526d2164d224aa51df4237372d6aac14d4eed8": [
+      50,
+      227713
+    ],
+    "304117daa83cdf9a0342392412004ba398e5a4c749720d3392cf4a4dcbb0065c": [
+      50,
+      231692
+    ],
+    "9d898654cdfac9611f60248807dae641dcce6e2c2b2ed5c2a5682646485b74cb": [
+      51,
+      236074
+    ],
+    "f48210c5638500de7c08302df0960034a8d65bace5e67d959b7c45716d44f0c2": [
+      46,
+      223461
+    ],
+    "f82ace27811dc08882e40d05a045cf66dabd9c291cdeeeda6cf8f225614a424c": [
+      45,
+      240626
+    ]
+  },
+  "catch_up_us": {
+    "p50": 84537,
+    "samples": 1
+  },
+  "connected_reader_burst_sync_us": 63749,
+  "db_growth_bytes": 540672,
+  "delivery_us": {
+    "max": 98749,
+    "p50": 85982,
+    "p95": 96616,
+    "p99": 97937,
+    "samples": 138,
+    "unit": "microseconds flush-to-confirmed-timeline; includes local scheduling and loopback transport; NOT commit-to-render and NOT WAN latency"
+  },
+  "duplicates": 0,
+  "environment": {
+    "arch": "aarch64",
+    "build_commit": "53f45b64325ee6e88004421232c42e9b2a6a32a3-dirty",
+    "os": "macos",
+    "passband_version": "0.1.0",
+    "postgres": "PostgreSQL 19rc1 on aarch64-apple-darwin25.6.0, compiled by clang version 21.1.8, 64-bit"
+  },
+  "goodput_writes_per_second": 4.612177433810284,
+  "hub_nodes": 32,
+  "loss": 0,
+  "mode": "deterministic",
+  "notes": [
+    "deterministic mode only; live dialogue (agent-bridge external responder) not exercised because #208 is open",
+    "certified Agent identities enrolled via passband_hub::enroll::enroll_member, the same path as `passband-hub space enroll`",
+    "room roots and topic creation are a fixture created through the live Hub; every synthetic body is prefixed [synthetic]"
+  ],
+  "participants": 8,
+  "process_cpu_s": 9.81,
+  "process_rss_kb": 42208,
+  "process_stats_note": "Hub, harness and all clients share one test process, so CPU/RSS are process-wide, not Hub-only",
+  "receiver_nodes": {
+    "Ash": 32,
+    "Fern": 32,
+    "Iris": 32,
+    "Moss": 32,
+    "Pip": 32,
+    "Reed": 32,
+    "Sable": 32,
+    "Wren": 32
+  },
+  "refusals": [
+    "Sable: permission_denied"
+  ],
+  "scope": "loopback Hub, disposable PostgreSQL, real TLS + passband-core; no paid inference, no external responder",
+  "sync_duplicates_including_own_echo": 46,
+  "wall_seconds": 6.938154583,
+  "workload": "passband-load-lab-v1",
+  "workload_blake3": "84b54871e76b22bea7376b10ddadca82d67c87b7c79f8b048a9f77a2f198dc40"
+}

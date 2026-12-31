@@ -46,15 +46,21 @@ impl Identity {
     /// device it certifies is Ed25519-only, which is the shape the rest of these
     /// fixtures sign with.
     pub fn new(seed: u8) -> Self {
-        Self::build(seed, None)
+        Self::with_kind(seed, PrincipalKind::Human)
+    }
+
+    /// Same chain as `new(seed)` with a chosen `PrincipalKind` (for example an
+    /// `Agent` with its `AgentMetadata`).
+    pub fn with_kind(seed: u8, kind: PrincipalKind) -> Self {
+        Self::build(seed, kind, None)
     }
 
     /// Same chain as `new(seed)` with a root-signed revocation appended.
     pub fn revoked(seed: u8, revoked_at_ms: i64) -> Self {
-        Self::build(seed, Some(revoked_at_ms))
+        Self::build(seed, PrincipalKind::Human, Some(revoked_at_ms))
     }
 
-    fn build(seed: u8, revocation: Option<i64>) -> Self {
+    fn build(seed: u8, kind: PrincipalKind, revocation: Option<i64>) -> Self {
         let device = SigningKey::from([seed.wrapping_mul(3).wrapping_add(1); 32]);
         let root_ed = SigningKey::from([seed.wrapping_mul(5).wrapping_add(7); 32]);
         let root_ml =
@@ -71,7 +77,7 @@ impl Identity {
             op: KeyLogOp::Genesis {
                 next_rotation_digest: ByteArray::from(root_commitment(&root_pubkeys)),
                 root_pubkeys,
-                kind: PrincipalKind::Human,
+                kind,
                 created_at_ms: super::T0,
             },
             signature: Signature::Ed25519([0; 64]),
