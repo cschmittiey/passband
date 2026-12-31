@@ -117,12 +117,33 @@ impl Hub {
 
     /// Stores `who`'s key log and, with `caps`, a grant from the steward.
     pub async fn admit(&self, who: &Identity, caps: &[Capability]) {
+        self.admit_windowed(who, caps, crate::common::T0 + 200, None)
+            .await;
+    }
+
+    /// Stores `who`'s key log and appends a steward grant with an explicit
+    /// window, so a test can place the grant's issue or expiry against a
+    /// frame's timestamp (#241).
+    pub async fn admit_windowed(
+        &self,
+        who: &Identity,
+        caps: &[Capability],
+        issued_at_ms: i64,
+        expires_at_ms: Option<i64>,
+    ) {
         self.store
             .store_key_log(&who.state, who.log())
             .await
             .unwrap();
         if !caps.is_empty() {
-            let grant = grant(&self.steward, self.space, who.id(), caps);
+            let grant = grant_windowed(
+                &self.steward,
+                self.space,
+                who.id(),
+                caps,
+                issued_at_ms,
+                expires_at_ms,
+            );
             self.store
                 .append_record(self.space, &SignedRecord::CapabilityGrant { grant })
                 .await
@@ -258,6 +279,17 @@ fn grant(
     subject: PrincipalId,
     caps: &[Capability],
 ) -> CapabilityGrant {
+    grant_windowed(steward, space, subject, caps, crate::common::T0 + 200, None)
+}
+
+fn grant_windowed(
+    steward: &Identity,
+    space: SpaceId,
+    subject: PrincipalId,
+    caps: &[Capability],
+    issued_at_ms: i64,
+    expires_at_ms: Option<i64>,
+) -> CapabilityGrant {
     let mut grant = CapabilityGrant {
         grant_id: GrantId::from_bytes([0; 32]),
         subject,
@@ -265,8 +297,8 @@ fn grant(
         capabilities: caps.iter().copied().collect(),
         issued_by: steward.id(),
         issuer_device_seq: crate::common::DEVICE_SEQ,
-        issued_at_ms: crate::common::T0 + 200,
-        expires_at_ms: None,
+        issued_at_ms,
+        expires_at_ms,
         signature: Signature::Ed25519([0; 64]),
     };
     grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());

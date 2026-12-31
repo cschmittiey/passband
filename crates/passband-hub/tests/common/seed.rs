@@ -163,6 +163,15 @@ impl Identity {
         )
     }
 
+    /// Signs an already-built naming op's `op_id` with this device key.
+    pub fn sign_naming(&self, op: &SignedNamingOp) -> Signature {
+        Signature::Ed25519(
+            self.device
+                .sign(&[b"passband:v1:naming-op".as_slice(), op.op_id.as_slice()].concat())
+                .to_bytes(),
+        )
+    }
+
     pub fn naming(&self, space: SpaceId, op: NamingOpKind) -> SignedNamingOp {
         self.naming_after(space, op, None)
     }

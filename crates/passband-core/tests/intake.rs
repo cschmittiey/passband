@@ -1242,3 +1242,279 @@ fn a_signature_over_a_mislabelled_payload_is_not_authority() {
     ));
     assert!(cache.linear_stream(SPACE).unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// #241: a permission is judged at the Hub admission position, not authored_at_ms
+// ---------------------------------------------------------------------------
+
+/// A `CapabilityGrant` record for `subject` from `steward` with an explicit
+/// window, so a test can place the grant before or after the frame it judges.
+fn grant_window(
+    steward: &common::Identity,
+    subject: &common::Identity,
+    capabilities: &[Capability],
+    issued_at_ms: i64,
+    expires_at_ms: Option<i64>,
+) -> Frame {
+    let mut grant = common::fixture_grants(steward, std::slice::from_ref(subject)).remove(0);
+    grant.capabilities = capabilities.iter().copied().collect();
+    grant.issued_at_ms = issued_at_ms;
+    grant.expires_at_ms = expires_at_ms;
+    grant.grant_id = GrantId::from_bytes(grant.compute_grant_id());
+    grant.signature = steward.sign(&grant);
+    Frame::Record(SignedRecord::CapabilityGrant { grant })
+}
+
+/// #241 "Done when" 2, first grant. The Hub accepts a live write judged at the
+/// Hub's admission clock; a Hub-sent frame carries a stream position, so the
+/// client judges it by the grant in force *at that position*. A message dated
+/// before its author's first grant — the case the issue names — is accepted by
+/// both, and the batch commits instead of wedging every client.
+// r[verify req-agt-10]
+#[test]
+fn a_positioned_frame_is_judged_by_the_grant_in_force_at_its_position_not_authored_at() {
+    let mut cache = cache();
+    let steward = common::default_author();
+    let stranger = common::Identity::new(0x55);
+    common::install(&cache, &[&stranger]);
+
+    // The root and its CreateTopic were dated T=100, before the stranger had
+    // any grant at all. The Hub admitted them after the grant at position 2
+    // landed, with the grant in force then (Post + NameTopic).
+    let root = stranger.node(SPACE, vec![], NodeKind::Message, 1, "early root", 100);
+    let root_id = node_id(&root.envelope);
+    let create = stranger.naming_op(
+        SPACE,
+        None,
+        100,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(0x41),
+            root: root_id,
+            slug: "early".into(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let mut batch = FrameLog::new(SPACE);
+    batch.frames = vec![
+        grant_window(
+            &steward,
+            &stranger,
+            &[Capability::Post, Capability::NameTopic],
+            1_700_000_000_200,
+            None,
+        ),
+        Frame::Node(root),
+        Frame::NamingOp(create),
+    ];
+    batch.seqs = Some(vec![2, 3, 4]);
+    batch.cursor = Some(StreamCursor { epoch: 3, seq: 4 });
+    apply_log(&mut cache, &batch)
+        .expect("both frames are judged at their position, where the grant is in force");
+    assert_eq!(cache.linear_stream(SPACE).unwrap().len(), 1);
+    assert_eq!(cache.space_state(SPACE).unwrap().topics.len(), 1);
+}
+
+/// #241 "Done when" 3, naming ops. A naming op is judged the same way as a
+/// node: at the grant in force at its position. A rename dated before a
+/// renewal that still carries `RenameTopic` applies; a rename after the
+/// reduction that removed it is refused.
+// r[verify req-agt-10]
+#[test]
+fn a_positioned_naming_op_is_judged_by_the_grant_in_force_at_its_position() {
+    let mut cache = cache();
+    let steward = common::default_author();
+    let writer = common::Identity::new(0x55);
+    common::install(&cache, &[&writer]);
+    let grant_post_and_rename =
+        |caps: &[Capability], at_ms: i64| grant_window(&steward, &writer, caps, at_ms, None);
+    let root = writer.node(SPACE, vec![], NodeKind::Message, 1, "root", 100);
+    let root_id = node_id(&root.envelope);
+    let create = writer.naming_op(
+        SPACE,
+        None,
+        100,
+        NamingOpKind::CreateTopic {
+            topic_id: topic(0x41),
+            root: root_id,
+            slug: "general".into(),
+            default_lens: LensKind::Stream,
+        },
+    );
+    let rename = writer.naming_op(
+        SPACE,
+        None,
+        100,
+        NamingOpKind::Rename {
+            topic_id: topic(0x41),
+            slug: "renamed".into(),
+        },
+    );
+
+    // First: the grant, then the root and its CreateTopic, then a renewal that
+    // removes RenameTopic, then a Rename dated T=100. The rename is refused at
+    // its position: the renewed grant is what is in force there.
+    let mut first = FrameLog::new(SPACE);
+    first.frames = vec![
+        grant_post_and_rename(
+            &[
+                Capability::Post,
+                Capability::NameTopic,
+                Capability::RenameTopic,
+            ],
+            1_700_000_000_100,
+        ),
+        Frame::Node(root.clone()),
+        Frame::NamingOp(create.clone()),
+        grant_post_and_rename(&[Capability::Post], 1_700_000_000_200),
+        Frame::NamingOp(rename.clone()),
+    ];
+    first.seqs = Some(vec![2, 3, 4, 5, 6]);
+    let error = apply_log(&mut cache, &first).expect_err("renewal removed RenameTopic");
+    assert!(
+        matches!(&error, CoreError::Unverified(reason) if reason.contains("holds no RenameTopic")),
+        "{error:?}"
+    );
+    assert!(
+        cache.space_state(SPACE).unwrap().topics.is_empty(),
+        "a refused batch rolls back whole"
+    );
+
+    // Then the same stream order with the rename *before* the renewal: at its
+    // position RenameTopic is still in force.
+    let mut second = FrameLog::new(SPACE);
+    second.frames = vec![
+        grant_post_and_rename(
+            &[
+                Capability::Post,
+                Capability::NameTopic,
+                Capability::RenameTopic,
+            ],
+            1_700_000_000_100,
+        ),
+        Frame::Node(root),
+        Frame::NamingOp(create),
+        Frame::NamingOp(rename),
+        grant_post_and_rename(&[Capability::Post], 1_700_000_000_200),
+    ];
+    second.seqs = Some(vec![2, 3, 4, 5, 6]);
+    apply_log(&mut cache, &second).expect("in force at its position");
+    assert_eq!(
+        cache.space_state(SPACE).unwrap().topics[&topic(0x41)].slug,
+        "renamed"
+    );
+}
+
+/// #241 "Done when" 4: a revoked or expired grant cannot be revived by
+/// backdating. Revocation is a newer grant at a later stream position, so a
+/// post after it is judged by the newer (empty) grant. An expired grant binds a
+/// frame dated at or after `expires + MAX_FUTURE_SKEW_MS`: a grant is live on
+/// `at_ms < expires_at_ms`, so the latest Hub clock that could admit under it
+/// is `expires - 1`, and RFC 001 §2.5 rule 5 caps any admitted frame at
+/// `hub_now_ms + MAX_FUTURE_SKEW_MS`, so the latest authored time such an
+/// admission can explain is `expires - 1 + MAX_FUTURE_SKEW_MS`.
+// r[verify req-agt-10]
+#[test]
+fn a_revoked_or_expired_grant_cannot_be_revived_by_backdating() {
+    let mut cache = cache();
+    let steward = common::default_author();
+    let writer = common::Identity::new(0x55);
+    common::install(&cache, &[&writer]);
+    let mut setup = FrameLog::new(SPACE);
+    setup.frames = vec![
+        grant_window(&steward, &writer, &[Capability::Post], 100, Some(1_000)),
+        grant_window(&steward, &writer, &[], 500, None),
+    ];
+    setup.seqs = Some(vec![2, 3]);
+    setup.cursor = Some(StreamCursor { epoch: 9, seq: 3 });
+    apply_log(&mut cache, &setup).expect("setup");
+
+    // Dated inside the old window, arriving after the emptying grant at
+    // position 3: the emptied grant binds at that position.
+    let backdated = writer.node(SPACE, vec![], NodeKind::Message, 1, "backdated", 200);
+    let mut late = FrameLog::new(SPACE);
+    late.frames = vec![Frame::Node(backdated)];
+    late.seqs = Some(vec![4]);
+    let error = apply_log(&mut cache, &late).expect_err("the emptied grant binds at its position");
+    assert!(
+        matches!(&error, CoreError::Unverified(reason) if reason.contains("holds no Post")),
+        "{error:?}"
+    );
+
+    // Expiry. A grant that lapsed at 1_000 cannot cover a frame dated far past
+    // it: the frame could not have been admitted while the grant was live
+    // without violating the skew bound, so the position cannot rescue it.
+    let mut expired_cache = cache_with_extra(&[&writer]);
+    let mut expired = FrameLog::new(SPACE);
+    expired.frames = vec![
+        grant_window(
+            &steward,
+            &steward,
+            &[Capability::Post, Capability::NameTopic],
+            1,
+            None,
+        ),
+        grant_window(&steward, &writer, &[Capability::Post], 100, Some(1_000)),
+    ];
+    expired.seqs = Some(vec![2, 3]);
+    expired.cursor = Some(StreamCursor { epoch: 11, seq: 3 });
+    apply_log(&mut expired_cache, &expired).expect("expired setup");
+
+    // Expiry is exclusive: `at_ms < expires` is live, so the latest Hub clock
+    // that could admit under this grant is `expires - 1`. With the rule-5
+    // bound `authored_at_ms <= hub_now + skew`, the latest authored time such
+    // an admission can explain is `expires - 1 + skew`. Equality with
+    // `expires + skew` is therefore impossible and must be refused.
+    let impossible = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS;
+    let stale = writer.node(SPACE, vec![], NodeKind::Message, 2, "too late", impossible);
+    let mut late_expired = FrameLog::new(SPACE);
+    late_expired.frames = vec![Frame::Node(stale)];
+    late_expired.seqs = Some(vec![4]);
+    let error = apply_log(&mut expired_cache, &late_expired)
+        .expect_err("a frame dated at expires + skew cannot be live under the grant");
+    assert!(
+        matches!(&error, CoreError::Unverified(reason) if reason.contains("holds no Post")),
+        "{error:?}"
+    );
+
+    // One millisecond earlier is the latest provably-live authored time
+    // (`E - 1 + skew`): admitted at the position. The client cannot see the
+    // Hub's clock, so this is the honest edge of what it can prove.
+    let within = 1_000 + passband_proto::MAX_FUTURE_SKEW_MS - 1;
+    let admitted = writer.node(SPACE, vec![], NodeKind::Message, 3, "within skew", within);
+    let mut ok = FrameLog::new(SPACE);
+    ok.frames = vec![Frame::Node(admitted)];
+    ok.seqs = Some(vec![4]);
+    apply_log(&mut expired_cache, &ok).expect("E - 1 + skew is inside the live bound");
+}
+
+/// A cache holding the fixture authority plus one extra identity's key log.
+fn cache_with_extra(extra: &[&common::Identity]) -> SpaceCache {
+    let cache = cache();
+    common::install(&cache, extra);
+    cache
+}
+
+/// #241: a positioned refusal names the capability and the stream position it
+/// was judged at, so an operator can see which frame wedged a sync instead of
+/// a bare `unverified`.
+// r[verify req-agt-10]
+#[test]
+fn a_refused_positioned_frame_names_the_capability_and_position() {
+    let mut cache = cache();
+    let steward = common::default_author();
+    let writer = common::Identity::new(0x55);
+    common::install(&cache, &[&writer]);
+    let mut log = FrameLog::new(SPACE);
+    log.frames = vec![
+        grant_window(&steward, &writer, &[Capability::Post], 100, None),
+        grant_window(&steward, &writer, &[Capability::React], 200, None),
+        Frame::Node(writer.node(SPACE, vec![], NodeKind::Message, 1, "after narrow", 300)),
+    ];
+    log.seqs = Some(vec![2, 3, 4]);
+    let error = apply_log(&mut cache, &log).expect_err("harrowed grant refuses the post");
+    assert!(
+        matches!(&error, CoreError::Unverified(reason)
+            if reason.contains("holds no Post") && reason.contains("at stream position 4")),
+        "{error:?}"
+    );
+}

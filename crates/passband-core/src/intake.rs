@@ -270,6 +270,9 @@ pub struct IntakeVerifier {
     /// and it takes RFC 002 §2.5.4's rule-1-only fallback.
     has_stream: bool,
     encrypted: bool,
+    /// The stream position of the frame being verified in this pass, for a
+    /// refusal that names it (#241). `None` for a pass with no positions.
+    position: Option<u64>,
     /// Whether the admission view has changed in this pass.
     evidence_changed: bool,
     /// Whether the grant book changed and must be written back.
@@ -307,6 +310,7 @@ impl IntakeVerifier {
             changed: Vec::new(),
             has_stream: false,
             encrypted: false,
+            position: None,
             evidence_changed: false,
             grants_changed: false,
             delegations_changed: false,
@@ -413,6 +417,47 @@ impl IntakeVerifier {
             &self.admission
         } else {
             &passband_crypto::RuleOneOnly
+        }
+    }
+
+    /// Whether `subject` holds `capability` in `scope` for a frame dated
+    /// `written_at_ms`, under the rule that fits the pass (RFC 005 §2.2,
+    /// `REQ-AGT-10`).
+    ///
+    /// A pass that carries Hub stream positions judges against the grant book
+    /// **as replayed to this frame's position** — what the Hub enforced when it
+    /// admitted the frame. A pass with no positions (a legacy seq-less frontier
+    /// reply, a cursorless archive) has no admission position to offer, so it
+    /// keeps the signer-timestamp window as its only evidence. The two cannot
+    /// disagree on a stream, which is the defect this rule fixes: the Hub judges
+    /// at its own clock, never at `authored_at_ms` (RFC 005 §8.8).
+    // r[impl req-agt-10]
+    fn grant_holds(
+        &self,
+        subject: PrincipalId,
+        scope: &CapabilityScope,
+        capability: Capability,
+        written_at_ms: i64,
+    ) -> bool {
+        if self.has_stream {
+            self.grants
+                .holds_in_force(subject, scope, capability, written_at_ms)
+        } else {
+            self.grants.holds(subject, scope, capability, written_at_ms)
+        }
+    }
+
+    /// The phrase a refusal carries when the pass has a stream position: it
+    /// says the check was taken at that position, not at `authored_at_ms`, so
+    /// a human reading the error knows which rule applied and which frame was
+    /// refused (#241).
+    fn position_note(&self) -> String {
+        if !self.has_stream {
+            return String::new();
+        }
+        match self.position {
+            Some(seq) => format!(" at stream position {seq}"),
+            None => " at its stream position".to_owned(),
         }
     }
 
@@ -641,6 +686,7 @@ impl IntakeVerifier {
         wire: &WireNode,
         seq: Option<u64>,
     ) -> Result<Verified<WireNode>, CoreError> {
+        self.position = seq;
         let envelope = &wire.envelope;
         envelope
             .validate()
@@ -709,6 +755,7 @@ impl IntakeVerifier {
 
     // A candidate position is not persisted until all checks pass.
     pub(crate) fn set_candidate(&mut self, seq: Option<u64>) {
+        self.position = seq;
         self.admission.candidate = seq;
     }
 
@@ -743,21 +790,26 @@ impl IntakeVerifier {
     ///   A reply is judged in the topic its parents share, a root in the Space.
     ///
     /// Exact replays reuse only the capability decision, never a device,
-    /// authorship or delegation check. On first admission each capability
-    /// is judged at the node's `authored_at_ms`. A topic scope includes a
-    /// live Space-level grant.
+    /// authorship or delegation check. On first admission each capability is
+    /// judged by the grants in force at the node's stream position when the
+    /// pass carries positions (RFC 005 §2.2, `REQ-AGT-10`), and at its
+    /// `authored_at_ms` otherwise. A topic scope includes a live Space-level
+    /// grant.
     fn check_node_authority(&self, wire: &WireNode, replay: bool) -> Result<(), CoreError> {
         use passband_proto::{Capability, CapabilityScope, NodeKind, NodePayload};
         let envelope = &wire.envelope;
         let at_ms = envelope.authored_at_ms;
         let space_scope = CapabilityScope::Space { id: self.space };
         let require = |capability: Capability, scope: &CapabilityScope| -> Result<(), CoreError> {
-            if replay || self.grants.holds(envelope.author, scope, capability, at_ms) {
+            if replay || self.grant_holds(envelope.author, scope, capability, at_ms) {
                 Ok(())
             } else {
                 Err(CoreError::Unverified(format!(
-                    "node refused: {} holds no {capability:?} for a {:?} node in {scope:?}",
-                    envelope.author, envelope.kind
+                    "node {} refused: {} holds no {capability:?} for a {:?} node in {scope:?}{}",
+                    node_id(envelope),
+                    envelope.author,
+                    envelope.kind,
+                    self.position_note()
                 )))
             }
         };
@@ -816,7 +868,7 @@ impl IntakeVerifier {
         };
         // A `Proposal` may be submitted `on_behalf_of` a delegation: its
         // capability is held by the delegator, and the delegation certificate
-        // must be held, live and unrevoked (RFC 005 §2.2).
+        // must be held, live and unrevoked (RFC 005 §4.2).
         let payload = wire
             .payload
             .as_deref()
@@ -921,15 +973,13 @@ impl IntakeVerifier {
                         )
                     },
                 };
-                if replay
-                    || self
-                        .grants
-                        .holds(proposer, &scope, Capability::Propose, at_ms)
-                {
+                if replay || self.grant_holds(proposer, &scope, Capability::Propose, at_ms) {
                     Ok(())
                 } else {
                     Err(CoreError::Unverified(format!(
-                        "node refused: {proposer} holds no Propose for a Proposal in {scope:?}"
+                        "node {} refused: {proposer} holds no Propose for a Proposal in {scope:?}{}",
+                        node_id(envelope),
+                        self.position_note()
                     )))
                 }
             },
@@ -1054,8 +1104,8 @@ impl IntakeVerifier {
     ///   narrowed, the junction of Space-level and topic-level — here Space
     ///   scope, since a rename/move acts on the Space's own partition).
     /// * An op carrying `proposal_ref` is the approval of an executed Proposal
-    ///   (RFC 005 §2.2, §4): it needs **both** `DecideProposals` and the op's
-    ///   own capability in the Space, and — because RFC 005 §2.2 forbids a bare
+    ///   (RFC 005 §4.2, §4): it needs **both** `DecideProposals` and the op's
+    ///   own capability in the Space, and — because RFC 005 §4.2 forbids a bare
     ///   approval from acting as a proposal's op — it must be checked against
     ///   the proposal itself by the caller that holds one. This layer requires
     ///   `DecideProposals` + the action capability.
@@ -1074,6 +1124,7 @@ impl IntakeVerifier {
         op: &SignedNamingOp,
         seq: Option<u64>,
     ) -> Result<Verified<SignedNamingOp>, CoreError> {
+        self.position = seq;
         if op.space_id != self.space {
             return Err(CoreError::Unverified("foreign naming op".into()));
         }
@@ -1105,10 +1156,12 @@ impl IntakeVerifier {
     /// §2.1–§2.2).
     ///
     /// The same rule a Hub's own gate applies to a direct op: the capability
-    /// the op costs, in the op's scope, held at the op's own `authored_at_ms`.
-    /// An op carrying `proposal_ref` is the approval of an executed Proposal
-    /// (RFC 005 §2.2): it also needs `DecideProposals`, and the caller holding
-    /// the proposal is what checks it names that proposal's action.
+    /// the op costs, in the op's scope, held at the op's stream position when
+    /// the pass carries positions (RFC 005 §2.2, `REQ-AGT-10`) and at its own
+    /// `authored_at_ms` otherwise. An op carrying `proposal_ref` is the
+    /// approval of an executed Proposal (RFC 005 §4.2): it also needs
+    /// `DecideProposals`, and the caller holding the proposal is what checks it
+    /// names that proposal's action.
     fn check_naming_authority(
         &self,
         cache: &crate::SpaceCache,
@@ -1116,32 +1169,39 @@ impl IntakeVerifier {
     ) -> Result<(), CoreError> {
         let scope = Self::scope_for_naming(self.space, &op.op);
         let capability = Self::capability_for_naming(&op.op);
-        let holds = |capability| {
-            self.grants
-                .holds(op.actor, &scope, capability, op.authored_at_ms)
-        };
+        let holds = |capability| self.grant_holds(op.actor, &scope, capability, op.authored_at_ms);
         if !holds(capability) && !(holds(Capability::Post) && self.opens_own_root(cache, op)?) {
             return Err(CoreError::Unverified(format!(
-                "naming op refused: {} holds no {capability:?} in {scope:?}",
-                op.actor
+                "naming op {} refused: {} holds no {capability:?} in {scope:?}{}",
+                op.op_id
+                    .as_ref()
+                    .iter()
+                    .fold(String::new(), |mut out, byte| {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "{byte:02x}");
+                        out
+                    }),
+                op.actor,
+                self.position_note()
             )));
         }
         if op.proposal_ref.is_some() {
             let space_scope = CapabilityScope::Space { id: self.space };
-            if !self.grants.holds(
+            if !self.grant_holds(
                 op.actor,
                 &space_scope,
                 Capability::DecideProposals,
                 op.authored_at_ms,
-            ) && !self.grants.holds(
+            ) && !self.grant_holds(
                 op.actor,
                 &scope,
                 Capability::DecideProposals,
                 op.authored_at_ms,
             ) {
                 return Err(CoreError::Unverified(format!(
-                    "naming op refused: {} holds no DecideProposals to approve a proposal",
-                    op.actor
+                    "naming op refused: {} holds no DecideProposals to approve a proposal{}",
+                    op.actor,
+                    self.position_note()
                 )));
             }
         }
@@ -1242,16 +1302,18 @@ impl IntakeVerifier {
                 }
             },
             SignedRecord::CapabilityGrant { grant } => {
+                self.position = seq;
                 let evidence: &dyn AdmissionView = if self.has_stream {
                     &self.admission
                 } else {
                     &passband_crypto::RuleOneOnly
                 };
-                let admission = self.grants.admit_or_replay(
+                let admission = self.grants.admit_or_replay_at(
                     grant,
                     &self.states,
                     evidence,
                     self.authorized.contains(&object),
+                    self.has_stream,
                 )?;
                 self.remember_capabilities(object);
                 if admission == GrantAdmission::Applied {
@@ -1423,8 +1485,7 @@ impl IntakeVerifier {
         let envelope = &wire.envelope;
         let space = CapabilityScope::Space { id: self.space };
         let holds = |capability| {
-            self.grants
-                .holds(envelope.author, &space, capability, envelope.authored_at_ms)
+            self.grant_holds(envelope.author, &space, capability, envelope.authored_at_ms)
         };
         let needed = match envelope.kind {
             NodeKind::SystemEvent => true,

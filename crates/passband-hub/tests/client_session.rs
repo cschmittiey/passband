@@ -29,10 +29,23 @@ impl Hub {
         self.client_of(who, &[self.space])
     }
 
+    /// A client whose clock reads `now_ms`, for a message whose date has to sit
+    /// before or after a grant's window (#241).
+    fn client_at(&self, who: &Identity, now_ms: i64) -> Client {
+        self.client_of_at(who, &[self.space], now_ms)
+    }
+
     fn client_of(&self, who: &Identity, spaces: &[SpaceId]) -> Client {
+        self.client_of_at(who, spaces, NOW)
+    }
+
+    fn client_of_at(&self, who: &Identity, spaces: &[SpaceId], now_ms: i64) -> Client {
         let core = Core::open_in_memory(
             Arc::new(Signer::of(who)),
-            Arc::new(Clock(AtomicU64::new(1))),
+            Arc::new(Clock {
+                now: now_ms,
+                next: AtomicU64::new(1),
+            }),
         )
         .unwrap();
         for space in spaces {
@@ -51,17 +64,20 @@ impl Hub {
     }
 }
 
-/// The Hub's clock, and nonces that count up.
-struct Clock(AtomicU64);
+/// A pinned clock, and nonces that count up.
+struct Clock {
+    now: i64,
+    next: AtomicU64,
+}
 
 impl Environment for Clock {
     fn now_ms(&self) -> i64 {
-        NOW
+        self.now
     }
 
     fn nonce(&self) -> [u8; 16] {
         let mut nonce = [0; 16];
-        nonce[8..].copy_from_slice(&self.0.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        nonce[8..].copy_from_slice(&self.next.fetch_add(1, Ordering::Relaxed).to_be_bytes());
         nonce
     }
 }
@@ -792,4 +808,197 @@ async fn a_refused_batch_reads_one_answer_per_write_frame(pool: PgPool) {
     })
     .await;
     let _ = a;
+}
+
+// ---------------------------------------------------------------------------
+// #241: a permission is judged at the Hub's admission position, not the
+// message's authored_at_ms
+// ---------------------------------------------------------------------------
+
+/// #241 "Done when" 1 and 2, first grant. The Hub judges a write at its
+/// admission clock, so it accepts a message dated before its author's first
+/// grant when the grant is in force by admission time. A fresh client
+/// syncing that stream must accept it too — judged at the frame's Hub stream
+/// position, where the grant is in force — instead of refusing the whole batch
+/// and never getting past that frame.
+// r[verify req-agt-10]
+#[sqlx::test(migrations = false)]
+async fn a_message_dated_before_its_authors_first_grant_syncs(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    // Issued after the message's date (T0 + 40_000) and live on the Hub's
+    // clock (NOW = T0 + 60_000) when the Hub admits the message.
+    hub.admit_windowed(&ana, &[Capability::Post], common::T0 + 50_000, None)
+        .await;
+    let mut a = hub.client_at(&ana, common::T0 + 40_000);
+    let mut b = hub.client(&ana);
+    blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "dated before my grant");
+        a.flush();
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(b.bodies(), ["dated before my grant"]);
+    })
+    .await;
+}
+
+/// #241 "Done when" 2, renewal. Only the newest grant per `(subject, scope)`
+/// is kept, so a renewal hides the older grant that covered the message. A
+/// message dated inside the older grant's window, admitted after the renewal
+/// (which still carries `Post`), must be judged by the grant in force at its
+/// position and accepted by a fresh client.
+// r[verify req-agt-10]
+#[sqlx::test(migrations = false)]
+async fn a_message_dated_before_a_renewal_syncs(pool: PgPool) {
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit_windowed(&ana, &[Capability::Post], common::T0 + 10_000, None)
+        .await;
+    // The renewal is issued at T0 + 50_000, after the message's date. The Hub
+    // keeps only this grant for ana; at its clock (NOW) it is live.
+    hub.admit_windowed(&ana, &[Capability::Post], common::T0 + 50_000, None)
+        .await;
+    let mut a = hub.client_at(&ana, common::T0 + 40_000);
+    let mut b = hub.client(&ana);
+    blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "dated before the renewal");
+        a.flush();
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(b.bodies(), ["dated before the renewal"]);
+    })
+    .await;
+}
+
+/// #241 "Done when" 2, just before expiry. A grant that lapses at `E` still
+/// covers a write the Hub admits at `E - 1` (its own clock), even when the
+/// message is dated before the grant's issue; the fresh client judges it at
+/// its stream position (in force there, and within the positioned expiry bound
+/// `expires + MAX_FUTURE_SKEW_MS`) and accepts it.
+// r[verify req-agt-10]
+#[sqlx::test(migrations = false)]
+async fn a_message_just_before_grant_expiry_syncs(pool: PgPool) {
+    let expires = common::T0 + 60_050;
+    let hub = Hub::start_at(&pool, Some(expires - 1)).await;
+    let ana = Identity::new(2);
+    // Issued at T0 + 50_000, after the message's date (T0 + 40_000), and
+    // lapses at `expires`. The Hub admits at `expires - 1`, where it is live.
+    hub.admit_windowed(
+        &ana,
+        &[Capability::Post],
+        common::T0 + 50_000,
+        Some(expires),
+    )
+    .await;
+    let message_at = common::T0 + 40_000;
+    assert!(
+        message_at < common::T0 + 50_000,
+        "the message date must predate the grant issue for this regression"
+    );
+    let mut a = hub.client_at(&ana, message_at);
+    let mut b = hub.client(&ana);
+    blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "one ms before the grant lapses");
+        a.flush();
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(b.bodies(), ["one ms before the grant lapses"]);
+    })
+    .await;
+}
+
+/// #241 "Done when" 2, just before expiry. A grant that lapses at `E` cannot
+/// cover a frame dated at or after `E`: the client refuses it at its position,
+/// and the Hub refuses a write admitted at or past `E` even when the message
+/// is dated inside the old window. One answer on both sides, so a backdated
+/// message cannot revive a lapsed grant.
+// r[verify req-agt-10]
+#[sqlx::test(migrations = false)]
+async fn a_message_at_or_after_expiry_is_refused_by_both_sides(pool: PgPool) {
+    let expires = common::T0 + 60_000; // == the Hub's pinned clock NOW
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit_windowed(
+        &ana,
+        &[Capability::Post],
+        common::T0 + 10_000,
+        Some(expires),
+    )
+    .await;
+    let mut a = hub.client_at(&ana, common::T0 + 50_000);
+    let mut b = hub.client(&ana);
+    blocking(move || {
+        a.sync();
+        a.open_topic(topic(1), "general", "backdated past expiry");
+        // The Hub judges at NOW == expires, where the grant is no longer live,
+        // and refuses both the CreateTopic-held root pair.
+        let report = a.core.flush_outbox(&a.session).unwrap();
+        let codes: Vec<_> = report.refused.into_iter().map(|(_, code)| code).collect();
+        assert!(
+            codes.contains(&RefusalCode::PermissionDenied {
+                capability: Capability::Post,
+            }),
+            "the Hub refuses a lapsed grant even for a backdated message: {codes:?}"
+        );
+        assert_eq!(a.core.pending(a.space).unwrap().len(), 1, "nothing acked");
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(b.bodies(), Vec::<String>::new());
+    })
+    .await;
+}
+
+/// #241 "Done when" 3, naming ops. A rename op dated before its actor's grant
+/// is accepted by the Hub at its clock and must be accepted by a fresh client
+/// judging it at its stream position.
+// r[verify req-agt-10]
+#[sqlx::test(migrations = false)]
+async fn a_naming_op_dated_before_its_authors_grant_syncs(pool: PgPool) {
+    use passband_proto::{NamingOpKind, Signature, SignedNamingOp};
+    let hub = Hub::start(&pool).await;
+    let ana = Identity::new(2);
+    hub.admit_windowed(
+        &ana,
+        &[Capability::Post, Capability::RenameTopic],
+        common::T0 + 50_000,
+        None,
+    )
+    .await;
+    let mut a = hub.client_at(&ana, common::T0 + 40_000);
+    let mut b = hub.client(&ana);
+    let space = hub.space;
+    let renamed = topic(1);
+    blocking(move || {
+        a.sync();
+        a.open_topic(renamed, "general", "hello");
+        a.flush();
+        // A rename dated T0 + 40_000, before the grant's issued_at_ms, admitted
+        // by the Hub at its clock (NOW) where the grant is live.
+        let mut op = SignedNamingOp {
+            op_id: [0u8; 32].into(),
+            space_id: space,
+            actor: ana.id(),
+            device_seq: common::DEVICE_SEQ,
+            prev_op_id: None,
+            authored_at_ms: common::T0 + 40_000,
+            op: NamingOpKind::Rename {
+                topic_id: renamed,
+                slug: "renamed".into(),
+            },
+            proposal_ref: None,
+            signature: Signature::Ed25519([0u8; 64]),
+        };
+        op.op_id = op.compute_op_id().into();
+        op.signature = ana.sign_naming(&op);
+        let outcome = a.session.submit_naming_op(&op).unwrap();
+        assert!(
+            matches!(outcome, passband_core::SubmitOutcome::Accepted { .. }),
+            "the Hub accepts a naming op dated before its actor's grant: {outcome:?}"
+        );
+        assert_eq!(b.sync(), SyncPath::FrontierDiff);
+        assert_eq!(
+            b.core.topics(space).unwrap(),
+            vec![(renamed, "renamed".to_owned())]
+        );
+    })
+    .await;
 }
