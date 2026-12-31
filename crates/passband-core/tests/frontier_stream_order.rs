@@ -363,3 +363,497 @@ fn a_same_topic_merge_needs_no_explicit_anchor() {
         "parents sharing a home need no anchor"
     );
 }
+
+// r[verify req-dag-04]
+#[test]
+fn a_later_split_moves_the_live_anchor_and_unname_returns_to_the_new_home() {
+    // #227 finding 1, the later-split case: the Hub's own oracle
+    // (`naming_anchors_live_split_moves_while_admission_history_stays`) says a
+    // later carve that splits a node's parents again moves the *live* anchor
+    // from the admission anchor `x` to the new parent `m`. A Core read that
+    // substitutes admission history for the live projection returns `x` and
+    // sends `Unname` to the wrong topic.
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let carved = topic(0x72);
+    let split = topic(0x74);
+
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let x = hub.post(wire(vec![a], 2, "x"));
+    let m = hub.post(wire(vec![a], 3, "m"));
+    hub.name(naming_op(
+        None,
+        2_000,
+        NamingOpKind::Name {
+            topic_id: carved,
+            tops: vec![m],
+            slug: "c".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    // q = merge(m, x), admitted continuing through x (home general).
+    let q = hub.post_merge(wire(vec![m, x], 4, "q"), x);
+    // Unname(c) reunites m with x, which prunes q's projection row (REQ-DAG-04).
+    hub.name(naming_op(
+        None,
+        3_000,
+        NamingOpKind::Unname { topic_id: carved },
+    ));
+    // A later carve of m splits q's parents again, outside the run: RFC 001 §3.4
+    // records signed parents[0] = m as the live anchor.
+    hub.name(naming_op(
+        None,
+        4_000,
+        NamingOpKind::Name {
+            topic_id: split,
+            tops: vec![m],
+            slug: "split".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+
+    let mut client = core();
+    client.sync(&hub).expect("frontier sync");
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        state.merge_homes.get(&q),
+        Some(&m),
+        "the live anchor moved to the new parent m; admission history stays x"
+    );
+    // The live anchor (in `space_state` and the stored projection) must be m:
+    // the projection is a derived row, not the admission history a rebuild reads.
+    let stored = client.cache().stored_state(SPACE).expect("rows");
+    assert_eq!(
+        stored.merge_homes.get(&q),
+        Some(&m),
+        "the stored projection holds the new parent m, not the admission anchor x"
+    );
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(split),
+        "q lives in the new split topic"
+    );
+
+    // The live table says m, and `Unname(split)` must send the run back to
+    // general (where m now lives), not to the stale anchor x's home.
+    let mut probe = state.clone();
+    let seats =
+        passband_dag::ops::dissolve_destinations(&probe, split).expect("dissolve destinations");
+    assert_eq!(
+        seats.get(&m).map(|seat| seat.destination),
+        Some(general),
+        "m returns to general"
+    );
+    passband_dag::unname(&mut probe, split).expect("unname succeeds");
+    assert_eq!(
+        passband_dag::ownership::resolve(&probe).home_of(&q),
+        Some(general),
+        "Unname(split) dissolves q back to general through its live anchor m"
+    );
+}
+
+// r[verify req-dag-04]
+// r[verify req-dag-13]
+#[test]
+fn a_mixed_carve_created_and_admission_anchor_keeps_every_split_record() {
+    // #227 finding 1, second clause: `space_state` used to load admission
+    // anchors wholesale and fall back to the stored projection *only* when that
+    // whole map was empty. A carve-created anchor is projection-only (not an
+    // admission record), so as soon as one admission anchor existed the
+    // projection was dropped and the carve-created node became
+    // `SplitWithoutMergeHome`.
+    //
+    // Fixture: `q = merge(m, x)` is admitted while both parents share general —
+    // no admission anchor. `Name(d, [q])` carves q into d; then `Name(s, [m])`
+    // carves m into s, splitting q's parents while q is an origin of d. The
+    // carve records a projection-only anchor q -> m (`parents[0]`, RFC 001
+    // §3.4). Then `r = merge(m, x)` is admitted (m in s, x in general, target
+    // general owns x), so the Hub records an admission anchor r -> x. That one
+    // admission row used to hide q's projection anchor.
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let d_topic = topic(0x73);
+    let s_topic = topic(0x74);
+
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let x = hub.post(wire(vec![a], 2, "x"));
+    let m = hub.post(wire(vec![a], 3, "m"));
+    // Same-topic merge: no admission anchor.
+    let q = hub.post(wire(vec![m, x], 4, "q"));
+    // Carve q (and any in-topic descendants it has) into d.
+    hub.name(naming_op(
+        None,
+        2_000,
+        NamingOpKind::Name {
+            topic_id: d_topic,
+            tops: vec![q],
+            slug: "d".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    // Carve m into s: q's parents now split, so the carve records q -> m.
+    hub.name(naming_op(
+        None,
+        3_000,
+        NamingOpKind::Name {
+            topic_id: s_topic,
+            tops: vec![m],
+            slug: "s".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    // A second merge admitted after the split: m is in s, x in general, so the
+    // target topic (general) owns x and the Hub records the admission anchor
+    // r -> x in dag_node_merge_anchors.
+    let r = hub.post_merge(wire(vec![m, x], 5, "r"), x);
+
+    let mut client = core();
+    client.sync(&hub).expect("frontier sync");
+
+    let state = client.cache().space_state(SPACE).expect("state");
+    let resolution = passband_dag::ownership::resolve_with_defects(&state);
+    assert!(
+        resolution.is_clean(),
+        "a mixed admission + carve-created anchor history must resolve cleanly: {:?}",
+        resolution.defects
+    );
+    assert_eq!(
+        resolution.ownership.home_of(&q),
+        Some(d_topic),
+        "q (carve-created anchor m) stays in d"
+    );
+    assert_eq!(
+        resolution.ownership.home_of(&r),
+        Some(general),
+        "r (admission anchor x) stays in general"
+    );
+    assert_eq!(
+        state.merge_homes.get(&q),
+        Some(&m),
+        "the projection keeps the carve-created anchor for q"
+    );
+    assert_eq!(
+        state.merge_homes.get(&r),
+        Some(&x),
+        "and the admission anchor for r"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_later_op_does_not_depend_on_admission_anchors_overriding_the_projection() {
+    // #227 finding 5: the ordering test must discriminate an ordering-only
+    // failure. Assert the stored projection *and* the resolver's placement after
+    // a later valid op, with admission anchors staged but never substituted for
+    // the projection.
+    let (mut client, _a, m, x, q) = owner_counterexample();
+    let general = topic(0x71);
+
+    let mut later = passband_core::sync::FrameLog::new(SPACE);
+    later.push(Frame::NamingOp(common::naming_op(
+        None,
+        5_000,
+        NamingOpKind::Rename {
+            topic_id: general,
+            slug: "lobby".to_owned(),
+        },
+    )));
+    later.seqs = Some(vec![99]);
+    passband_core::sync::apply_log(client.cache_mut(), &later).expect("rename");
+
+    let stored = client.cache().stored_state(SPACE).expect("rows");
+    assert_eq!(
+        stored.merge_homes.get(&q),
+        Some(&x),
+        "the live projection holds the admission anchor x, not m"
+    );
+    assert_ne!(
+        stored.merge_homes.get(&q),
+        Some(&m),
+        "the earlier carve's candidate anchor m must not be recorded as the live merge home"
+    );
+    let state = client.cache().space_state(SPACE).expect("state");
+    assert_eq!(
+        passband_dag::ownership::resolve(&state).home_of(&q),
+        Some(general),
+        "a later op keeps q home in general"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_second_unname_folded_later_agrees_with_a_full_replay() {
+    // #227 finding 5: the round-5 test from wip/t_5e7d8b22-round5 that never
+    // landed in #225's tree. Two actors unname the same topic; the second arrives
+    // in a later delta, so the client must reach the same rows a full replay
+    // reaches instead of parking the repeat as waiting.
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let branch = topic(0x72);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let b = hub.post(wire(vec![a], 2, "b"));
+    let mut client = core();
+    client.sync(&hub).expect("frontier sync");
+
+    let mut first = passband_core::sync::FrameLog::new(SPACE);
+    first.seqs = Some(vec![4, 5]);
+    first.frames = vec![
+        Frame::NamingOp(common::naming_op(
+            None,
+            2_000,
+            NamingOpKind::Name {
+                topic_id: branch,
+                tops: vec![b],
+                slug: "brand".to_owned(),
+                default_lens: LensKind::Stream,
+            },
+        )),
+        Frame::NamingOp(common::naming_op(
+            None,
+            3_000,
+            NamingOpKind::Unname { topic_id: branch },
+        )),
+    ];
+    passband_core::sync::apply_log(client.cache_mut(), &first).expect("first unname");
+
+    let mut second = passband_core::sync::FrameLog::new(SPACE);
+    second.seqs = Some(vec![6]);
+    second.frames = vec![Frame::NamingOp(common::naming_op(
+        None,
+        4_000,
+        NamingOpKind::Unname { topic_id: branch },
+    ))];
+    let outcome =
+        passband_core::sync::apply_log(client.cache_mut(), &second).expect("second unname");
+    assert_eq!(
+        outcome.skipped_ops, 1,
+        "an effect-free repeat is settled, not waiting for a prerequisite"
+    );
+    assert_eq!(client.cache().unapplied_op_count(SPACE).unwrap(), 0);
+
+    let folded = client.cache().snapshot(SPACE).expect("snapshot");
+    client
+        .cache_mut()
+        .retry_unapplied_ops(SPACE)
+        .expect("full replay");
+    assert_eq!(
+        client.cache().snapshot(SPACE).expect("snapshot after"),
+        folded,
+        "a full replay disagrees with the fold"
+    );
+}
+
+// r[verify req-dag-13]
+// r[verify req-syn-02]
+#[test]
+fn a_truncated_frontier_stream_is_a_protocol_error_not_a_sync() {
+    // #227 finding 4: the engine used to trust any nonempty `reply.stream`,
+    // ignoring the three lists the reply also carries. A repeatedly truncated
+    // stream inserted its subset, then looked like duplicates, ended the loop on
+    // `progress == 0`, and persisted the Hub cursor over missing history.
+    struct TruncatingHub {
+        inner: StreamHub,
+        keep: usize,
+    }
+    impl HubTransport for TruncatingHub {
+        fn origin(&self) -> Option<String> {
+            self.inner.origin()
+        }
+        fn plan_sync(
+            &self,
+            space: SpaceId,
+            cursor: Option<StreamCursor>,
+        ) -> Result<SyncReply, TransportError> {
+            self.inner.plan_sync(space, cursor)
+        }
+        fn frontier(
+            &self,
+            space: SpaceId,
+            request: &FrontierRequest,
+        ) -> Result<FrontierReply, TransportError> {
+            let mut reply = self.inner.frontier(space, request)?;
+            reply.stream.truncate(self.keep);
+            Ok(reply)
+        }
+        fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+            self.inner.submit(post)
+        }
+    }
+
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let _b = hub.post(wire(vec![a], 2, "b"));
+    let truncated = TruncatingHub {
+        inner: hub,
+        keep: 1,
+    };
+
+    let mut client = core();
+    let error = client
+        .sync_space(&truncated, SPACE)
+        .expect_err("a truncated positional stream must be refused");
+    assert!(
+        matches!(
+            error,
+            passband_core::CoreError::Transport(TransportError::Protocol(_))
+        ),
+        "expected a protocol error, got {error:?}"
+    );
+    assert_eq!(
+        client.cache().cursor(SPACE).expect("cursor read"),
+        None,
+        "a refused reply must not persist the Hub cursor"
+    );
+    assert!(
+        client
+            .cache()
+            .space_state(SPACE)
+            .expect("state")
+            .topics
+            .is_empty(),
+        "a refused reply must not apply any of its frames"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_frontier_stream_with_a_duplicate_position_is_a_protocol_error() {
+    struct DuplicatingHub(StreamHub);
+    impl HubTransport for DuplicatingHub {
+        fn origin(&self) -> Option<String> {
+            self.0.origin()
+        }
+        fn plan_sync(
+            &self,
+            space: SpaceId,
+            cursor: Option<StreamCursor>,
+        ) -> Result<SyncReply, TransportError> {
+            self.0.plan_sync(space, cursor)
+        }
+        fn frontier(
+            &self,
+            space: SpaceId,
+            request: &FrontierRequest,
+        ) -> Result<FrontierReply, TransportError> {
+            let mut reply = self.0.frontier(space, request)?;
+            let dup = reply.stream[0].clone();
+            reply.stream.push(dup);
+            Ok(reply)
+        }
+        fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+            self.0.submit(post)
+        }
+    }
+    let hub = StreamHub::new();
+    let a = hub.post(wire(vec![], 1, "a"));
+    let _ = a;
+    let mut client = core();
+    let error = client
+        .sync_space(&DuplicatingHub(hub), SPACE)
+        .expect_err("duplicate positions must be refused");
+    assert!(
+        matches!(
+            error,
+            passband_core::CoreError::Transport(TransportError::Protocol(_))
+        ),
+        "got {error:?}"
+    );
+}
+
+// r[verify req-dag-13]
+#[test]
+fn a_frontier_stream_missing_a_listed_naming_op_is_a_protocol_error() {
+    struct DropOpHub(StreamHub);
+    impl HubTransport for DropOpHub {
+        fn origin(&self) -> Option<String> {
+            self.0.origin()
+        }
+        fn plan_sync(
+            &self,
+            space: SpaceId,
+            cursor: Option<StreamCursor>,
+        ) -> Result<SyncReply, TransportError> {
+            self.0.plan_sync(space, cursor)
+        }
+        fn frontier(
+            &self,
+            space: SpaceId,
+            request: &FrontierRequest,
+        ) -> Result<FrontierReply, TransportError> {
+            let mut reply = self.0.frontier(space, request)?;
+            reply
+                .stream
+                .retain(|entry| !matches!(entry.frame, Frame::NamingOp(_)));
+            Ok(reply)
+        }
+        fn submit(&self, post: &SignedPost) -> Result<SubmitOutcome, TransportError> {
+            self.0.submit(post)
+        }
+    }
+    let hub = StreamHub::new();
+    let general = topic(0x71);
+    let a = hub.post(wire(vec![], 1, "a"));
+    hub.name(naming_op(
+        None,
+        1_000,
+        NamingOpKind::CreateTopic {
+            topic_id: general,
+            root: a,
+            slug: "general".to_owned(),
+            default_lens: LensKind::Stream,
+        },
+    ));
+    let mut client = core();
+    let error = client
+        .sync_space(&DropOpHub(hub), SPACE)
+        .expect_err("a stream missing a listed op must be refused");
+    assert!(
+        matches!(
+            error,
+            passband_core::CoreError::Transport(TransportError::Protocol(_))
+        ),
+        "got {error:?}"
+    );
+    assert_eq!(client.cache().cursor(SPACE).expect("cursor read"), None);
+}

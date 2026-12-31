@@ -2094,7 +2094,14 @@ impl passband_core::HubTransport for FramesTransport {
                 })
                 .collect(),
             merge_anchors: Vec::new(),
-            records: Vec::new(),
+            records: self
+                .frames
+                .iter()
+                .filter_map(|(_, frame)| match frame {
+                    Frame::Record(record) => Some(record.clone()),
+                    _ => None,
+                })
+                .collect(),
             governance: self.governance.clone(),
             current: self.current.clone(),
         })

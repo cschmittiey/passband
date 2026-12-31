@@ -484,6 +484,12 @@ pub struct FfiFrontierReply {
     pub missing_from_hub: Vec<Vec<u8>>,
     /// Cursor the diff was taken at.
     pub current: FfiCursor,
+    /// `node -> the parent it continues` for every multi-parent merge the Hub
+    /// admitted (RFC 001 §3.4). A merge's continuing side is a client choice no
+    /// signature carries (#69), so dropping these leaves a native shell unable
+    /// to place a split merge: `ownership::resolve` answers
+    /// `SplitWithoutMergeHome`. Empty for a legacy snapshot without anchors.
+    pub merge_anchors: Vec<FfiMergeHome>,
 }
 
 /// The Hub's verdict on one submitted node.
@@ -719,11 +725,11 @@ impl HubTransport for TransportAdapter<'_> {
                 return Err(malformed("frontier positions do not match frames"));
             }
             for (seq, frame) in seqs.into_iter().zip(frames) {
-                if !matches!(
-                    frame,
-                    Frame::Node(_) | Frame::NamingOp(_) | Frame::Record(_)
-                ) {
-                    return Err(malformed("unexpected frontier control frame"));
+                match &frame {
+                    Frame::Node(node) => missing_from_client.push(node.clone()),
+                    Frame::NamingOp(op) => naming_ops.push(op.clone()),
+                    Frame::Record(record) => records.push(record.clone()),
+                    _ => return Err(malformed("unexpected frontier control frame")),
                 }
                 stream.push(crate::transport::FrontierFrame { seq, frame });
             }
@@ -757,15 +763,23 @@ impl HubTransport for TransportAdapter<'_> {
             .iter()
             .map(|id| node_of(id).map_err(malformed))
             .collect::<Result<_, _>>()?;
+        let merge_anchors = reply
+            .merge_anchors
+            .iter()
+            .map(|entry| {
+                Ok((
+                    node_of(&entry.node).map_err(malformed)?,
+                    node_of(&entry.parent).map_err(malformed)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, TransportError>>()?;
         Ok(FrontierReply {
             missing_from_client,
             missing_from_hub,
             naming_ops,
             current: reply.current.into(),
-            // This record carries neither individual positions nor admission
-            // anchors (#69). Keep the cursor, but use seq-less recovery.
             stream,
-            merge_anchors: Vec::new(),
+            merge_anchors,
             records,
             governance,
         })

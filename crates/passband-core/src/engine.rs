@@ -39,8 +39,7 @@ use crate::outbox::PendingWrite;
 use crate::search::SearchHit;
 use crate::sync::{FrameLog, SyncOutcome, apply_log, causal_order};
 use crate::transport::{
-    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply,
-    TransportError, frontier_frames_with_seqs,
+    FrontierRequest, HubTransport, PostTarget, SignedPost, SubmitOutcome, SyncReply, TransportError,
 };
 use crate::{Ingest, SpaceCache, SpaceConfig, Verified};
 
@@ -1370,6 +1369,7 @@ impl Core {
                     cursor: Some(current.clone()),
                     seqs: Some((from.seq + 1..=current.seq).collect()),
                     governance: Vec::new(),
+                    merge_anchors: Vec::new(),
                 };
                 let logs = Self::prefetch_key_logs(transport, &log)?;
                 let outcome = self.cache.atomically(|cache| {
@@ -1413,7 +1413,14 @@ impl Core {
                     // writes (RFC 001 §3.6). A reply that carries no positions
                     // is the legacy two-list shape, and re-sorting it is the only
                     // honest thing left (RFC 003 §1.4).
-                    let (frames, stream_ordered, seqs) = frontier_frames_with_seqs(&reply);
+                    //
+                    // A positional stream must agree with the lists the reply
+                    // also carries (#227 finding 4): a truncated or duplicated
+                    // stream would otherwise insert a prefix and then end on
+                    // `progress == 0`, persisting the cursor over missing
+                    // history.
+                    let (frames, stream_ordered, seqs) =
+                        crate::transport::checked_frontier_frames(&reply)?;
                     cursor = reply.current;
                     if frames.is_empty()
                         && reply.governance.is_empty()
@@ -1431,6 +1438,7 @@ impl Core {
                             cursor: None,
                             seqs: Some(seqs),
                             governance: reply.governance.clone(),
+                            merge_anchors: reply.merge_anchors.clone(),
                         }
                     } else {
                         FrameLog {
@@ -1445,6 +1453,7 @@ impl Core {
                             cursor: None,
                             seqs: None,
                             governance: reply.governance.clone(),
+                            merge_anchors: reply.merge_anchors.clone(),
                         }
                     };
                     // A frontier reply is the cold path: it is where an empty
@@ -1454,13 +1463,11 @@ impl Core {
                     // whose log has since been extended (a device rotation
                     // changes which device a later frame was signed by).
                     let logs = Self::prefetch_key_logs(transport, &log)?;
+                    // The admission anchors ride on the log and are staged as
+                    // each node lands inside this one apply (never read back
+                    // as the live projection, #227).
                     let applied = self.cache.atomically(|cache| {
-                        let applied =
-                            crate::sync::apply_prefetched(cache, &log, Some(&cursor), &logs)?;
-                        if !reply.merge_anchors.is_empty() {
-                            cache.record_merge_anchors(space, &reply.merge_anchors)?;
-                        }
-                        Ok(applied)
+                        crate::sync::apply_prefetched(cache, &log, Some(&cursor), &logs)
                     })?;
                     // A reply that inserts nothing new has nothing left to
                     // teach us: the Hub re-sends the full naming log every

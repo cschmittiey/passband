@@ -50,6 +50,15 @@ pub struct FrameLog {
     pub frames: Vec<Frame>,
     /// Sender's cursor for the end of the log.
     pub cursor: Option<StreamCursor>,
+    /// `node -> the parent it continues`, for every multi-parent merge the
+    /// source admitted (RFC 001 §3.4).
+    ///
+    /// A merge's continuing side is a client choice no signature carries
+    /// (`Frame` has no field for it, issue #69), so a catch-up from a Hub that
+    /// knows the split must deliver the admission anchors alongside the frames.
+    /// They are replay history: staged onto `nodes.merge_anchor` the moment
+    /// their node is stored, never read back as the live projection (#227).
+    pub merge_anchors: Vec<(NodeId, NodeId)>,
     /// Hub stream position of each frame, aligned with `frames`, when the
     /// transport knows them (a delta batch and a stream-ordered frontier reply
     /// both do). Those positions become RFC 002 §2.5.4 admission evidence, so
@@ -75,6 +84,7 @@ impl FrameLog {
             cursor: None,
             seqs: None,
             governance: Vec::new(),
+            merge_anchors: Vec::new(),
         }
     }
 
@@ -165,6 +175,12 @@ pub(crate) fn apply_prefetched(
         },
         None => IntakeVerifier::empty(SpaceId([0; 32])),
     };
+    // A merge's continuing side rides beside the frames (issue #69). It is
+    // replay history: stage it onto the node the moment that node is stored,
+    // so a naming op later in the same log is judged against the partition the
+    // Hub admitted it at, and never read back as the live projection (#227).
+    let anchors: BTreeMap<NodeId, NodeId> = log.merge_anchors.iter().copied().collect();
+    let mut staged_anchors = false;
     for (index, frame) in log.frames.iter().enumerate() {
         let seq = log.seq_of(index);
         verifier.set_candidate(seq);
@@ -176,11 +192,12 @@ pub(crate) fn apply_prefetched(
                     continue;
                 }
                 count(cache.ingest_node(&verified)?, &mut outcome);
+                let node_id = passband_proto::node_id(&wire.envelope);
+                if let (Some(space), Some(anchor)) = (log.space, anchors.get(&node_id)) {
+                    staged_anchors |= cache.stage_merge_anchors(space, &[(node_id, *anchor)])? > 0;
+                }
                 if wire.envelope.target.is_none() {
-                    verifier.remember_author(
-                        passband_proto::node_id(&wire.envelope),
-                        wire.envelope.author,
-                    );
+                    verifier.remember_author(node_id, wire.envelope.author);
                 }
             },
             Frame::NamingOp(op) => {
@@ -235,6 +252,17 @@ pub(crate) fn apply_prefetched(
         }
     }
     if let Some(space) = log.space {
+        // Anchors for nodes that were already held (a re-sent frontier reply)
+        // still have to reach the row, or a later rebuild cannot place them.
+        if !anchors.is_empty() && !staged_anchors {
+            staged_anchors = cache.stage_merge_anchors(space, &log.merge_anchors)? > 0;
+        }
+        if staged_anchors {
+            // The live projection is derived from the partition: persist the
+            // new merge's split record so a read that runs before any further
+            // naming op sees the same rows the Hub admitted.
+            cache.reproject_merge_homes(space)?;
+        }
         // A governance successor whose approvals were split from its node
         // across batches can only be verified once both halves are retained.
         // `advance_governance_chain` re-walks the retained chain plus any

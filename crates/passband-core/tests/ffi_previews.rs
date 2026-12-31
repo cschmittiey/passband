@@ -60,6 +60,7 @@ impl FfiTransport for AcceptHub {
             governance: Vec::new(),
             missing_from_hub: Vec::new(),
             current: FfiCursor { epoch: 0, seq: 0 },
+            merge_anchors: Vec::new(),
         })
     }
 
@@ -674,6 +675,7 @@ fn cold_frontier_fetches_authority_and_refreshes_a_known_author() {
                 governance: vec![],
                 missing_from_hub: vec![],
                 current: self.cursor(),
+                merge_anchors: Vec::new(),
             };
             if std::mem::replace(&mut *self.sent.lock().unwrap(), true) {
                 return Ok(reply);

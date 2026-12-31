@@ -1275,3 +1275,77 @@ async fn freeing_a_slug_does_not_resurrect_a_refused_claim(pool: PgPool) {
     );
     assert!(!replayed(&pool, SPACE).await.topics.contains_key(&topic(2)));
 }
+
+// r[verify req-syn-10]
+#[sqlx::test(migrations = false)]
+async fn a_rebuild_refuses_a_merge_whose_admission_anchor_is_missing(pool: PgPool) {
+    // #227 finding 2: `seed_naming` rejected only `report.refused`, then
+    // rebalanced, diffed and wrote without inspecting `report.deferred` or the
+    // resolver's defects. A merge with no admission anchor is inserted without
+    // a home; with no dependent carve there is no skipped op either, so
+    // `SeededNaming.skipped` came back empty while Layer 2 had silently lost
+    // that node's ownership. Migration 0010's conditional backfill reaches this
+    // shape on upgrade because it only backfills nodes with no later naming
+    // event.
+    let store = store(&pool).await;
+    let (a, _, m) = seeded_space(&store).await;
+    let x = message(SPACE, 3, vec![a], "x");
+    let x_id = node_id(&x.envelope);
+    submit_post(&store, SPACE, &x).await.unwrap();
+    // Carve `m` out of `general` so a merge of [m, x] is split.
+    live_apply(&store, &signed_name(topic(4), m, "branch")).await;
+    // Admit q = merge(m, x) continuing through x: this writes the admission
+    // anchor into dag_node_merge_anchors.
+    let q = message(SPACE, 4, vec![m, x_id], "q");
+    let q_id = node_id(&q.envelope);
+    let state = store.space_state(SPACE).await.unwrap();
+    let refs = merge_refs(&state, &q, topic(1));
+    store
+        .append_post(
+            SPACE,
+            &VerifiedNode::verify(&canonical_cbor(&q), &FixtureVerifier).unwrap(),
+            passband_hub::store::PostPlan {
+                base: store.space_cursor(SPACE).await.unwrap(),
+                refs: &refs,
+                create_topic: None,
+            },
+        )
+        .await
+        .expect("the Hub seeds the merge");
+    assert_eq!(
+        replayed(&pool, SPACE).await.merge_homes.get(&q_id),
+        Some(&x_id),
+        "precondition: the live Hub recorded the admission anchor"
+    );
+
+    // Simulate a node whose historical admission anchor never existed in the
+    // anchor table (an upgrade whose conditional backfill skipped it): the
+    // stored projection still names the anchor, but rebuild input does not.
+    sqlx::query("DELETE FROM dag_node_merge_anchors WHERE space_id = $1 AND node_id = $2")
+        .bind(SPACE.0.as_slice())
+        .bind(q_id.0.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    // And the rebuilt state's own stored projection is gone too: wipe Layer 2
+    // the way a Hub that lost its derived rows does.
+    wipe_layer2(&pool).await;
+
+    // No dependent carve follows `q`, so `skipped` would be empty whether or
+    // not the merge was placed. The rebuild must refuse instead of committing
+    // a partition that cannot place `q` at its stream position.
+    let error = store
+        .seed_naming(SPACE, &[])
+        .await
+        .expect_err("a rebuild cannot place a merge with no admission anchor");
+    let message = format!("{error}");
+    assert!(
+        message.contains("admission anchor is missing"),
+        "unexpected refusal: {message}"
+    );
+    // The failed rebuild committed nothing: no topics came back from a wipe.
+    assert!(
+        replayed(&pool, SPACE).await.topics.is_empty(),
+        "a refused rebuild must not write a partial Layer 2"
+    );
+}

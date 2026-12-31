@@ -135,6 +135,9 @@ pub fn frontier_frames(reply: &FrontierReply) -> (Vec<Frame>, bool) {
 /// contiguous run — it holds only what the client is missing — so per-frame
 /// positions are the only way a client can record where each one sits, which is
 /// what makes its catch-up replay interleaved instead of nodes-first (#131).
+///
+/// This does not validate the slice; use [`checked_frontier_frames`] when the
+/// reply came from a peer.
 pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Vec<u64>) {
     if reply.stream.is_empty()
         && (!reply.missing_from_client.is_empty()
@@ -162,6 +165,91 @@ pub fn frontier_frames_with_seqs(reply: &FrontierReply) -> (Vec<Frame>, bool, Ve
         true,
         seqs,
     )
+}
+
+/// Rejects a frontier reply whose positional stream disagrees with its own
+/// lists (#227 finding 4).
+///
+/// A reply that carries positions must agree with `missing_from_client`,
+/// `naming_ops` and `records`, or the client cannot tell a complete stream
+/// from a truncated one. A stream that omits a frame one of those lists
+/// carries, repeats a position, or carries a control frame is a protocol
+/// violation, not a short batch: accepting it would let the frontier loop
+/// insert a prefix and then end on `progress == 0`, persisting the Hub cursor
+/// over missing history.
+///
+/// # Errors
+/// [`TransportError::Protocol`] naming the mismatch.
+pub fn validate_frontier_stream(reply: &FrontierReply) -> Result<(), TransportError> {
+    if reply.stream.is_empty() {
+        return Ok(());
+    }
+    let mut seqs: Vec<u64> = reply.stream.iter().map(|entry| entry.seq).collect();
+    let before = seqs.len();
+    seqs.sort_unstable();
+    seqs.dedup();
+    if seqs.len() != before {
+        return Err(TransportError::Protocol(
+            "frontier stream repeats a position".to_owned(),
+        ));
+    }
+    // The lists are the reply's own claim about what it is sending; each must
+    // be exactly the stream's projection, not a superset or subset of it.
+    let mut stream_nodes: Vec<&WireNode> = Vec::new();
+    let mut stream_ops: Vec<&SignedNamingOp> = Vec::new();
+    let mut stream_records: Vec<&SignedRecord> = Vec::new();
+    for entry in &reply.stream {
+        match &entry.frame {
+            Frame::Node(wire) => stream_nodes.push(wire),
+            Frame::NamingOp(op) => stream_ops.push(op),
+            Frame::Record(record) => stream_records.push(record),
+            _ => {
+                return Err(TransportError::Protocol(
+                    "frontier stream carries a control frame".to_owned(),
+                ));
+            },
+        }
+    }
+    let same_nodes = stream_nodes.len() == reply.missing_from_client.len()
+        && reply
+            .missing_from_client
+            .iter()
+            .all(|wire| stream_nodes.contains(&wire));
+    let same_ops = stream_ops.len() == reply.naming_ops.len()
+        && reply.naming_ops.iter().all(|op| stream_ops.contains(&op));
+    let same_records = stream_records.len() == reply.records.len()
+        && reply
+            .records
+            .iter()
+            .all(|rec| stream_records.contains(&rec));
+    if !same_nodes {
+        return Err(TransportError::Protocol(
+            "frontier stream does not match missing_from_client".to_owned(),
+        ));
+    }
+    if !same_ops {
+        return Err(TransportError::Protocol(
+            "frontier stream does not match naming_ops".to_owned(),
+        ));
+    }
+    if !same_records {
+        return Err(TransportError::Protocol(
+            "frontier stream does not match records".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// [`frontier_frames_with_seqs`], rejecting a reply whose positional stream
+/// does not match its own lists (#227 finding 4).
+///
+/// # Errors
+/// [`TransportError::Protocol`] from [`validate_frontier_stream`].
+pub fn checked_frontier_frames(
+    reply: &FrontierReply,
+) -> Result<(Vec<Frame>, bool, Vec<u64>), TransportError> {
+    validate_frontier_stream(reply)?;
+    Ok(frontier_frames_with_seqs(reply))
 }
 
 /// The Hub's verdict on one submitted node.
